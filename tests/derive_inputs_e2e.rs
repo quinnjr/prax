@@ -91,7 +91,7 @@ pub struct AuditEvent {
     pub id: i64,
     #[prax(unique)]
     pub event_id: ::uuid::Uuid,
-    pub occurred_at: ::chrono::DateTime<::chrono::Utc>,
+    pub occurred_at: ::time::OffsetDateTime,
     pub payload: Vec<u8>,
     pub metadata: ::serde_json::Value,
     pub amount: Option<::rust_decimal::Decimal>,
@@ -103,7 +103,7 @@ fn audit_event_where_input_supports_temporal_binary_and_json() {
         BytesFilter, DateTimeFilter, DecimalNullableFilter, ScalarFilter, UuidFilter,
     };
 
-    let dt = ::chrono::Utc::now();
+    let dt = ::time::OffsetDateTime::now_utc();
     let id = ::uuid::Uuid::nil();
     let _w = audit_event::AuditEventWhereInput {
         event_id: Some(UuidFilter::equals(id)),
@@ -316,7 +316,7 @@ fn audit_event_create_input_payload_lowers_to_bytes() {
     use prax_query::inputs::CreateInput;
     let ir = audit_event::AuditEventCreateInput {
         event_id: ::uuid::Uuid::nil(),
-        occurred_at: ::chrono::Utc::now(),
+        occurred_at: ::time::OffsetDateTime::now_utc(),
         payload: vec![0, 159, 255],
         metadata: ::serde_json::json!({}),
         amount: None,

@@ -41,8 +41,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::error::{MigrateResult, MigrationError};
 
@@ -53,8 +53,12 @@ pub struct ResolutionConfig {
     #[serde(default)]
     pub resolutions: HashMap<String, Resolution>,
     /// When the config was last modified.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_modified: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_modified: Option<OffsetDateTime>,
     /// Path to the resolution file.
     #[serde(skip)]
     pub file_path: Option<PathBuf>,
@@ -101,7 +105,7 @@ impl ResolutionConfig {
         }
 
         let mut config = self.clone();
-        config.last_modified = Some(Utc::now());
+        config.last_modified = Some(OffsetDateTime::now_utc());
 
         let content = toml::to_string_pretty(&config).map_err(|e| {
             MigrationError::ResolutionFile(format!("Failed to serialize resolutions: {}", e))
@@ -275,7 +279,7 @@ impl ResolutionConfig {
 
             // Check for expired resolutions
             if let Some(expires_at) = resolution.expires_at
-                && expires_at < Utc::now()
+                && expires_at < OffsetDateTime::now_utc()
             {
                 warnings.push(ResolutionWarning::Expired {
                     migration_id: id.clone(),
@@ -323,13 +327,18 @@ pub struct Resolution {
     /// Human-readable reason for this resolution.
     pub reason: String,
     /// When this resolution was created.
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
     /// Who created this resolution.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
     /// When this resolution expires (optional).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_at: Option<OffsetDateTime>,
     /// Additional metadata.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub metadata: HashMap<String, String>,
@@ -350,7 +359,7 @@ impl Resolution {
                 to_checksum: to_checksum.into(),
             },
             reason: reason.into(),
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             created_by: None,
             expires_at: None,
             metadata: HashMap::new(),
@@ -363,7 +372,7 @@ impl Resolution {
             migration_id: migration_id.into(),
             action: ResolutionAction::Skip,
             reason: reason.into(),
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             created_by: None,
             expires_at: None,
             metadata: HashMap::new(),
@@ -376,7 +385,7 @@ impl Resolution {
             migration_id: migration_id.into(),
             action: ResolutionAction::Baseline,
             reason: reason.into(),
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             created_by: None,
             expires_at: None,
             metadata: HashMap::new(),
@@ -395,7 +404,7 @@ impl Resolution {
                 from_id: old_id.into(),
             },
             reason: reason.into(),
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             created_by: None,
             expires_at: None,
             metadata: HashMap::new(),
@@ -416,7 +425,7 @@ impl Resolution {
                 strategy,
             },
             reason: reason.into(),
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             created_by: None,
             expires_at: None,
             metadata: HashMap::new(),
@@ -429,7 +438,7 @@ impl Resolution {
             migration_id: migration_id.into(),
             action: ResolutionAction::ForceApply,
             reason: reason.into(),
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             created_by: None,
             expires_at: None,
             metadata: HashMap::new(),
@@ -443,7 +452,7 @@ impl Resolution {
     }
 
     /// Set when this resolution expires.
-    pub fn with_expiration(mut self, expires_at: DateTime<Utc>) -> Self {
+    pub fn with_expiration(mut self, expires_at: OffsetDateTime) -> Self {
         self.expires_at = Some(expires_at);
         self
     }
@@ -456,7 +465,9 @@ impl Resolution {
 
     /// Check if this resolution has expired.
     pub fn is_expired(&self) -> bool {
-        self.expires_at.map(|e| e < Utc::now()).unwrap_or(false)
+        self.expires_at
+            .map(|e| e < OffsetDateTime::now_utc())
+            .unwrap_or(false)
     }
 }
 
@@ -516,7 +527,7 @@ pub enum ResolutionWarning {
     /// A resolution has expired.
     Expired {
         migration_id: String,
-        expired_at: DateTime<Utc>,
+        expired_at: OffsetDateTime,
     },
     /// A baseline resolution references a migration that doesn't exist.
     BaselineNotFound { migration_id: String },
@@ -606,7 +617,7 @@ pub struct ResolutionBuilder {
     action: Option<ResolutionAction>,
     reason: Option<String>,
     created_by: Option<String>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<OffsetDateTime>,
     metadata: HashMap<String, String>,
 }
 
@@ -684,7 +695,7 @@ impl ResolutionBuilder {
     }
 
     /// Set the expiration.
-    pub fn expires(mut self, at: DateTime<Utc>) -> Self {
+    pub fn expires(mut self, at: OffsetDateTime) -> Self {
         self.expires_at = Some(at);
         self
     }
@@ -709,7 +720,7 @@ impl ResolutionBuilder {
             migration_id: self.migration_id,
             action,
             reason,
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
             created_by: self.created_by,
             expires_at: self.expires_at,
             metadata: self.metadata,
@@ -853,12 +864,12 @@ mod tests {
     #[test]
     fn test_resolution_expiration() {
         let expired = Resolution::skip("migration", "reason")
-            .with_expiration(Utc::now() - chrono::Duration::hours(1));
+            .with_expiration(OffsetDateTime::now_utc() - time::Duration::hours(1));
 
         assert!(expired.is_expired());
 
         let valid = Resolution::skip("migration", "reason")
-            .with_expiration(Utc::now() + chrono::Duration::hours(1));
+            .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1));
 
         assert!(!valid.is_expired());
     }
@@ -869,7 +880,7 @@ mod tests {
 
         config.add(
             Resolution::skip("migration_1", "Skip reason")
-                .with_expiration(Utc::now() - chrono::Duration::hours(1)),
+                .with_expiration(OffsetDateTime::now_utc() - time::Duration::hours(1)),
         );
 
         assert!(!config.should_skip("migration_1"));
@@ -881,7 +892,7 @@ mod tests {
 
         config.add(
             Resolution::baseline("migration_1", "Baseline reason")
-                .with_expiration(Utc::now() - chrono::Duration::hours(1)),
+                .with_expiration(OffsetDateTime::now_utc() - time::Duration::hours(1)),
         );
 
         assert!(!config.is_baseline("migration_1"));
@@ -893,19 +904,19 @@ mod tests {
 
         config.add(
             Resolution::skip("migration_1", "Skip reason")
-                .with_expiration(Utc::now() + chrono::Duration::hours(1)),
+                .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
         );
         config.add(
             Resolution::baseline("migration_2", "Baseline reason")
-                .with_expiration(Utc::now() + chrono::Duration::hours(1)),
+                .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
         );
         config.add(
             Resolution::accept_checksum("migration_3", "old_hash", "new_hash", "Fixed typo")
-                .with_expiration(Utc::now() + chrono::Duration::hours(1)),
+                .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
         );
         config.add(
             Resolution::force_apply("migration_4", "Force apply reason")
-                .with_expiration(Utc::now() + chrono::Duration::hours(1)),
+                .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
         );
 
         assert!(config.should_skip("migration_1"));

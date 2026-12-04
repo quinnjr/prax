@@ -943,7 +943,7 @@ fn extract_inner_type_name(ty: &Type) -> Option<String> {
                 return extract_inner_type_name(inner);
             }
         }
-        // Return the last segment as the type name (handles `chrono::DateTime<_>` → `DateTime`).
+        // Return the last segment as the type name (handles `::time::OffsetDateTime` → `OffsetDateTime`).
         type_path.path.segments.last().map(|s| s.ident.to_string())
     } else {
         None

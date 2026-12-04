@@ -3,6 +3,7 @@
 use duckdb::types::{TimeUnit, ToSqlOutput, Value, ValueRef};
 use prax_query::filter::FilterValue;
 use serde_json::Value as JsonValue;
+use time::macros::format_description;
 
 /// Convert a FilterValue to a DuckDB Value.
 #[deny(clippy::wildcard_enum_match_arm)]
@@ -46,18 +47,40 @@ fn units_to_secs_nanos(unit: TimeUnit, value: i64) -> (i64, u32) {
     }
 }
 
-/// Format a DuckDB timestamp (units since the Unix epoch) as `YYYY-MM-DD HH:MM:SS[.f]`.
-fn format_timestamp(unit: TimeUnit, value: i64) -> Option<String> {
-    let (secs, nanos) = units_to_secs_nanos(unit, value);
-    chrono::DateTime::from_timestamp(secs, nanos)
-        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.f").to_string())
+/// Convert a raw DuckDB `Date32` day count (days since 1970-01-01) into a
+/// `time::Date`. `2_440_588` is the Julian day number of 1970-01-01, so
+/// adding the signed day offset yields the target date's Julian day. Returns
+/// `None` when the result falls outside `time::Date`'s representable range.
+fn date32_to_date(days: i32) -> Option<time::Date> {
+    days.checked_add(2_440_588)
+        .and_then(|jd| time::Date::from_julian_day(jd).ok())
 }
 
-/// Format a DuckDB time (units since midnight) as `HH:MM:SS[.f]`.
+/// Format a DuckDB timestamp (units since the Unix epoch) as
+/// `YYYY-MM-DD HH:MM:SS.ffffff` (6 fractional digits, stable).
+fn format_timestamp(unit: TimeUnit, value: i64) -> Option<String> {
+    let (secs, nanos) = units_to_secs_nanos(unit, value);
+    let dt = time::OffsetDateTime::from_unix_timestamp(secs).ok()?
+        + time::Duration::nanoseconds(i64::from(nanos));
+    let desc =
+        format_description!("[year]-[month]-[day] [hour]:[minute]:[second].[subsecond digits:6]");
+    dt.format(&desc).ok()
+}
+
+/// Format a DuckDB time (units since midnight) as `HH:MM:SS.ffffff`
+/// (6 fractional digits, stable).
 fn format_time64(unit: TimeUnit, value: i64) -> Option<String> {
     let (secs, nanos) = units_to_secs_nanos(unit, value);
-    chrono::NaiveTime::from_num_seconds_from_midnight_opt(u32::try_from(secs).ok()?, nanos)
-        .map(|t| t.format("%H:%M:%S%.f").to_string())
+    let secs = u32::try_from(secs).ok()?;
+    let t = time::Time::from_hms_nano(
+        (secs / 3600) as u8,
+        ((secs % 3600) / 60) as u8,
+        (secs % 60) as u8,
+        nanos,
+    )
+    .ok()?;
+    let desc = format_description!("[hour]:[minute]:[second].[subsecond digits:6]");
+    t.format(&desc).ok()
 }
 
 /// Render a DuckDB interval as SQL interval text (e.g. `1 year 2 months 3 days 04:05:06.789`).
@@ -152,12 +175,8 @@ pub fn duckdb_value_to_json(value: Value) -> JsonValue {
             JsonValue::String(bytes_to_hex(&bytes))
         }
         Value::Date32(days) => {
-            // Days since epoch; checked_add keeps extreme values from
-            // overflowing i32.
-            let date = days
-                .checked_add(719_163)
-                .and_then(chrono::NaiveDate::from_num_days_from_ce_opt);
-            match date {
+            // Days since epoch; convert via the Julian day of 1970-01-01.
+            match date32_to_date(days) {
                 Some(d) => JsonValue::String(d.to_string()),
                 None => JsonValue::Null,
             }
@@ -232,15 +251,10 @@ pub fn duckdb_value_ref_to_json(value: ValueRef<'_>) -> JsonValue {
             // Encode as hex string
             JsonValue::String(bytes_to_hex(bytes))
         }
-        ValueRef::Date32(days) => {
-            let date = days
-                .checked_add(719_163)
-                .and_then(chrono::NaiveDate::from_num_days_from_ce_opt);
-            match date {
-                Some(d) => JsonValue::String(d.to_string()),
-                None => JsonValue::Null,
-            }
-        }
+        ValueRef::Date32(days) => match date32_to_date(days) {
+            Some(d) => JsonValue::String(d.to_string()),
+            None => JsonValue::Null,
+        },
         ValueRef::Time64(unit, v) => {
             format_time64(unit, v).map_or(JsonValue::Null, JsonValue::String)
         }
@@ -334,12 +348,12 @@ mod tests {
         let ts = Value::Timestamp(TimeUnit::Microsecond, 1_767_225_600_000_000);
         assert_eq!(
             duckdb_value_to_json(ts),
-            JsonValue::String("2026-01-01 00:00:00".to_string())
+            JsonValue::String("2026-01-01 00:00:00.000000".to_string())
         );
         let ts_ref = ValueRef::Timestamp(TimeUnit::Millisecond, 1_767_225_600_123);
         assert_eq!(
             duckdb_value_ref_to_json(ts_ref),
-            JsonValue::String("2026-01-01 00:00:00.123".to_string())
+            JsonValue::String("2026-01-01 00:00:00.123000".to_string())
         );
     }
 
@@ -349,7 +363,7 @@ mod tests {
         let time = Value::Time64(TimeUnit::Microsecond, 3_723_000_000);
         assert_eq!(
             duckdb_value_to_json(time),
-            JsonValue::String("01:02:03".to_string())
+            JsonValue::String("01:02:03.000000".to_string())
         );
         let time_ref = ValueRef::Time64(TimeUnit::Microsecond, 3_723_456_789);
         assert_eq!(

@@ -15,9 +15,9 @@ pub fn scalar_to_rust_type(scalar: &ScalarType) -> TokenStream {
         ScalarType::Decimal => quote! { rust_decimal::Decimal },
         ScalarType::Boolean => quote! { bool },
         ScalarType::String => quote! { String },
-        ScalarType::DateTime => quote! { chrono::DateTime<chrono::Utc> },
-        ScalarType::Date => quote! { chrono::NaiveDate },
-        ScalarType::Time => quote! { chrono::NaiveTime },
+        ScalarType::DateTime => quote! { ::time::OffsetDateTime },
+        ScalarType::Date => quote! { ::time::Date },
+        ScalarType::Time => quote! { ::time::Time },
         ScalarType::Json => quote! { serde_json::Value },
         ScalarType::Bytes => quote! { Vec<u8> },
         ScalarType::Uuid => quote! { uuid::Uuid },
@@ -120,9 +120,9 @@ pub fn default_value_for_type(scalar: &ScalarType) -> TokenStream {
         ScalarType::Float | ScalarType::Decimal => quote! { 0.0 },
         ScalarType::Boolean => quote! { false },
         ScalarType::String => quote! { String::new() },
-        ScalarType::DateTime => quote! { chrono::Utc::now() },
-        ScalarType::Date => quote! { chrono::Utc::now().date_naive() },
-        ScalarType::Time => quote! { chrono::Utc::now().time() },
+        ScalarType::DateTime => quote! { ::time::OffsetDateTime::now_utc() },
+        ScalarType::Date => quote! { ::time::OffsetDateTime::now_utc().date() },
+        ScalarType::Time => quote! { ::time::OffsetDateTime::now_utc().time() },
         ScalarType::Json => quote! { serde_json::Value::Null },
         ScalarType::Bytes => quote! { Vec::new() },
         ScalarType::Uuid => quote! { uuid::Uuid::nil() },
@@ -207,17 +207,17 @@ mod tests {
         assert!(
             scalar_to_rust_type(&ScalarType::DateTime)
                 .to_string()
-                .contains("DateTime")
+                .contains("OffsetDateTime")
         );
         assert!(
             scalar_to_rust_type(&ScalarType::Date)
                 .to_string()
-                .contains("NaiveDate")
+                .contains("Date")
         );
         assert!(
             scalar_to_rust_type(&ScalarType::Time)
                 .to_string()
-                .contains("NaiveTime")
+                .contains("Time")
         );
         assert!(
             scalar_to_rust_type(&ScalarType::Json)
@@ -461,10 +461,10 @@ mod tests {
 
         // DateTime types
         let datetime_default = default_value_for_type(&ScalarType::DateTime);
-        assert!(datetime_default.to_string().contains("Utc :: now"));
+        assert!(datetime_default.to_string().contains("now_utc"));
 
         let date_default = default_value_for_type(&ScalarType::Date);
-        assert!(date_default.to_string().contains("date_naive"));
+        assert!(date_default.to_string().contains("date"));
 
         let time_default = default_value_for_type(&ScalarType::Time);
         assert!(time_default.to_string().contains("time"));

@@ -3,8 +3,6 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use chrono::Utc;
-
 use crate::diff::{SchemaDiff, SchemaDiffer};
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::MigrationEvent;
@@ -696,7 +694,9 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
                 .map(|s| MigrationRecord {
                     id: s.migration_id.clone(),
                     checksum: s.checksum.clone(),
-                    applied_at: s.last_applied_at.unwrap_or_else(Utc::now),
+                    applied_at: s
+                        .last_applied_at
+                        .unwrap_or_else(time::OffsetDateTime::now_utc),
                     duration_ms: 0,
                     rolled_back: false,
                 })
@@ -928,7 +928,7 @@ mod tests {
         MigrationRecord {
             id: id.to_string(),
             checksum: "abc123".to_string(),
-            applied_at: Utc::now(),
+            applied_at: time::OffsetDateTime::now_utc(),
             duration_ms: 1,
             rolled_back: false,
         }
@@ -1101,7 +1101,7 @@ mod tests {
         let mut resolutions = ResolutionConfig::new();
         resolutions.add(
             Resolution::force_apply("20240101000000", "Expired force apply")
-                .with_expiration(Utc::now() - chrono::Duration::hours(1)),
+                .with_expiration(time::OffsetDateTime::now_utc() - time::Duration::hours(1)),
         );
         let config = MigrationConfig::new().migrations_dir(temp.path());
         let engine = MigrationEngine::with_resolutions(
@@ -1170,7 +1170,7 @@ mod tests {
         let mut resolutions = ResolutionConfig::new();
         resolutions.add(
             Resolution::force_apply("20240101000000", "Expired force apply")
-                .with_expiration(Utc::now() - chrono::Duration::hours(1)),
+                .with_expiration(time::OffsetDateTime::now_utc() - time::Duration::hours(1)),
         );
         let config = MigrationConfig::new().migrations_dir(temp.path());
         let engine = MigrationEngine::with_resolutions(

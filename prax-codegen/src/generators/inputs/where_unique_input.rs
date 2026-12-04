@@ -114,13 +114,30 @@ pub fn generate(
             }
             FilterCategory::Bytes => quote! { ::prax_query::filter::FilterValue::Bytes(value) },
             FilterCategory::DateTime => {
-                quote! { ::prax_query::filter::FilterValue::String(value.to_rfc3339()) }
+                quote! {
+                    ::prax_query::filter::FilterValue::String(
+                        value
+                            .to_offset(::time::UtcOffset::UTC)
+                            .format(&::time::format_description::well_known::Rfc3339)
+                            .unwrap_or_default(),
+                    )
+                }
             }
             FilterCategory::Date => {
-                quote! { ::prax_query::filter::FilterValue::String(value.to_string()) }
+                quote! {
+                    ::prax_query::filter::FilterValue::String(
+                        value
+                            .format(::time::macros::format_description!("[year]-[month]-[day]"))
+                            .unwrap_or_default(),
+                    )
+                }
             }
             FilterCategory::Time => quote! {
-                ::prax_query::filter::FilterValue::String(value.format("%H:%M:%S").to_string())
+                ::prax_query::filter::FilterValue::String(
+                    value
+                        .format(::time::macros::format_description!("[hour]:[minute]:[second]"))
+                        .unwrap_or_default(),
+                )
             },
             FilterCategory::Json => quote! { ::prax_query::filter::FilterValue::Json(value) },
             FilterCategory::Enum => {

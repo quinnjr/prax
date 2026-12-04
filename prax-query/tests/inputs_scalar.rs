@@ -208,8 +208,8 @@ fn bytes_filter_equals_lowers() {
 
 #[test]
 fn datetime_filter_equals_lowers() {
-    use chrono::{TimeZone, Utc};
-    let dt = Utc.with_ymd_and_hms(2026, 5, 18, 12, 0, 0).unwrap();
+    use time::macros::datetime;
+    let dt = datetime!(2026-05-18 12:00:00 UTC);
     let f = DateTimeFilter::equals(dt);
     let filter = f.into_filter("created_at");
     // Encoded as RFC3339 string.
@@ -224,8 +224,8 @@ fn datetime_filter_equals_lowers() {
 
 #[test]
 fn date_filter_equals_lowers() {
-    use chrono::NaiveDate;
-    let d = NaiveDate::from_ymd_opt(2026, 5, 18).unwrap();
+    use time::macros::date;
+    let d = date!(2026 - 05 - 18);
     let f = DateFilter::equals(d);
     let filter = f.into_filter("birthday");
     match filter {
@@ -239,8 +239,8 @@ fn date_filter_equals_lowers() {
 
 #[test]
 fn time_filter_equals_lowers() {
-    use chrono::NaiveTime;
-    let t = NaiveTime::from_hms_opt(13, 45, 0).unwrap();
+    use time::macros::time;
+    let t = time!(13:45:00);
     let f = TimeFilter::equals(t);
     let filter = f.into_filter("opens_at");
     match filter {

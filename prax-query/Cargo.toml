@@ -43,7 +43,7 @@ url = { workspace = true }
 owo-colors = "4.1"
 parking_lot = { workspace = true }
 num_cpus = "1.16"
-chrono = { workspace = true }
+time = { workspace = true }
 rust_decimal = { workspace = true }
 base64 = { workspace = true }
 

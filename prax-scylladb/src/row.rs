@@ -158,26 +158,28 @@ impl FromCqlValue for uuid::Uuid {
     }
 }
 
-impl FromCqlValue for chrono::DateTime<chrono::Utc> {
+impl FromCqlValue for time::OffsetDateTime {
     fn from_cql(value: &CqlValue) -> ScyllaResult<Self> {
         match value {
-            CqlValue::Timestamp(ts) => chrono::DateTime::from_timestamp_millis(ts.0)
-                .ok_or_else(|| ScyllaError::type_conversion("Invalid timestamp")),
+            CqlValue::Timestamp(ts) => {
+                time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ts.0) * 1_000_000)
+                    .map_err(|_| ScyllaError::type_conversion("Invalid timestamp"))
+            }
             _ => Err(ScyllaError::type_conversion("Expected timestamp")),
         }
     }
 }
 
-impl FromCqlValue for chrono::NaiveDate {
+impl FromCqlValue for time::Date {
     fn from_cql(value: &CqlValue) -> ScyllaResult<Self> {
         match value {
             // CQL `date` is an unsigned day count offset by 2^31 from the Unix
-            // epoch; chrono counts days from 0001-01-01 (1970-01-01 = 719_163).
+            // epoch; `time::Date` counts Julian days (1970-01-01 = 2_440_588).
             CqlValue::Date(d) => {
-                let days_from_ce = i64::from(d.0) - (1i64 << 31) + 719_163;
-                i32::try_from(days_from_ce)
+                let julian_day = i64::from(d.0) - (1i64 << 31) + 2_440_588;
+                i32::try_from(julian_day)
                     .ok()
-                    .and_then(chrono::NaiveDate::from_num_days_from_ce_opt)
+                    .and_then(|jd| time::Date::from_julian_day(jd).ok())
                     .ok_or_else(|| ScyllaError::type_conversion("Invalid date"))
             }
             _ => Err(ScyllaError::type_conversion("Expected date")),
@@ -270,7 +272,7 @@ impl<T: DeserializeOwned> FromScyllaRow for T {
 ///     id: uuid::Uuid,
 ///     email: String,
 ///     name: Option<String>,
-///     created_at: chrono::DateTime<chrono::Utc>,
+///     created_at: ::time::OffsetDateTime,
 /// });
 /// ```
 #[macro_export]
@@ -328,30 +330,29 @@ mod tests {
 
     #[test]
     fn test_from_cql_date_round_trip() {
-        use chrono::NaiveDate;
         use scylla::frame::value::CqlDate;
+        use time::macros::date;
 
         // CQL encodes `date` as unsigned days since 1970-01-01 offset by 2^31,
         // so the epoch boundary itself is exactly 2^31 on the wire.
-        let epoch = NaiveDate::from_cql(&CqlValue::Date(CqlDate(1u32 << 31))).unwrap();
-        assert_eq!(epoch, NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
+        let epoch = time::Date::from_cql(&CqlValue::Date(CqlDate(1u32 << 31))).unwrap();
+        assert_eq!(epoch, date!(1970 - 01 - 01));
 
         // Modern date: 2000-01-01 is 10_957 days after the epoch.
-        let modern = NaiveDate::from_cql(&CqlValue::Date(CqlDate((1u32 << 31) + 10_957))).unwrap();
-        assert_eq!(modern, NaiveDate::from_ymd_opt(2000, 1, 1).unwrap());
+        let modern = time::Date::from_cql(&CqlValue::Date(CqlDate((1u32 << 31) + 10_957))).unwrap();
+        assert_eq!(modern, date!(2000 - 01 - 01));
 
         // Pre-1970 date: 1900-01-01 is 25_567 days before the epoch.
-        let past = NaiveDate::from_cql(&CqlValue::Date(CqlDate((1u32 << 31) - 25_567))).unwrap();
-        assert_eq!(past, NaiveDate::from_ymd_opt(1900, 1, 1).unwrap());
+        let past = time::Date::from_cql(&CqlValue::Date(CqlDate((1u32 << 31) - 25_567))).unwrap();
+        assert_eq!(past, date!(1900 - 01 - 01));
     }
 
     #[test]
     fn test_from_cql_date_out_of_range() {
-        use chrono::NaiveDate;
         use scylla::frame::value::CqlDate;
 
-        // Raw value 0 is ~5.9M years BCE, far outside chrono's range.
-        assert!(NaiveDate::from_cql(&CqlValue::Date(CqlDate(0))).is_err());
+        // Raw value 0 is ~5.9M years BCE, far outside time's range.
+        assert!(time::Date::from_cql(&CqlValue::Date(CqlDate(0))).is_err());
     }
 
     #[test]
