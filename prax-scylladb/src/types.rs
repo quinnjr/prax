@@ -1,6 +1,5 @@
 //! Type conversions between Prax and ScyllaDB/CQL types.
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, Timelike, Utc};
 use rust_decimal::Decimal;
 use scylla::frame::response::result::CqlValue;
 #[allow(unused_imports)]
@@ -42,11 +41,11 @@ pub enum ScyllaValue {
     /// `TimeUUID`.
     TimeUuid(Uuid),
     /// Date (without time).
-    Date(NaiveDate),
+    Date(time::Date),
     /// Time (without date).
-    Time(NaiveTime),
+    Time(time::Time),
     /// Timestamp (date and time).
-    Timestamp(DateTime<Utc>),
+    Timestamp(time::OffsetDateTime),
     /// Duration.
     Duration(scylla::frame::value::CqlDuration),
     /// List of values.
@@ -181,22 +180,24 @@ impl ToCqlValue for ScyllaValue {
             ScyllaValue::Date(v) => {
                 // CQL wire format: `date` is an unsigned 32-bit count of days
                 // since 1970-01-01 offset by 2^31, i.e. raw = days_since_unix + 2^31.
-                // chrono's `num_days_from_ce()` counts days since 0001-01-01
-                // (1970-01-01 is day 719_163 CE), so convert CE -> Unix days
-                // with `- 719_163` and then add the 2^31 offset.
+                // `time::Date::to_julian_day()` counts days since the Julian
+                // epoch (1970-01-01 is Julian day 2_440_588), so convert to
+                // Unix days with `- 2_440_588` and then add the 2^31 offset.
                 // Ref: Apache Cassandra native protocol spec, `date` type:
                 // https://github.com/apache/cassandra/blob/trunk/doc/native_protocol_v4.spec
                 Ok(CqlValue::Date(scylla::frame::value::CqlDate(
-                    (i64::from(v.num_days_from_ce() - 719_163) + (1i64 << 31)) as u32,
+                    (i64::from(v.to_julian_day() - 2_440_588) + (1i64 << 31)) as u32,
                 )))
             }
             ScyllaValue::Time(v) => {
-                let nanos = i64::from(v.num_seconds_from_midnight()) * 1_000_000_000
-                    + i64::from(v.nanosecond());
+                let (hour, min, sec, nano) = v.as_hms_nano();
+                let seconds_from_midnight =
+                    u32::from(hour) * 3600 + u32::from(min) * 60 + u32::from(sec);
+                let nanos = i64::from(seconds_from_midnight) * 1_000_000_000 + i64::from(nano);
                 Ok(CqlValue::Time(scylla::frame::value::CqlTime(nanos)))
             }
             ScyllaValue::Timestamp(v) => Ok(CqlValue::Timestamp(
-                scylla::frame::value::CqlTimestamp(v.timestamp_millis()),
+                scylla::frame::value::CqlTimestamp((v.unix_timestamp_nanos() / 1_000_000) as i64),
             )),
             ScyllaValue::Duration(v) => Ok(CqlValue::Duration(*v)),
             ScyllaValue::List(v) => {
@@ -281,16 +282,16 @@ impl From<CqlValue> for ScyllaValue {
             ),
             CqlValue::Date(v) => {
                 // Inverse of the `to_cql` write path above: a raw CQL date is
-                // days_since_1970 + 2^31, so CE days = raw - 2^31 + 719_163.
-                if let Some(date) = i32::try_from(i64::from(v.0) - (1i64 << 31) + 719_163)
+                // days_since_1970 + 2^31, so Julian day = raw - 2^31 + 2_440_588.
+                if let Some(date) = i32::try_from(i64::from(v.0) - (1i64 << 31) + 2_440_588)
                     .ok()
-                    .and_then(NaiveDate::from_num_days_from_ce_opt)
+                    .and_then(|jd| time::Date::from_julian_day(jd).ok())
                 {
                     ScyllaValue::Date(date)
                 } else {
                     tracing::debug!(
                         raw = v.0,
-                        "CQL date is out of chrono's representable range; decoding as Null"
+                        "CQL date is out of time's representable range; decoding as Null"
                     );
                     ScyllaValue::Null
                 }
@@ -299,27 +300,34 @@ impl From<CqlValue> for ScyllaValue {
                 // CQL `time` is nanoseconds since midnight.
                 let secs = u32::try_from(v.0.div_euclid(1_000_000_000)).ok();
                 let nanos = u32::try_from(v.0.rem_euclid(1_000_000_000)).ok();
-                if let Some(time) = secs
-                    .zip(nanos)
-                    .and_then(|(s, n)| NaiveTime::from_num_seconds_from_midnight_opt(s, n))
-                {
+                if let Some(time) = secs.zip(nanos).and_then(|(s, n)| {
+                    time::Time::from_hms_nano(
+                        (s / 3600) as u8,
+                        ((s % 3600) / 60) as u8,
+                        (s % 60) as u8,
+                        n,
+                    )
+                    .ok()
+                }) {
                     ScyllaValue::Time(time)
                 } else {
                     tracing::debug!(
                         raw = v.0,
-                        "CQL time is out of chrono's representable range; decoding as Null"
+                        "CQL time is out of time's representable range; decoding as Null"
                     );
                     ScyllaValue::Null
                 }
             }
             CqlValue::Timestamp(v) => {
                 // CQL `timestamp` is milliseconds since the Unix epoch.
-                if let Some(timestamp) = DateTime::from_timestamp_millis(v.0) {
+                if let Ok(timestamp) =
+                    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(v.0) * 1_000_000)
+                {
                     ScyllaValue::Timestamp(timestamp)
                 } else {
                     tracing::debug!(
                         raw = v.0,
-                        "CQL timestamp is out of chrono's representable range; \
+                        "CQL timestamp is out of time's representable range; \
                              decoding as Null"
                     );
                     ScyllaValue::Null
@@ -365,7 +373,11 @@ impl From<ScyllaValue> for JsonValue {
             ScyllaValue::Uuid(v) | ScyllaValue::TimeUuid(v) => JsonValue::String(v.to_string()),
             ScyllaValue::Date(v) => JsonValue::String(v.to_string()),
             ScyllaValue::Time(v) => JsonValue::String(v.to_string()),
-            ScyllaValue::Timestamp(v) => JsonValue::String(v.to_rfc3339()),
+            ScyllaValue::Timestamp(v) => JsonValue::String(
+                v.to_offset(time::UtcOffset::UTC)
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_default(),
+            ),
             ScyllaValue::Duration(v) => {
                 JsonValue::String(format!("{}mo{}d{}ns", v.months, v.days, v.nanoseconds))
             }
@@ -531,24 +543,20 @@ mod tests {
     #[test]
     fn test_date_wire_encoding() {
         use scylla::frame::value::CqlDate;
+        use time::macros::date;
 
         // 1970-01-01 must encode to exactly 2^31.
-        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        let epoch = date!(1970 - 01 - 01);
         let cql = ScyllaValue::Date(epoch).to_cql().unwrap();
         assert!(matches!(cql, CqlValue::Date(CqlDate(d)) if d == 1u32 << 31));
 
         // A modern date: 2000-01-01 is 10_957 days after the Unix epoch.
-        let modern = NaiveDate::from_ymd_opt(2000, 1, 1).unwrap();
+        let modern = date!(2000 - 01 - 01);
         let cql = ScyllaValue::Date(modern).to_cql().unwrap();
         assert!(matches!(cql, CqlValue::Date(CqlDate(d)) if d == (1u32 << 31) + 10_957));
 
         // Write -> read round trip, including a pre-epoch date.
-        for date in [
-            epoch,
-            modern,
-            NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(),
-            NaiveDate::from_ymd_opt(2024, 2, 29).unwrap(),
-        ] {
+        for date in [epoch, modern, date!(1900 - 01 - 01), date!(2024 - 02 - 29)] {
             let cql = ScyllaValue::Date(date).to_cql().unwrap();
             assert!(matches!(ScyllaValue::from(cql), ScyllaValue::Date(d) if d == date));
         }
@@ -562,20 +570,18 @@ mod tests {
 
         // Date: raw = days_since_1970 + 2^31, so 2^31 is the Unix epoch.
         let v = ScyllaValue::from(CqlValue::Date(CqlDate(1 << 31)));
-        assert!(
-            matches!(v, ScyllaValue::Date(d) if d == NaiveDate::from_ymd_opt(1970, 1, 1).unwrap())
-        );
+        assert!(matches!(v, ScyllaValue::Date(d) if d == time::macros::date!(1970 - 01 - 01)));
 
         // Time: nanoseconds since midnight (01:02:03.0045).
         let v = ScyllaValue::from(CqlValue::Time(CqlTime(3_723_004_500_000)));
         assert!(
-            matches!(v, ScyllaValue::Time(t) if t == NaiveTime::from_hms_nano_opt(1, 2, 3, 4_500_000).unwrap())
+            matches!(v, ScyllaValue::Time(t) if t == time::Time::from_hms_nano(1, 2, 3, 4_500_000).unwrap())
         );
 
         // Timestamp: milliseconds since the Unix epoch.
         let v = ScyllaValue::from(CqlValue::Timestamp(CqlTimestamp(1_700_000_000_000)));
         assert!(
-            matches!(v, ScyllaValue::Timestamp(ts) if ts.timestamp_millis() == 1_700_000_000_000)
+            matches!(v, ScyllaValue::Timestamp(ts) if (ts.unix_timestamp_nanos() / 1_000_000) as i64 == 1_700_000_000_000)
         );
 
         // Decimal: two's-complement big-endian mantissa + base-10 scale.

@@ -140,20 +140,19 @@ impl<'a> RowRef for BsonRowRef<'a> {
             Some(_) => Err(tc(c, "not bytes")),
         }
     }
-    fn get_datetime_utc(&self, c: &str) -> Result<chrono::DateTime<chrono::Utc>, RowError> {
+    fn get_datetime_utc(&self, c: &str) -> Result<time::OffsetDateTime, RowError> {
         match get(self.doc, c)? {
-            Bson::DateTime(dt) => Ok(dt.into()),
+            Bson::DateTime(dt) => Ok(dt.to_time_0_3().to_offset(time::UtcOffset::UTC)),
             _ => Err(tc(c, "not a datetime")),
         }
     }
-    fn get_datetime_utc_opt(
-        &self,
-        c: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, RowError> {
+    fn get_datetime_utc_opt(&self, c: &str) -> Result<Option<time::OffsetDateTime>, RowError> {
         match self.doc.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(Bson::Null) => Ok(None),
-            Some(Bson::DateTime(dt)) => Ok(Some((*dt).into())),
+            Some(Bson::DateTime(dt)) => {
+                Ok(Some((*dt).to_time_0_3().to_offset(time::UtcOffset::UTC)))
+            }
             Some(_) => Err(tc(c, "not a datetime")),
         }
     }

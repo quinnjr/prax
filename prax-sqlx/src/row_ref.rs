@@ -18,7 +18,7 @@
 //! [`Value`] variant, and cells we genuinely cannot decode surface
 //! [`RowError::TypeConversion`] instead of a fabricated NULL.
 //!
-//! The chrono/uuid/json/rust_decimal decoders below rely on the matching
+//! The time/uuid/json/rust_decimal decoders below rely on the matching
 //! sqlx features, which `prax-sqlx`'s Cargo.toml enables unconditionally.
 
 use std::collections::HashMap;
@@ -37,12 +37,12 @@ enum Value {
     F64(f64),
     Text(String),
     Bytes(Vec<u8>),
-    /// Postgres TIMESTAMPTZ / MySQL TIMESTAMP — a timezone-aware instant.
-    DateTimeUtc(chrono::DateTime<chrono::Utc>),
+    /// Postgres TIMESTAMPTZ / MySQL TIMESTAMP — a timezone-aware instant (UTC).
+    DateTimeUtc(time::OffsetDateTime),
     /// Postgres TIMESTAMP / MySQL DATETIME / SQLite DATETIME — naive.
-    NaiveDateTime(chrono::NaiveDateTime),
-    NaiveDate(chrono::NaiveDate),
-    NaiveTime(chrono::NaiveTime),
+    NaiveDateTime(time::PrimitiveDateTime),
+    NaiveDate(time::Date),
+    NaiveTime(time::Time),
     Uuid(uuid::Uuid),
     Json(serde_json::Value),
     Decimal(rust_decimal::Decimal),
@@ -102,6 +102,62 @@ fn tc(column: &str, msg: impl Into<String>) -> RowError {
     }
 }
 
+/// Helpers rendering `time` temporal values to the workspace's canonical
+/// string forms (see the workspace time-migration conventions doc):
+/// RFC3339 for offset
+/// datetimes, ISO-8601 with microsecond precision for the naive types.
+mod temporal_str {
+    use time::format_description::BorrowedFormatItem;
+    use time::format_description::well_known::Rfc3339;
+    use time::macros::format_description;
+
+    const PRIMITIVE_DATETIME: &[BorrowedFormatItem<'_>] =
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]");
+    const DATE: &[BorrowedFormatItem<'_>] = format_description!("[year]-[month]-[day]");
+    const TIME_MICROS: &[BorrowedFormatItem<'_>] =
+        format_description!("[hour]:[minute]:[second].[subsecond digits:6]");
+
+    pub(super) fn offset_datetime(v: time::OffsetDateTime) -> String {
+        v.to_offset(time::UtcOffset::UTC)
+            .format(&Rfc3339)
+            .unwrap_or_default()
+    }
+    pub(super) fn primitive_datetime(v: time::PrimitiveDateTime) -> String {
+        v.format(PRIMITIVE_DATETIME).unwrap_or_default()
+    }
+    pub(super) fn date(v: time::Date) -> String {
+        v.format(DATE).unwrap_or_default()
+    }
+    pub(super) fn time(v: time::Time) -> String {
+        v.format(TIME_MICROS).unwrap_or_default()
+    }
+}
+
+/// Parse an RFC3339 string into a UTC `OffsetDateTime`.
+fn parse_rfc3339(s: &str) -> Result<time::OffsetDateTime, time::error::Parse> {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        .map(|d| d.to_offset(time::UtcOffset::UTC))
+}
+
+/// `YYYY-MM-DD` date descriptor for parsing text date cells.
+const DATE_DESC: &[time::format_description::BorrowedFormatItem<'_>] =
+    time::macros::format_description!("[year]-[month]-[day]");
+/// Time-of-day descriptors for parsing text time cells.
+const TIME_DESCS: &[&[time::format_description::BorrowedFormatItem<'_>]] = &[
+    time::macros::format_description!("[hour]:[minute]:[second].[subsecond]"),
+    time::macros::format_description!("[hour]:[minute]:[second]"),
+];
+
+/// Parse a time-of-day text cell, with or without fractional seconds.
+fn parse_text_time(s: &str) -> Option<time::Time> {
+    for desc in TIME_DESCS {
+        if let Ok(t) = time::Time::parse(s, desc) {
+            return Some(t);
+        }
+    }
+    None
+}
+
 /// Decode one cell as `Option<$ty>` and fold it into a [`Value`].
 ///
 /// SQL NULL maps to [`Value::Null`] (the Option-wrapped decode
@@ -140,17 +196,11 @@ fn decode_pg_cell(r: &sqlx::postgres::PgRow, i: usize) -> Result<Value, RowError
         "FLOAT8" => decode_cell!(r, i, column, f64, Value::F64),
         "NUMERIC" => decode_cell!(r, i, column, rust_decimal::Decimal, Value::Decimal),
         "TIMESTAMPTZ" => {
-            decode_cell!(
-                r,
-                i,
-                column,
-                chrono::DateTime<chrono::Utc>,
-                Value::DateTimeUtc
-            )
+            decode_cell!(r, i, column, time::OffsetDateTime, Value::DateTimeUtc)
         }
-        "TIMESTAMP" => decode_cell!(r, i, column, chrono::NaiveDateTime, Value::NaiveDateTime),
-        "DATE" => decode_cell!(r, i, column, chrono::NaiveDate, Value::NaiveDate),
-        "TIME" => decode_cell!(r, i, column, chrono::NaiveTime, Value::NaiveTime),
+        "TIMESTAMP" => decode_cell!(r, i, column, time::PrimitiveDateTime, Value::NaiveDateTime),
+        "DATE" => decode_cell!(r, i, column, time::Date, Value::NaiveDate),
+        "TIME" => decode_cell!(r, i, column, time::Time, Value::NaiveTime),
         "UUID" => decode_cell!(r, i, column, uuid::Uuid, Value::Uuid),
         "JSON" | "JSONB" => decode_cell!(r, i, column, serde_json::Value, Value::Json),
         "BYTEA" => decode_cell!(r, i, column, Vec<u8>, Value::Bytes),
@@ -212,17 +262,11 @@ fn decode_mysql_cell(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value, RowEr
         // TIMESTAMP decodes as a UTC instant; DATETIME stays naive.
         // (sqlx's NaiveDateTime decoder rejects TIMESTAMP columns.)
         "TIMESTAMP" => {
-            decode_cell!(
-                r,
-                i,
-                column,
-                chrono::DateTime<chrono::Utc>,
-                Value::DateTimeUtc
-            )
+            decode_cell!(r, i, column, time::OffsetDateTime, Value::DateTimeUtc)
         }
-        "DATETIME" => decode_cell!(r, i, column, chrono::NaiveDateTime, Value::NaiveDateTime),
-        "DATE" => decode_cell!(r, i, column, chrono::NaiveDate, Value::NaiveDate),
-        "TIME" => decode_cell!(r, i, column, chrono::NaiveTime, Value::NaiveTime),
+        "DATETIME" => decode_cell!(r, i, column, time::PrimitiveDateTime, Value::NaiveDateTime),
+        "DATE" => decode_cell!(r, i, column, time::Date, Value::NaiveDate),
+        "TIME" => decode_cell!(r, i, column, time::Time, Value::NaiveTime),
         "JSON" => decode_cell!(r, i, column, serde_json::Value, Value::Json),
         "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" => {
             decode_cell!(r, i, column, Vec<u8>, Value::Bytes)
@@ -237,7 +281,7 @@ fn decode_mysql_cell(r: &sqlx::mysql::MySqlRow, i: usize) -> Result<Value, RowEr
 
 /// Decode a SQLite cell by dispatching on the column's declared-type
 /// affinity. SQLite has no native datetime storage: sqlx maps declared
-/// DATE/TIME/DATETIME/TIMESTAMP columns onto chrono decoders that read
+/// DATE/TIME/DATETIME/TIMESTAMP columns onto time decoders that read
 /// ISO-8601 text or numeric unix timestamps. Declared types sqlx cannot
 /// map (e.g. JSON) fall back to the value's runtime storage class, so a
 /// JSON column arrives here as "TEXT" and stays usable via
@@ -255,9 +299,9 @@ fn decode_sqlite_cell(r: &sqlx::sqlite::SqliteRow, i: usize) -> Result<Value, Ro
         // BOOLEAN columns store 0/1 integers; sqlx's bool decoder
         // accepts them and reads `!= 0`.
         "BOOLEAN" => decode_cell!(r, i, column, bool, Value::Bool),
-        "DATETIME" => decode_cell!(r, i, column, chrono::NaiveDateTime, Value::NaiveDateTime),
-        "DATE" => decode_cell!(r, i, column, chrono::NaiveDate, Value::NaiveDate),
-        "TIME" => decode_cell!(r, i, column, chrono::NaiveTime, Value::NaiveTime),
+        "DATETIME" => decode_cell!(r, i, column, time::PrimitiveDateTime, Value::NaiveDateTime),
+        "DATE" => decode_cell!(r, i, column, time::Date, Value::NaiveDate),
+        "TIME" => decode_cell!(r, i, column, time::Time, Value::NaiveTime),
         _ => {
             // A bytes probe is `Ok(None)` only for a genuine SQL NULL:
             // any non-null value either decodes (text/blob) or fails the
@@ -402,10 +446,10 @@ impl RowRef for SqlxRowRef {
             Value::Uuid(u) => Ok(u.to_string()),
             Value::Decimal(d) => Ok(d.to_string()),
             Value::Json(j) => Ok(j.to_string()),
-            Value::DateTimeUtc(d) => Ok(d.to_rfc3339()),
-            Value::NaiveDateTime(d) => Ok(d.to_string()),
-            Value::NaiveDate(d) => Ok(d.to_string()),
-            Value::NaiveTime(t) => Ok(t.to_string()),
+            Value::DateTimeUtc(d) => Ok(temporal_str::offset_datetime(*d)),
+            Value::NaiveDateTime(d) => Ok(temporal_str::primitive_datetime(*d)),
+            Value::NaiveDate(d) => Ok(temporal_str::date(*d)),
+            Value::NaiveTime(t) => Ok(temporal_str::time(*t)),
             Value::Null => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(tc(c, "not text")),
         }
@@ -418,10 +462,10 @@ impl RowRef for SqlxRowRef {
             Some(Value::Uuid(u)) => Ok(Some(u.to_string())),
             Some(Value::Decimal(d)) => Ok(Some(d.to_string())),
             Some(Value::Json(j)) => Ok(Some(j.to_string())),
-            Some(Value::DateTimeUtc(d)) => Ok(Some(d.to_rfc3339())),
-            Some(Value::NaiveDateTime(d)) => Ok(Some(d.to_string())),
-            Some(Value::NaiveDate(d)) => Ok(Some(d.to_string())),
-            Some(Value::NaiveTime(t)) => Ok(Some(t.to_string())),
+            Some(Value::DateTimeUtc(d)) => Ok(Some(temporal_str::offset_datetime(*d))),
+            Some(Value::NaiveDateTime(d)) => Ok(Some(temporal_str::primitive_datetime(*d))),
+            Some(Value::NaiveDate(d)) => Ok(Some(temporal_str::date(*d))),
+            Some(Value::NaiveTime(t)) => Ok(Some(temporal_str::time(*t))),
             Some(_) => Err(tc(c, "not text")),
         }
     }
@@ -446,7 +490,7 @@ impl RowRef for SqlxRowRef {
             Some(_) => Err(tc(c, "not bytes")),
         }
     }
-    fn get_datetime_utc(&self, c: &str) -> Result<chrono::DateTime<chrono::Utc>, RowError> {
+    fn get_datetime_utc(&self, c: &str) -> Result<time::OffsetDateTime, RowError> {
         match self
             .values
             .get(c)
@@ -455,105 +499,94 @@ impl RowRef for SqlxRowRef {
             Value::DateTimeUtc(d) => Ok(*d),
             // Naive timestamps (MySQL DATETIME, SQLite DATETIME) are
             // assumed to be UTC, matching driver convention.
-            Value::NaiveDateTime(d) => Ok(d.and_utc()),
-            Value::Text(s) => chrono::DateTime::parse_from_rfc3339(s)
-                .map(|d| d.with_timezone(&chrono::Utc))
-                .map_err(|e| tc(c, e.to_string())),
+            Value::NaiveDateTime(d) => Ok(d.assume_utc()),
+            Value::Text(s) => parse_rfc3339(s).map_err(|e| tc(c, e.to_string())),
             Value::Null => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(tc(c, "not a datetime")),
         }
     }
-    fn get_datetime_utc_opt(
-        &self,
-        c: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, RowError> {
+    fn get_datetime_utc_opt(&self, c: &str) -> Result<Option<time::OffsetDateTime>, RowError> {
         match self.values.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(Value::Null) => Ok(None),
             Some(Value::DateTimeUtc(d)) => Ok(Some(*d)),
-            Some(Value::NaiveDateTime(d)) => Ok(Some(d.and_utc())),
-            Some(Value::Text(s)) => chrono::DateTime::parse_from_rfc3339(s)
-                .map(|d| Some(d.with_timezone(&chrono::Utc)))
-                .map_err(|e| tc(c, e.to_string())),
+            Some(Value::NaiveDateTime(d)) => Ok(Some(d.assume_utc())),
+            Some(Value::Text(s)) => parse_rfc3339(s).map(Some).map_err(|e| tc(c, e.to_string())),
             Some(_) => Err(tc(c, "not a datetime")),
         }
     }
-    fn get_naive_datetime(&self, c: &str) -> Result<chrono::NaiveDateTime, RowError> {
+    fn get_naive_datetime(&self, c: &str) -> Result<time::PrimitiveDateTime, RowError> {
         match self
             .values
             .get(c)
             .ok_or_else(|| RowError::ColumnNotFound(c.into()))?
         {
             Value::NaiveDateTime(d) => Ok(*d),
-            Value::DateTimeUtc(d) => Ok(d.naive_utc()),
-            Value::Text(s) => chrono::DateTime::parse_from_rfc3339(s)
-                .map(|d| d.naive_utc())
+            Value::DateTimeUtc(d) => Ok(time::PrimitiveDateTime::new(d.date(), d.time())),
+            Value::Text(s) => parse_rfc3339(s)
+                .map(|d| time::PrimitiveDateTime::new(d.date(), d.time()))
                 .map_err(|e| tc(c, e.to_string())),
             Value::Null => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(tc(c, "not a datetime")),
         }
     }
-    fn get_naive_datetime_opt(&self, c: &str) -> Result<Option<chrono::NaiveDateTime>, RowError> {
+    fn get_naive_datetime_opt(&self, c: &str) -> Result<Option<time::PrimitiveDateTime>, RowError> {
         match self.values.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(Value::Null) => Ok(None),
             Some(Value::NaiveDateTime(d)) => Ok(Some(*d)),
-            Some(Value::DateTimeUtc(d)) => Ok(Some(d.naive_utc())),
-            Some(Value::Text(s)) => chrono::DateTime::parse_from_rfc3339(s)
-                .map(|d| Some(d.naive_utc()))
+            Some(Value::DateTimeUtc(d)) => {
+                Ok(Some(time::PrimitiveDateTime::new(d.date(), d.time())))
+            }
+            Some(Value::Text(s)) => parse_rfc3339(s)
+                .map(|d| Some(time::PrimitiveDateTime::new(d.date(), d.time())))
                 .map_err(|e| tc(c, e.to_string())),
             Some(_) => Err(tc(c, "not a datetime")),
         }
     }
-    fn get_naive_date(&self, c: &str) -> Result<chrono::NaiveDate, RowError> {
+    fn get_naive_date(&self, c: &str) -> Result<time::Date, RowError> {
         match self
             .values
             .get(c)
             .ok_or_else(|| RowError::ColumnNotFound(c.into()))?
         {
             Value::NaiveDate(d) => Ok(*d),
-            Value::Text(s) => s
-                .parse::<chrono::NaiveDate>()
-                .map_err(|e: chrono::ParseError| tc(c, e.to_string())),
+            Value::Text(s) => time::Date::parse(s, DATE_DESC).map_err(|e| tc(c, e.to_string())),
             Value::Null => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(tc(c, "not a date")),
         }
     }
-    fn get_naive_date_opt(&self, c: &str) -> Result<Option<chrono::NaiveDate>, RowError> {
+    fn get_naive_date_opt(&self, c: &str) -> Result<Option<time::Date>, RowError> {
         match self.values.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(Value::Null) => Ok(None),
             Some(Value::NaiveDate(d)) => Ok(Some(*d)),
-            Some(Value::Text(s)) => s
-                .parse::<chrono::NaiveDate>()
+            Some(Value::Text(s)) => time::Date::parse(s, DATE_DESC)
                 .map(Some)
-                .map_err(|e: chrono::ParseError| tc(c, e.to_string())),
+                .map_err(|e| tc(c, e.to_string())),
             Some(_) => Err(tc(c, "not a date")),
         }
     }
-    fn get_naive_time(&self, c: &str) -> Result<chrono::NaiveTime, RowError> {
+    fn get_naive_time(&self, c: &str) -> Result<time::Time, RowError> {
         match self
             .values
             .get(c)
             .ok_or_else(|| RowError::ColumnNotFound(c.into()))?
         {
             Value::NaiveTime(t) => Ok(*t),
-            Value::Text(s) => s
-                .parse::<chrono::NaiveTime>()
-                .map_err(|e: chrono::ParseError| tc(c, e.to_string())),
+            Value::Text(s) => parse_text_time(s).ok_or_else(|| tc(c, "invalid time")),
             Value::Null => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(tc(c, "not a time")),
         }
     }
-    fn get_naive_time_opt(&self, c: &str) -> Result<Option<chrono::NaiveTime>, RowError> {
+    fn get_naive_time_opt(&self, c: &str) -> Result<Option<time::Time>, RowError> {
         match self.values.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(Value::Null) => Ok(None),
             Some(Value::NaiveTime(t)) => Ok(Some(*t)),
-            Some(Value::Text(s)) => s
-                .parse::<chrono::NaiveTime>()
+            Some(Value::Text(s)) => parse_text_time(s)
                 .map(Some)
-                .map_err(|e: chrono::ParseError| tc(c, e.to_string())),
+                .ok_or_else(|| tc(c, "invalid time")),
             Some(_) => Err(tc(c, "not a time")),
         }
     }
@@ -668,11 +701,8 @@ mod tests {
         }
     }
 
-    fn naive_datetime() -> chrono::NaiveDateTime {
-        chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
-            .unwrap()
-            .and_hms_opt(3, 4, 5)
-            .unwrap()
+    fn naive_datetime() -> time::PrimitiveDateTime {
+        time::macros::datetime!(2024 - 01 - 02 03:04:05)
     }
 
     #[test]
@@ -691,17 +721,13 @@ mod tests {
             ("bytes", Value::Bytes(vec![1, 2, 3])),
             (
                 "dt_utc",
-                Value::DateTimeUtc(chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
+                Value::DateTimeUtc(
+                    time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap(),
+                ),
             ),
             ("ndt", Value::NaiveDateTime(naive_datetime())),
-            (
-                "nd",
-                Value::NaiveDate(chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()),
-            ),
-            (
-                "nt",
-                Value::NaiveTime(chrono::NaiveTime::from_hms_opt(3, 4, 5).unwrap()),
-            ),
+            ("nd", Value::NaiveDate(time::macros::date!(2024 - 01 - 02))),
+            ("nt", Value::NaiveTime(time::macros::time!(03:04:05))),
             ("uuid", Value::Uuid(uuid::Uuid::nil())),
             ("json", Value::Json(serde_json::json!({"a": 1}))),
             ("decimal", Value::Decimal(rust_decimal::Decimal::new(42, 1))),
@@ -762,7 +788,7 @@ mod tests {
         assert_eq!(r.get_json("j").unwrap(), serde_json::json!([1, 2]));
         assert_eq!(r.get_naive_datetime("t").unwrap(), ndt);
         // The UTC getter assumes naive timestamps are UTC.
-        assert_eq!(r.get_datetime_utc("t").unwrap(), ndt.and_utc());
+        assert_eq!(r.get_datetime_utc("t").unwrap(), ndt.assume_utc());
     }
 
     /// `String[]` scalar-list fields decode through `get_string_array`, and

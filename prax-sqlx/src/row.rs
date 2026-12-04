@@ -5,6 +5,37 @@ use crate::error::{SqlxError, SqlxResult};
 use serde_json::Value as JsonValue;
 use sqlx::Row;
 
+/// Helpers converting `time` temporal values to JSON strings, matching the
+/// workspace RFC3339 / ISO-8601 microsecond-precision convention
+/// (see the workspace time-migration conventions doc).
+#[cfg(any(feature = "postgres", feature = "mysql"))]
+mod temporal_json {
+    use time::format_description::BorrowedFormatItem;
+    use time::format_description::well_known::Rfc3339;
+    use time::macros::format_description;
+
+    const PRIMITIVE_DATETIME: &[BorrowedFormatItem<'_>] =
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]");
+    const DATE: &[BorrowedFormatItem<'_>] = format_description!("[year]-[month]-[day]");
+    const TIME_MICROS: &[BorrowedFormatItem<'_>] =
+        format_description!("[hour]:[minute]:[second].[subsecond digits:6]");
+
+    pub(super) fn offset_datetime(v: time::OffsetDateTime) -> String {
+        v.to_offset(time::UtcOffset::UTC)
+            .format(&Rfc3339)
+            .unwrap_or_default()
+    }
+    pub(super) fn primitive_datetime(v: time::PrimitiveDateTime) -> String {
+        v.format(PRIMITIVE_DATETIME).unwrap_or_default()
+    }
+    pub(super) fn date(v: time::Date) -> String {
+        v.format(DATE).unwrap_or_default()
+    }
+    pub(super) fn time(v: time::Time) -> String {
+        v.format(TIME_MICROS).unwrap_or_default()
+    }
+}
+
 /// A generic row wrapper that works across databases.
 pub enum SqlxRow {
     /// PostgreSQL row
@@ -212,17 +243,17 @@ fn pg_cell_to_json(row: &sqlx::postgres::PgRow, i: usize) -> JsonValue {
     if let Ok(Some(d)) = row.try_get::<Option<rust_decimal::Decimal>, _>(i) {
         return decimal_to_json(d);
     }
-    if let Ok(Some(ts)) = row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(i) {
-        return JsonValue::String(ts.to_rfc3339());
+    if let Ok(Some(ts)) = row.try_get::<Option<time::OffsetDateTime>, _>(i) {
+        return JsonValue::String(temporal_json::offset_datetime(ts));
     }
-    if let Ok(Some(ts)) = row.try_get::<Option<chrono::NaiveDateTime>, _>(i) {
-        return JsonValue::String(ts.to_string());
+    if let Ok(Some(ts)) = row.try_get::<Option<time::PrimitiveDateTime>, _>(i) {
+        return JsonValue::String(temporal_json::primitive_datetime(ts));
     }
-    if let Ok(Some(d)) = row.try_get::<Option<chrono::NaiveDate>, _>(i) {
-        return JsonValue::String(d.to_string());
+    if let Ok(Some(d)) = row.try_get::<Option<time::Date>, _>(i) {
+        return JsonValue::String(temporal_json::date(d));
     }
-    if let Ok(Some(t)) = row.try_get::<Option<chrono::NaiveTime>, _>(i) {
-        return JsonValue::String(t.to_string());
+    if let Ok(Some(t)) = row.try_get::<Option<time::Time>, _>(i) {
+        return JsonValue::String(temporal_json::time(t));
     }
     if let Ok(Some(u)) = row.try_get::<Option<uuid::Uuid>, _>(i) {
         return JsonValue::String(u.to_string());
@@ -264,17 +295,17 @@ fn mysql_cell_to_json(row: &sqlx::mysql::MySqlRow, i: usize) -> JsonValue {
     if let Ok(Some(d)) = row.try_get::<Option<rust_decimal::Decimal>, _>(i) {
         return decimal_to_json(d);
     }
-    if let Ok(Some(ts)) = row.try_get::<Option<chrono::DateTime<chrono::Utc>>, _>(i) {
-        return JsonValue::String(ts.to_rfc3339());
+    if let Ok(Some(ts)) = row.try_get::<Option<time::OffsetDateTime>, _>(i) {
+        return JsonValue::String(temporal_json::offset_datetime(ts));
     }
-    if let Ok(Some(ts)) = row.try_get::<Option<chrono::NaiveDateTime>, _>(i) {
-        return JsonValue::String(ts.to_string());
+    if let Ok(Some(ts)) = row.try_get::<Option<time::PrimitiveDateTime>, _>(i) {
+        return JsonValue::String(temporal_json::primitive_datetime(ts));
     }
-    if let Ok(Some(d)) = row.try_get::<Option<chrono::NaiveDate>, _>(i) {
-        return JsonValue::String(d.to_string());
+    if let Ok(Some(d)) = row.try_get::<Option<time::Date>, _>(i) {
+        return JsonValue::String(temporal_json::date(d));
     }
-    if let Ok(Some(t)) = row.try_get::<Option<chrono::NaiveTime>, _>(i) {
-        return JsonValue::String(t.to_string());
+    if let Ok(Some(t)) = row.try_get::<Option<time::Time>, _>(i) {
+        return JsonValue::String(temporal_json::time(t));
     }
     if let Ok(Some(j)) = row.try_get::<Option<JsonValue>, _>(i) {
         return j;

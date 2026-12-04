@@ -78,10 +78,7 @@ fn is_skipped(entry: &walkdir::DirEntry) -> bool {
             return true;
         }
     }
-    if entry.file_type().is_symlink() {
-        return true;
-    }
-    false
+    entry.file_type().is_symlink()
 }
 
 #[cfg(test)]

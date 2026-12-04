@@ -72,21 +72,56 @@ impl PgString {
     }
 }
 
+/// ISO-8601 naive datetime descriptors, tried in order so that inputs with
+/// or without a fractional-seconds component both parse. `time` has no
+/// variable-precision `%.f`; `[subsecond]` with no digit count consumes
+/// however many fractional digits are present.
+const NAIVE_DATETIME_FRAC: &[::time::format_description::BorrowedFormatItem<'_>] = ::time::macros::format_description!(
+    "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond]"
+);
+const NAIVE_DATETIME_NOFRAC: &[::time::format_description::BorrowedFormatItem<'_>] =
+    ::time::macros::format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]");
+/// `YYYY-MM-DD` date descriptor.
+const DATE_DESC: &[::time::format_description::BorrowedFormatItem<'_>] =
+    ::time::macros::format_description!("[year]-[month]-[day]");
+/// Time-of-day descriptors, with and without a fractional-seconds component.
+const TIME_FRAC: &[::time::format_description::BorrowedFormatItem<'_>] =
+    ::time::macros::format_description!("[hour]:[minute]:[second].[subsecond]");
+const TIME_NOFRAC: &[::time::format_description::BorrowedFormatItem<'_>] =
+    ::time::macros::format_description!("[hour]:[minute]:[second]");
+
+/// Parse a naive ISO-8601 datetime, with or without fractional seconds.
+fn parse_primitive(s: &str) -> Option<::time::PrimitiveDateTime> {
+    ::time::PrimitiveDateTime::parse(s, NAIVE_DATETIME_FRAC)
+        .or_else(|_| ::time::PrimitiveDateTime::parse(s, NAIVE_DATETIME_NOFRAC))
+        .ok()
+}
+
+/// Parse a time-of-day, with or without fractional seconds.
+fn parse_time(s: &str) -> Option<::time::Time> {
+    ::time::Time::parse(s, TIME_FRAC)
+        .or_else(|_| ::time::Time::parse(s, TIME_NOFRAC))
+        .ok()
+}
+
 /// Parse the text of a `FilterValue::String` bound to a TIMESTAMP
 /// (`timestamp without time zone`) parameter.
 ///
-/// A naive ISO-8601 datetime (what `NaiveDateTime` lowers to) is stored
-/// as-is. An RFC 3339 datetime with an offset (what `DateTime<Utc>` lowers
+/// A naive ISO-8601 datetime (what `PrimitiveDateTime` lowers to) is stored
+/// as-is. An RFC 3339 datetime with an offset (what `OffsetDateTime` lowers
 /// to, `...Z`) is converted to UTC and its naive UTC value stored, the
 /// convention `PgRow::get_datetime_utc` reads back.
 fn naive_timestamp_from_str(
     s: &str,
-) -> Result<::chrono::NaiveDateTime, Box<dyn std::error::Error + Sync + Send>> {
-    if let Ok(naive) = ::chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+) -> Result<::time::PrimitiveDateTime, Box<dyn std::error::Error + Sync + Send>> {
+    if let Some(naive) = parse_primitive(s) {
         return Ok(naive);
     }
-    match ::chrono::DateTime::parse_from_rfc3339(s) {
-        Ok(aware) => Ok(aware.naive_utc()),
+    match ::time::OffsetDateTime::parse(s, &::time::format_description::well_known::Rfc3339) {
+        Ok(aware) => {
+            let utc = aware.to_offset(::time::UtcOffset::UTC);
+            Ok(::time::PrimitiveDateTime::new(utc.date(), utc.time()))
+        }
         Err(e) => Err(format!(
             "FilterValue::String('{s}') is not a valid ISO-8601 naive or RFC 3339 \
              datetime for TIMESTAMP: {e}"
@@ -108,45 +143,45 @@ impl ToSql for PgString {
                 })?;
                 parsed.to_sql(ty, out)
             }
-            // chrono types round-trip through `FilterValue::String`
+            // time types round-trip through `FilterValue::String`
             // (see `prax-query/src/filter.rs`). Postgres rejects a String
             // bound to TIMESTAMPTZ/TIMESTAMP/DATE/TIME with WrongType,
-            // so re-parse and forward through tokio-postgres' chrono
+            // so re-parse and forward through tokio-postgres' time
             // FromSql/ToSql impls.
             Type::TIMESTAMPTZ => {
-                let parsed: ::chrono::DateTime<::chrono::Utc> =
-                    ::chrono::DateTime::parse_from_rfc3339(&self.0)
-                        .map_err(|e| {
-                            format!(
-                                "FilterValue::String('{}') is not a valid RFC3339 \
+                let parsed: ::time::OffsetDateTime = ::time::OffsetDateTime::parse(
+                    &self.0,
+                    &::time::format_description::well_known::Rfc3339,
+                )
+                .map_err(|e| {
+                    format!(
+                        "FilterValue::String('{}') is not a valid RFC3339 \
                                  datetime for TIMESTAMPTZ: {e}",
-                                self.0
-                            )
-                        })?
-                        .with_timezone(&::chrono::Utc);
+                        self.0
+                    )
+                })?
+                .to_offset(::time::UtcOffset::UTC);
                 parsed.to_sql(ty, out)
             }
             Type::TIMESTAMP => naive_timestamp_from_str(&self.0)?.to_sql(ty, out),
             Type::DATE => {
-                let parsed =
-                    ::chrono::NaiveDate::parse_from_str(&self.0, "%Y-%m-%d").map_err(|e| {
-                        format!(
-                            "FilterValue::String('{}') is not a valid \
+                let parsed = ::time::Date::parse(&self.0, DATE_DESC).map_err(|e| {
+                    format!(
+                        "FilterValue::String('{}') is not a valid \
                              YYYY-MM-DD date for DATE: {e}",
-                            self.0
-                        )
-                    })?;
+                        self.0
+                    )
+                })?;
                 parsed.to_sql(ty, out)
             }
             Type::TIME => {
-                let parsed =
-                    ::chrono::NaiveTime::parse_from_str(&self.0, "%H:%M:%S%.f").map_err(|e| {
-                        format!(
-                            "FilterValue::String('{}') is not a valid \
-                                 HH:MM:SS time for TIME: {e}",
-                            self.0
-                        )
-                    })?;
+                let parsed = parse_time(&self.0).ok_or_else(|| {
+                    format!(
+                        "FilterValue::String('{}') is not a valid \
+                                 HH:MM:SS time for TIME",
+                        self.0
+                    )
+                })?;
                 parsed.to_sql(ty, out)
             }
             _ => {
@@ -341,10 +376,10 @@ pub mod pg_types {
             "bool" => Some(Type::BOOL),
             "String" | "&str" => Some(Type::TEXT),
             "Vec<u8>" | "&[u8]" => Some(Type::BYTEA),
-            "chrono::NaiveDate" => Some(Type::DATE),
-            "chrono::NaiveTime" => Some(Type::TIME),
-            "chrono::NaiveDateTime" => Some(Type::TIMESTAMP),
-            "chrono::DateTime<chrono::Utc>" => Some(Type::TIMESTAMPTZ),
+            "time::Date" => Some(Type::DATE),
+            "time::Time" => Some(Type::TIME),
+            "time::PrimitiveDateTime" => Some(Type::TIMESTAMP),
+            "time::OffsetDateTime" => Some(Type::TIMESTAMPTZ),
             "uuid::Uuid" => Some(Type::UUID),
             "serde_json::Value" => Some(Type::JSONB),
             _ => None,
@@ -362,10 +397,10 @@ pub mod pg_types {
             Type::FLOAT8 => "f64",
             Type::TEXT | Type::VARCHAR | Type::CHAR | Type::NAME => "String",
             Type::BYTEA => "Vec<u8>",
-            Type::DATE => "chrono::NaiveDate",
-            Type::TIME => "chrono::NaiveTime",
-            Type::TIMESTAMP => "chrono::NaiveDateTime",
-            Type::TIMESTAMPTZ => "chrono::DateTime<chrono::Utc>",
+            Type::DATE => "time::Date",
+            Type::TIME => "time::Time",
+            Type::TIMESTAMP => "time::PrimitiveDateTime",
+            Type::TIMESTAMPTZ => "time::OffsetDateTime",
             Type::UUID => "uuid::Uuid",
             Type::JSON | Type::JSONB => "serde_json::Value",
             _ => "unknown",
@@ -470,23 +505,30 @@ mod tests {
         T::from_sql(ty, &buf).map_err(|e| e.to_string())
     }
 
-    fn naive(s: &str) -> ::chrono::NaiveDateTime {
-        ::chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f").unwrap()
+    fn naive(s: &str) -> ::time::PrimitiveDateTime {
+        parse_primitive(s).unwrap()
+    }
+
+    /// Parse an RFC3339 string to a UTC `OffsetDateTime` for test setup.
+    fn utc(s: &str) -> ::time::OffsetDateTime {
+        ::time::OffsetDateTime::parse(s, &::time::format_description::well_known::Rfc3339)
+            .unwrap()
+            .to_offset(::time::UtcOffset::UTC)
     }
 
     #[test]
     fn timestamp_accepts_naive_and_converts_offset_datetimes_to_utc() {
-        // NaiveDateTime's lowering: stored as-is.
+        // PrimitiveDateTime's lowering: stored as-is.
         assert_eq!(
-            scalar_roundtrip::<::chrono::NaiveDateTime>(
+            scalar_roundtrip::<::time::PrimitiveDateTime>(
                 "2024-01-02T03:04:05.123456",
                 &Type::TIMESTAMP
             ),
             Ok(naive("2024-01-02T03:04:05.123456"))
         );
-        // DateTime<Utc>'s lowering (`Z`): its UTC wall time.
+        // OffsetDateTime's lowering (`Z`): its UTC wall time.
         assert_eq!(
-            scalar_roundtrip::<::chrono::NaiveDateTime>(
+            scalar_roundtrip::<::time::PrimitiveDateTime>(
                 "2024-01-02T03:04:05.000001Z",
                 &Type::TIMESTAMP
             ),
@@ -494,39 +536,35 @@ mod tests {
         );
         // Any other offset is converted to UTC first.
         assert_eq!(
-            scalar_roundtrip::<::chrono::NaiveDateTime>(
+            scalar_roundtrip::<::time::PrimitiveDateTime>(
                 "2024-01-02T03:04:05+02:00",
                 &Type::TIMESTAMP
             ),
             Ok(naive("2024-01-02T01:04:05"))
         );
-        let err =
-            scalar_roundtrip::<::chrono::NaiveDateTime>("yesterday", &Type::TIMESTAMP).unwrap_err();
+        let err = scalar_roundtrip::<::time::PrimitiveDateTime>("yesterday", &Type::TIMESTAMP)
+            .unwrap_err();
         assert!(err.contains("TIMESTAMP"), "{err}");
     }
 
     #[test]
     fn timestamp_lowering_of_datetime_utc_binds() {
         use prax_query::filter::ToFilterValue;
-        let at = ::chrono::DateTime::parse_from_rfc3339("2026-11-16T18:08:52.477200Z")
-            .unwrap()
-            .with_timezone(&::chrono::Utc);
+        let at = utc("2026-11-16T18:08:52.477200Z");
         let FilterValue::String(s) = at.to_filter_value() else {
-            panic!("DateTime<Utc> lowers to a string");
+            panic!("OffsetDateTime lowers to a string");
         };
         assert_eq!(
-            scalar_roundtrip::<::chrono::NaiveDateTime>(&s, &Type::TIMESTAMP),
-            Ok(at.naive_utc())
+            scalar_roundtrip::<::time::PrimitiveDateTime>(&s, &Type::TIMESTAMP),
+            Ok(::time::PrimitiveDateTime::new(at.date(), at.time()))
         );
     }
 
     #[test]
     fn timestamptz_binding_is_unchanged() {
-        let at = ::chrono::DateTime::parse_from_rfc3339("2024-01-02T03:04:05+02:00")
-            .unwrap()
-            .with_timezone(&::chrono::Utc);
+        let at = utc("2024-01-02T03:04:05+02:00");
         assert_eq!(
-            scalar_roundtrip::<::chrono::DateTime<::chrono::Utc>>(
+            scalar_roundtrip::<::time::OffsetDateTime>(
                 "2024-01-02T03:04:05+02:00",
                 &Type::TIMESTAMPTZ
             ),
@@ -534,11 +572,8 @@ mod tests {
         );
         // A naive string is still not a valid TIMESTAMPTZ value.
         assert!(
-            scalar_roundtrip::<::chrono::DateTime<::chrono::Utc>>(
-                "2024-01-02T03:04:05",
-                &Type::TIMESTAMPTZ
-            )
-            .is_err()
+            scalar_roundtrip::<::time::OffsetDateTime>("2024-01-02T03:04:05", &Type::TIMESTAMPTZ)
+                .is_err()
         );
     }
 
@@ -584,28 +619,22 @@ mod tests {
         assert_roundtrip(
             FilterValue::String("2024-01-02T03:04:05Z".into()),
             &Type::TIMESTAMPTZ_ARRAY,
-            ::chrono::DateTime::parse_from_rfc3339("2024-01-02T03:04:05Z")
-                .unwrap()
-                .with_timezone(&::chrono::Utc),
+            utc("2024-01-02T03:04:05Z"),
         );
         assert_roundtrip(
             FilterValue::String("2024-01-02T03:04:05.5".into()),
             &Type::TIMESTAMP_ARRAY,
-            ::chrono::NaiveDateTime::parse_from_str(
-                "2024-01-02T03:04:05.5",
-                "%Y-%m-%dT%H:%M:%S%.f",
-            )
-            .unwrap(),
+            parse_primitive("2024-01-02T03:04:05.5").unwrap(),
         );
         assert_roundtrip(
             FilterValue::String("2024-01-02".into()),
             &Type::DATE_ARRAY,
-            ::chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap(),
+            ::time::macros::date!(2024 - 01 - 02),
         );
         assert_roundtrip(
             FilterValue::String("03:04:05".into()),
             &Type::TIME_ARRAY,
-            ::chrono::NaiveTime::from_hms_opt(3, 4, 5).unwrap(),
+            ::time::macros::time!(03:04:05),
         );
     }
 

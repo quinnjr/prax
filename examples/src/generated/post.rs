@@ -8,8 +8,8 @@ pub struct Post {
     pub status: PostStatus,
     pub published: bool,
     pub views: i32,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: ::time::OffsetDateTime,
+    pub updated_at: ::time::OffsetDateTime,
     pub author_id: i32,
     pub author: User,
 }

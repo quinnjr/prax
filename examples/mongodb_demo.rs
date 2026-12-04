@@ -31,10 +31,10 @@ struct User {
     name: Option<String>,
     role: String,
     active: bool,
-    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
-    created_at: chrono::DateTime<chrono::Utc>,
-    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
-    updated_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "bson::serde_helpers::time_0_3_offsetdatetime_as_bson_datetime")]
+    created_at: ::time::OffsetDateTime,
+    #[serde(with = "bson::serde_helpers::time_0_3_offsetdatetime_as_bson_datetime")]
+    updated_at: ::time::OffsetDateTime,
 }
 
 /// Post document model for MongoDB
@@ -48,10 +48,10 @@ struct Post {
     published: bool,
     views: i32,
     author_id: ObjectId,
-    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
-    created_at: chrono::DateTime<chrono::Utc>,
-    #[serde(with = "bson::serde_helpers::chrono_datetime_as_bson_datetime")]
-    updated_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "bson::serde_helpers::time_0_3_offsetdatetime_as_bson_datetime")]
+    created_at: ::time::OffsetDateTime,
+    #[serde(with = "bson::serde_helpers::time_0_3_offsetdatetime_as_bson_datetime")]
+    updated_at: ::time::OffsetDateTime,
 }
 
 #[tokio::main]
@@ -133,7 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("   ✓ Demo user already exists");
         user.id.unwrap()
     } else {
-        let now = chrono::Utc::now();
+        let now = ::time::OffsetDateTime::now_utc();
         let new_user = User {
             id: None,
             email: "demo@prax.dev".to_string(),
@@ -167,7 +167,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?;
 
     if existing_post.is_none() {
-        let now = chrono::Utc::now();
+        let now = ::time::OffsetDateTime::now_utc();
         let new_post = Post {
             id: None,
             title: "MongoDB with Prax".to_string(),

@@ -20,7 +20,7 @@ tokio = { workspace = true }
 futures = { workspace = true }
 
 # PostgreSQL driver
-tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-chrono-0_4", "with-uuid-1"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-time-0_3", "with-uuid-1"] }
 deadpool-postgres = { version = "0.14", features = ["rt_tokio_1"] }
 postgres-types = { version = "0.2", features = ["derive"] }
 # bytes::BytesMut is the output buffer tokio-postgres' ToSql trait writes into.
@@ -34,7 +34,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 # Date/Time
-chrono = { version = "0.4", features = ["serde"] }
+time = { workspace = true }
 
 # UUID
 uuid = { version = "1.0", features = ["v4", "serde"] }

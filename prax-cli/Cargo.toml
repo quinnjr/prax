@@ -39,7 +39,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 # Date/time for migrations
-chrono = { workspace = true }
+time = { workspace = true }
 
 # Regex for parsing
 regex-lite = { workspace = true }

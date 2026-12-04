@@ -539,8 +539,12 @@ impl ScalarFilter for BoolNullableFilter {
 
 scalar_filter!(
     /// Filter for non-nullable `DateTime` columns (encoded RFC3339).
-    DateTimeFilter<chrono::DateTime<chrono::Utc>> => |v| {
-        FilterValue::String(v.to_rfc3339())
+    DateTimeFilter<time::OffsetDateTime> => |v| {
+        FilterValue::String(
+            v.to_offset(time::UtcOffset::UTC)
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default(),
+        )
     },
     /// Filter for nullable `DateTime` columns.
     nullable DateTimeNullableFilter
@@ -548,8 +552,11 @@ scalar_filter!(
 
 scalar_filter!(
     /// Filter for non-nullable `Date` columns (encoded YYYY-MM-DD).
-    DateFilter<chrono::NaiveDate> => |v| {
-        FilterValue::String(v.to_string())
+    DateFilter<time::Date> => |v| {
+        FilterValue::String(
+            v.format(time::macros::format_description!("[year]-[month]-[day]"))
+                .unwrap_or_default(),
+        )
     },
     /// Filter for nullable `Date` columns.
     nullable DateNullableFilter
@@ -557,8 +564,11 @@ scalar_filter!(
 
 scalar_filter!(
     /// Filter for non-nullable `Time` columns (encoded HH:MM:SS).
-    TimeFilter<chrono::NaiveTime> => |v| {
-        FilterValue::String(v.format("%H:%M:%S").to_string())
+    TimeFilter<time::Time> => |v| {
+        FilterValue::String(
+            v.format(time::macros::format_description!("[hour]:[minute]:[second]"))
+                .unwrap_or_default(),
+        )
     },
     /// Filter for nullable `Time` columns.
     nullable TimeNullableFilter

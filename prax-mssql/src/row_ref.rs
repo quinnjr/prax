@@ -38,10 +38,10 @@ pub(crate) enum ColumnValue {
     /// Decimal / numeric value (stored as string for now).
     Decimal(String),
     /// Temporal values.
-    NaiveDateTime(chrono::NaiveDateTime),
-    NaiveDate(chrono::NaiveDate),
-    NaiveTime(chrono::NaiveTime),
-    DateTimeUtc(chrono::DateTime<chrono::Utc>),
+    NaiveDateTime(time::PrimitiveDateTime),
+    NaiveDate(time::Date),
+    NaiveTime(time::Time),
+    DateTimeUtc(time::OffsetDateTime),
 }
 
 /// Bridge between tiberius Row and prax_query::row::RowRef.
@@ -94,14 +94,14 @@ impl MssqlRowRef {
                 ColumnValue::Uuid(v)
             } else if let Ok(Some(v)) = row.try_get::<&[u8], _>(idx) {
                 ColumnValue::Bytes(v.to_vec())
-            } else if let Ok(Some(v)) = row.try_get::<chrono::NaiveDate, _>(idx) {
+            } else if let Ok(Some(v)) = row.try_get::<time::Date, _>(idx) {
                 ColumnValue::NaiveDate(v)
-            } else if let Ok(Some(v)) = row.try_get::<chrono::NaiveDateTime, _>(idx) {
+            } else if let Ok(Some(v)) = row.try_get::<time::PrimitiveDateTime, _>(idx) {
                 ColumnValue::NaiveDateTime(v)
-            } else if let Ok(Some(v)) = row.try_get::<chrono::NaiveTime, _>(idx) {
+            } else if let Ok(Some(v)) = row.try_get::<time::Time, _>(idx) {
                 ColumnValue::NaiveTime(v)
-            } else if let Ok(Some(v)) = row.try_get::<chrono::DateTime<chrono::Utc>, _>(idx) {
-                ColumnValue::DateTimeUtc(v)
+            } else if let Ok(Some(v)) = row.try_get::<time::OffsetDateTime, _>(idx) {
+                ColumnValue::DateTimeUtc(v.to_offset(time::UtcOffset::UTC))
             } else if let Ok(None) = row.try_get::<i32, _>(idx) {
                 ColumnValue::Null
             } else {
@@ -272,7 +272,7 @@ impl RowRef for MssqlRowRef {
         }
     }
 
-    fn get_datetime_utc(&self, c: &str) -> Result<chrono::DateTime<chrono::Utc>, RowError> {
+    fn get_datetime_utc(&self, c: &str) -> Result<time::OffsetDateTime, RowError> {
         match self
             .values
             .get(c)
@@ -284,10 +284,7 @@ impl RowRef for MssqlRowRef {
         }
     }
 
-    fn get_datetime_utc_opt(
-        &self,
-        c: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, RowError> {
+    fn get_datetime_utc_opt(&self, c: &str) -> Result<Option<time::OffsetDateTime>, RowError> {
         match self.values.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(ColumnValue::Null) => Ok(None),
@@ -296,7 +293,7 @@ impl RowRef for MssqlRowRef {
         }
     }
 
-    fn get_naive_datetime(&self, c: &str) -> Result<chrono::NaiveDateTime, RowError> {
+    fn get_naive_datetime(&self, c: &str) -> Result<time::PrimitiveDateTime, RowError> {
         match self
             .values
             .get(c)
@@ -308,7 +305,7 @@ impl RowRef for MssqlRowRef {
         }
     }
 
-    fn get_naive_datetime_opt(&self, c: &str) -> Result<Option<chrono::NaiveDateTime>, RowError> {
+    fn get_naive_datetime_opt(&self, c: &str) -> Result<Option<time::PrimitiveDateTime>, RowError> {
         match self.values.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(ColumnValue::Null) => Ok(None),
@@ -317,7 +314,7 @@ impl RowRef for MssqlRowRef {
         }
     }
 
-    fn get_naive_date(&self, c: &str) -> Result<chrono::NaiveDate, RowError> {
+    fn get_naive_date(&self, c: &str) -> Result<time::Date, RowError> {
         match self
             .values
             .get(c)
@@ -329,7 +326,7 @@ impl RowRef for MssqlRowRef {
         }
     }
 
-    fn get_naive_date_opt(&self, c: &str) -> Result<Option<chrono::NaiveDate>, RowError> {
+    fn get_naive_date_opt(&self, c: &str) -> Result<Option<time::Date>, RowError> {
         match self.values.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(ColumnValue::Null) => Ok(None),
@@ -338,7 +335,7 @@ impl RowRef for MssqlRowRef {
         }
     }
 
-    fn get_naive_time(&self, c: &str) -> Result<chrono::NaiveTime, RowError> {
+    fn get_naive_time(&self, c: &str) -> Result<time::Time, RowError> {
         match self
             .values
             .get(c)
@@ -350,7 +347,7 @@ impl RowRef for MssqlRowRef {
         }
     }
 
-    fn get_naive_time_opt(&self, c: &str) -> Result<Option<chrono::NaiveTime>, RowError> {
+    fn get_naive_time_opt(&self, c: &str) -> Result<Option<time::Time>, RowError> {
         match self.values.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(ColumnValue::Null) => Ok(None),

@@ -39,6 +39,7 @@ async fn select_one(
 ) -> sqlx::postgres::PgRow {
     match engine.raw_query_one(sql, &params).await.expect(sql) {
         SqlxRow::Postgres(row) => row,
+        #[allow(unreachable_patterns)]
         _ => panic!("expected a Postgres row"),
     }
 }
@@ -300,16 +301,15 @@ async fn engine_errors_carry_the_sqlstate() {
     assert_eq!(err.sqlstate(), Some("23505"), "{err:?}");
 }
 
-/// Parity with prax-postgres: a `DateTime<Utc>` bound for a
+/// Parity with prax-postgres: an `OffsetDateTime` bound for a
 /// `timestamp without time zone` column stores its UTC wall time, and
-/// reading the column into `DateTime<Utc>` treats it as UTC. SQLx binds
+/// reading the column into `OffsetDateTime` treats it as UTC. SQLx binds
 /// `FilterValue::String` as TEXT, so the SQL casts (`$1::timestamp`), as for
 /// uuid columns; the cast drops the `Z`, which is the UTC wall time.
 /// TIMESTAMPTZ is unchanged.
 #[tokio::test]
 #[ignore = "requires PRAX_E2E=1 and a live POSTGRES_URL"]
 async fn datetime_utc_round_trips_through_timestamp_columns() {
-    use chrono::TimeZone;
     use prax_query::filter::ToFilterValue;
     use prax_query::row::RowRef;
     use prax_sqlx::row_ref::SqlxRowRef;
@@ -325,17 +325,14 @@ async fn datetime_utc_round_trips_through_timestamp_columns() {
         .await
         .expect("create");
 
-    let at = chrono::Utc
-        .with_ymd_and_hms(2026, 11, 16, 18, 8, 52)
-        .unwrap()
-        + chrono::Duration::microseconds(477_200);
+    let at = time::macros::datetime!(2026 - 11 - 16 18:08:52.477200 UTC);
     engine
         .raw_execute(
             "INSERT INTO sqlx_ts_probe VALUES (1, $1::timestamp, $2::timestamptz)",
             &[at.to_filter_value(), at.to_filter_value()],
         )
         .await
-        .expect("insert DateTime<Utc> into timestamp / timestamptz");
+        .expect("insert OffsetDateTime into timestamp / timestamptz");
 
     let row = engine
         .raw_query_one(

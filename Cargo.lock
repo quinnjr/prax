@@ -946,7 +946,6 @@ dependencies = [
  "ahash 0.8.12",
  "base64 0.22.1",
  "bitvec",
- "chrono",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
  "hex",
@@ -1180,10 +1179,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c673075a2e0e5f4a1dde27ce9dee1ea4558c7ffe648f576438a20ca1d2acc4b0"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link",
 ]
 
@@ -2098,7 +2095,6 @@ dependencies = [
  "arrow",
  "calamine",
  "cast",
- "chrono",
  "comfy-table",
  "fallible-iterator 0.3.0",
  "fallible-streaming-iterator",
@@ -4423,12 +4419,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "851ca9db4932932d69f3ea811b1abe63087a0f740a47692619dd40d4899b68be"
 dependencies = [
  "bytes",
- "chrono",
  "fallible-iterator 0.2.0",
  "postgres-derive",
  "postgres-protocol",
  "serde_core",
  "serde_json",
+ "time",
  "uuid",
 ]
 
@@ -4504,7 +4500,7 @@ dependencies = [
 
 [[package]]
 name = "prax-actix"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "actix-rt",
  "actix-web",
@@ -4519,7 +4515,7 @@ dependencies = [
 
 [[package]]
 name = "prax-armature"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "parking_lot",
@@ -4534,7 +4530,7 @@ dependencies = [
 
 [[package]]
 name = "prax-axum"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4553,11 +4549,10 @@ dependencies = [
 
 [[package]]
 name = "prax-cassandra"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "cdrs-tokio",
- "chrono",
  "futures",
  "parking_lot",
  "prax-query",
@@ -4568,6 +4563,7 @@ dependencies = [
  "serde_json",
  "smol_str",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-rustls 0.26.4",
  "tokio-test",
@@ -4579,7 +4575,7 @@ dependencies = [
 
 [[package]]
 name = "prax-codegen"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "convert_case 0.6.0",
  "insta",
@@ -4597,10 +4593,9 @@ dependencies = [
 
 [[package]]
 name = "prax-duckdb"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "async-trait",
- "chrono",
  "criterion 0.8.2",
  "duckdb",
  "futures",
@@ -4611,6 +4606,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-test",
  "tracing",
@@ -4619,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "prax-import"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "convert_case 0.6.0",
  "criterion 0.5.1",
@@ -4646,10 +4642,9 @@ dependencies = [
 
 [[package]]
 name = "prax-migrate"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "async-trait",
- "chrono",
  "hex",
  "prax-schema",
  "proptest",
@@ -4658,6 +4653,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
@@ -4665,11 +4661,10 @@ dependencies = [
 
 [[package]]
 name = "prax-mongodb"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "bson",
- "chrono",
  "futures",
  "mongodb",
  "prax-query",
@@ -4679,6 +4674,7 @@ dependencies = [
  "serde_json",
  "smol_str",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-test",
  "tracing",
@@ -4687,12 +4683,11 @@ dependencies = [
 
 [[package]]
 name = "prax-mssql"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "bb8",
  "bb8-tiberius",
- "chrono",
  "futures",
  "prax-query",
  "prax-schema",
@@ -4703,6 +4698,7 @@ dependencies = [
  "smol_str",
  "thiserror 2.0.18",
  "tiberius",
+ "time",
  "tokio",
  "tokio-test",
  "tokio-util",
@@ -4713,10 +4709,9 @@ dependencies = [
 
 [[package]]
 name = "prax-mysql"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "async-trait",
- "chrono",
  "futures",
  "mysql_async 0.36.2",
  "prax-query",
@@ -4724,6 +4719,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-test",
  "tracing",
@@ -4733,11 +4729,10 @@ dependencies = [
 
 [[package]]
 name = "prax-orm"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "bson",
  "cargo-husky",
- "chrono",
  "criterion 0.8.2",
  "dhat",
  "diesel",
@@ -4767,6 +4762,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tempfile",
+ "time",
  "tokio",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
@@ -4779,10 +4775,9 @@ dependencies = [
 
 [[package]]
 name = "prax-orm-cli"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "assert_cmd",
- "chrono",
  "clap",
  "miette",
  "owo-colors",
@@ -4803,6 +4798,7 @@ dependencies = [
  "syn 2.0.117",
  "tempfile",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-postgres",
  "toml 0.9.12+spec-1.1.0",
@@ -4812,7 +4808,7 @@ dependencies = [
 
 [[package]]
 name = "prax-pgvector"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "half",
  "pgvector",
@@ -4830,10 +4826,9 @@ dependencies = [
 
 [[package]]
 name = "prax-postgres"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "bytes",
- "chrono",
  "deadpool-postgres",
  "futures",
  "lru 0.18.4",
@@ -4847,6 +4842,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-postgres",
  "tokio-rustls 0.26.4",
@@ -4858,13 +4854,12 @@ dependencies = [
 
 [[package]]
 name = "prax-query"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bson",
  "bumpalo",
- "chrono",
  "criterion 0.8.2",
  "dhat",
  "futures",
@@ -4880,6 +4875,7 @@ dependencies = [
  "smallvec",
  "smol_str",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -4889,7 +4885,7 @@ dependencies = [
 
 [[package]]
 name = "prax-schema"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "criterion 0.8.2",
  "indexmap",
@@ -4913,10 +4909,9 @@ dependencies = [
 
 [[package]]
 name = "prax-scylladb"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "async-trait",
- "chrono",
  "criterion 0.8.2",
  "futures",
  "lru 0.18.4",
@@ -4930,6 +4925,7 @@ dependencies = [
  "serde_json",
  "smol_str",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-test",
  "tracing",
@@ -4939,10 +4935,9 @@ dependencies = [
 
 [[package]]
 name = "prax-sqlite"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "async-trait",
- "chrono",
  "criterion 0.8.2",
  "futures",
  "parking_lot",
@@ -4954,6 +4949,7 @@ dependencies = [
  "sqlite-vector-rs",
  "tempfile",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tokio-rusqlite",
  "tokio-test",
@@ -4963,10 +4959,9 @@ dependencies = [
 
 [[package]]
 name = "prax-sqlx"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "async-trait",
- "chrono",
  "futures",
  "prax-query",
  "rust_decimal",
@@ -4975,6 +4970,7 @@ dependencies = [
  "sqlx",
  "tempfile",
  "thiserror 2.0.18",
+ "time",
  "tokio",
  "tracing",
  "url",
@@ -4983,7 +4979,7 @@ dependencies = [
 
 [[package]]
 name = "prax-typegen"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "clap",
  "convert_case 0.6.0",
@@ -7012,6 +7008,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pemfile 1.0.4",
  "thiserror 1.0.69",
+ "time",
  "tokio",
  "tokio-rustls 0.24.1",
  "tokio-util",

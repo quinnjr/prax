@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-04
+
+### Changed
+
+- **BREAKING** (`workspace`): replaced the `chrono` dependency with the
+  [`time`](https://docs.rs/time) crate (0.3) across every crate. Generated
+  models and filters now use `time` types instead of `chrono`:
+  `chrono::DateTime<Utc>` → `time::OffsetDateTime`, `NaiveDateTime` →
+  `time::PrimitiveDateTime`, `NaiveDate` → `time::Date`, `NaiveTime` →
+  `time::Time`. Default-value generation emits `time::OffsetDateTime::now_utc()`
+  (and `.date()` / `.time()`) in place of `chrono::Utc::now()`. Driver
+  features were switched to their `time` variants (`tokio-postgres`
+  `with-time-0_3`, `tiberius`/`sqlx` `time`, `bson` `time-0_3`). Temporal
+  values still round-trip as RFC3339/ISO-8601 strings with microsecond
+  precision, so stored data is unaffected; application code that names
+  `chrono` types must migrate to the `time` equivalents. See
+  `docs/chrono-to-time-migration.md`.
+
 ## [0.13.3] - 2026-11-16
 
 ### Fixed
@@ -2217,7 +2235,8 @@ partial-struct complexity. Leave `.select(...)` unset to keep the old
 - N/A
 -->
 
-[Unreleased]: https://github.com/quinnjr/prax/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/quinnjr/prax/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/quinnjr/prax/compare/v0.13.3...v0.14.0
 [0.11.0]: https://github.com/quinnjr/prax/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/quinnjr/prax/compare/v0.6.0...v0.10.0
 [0.6.0]: https://github.com/quinnjr/prax/compare/v0.5.0...v0.6.0

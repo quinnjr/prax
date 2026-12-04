@@ -22,7 +22,7 @@ sqlx = { version = "0.8", features = [
     "macros",
     "json",
     "uuid",
-    "chrono",
+    "time",
     "rust_decimal",
 ] }
 
@@ -38,7 +38,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 # Types
-chrono = { workspace = true }
+time = { workspace = true }
 uuid = { workspace = true }
 rust_decimal = { version = "1.36", features = ["serde"] }
 

@@ -29,7 +29,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 # Date/time
-chrono = { workspace = true, features = ["serde"] }
+time = { workspace = true }
 
 # UUID
 uuid = { workspace = true, features = ["v4", "serde"] }
@@ -57,7 +57,6 @@ default = ["bundled"]
 bundled = ["duckdb/bundled"]
 json = ["duckdb/json"]
 parquet = ["duckdb/parquet"]
-chrono = ["duckdb/chrono"]
 serde_json = ["duckdb/serde_json"]
 uuid = ["duckdb/uuid"]
 extensions-full = ["duckdb/extensions-full"]

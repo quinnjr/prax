@@ -170,82 +170,84 @@ impl RowRef for MysqlRowRef {
             _ => Err(Self::tc(c, "not bytes")),
         }
     }
-    fn get_datetime_utc(&self, c: &str) -> Result<chrono::DateTime<chrono::Utc>, RowError> {
+    fn get_datetime_utc(&self, c: &str) -> Result<time::OffsetDateTime, RowError> {
         match self.get(c)? {
             Value::Date(y, mo, d, h, mi, s, micro) => {
-                let naive = chrono::NaiveDate::from_ymd_opt(*y as i32, *mo as u32, *d as u32)
-                    .and_then(|dt| dt.and_hms_micro_opt(*h as u32, *mi as u32, *s as u32, *micro))
-                    .ok_or_else(|| Self::tc(c, "invalid datetime"))?;
-                Ok(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
-                    naive,
-                    chrono::Utc,
-                ))
+                let date = time::Date::from_calendar_date(
+                    *y as i32,
+                    time::Month::try_from(*mo).map_err(|e| Self::tc(c, e.to_string()))?,
+                    *d,
+                )
+                .map_err(|e| Self::tc(c, e.to_string()))?;
+                let t = time::Time::from_hms_micro(*h, *mi, *s, *micro)
+                    .map_err(|e| Self::tc(c, e.to_string()))?;
+                Ok(time::PrimitiveDateTime::new(date, t).assume_utc())
             }
             Value::NULL => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(Self::tc(c, "not datetime")),
         }
     }
-    fn get_datetime_utc_opt(
-        &self,
-        c: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, RowError> {
+    fn get_datetime_utc_opt(&self, c: &str) -> Result<Option<time::OffsetDateTime>, RowError> {
         match self.get(c)? {
             Value::NULL => Ok(None),
             _ => self.get_datetime_utc(c).map(Some),
         }
     }
-    fn get_naive_datetime(&self, c: &str) -> Result<chrono::NaiveDateTime, RowError> {
+    fn get_naive_datetime(&self, c: &str) -> Result<time::PrimitiveDateTime, RowError> {
         match self.get(c)? {
             Value::Date(y, mo, d, h, mi, s, micro) => {
-                chrono::NaiveDate::from_ymd_opt(*y as i32, *mo as u32, *d as u32)
-                    .and_then(|dt| dt.and_hms_micro_opt(*h as u32, *mi as u32, *s as u32, *micro))
-                    .ok_or_else(|| Self::tc(c, "invalid naive datetime"))
+                let date = time::Date::from_calendar_date(
+                    *y as i32,
+                    time::Month::try_from(*mo).map_err(|e| Self::tc(c, e.to_string()))?,
+                    *d,
+                )
+                .map_err(|e| Self::tc(c, e.to_string()))?;
+                let t = time::Time::from_hms_micro(*h, *mi, *s, *micro)
+                    .map_err(|e| Self::tc(c, e.to_string()))?;
+                Ok(time::PrimitiveDateTime::new(date, t))
             }
             Value::NULL => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(Self::tc(c, "not datetime")),
         }
     }
-    fn get_naive_datetime_opt(&self, c: &str) -> Result<Option<chrono::NaiveDateTime>, RowError> {
+    fn get_naive_datetime_opt(&self, c: &str) -> Result<Option<time::PrimitiveDateTime>, RowError> {
         match self.get(c)? {
             Value::NULL => Ok(None),
             _ => self.get_naive_datetime(c).map(Some),
         }
     }
-    fn get_naive_date(&self, c: &str) -> Result<chrono::NaiveDate, RowError> {
+    fn get_naive_date(&self, c: &str) -> Result<time::Date, RowError> {
         match self.get(c)? {
-            Value::Date(y, mo, d, _, _, _, _) => {
-                chrono::NaiveDate::from_ymd_opt(*y as i32, *mo as u32, *d as u32)
-                    .ok_or_else(|| Self::tc(c, "invalid naive date"))
-            }
+            Value::Date(y, mo, d, _, _, _, _) => time::Date::from_calendar_date(
+                *y as i32,
+                time::Month::try_from(*mo).map_err(|e| Self::tc(c, e.to_string()))?,
+                *d,
+            )
+            .map_err(|e| Self::tc(c, e.to_string())),
             Value::NULL => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(Self::tc(c, "not date")),
         }
     }
-    fn get_naive_date_opt(&self, c: &str) -> Result<Option<chrono::NaiveDate>, RowError> {
+    fn get_naive_date_opt(&self, c: &str) -> Result<Option<time::Date>, RowError> {
         match self.get(c)? {
             Value::NULL => Ok(None),
             _ => self.get_naive_date(c).map(Some),
         }
     }
-    fn get_naive_time(&self, c: &str) -> Result<chrono::NaiveTime, RowError> {
+    fn get_naive_time(&self, c: &str) -> Result<time::Time, RowError> {
         match self.get(c)? {
-            Value::Time(false, 0, h, m, s, micro) => {
-                chrono::NaiveTime::from_hms_micro_opt(*h as u32, *m as u32, *s as u32, *micro)
-                    .ok_or_else(|| Self::tc(c, "invalid naive time"))
+            Value::Time(false, 0, h, m, s, micro) => time::Time::from_hms_micro(*h, *m, *s, *micro)
+                .map_err(|e| Self::tc(c, e.to_string())),
+            Value::Time(_, _, _, _, _, _) => {
+                Err(Self::tc(c, "negative or >24h TIME has no Time mapping"))
             }
-            Value::Time(_, _, _, _, _, _) => Err(Self::tc(
-                c,
-                "negative or >24h TIME has no NaiveTime mapping",
-            )),
-            Value::Date(_, _, _, h, m, s, micro) => {
-                chrono::NaiveTime::from_hms_micro_opt(*h as u32, *m as u32, *s as u32, *micro)
-                    .ok_or_else(|| Self::tc(c, "invalid naive time"))
-            }
+            Value::Date(_, _, _, h, m, s, micro) => time::Time::from_hms_micro(*h, *m, *s, *micro)
+                .map_err(|e| Self::tc(c, e.to_string())),
             Value::NULL => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(Self::tc(c, "not time")),
         }
     }
-    fn get_naive_time_opt(&self, c: &str) -> Result<Option<chrono::NaiveTime>, RowError> {
+    fn get_naive_time_opt(&self, c: &str) -> Result<Option<time::Time>, RowError> {
         match self.get(c)? {
             Value::NULL => Ok(None),
             _ => self.get_naive_time(c).map(Some),

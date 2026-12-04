@@ -40,7 +40,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 # Date/time
-chrono = { workspace = true, features = ["serde"] }
+time = { workspace = true }
 
 # UUID
 uuid = { workspace = true, features = ["v4", "serde"] }

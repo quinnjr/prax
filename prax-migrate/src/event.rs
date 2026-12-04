@@ -1,8 +1,8 @@
 //! Event types for migration event sourcing.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use time::OffsetDateTime;
 
 use crate::error::{MigrateResult, MigrationError};
 
@@ -101,7 +101,8 @@ pub struct MigrationEvent {
     /// Event-specific data.
     pub event_data: EventData,
     /// When the event was created.
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
 }
 
 #[cfg(test)]
@@ -227,7 +228,7 @@ mod tests {
                 up_sql_preview: None,
                 auto_generated: true,
             },
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         };
 
         assert_eq!(event.event_id, 1);
@@ -248,7 +249,7 @@ mod tests {
                 up_sql_preview: Some("CREATE TABLE users".to_string()),
                 auto_generated: true,
             },
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         };
 
         let json = serde_json::to_value(&event).unwrap();

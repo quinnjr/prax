@@ -461,7 +461,7 @@ Supported parameter types:
 - bool (boolean)
 - Option<T> (nullable)
 - Vec<i32>, Vec<String> (arrays)
-- chrono::DateTime, chrono::NaiveDate (dates)
+- time::OffsetDateTime, time::Date (dates)
 - uuid::Uuid (UUIDs)
 - serde_json::Value (JSON)
 "#

@@ -4,8 +4,8 @@
 pub struct Comment {
     pub id: i32,
     pub content: String,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: ::time::OffsetDateTime,
+    pub updated_at: ::time::OffsetDateTime,
     pub author_id: Option<i32>,
     pub author: Option<User>,
     pub post_id: i32,
