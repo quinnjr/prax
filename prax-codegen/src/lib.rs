@@ -149,7 +149,7 @@ pub fn prax_schema(input: TokenStream) -> TokenStream {
 ///     name: Option<String>,
 ///
 ///     #[prax(default = "now()")]
-///     created_at: chrono::DateTime<chrono::Utc>,
+///     created_at: ::time::OffsetDateTime,
 /// }
 /// ```
 #[proc_macro_derive(Model, attributes(prax))]

@@ -101,7 +101,7 @@ impl AppClient {
 #[test]
 fn create_macro_compiles_with_data_and_select() {
     let client = AppClient::new();
-    let now = ::chrono::Utc::now();
+    let now = ::time::OffsetDateTime::now_utc();
     let op = prax_orm::create!(client.user, {
         data: { email: "a@x.com", name: "Alice", age: 30, active: true, created_at: @(now) },
         select: { id: true, email: true },
@@ -119,7 +119,7 @@ fn create_macro_compiles_without_optional_fields() {
     let client = AppClient::new();
     // Only required fields supplied — `name`/`age` are optional and
     // codegen leaves them out of the payload when omitted.
-    let now = ::chrono::Utc::now();
+    let now = ::time::OffsetDateTime::now_utc();
     let op = prax_orm::create!(client.user, {
         data: { email: "b@x.com", active: true, created_at: @(now) },
     });
@@ -185,7 +185,7 @@ fn update_macro_compiles_mixed_ops() {
 #[test]
 fn upsert_macro_compiles_full_form() {
     let client = AppClient::new();
-    let now = ::chrono::Utc::now();
+    let now = ::time::OffsetDateTime::now_utc();
     let op = prax_orm::upsert!(client.user, {
         where: { email: "a@x.com" },
         create: { email: "a@x.com", name: "Alice", active: true, created_at: @(now) },
@@ -202,7 +202,7 @@ fn upsert_macro_compiles_full_form() {
 #[test]
 fn upsert_macro_supports_atomic_update_op() {
     let client = AppClient::new();
-    let now = ::chrono::Utc::now();
+    let now = ::time::OffsetDateTime::now_utc();
     let op = prax_orm::upsert!(client.user, {
         where: { id: 1 },
         create: { email: "b@x.com", active: true, created_at: @(now) },
@@ -216,7 +216,7 @@ fn upsert_macro_supports_atomic_update_op() {
 #[test]
 fn create_many_macro_compiles_with_two_rows() {
     let client = AppClient::new();
-    let now = ::chrono::Utc::now();
+    let now = ::time::OffsetDateTime::now_utc();
     let op = prax_orm::create_many!(client.user, {
         data: [
             { email: "a@x.com", name: "Alice", active: true, created_at: @(now) },
@@ -233,7 +233,7 @@ fn create_many_macro_compiles_with_two_rows() {
 #[test]
 fn create_many_macro_supports_skip_duplicates() {
     let client = AppClient::new();
-    let now = ::chrono::Utc::now();
+    let now = ::time::OffsetDateTime::now_utc();
     let op = prax_orm::create_many!(client.user, {
         data: [
             { email: "a@x.com", active: true, created_at: @(now) },
@@ -276,7 +276,7 @@ fn create_data_supports_spread_from_value() {
     // `data:` block. Subsequent assignments overwrite, matching Rust's
     // struct-update syntax.
     let client = AppClient::new();
-    let now = ::chrono::Utc::now();
+    let now = ::time::OffsetDateTime::now_utc();
     let base = user::UserCreateInput {
         email: "a@x.com".into(),
         name: Some("Alice".into()),

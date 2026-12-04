@@ -10,6 +10,12 @@ use crate::config::{CONFIG_FILE_NAME, Config, MIGRATIONS_DIR, SCHEMA_FILE_PATH};
 use crate::error::{CliError, CliResult};
 use crate::output::{self, success, warn};
 
+use time::macros::format_description;
+
+/// Timestamp format for migration IDs: `YYYYMMDDHHMMSS` (14 digits).
+const MIGRATION_ID_FORMAT: &[time::format_description::FormatItem<'_>] =
+    format_description!("[year][month][day][hour][minute][second]");
+
 /// Run the migrate command
 pub async fn run(args: MigrateArgs) -> CliResult<()> {
     match args.command {
@@ -64,9 +70,14 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 
     // 3. Diff schema against database
     output::step(3, total_steps, "Comparing schema to database...");
-    let migration_name = args
-        .name
-        .unwrap_or_else(|| format!("migration_{}", chrono::Utc::now().format("%Y%m%d%H%M%S")));
+    let migration_name = args.name.unwrap_or_else(|| {
+        format!(
+            "migration_{}",
+            time::OffsetDateTime::now_utc()
+                .format(MIGRATION_ID_FORMAT)
+                .unwrap_or_default()
+        )
+    });
 
     // Resolve the current database structure as the diff source (introspected),
     // or None when no database is reachable (greenfield → full-creation DDL).
@@ -452,7 +463,9 @@ fn is_migration_applied(migration_path: &Path) -> CliResult<bool> {
 
 fn create_migration(migrations_dir: &Path, name: &str, sql: &str) -> CliResult<PathBuf> {
     // Create migration directory
-    let timestamp = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let timestamp = time::OffsetDateTime::now_utc()
+        .format(MIGRATION_ID_FORMAT)
+        .unwrap_or_default();
     let migration_name = format!("{}_{}", timestamp, name);
     let migration_path = migrations_dir.join(&migration_name);
 

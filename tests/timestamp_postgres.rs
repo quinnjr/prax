@@ -1,5 +1,5 @@
 //! Live-Postgres regression tests: a model field declared
-//! `chrono::DateTime<Utc>` on a `timestamp without time zone` column (what
+//! `time::OffsetDateTime` on a `timestamp without time zone` column (what
 //! Prisma's `DateTime` maps to) must bind and decode. Before the fix,
 //! binding failed ("not a valid ISO-8601 naive datetime for TIMESTAMP:
 //! trailing input", from the `Z`) and decoding failed ("error deserializing
@@ -16,12 +16,12 @@ use std::time::Duration;
 
 mod common;
 
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
 use common::e2e_url;
 use prax_orm::{Model, PraxClient, client};
 use prax_postgres::{PgEngine, PgPool, PgPoolBuilder};
 use prax_query::filter::FilterValue;
 use prax_query::traits::QueryEngine;
+use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
 #[derive(Debug, Model)]
 #[prax(table = "ts_pg_events")]
@@ -29,10 +29,10 @@ pub struct Event {
     #[prax(id, auto)]
     pub id: i32,
     /// `TIMESTAMP` (without time zone) column.
-    pub at: DateTime<Utc>,
+    pub at: OffsetDateTime,
     /// `TIMESTAMPTZ` column.
-    pub at_tz: DateTime<Utc>,
-    pub maybe_at: Option<DateTime<Utc>>,
+    pub at_tz: OffsetDateTime,
+    pub maybe_at: Option<OffsetDateTime>,
 }
 
 client!(Event);
@@ -47,9 +47,17 @@ async fn pool(url: String) -> PgPool {
         .expect("connect to postgres")
 }
 
-fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32, micros: u32) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap()
-        + chrono::Duration::microseconds(micros as i64)
+fn utc(y: i32, mo: u32, d: u32, h: u32, mi: u32, s: u32, micros: u32) -> OffsetDateTime {
+    let date = Date::from_calendar_date(y, Month::try_from(mo as u8).unwrap(), d as u8).unwrap();
+    let time = Time::from_hms_micro(h as u8, mi as u8, s as u8, micros).unwrap();
+    PrimitiveDateTime::new(date, time).assume_utc()
+}
+
+/// The UTC wall time as a zone-less `PrimitiveDateTime`, matching how a
+/// `TIMESTAMP` column decodes under tokio-postgres' `with-time-0_3` feature.
+fn naive_utc(dt: OffsetDateTime) -> PrimitiveDateTime {
+    let dt = dt.to_offset(time::UtcOffset::UTC);
+    PrimitiveDateTime::new(dt.date(), dt.time())
 }
 
 #[tokio::test]
@@ -74,7 +82,7 @@ async fn generated_client_round_trips_datetime_utc_on_timestamp_columns() {
     let client = PraxClient::new(PgEngine::new(pool.clone()));
     let at = utc(2026, 11, 16, 18, 8, 52, 477_200);
 
-    // create: binds DateTime<Utc> into TIMESTAMP, decodes the RETURNING row.
+    // create: binds OffsetDateTime into TIMESTAMP, decodes the RETURNING row.
     let created = client
         .event()
         .create()
@@ -83,7 +91,7 @@ async fn generated_client_round_trips_datetime_utc_on_timestamp_columns() {
         .set("maybe_at", at)
         .exec()
         .await
-        .expect("create event with DateTime<Utc> on a TIMESTAMP column");
+        .expect("create event with OffsetDateTime on a TIMESTAMP column");
     assert_eq!(created.at, at);
     assert_eq!(created.at_tz, at);
     assert_eq!(created.maybe_at, Some(at));
@@ -96,11 +104,14 @@ async fn generated_client_round_trips_datetime_utc_on_timestamp_columns() {
         )
         .await
         .expect("select");
-    assert_eq!(row.get::<_, NaiveDateTime>(0), at.naive_utc());
-    assert_eq!(row.get::<_, DateTime<Utc>>(1), at);
-    assert_eq!(row.get::<_, Option<NaiveDateTime>>(2), Some(at.naive_utc()));
+    assert_eq!(row.get::<_, PrimitiveDateTime>(0), naive_utc(at));
+    assert_eq!(row.get::<_, OffsetDateTime>(1), at);
+    assert_eq!(
+        row.get::<_, Option<PrimitiveDateTime>>(2),
+        Some(naive_utc(at))
+    );
 
-    // find: decodes TIMESTAMP into DateTime<Utc> as UTC.
+    // find: decodes TIMESTAMP into OffsetDateTime as UTC.
     let found = client
         .event()
         .find_unique()
@@ -129,7 +140,7 @@ async fn generated_client_round_trips_datetime_utc_on_timestamp_columns() {
         .query_one("SELECT at FROM ts_pg_events WHERE id = $1", &[&created.id])
         .await
         .expect("select after update");
-    assert_eq!(row.get::<_, NaiveDateTime>(0), later.naive_utc());
+    assert_eq!(row.get::<_, PrimitiveDateTime>(0), naive_utc(later));
 
     conn.execute("DELETE FROM ts_pg_events WHERE id = $1", &[&created.id])
         .await
@@ -175,16 +186,16 @@ async fn raw_binds_convert_offset_datetimes_to_utc_for_timestamp() {
         .expect("select");
     let expected_at_tz = utc(2024, 1, 2, 1, 4, 5, 0);
     assert_eq!(
-        rows[0].get::<_, NaiveDateTime>(0),
-        expected_at_tz.naive_utc()
+        rows[0].get::<_, PrimitiveDateTime>(0),
+        naive_utc(expected_at_tz)
     );
-    assert_eq!(rows[0].get::<_, DateTime<Utc>>(1), expected_at_tz);
+    assert_eq!(rows[0].get::<_, OffsetDateTime>(1), expected_at_tz);
     assert_eq!(
-        rows[1].get::<_, NaiveDateTime>(0),
-        utc(2024, 1, 2, 3, 4, 5, 0).naive_utc()
+        rows[1].get::<_, PrimitiveDateTime>(0),
+        naive_utc(utc(2024, 1, 2, 3, 4, 5, 0))
     );
 
-    // A TIMESTAMP comparison with a DateTime<Utc> parameter matches.
+    // A TIMESTAMP comparison with an OffsetDateTime parameter matches.
     let n = engine
         .count(
             "SELECT count(*) FROM ts_pg_raw WHERE id = -1 AND at = $1",

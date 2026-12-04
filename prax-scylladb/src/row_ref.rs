@@ -141,17 +141,16 @@ impl RowRef for ScyllaRowRef {
         }
         self.get_uuid(c).map(Some)
     }
-    fn get_datetime_utc(&self, c: &str) -> Result<chrono::DateTime<chrono::Utc>, RowError> {
+    fn get_datetime_utc(&self, c: &str) -> Result<time::OffsetDateTime, RowError> {
         match self.values.get(c).ok_or_else(|| missing(c))? {
-            CqlValue::Timestamp(ts) => chrono::DateTime::from_timestamp_millis(ts.0)
-                .ok_or_else(|| tc(c, "timestamp out of range")),
+            CqlValue::Timestamp(ts) => {
+                time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(ts.0) * 1_000_000)
+                    .map_err(|_| tc(c, "timestamp out of range"))
+            }
             _ => Err(tc(c, "not a timestamp")),
         }
     }
-    fn get_datetime_utc_opt(
-        &self,
-        c: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, RowError> {
+    fn get_datetime_utc_opt(&self, c: &str) -> Result<Option<time::OffsetDateTime>, RowError> {
         if !self.values.contains_key(c) {
             return Ok(None);
         }

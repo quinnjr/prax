@@ -123,34 +123,31 @@ pub trait RowRef {
         self.get_str(column).map(Cow::Borrowed)
     }
 
-    fn get_datetime_utc(&self, column: &str) -> Result<chrono::DateTime<chrono::Utc>, RowError> {
+    fn get_datetime_utc(&self, column: &str) -> Result<time::OffsetDateTime, RowError> {
         Err(unsupported_get(column, "datetime_utc"))
     }
-    fn get_datetime_utc_opt(
-        &self,
-        column: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, RowError> {
+    fn get_datetime_utc_opt(&self, column: &str) -> Result<Option<time::OffsetDateTime>, RowError> {
         Err(unsupported_get(column, "datetime_utc_opt"))
     }
-    fn get_naive_datetime(&self, column: &str) -> Result<chrono::NaiveDateTime, RowError> {
+    fn get_naive_datetime(&self, column: &str) -> Result<time::PrimitiveDateTime, RowError> {
         Err(unsupported_get(column, "naive_datetime"))
     }
     fn get_naive_datetime_opt(
         &self,
         column: &str,
-    ) -> Result<Option<chrono::NaiveDateTime>, RowError> {
+    ) -> Result<Option<time::PrimitiveDateTime>, RowError> {
         Err(unsupported_get(column, "naive_datetime_opt"))
     }
-    fn get_naive_date(&self, column: &str) -> Result<chrono::NaiveDate, RowError> {
+    fn get_naive_date(&self, column: &str) -> Result<time::Date, RowError> {
         Err(unsupported_get(column, "naive_date"))
     }
-    fn get_naive_date_opt(&self, column: &str) -> Result<Option<chrono::NaiveDate>, RowError> {
+    fn get_naive_date_opt(&self, column: &str) -> Result<Option<time::Date>, RowError> {
         Err(unsupported_get(column, "naive_date_opt"))
     }
-    fn get_naive_time(&self, column: &str) -> Result<chrono::NaiveTime, RowError> {
+    fn get_naive_time(&self, column: &str) -> Result<time::Time, RowError> {
         Err(unsupported_get(column, "naive_time"))
     }
-    fn get_naive_time_opt(&self, column: &str) -> Result<Option<chrono::NaiveTime>, RowError> {
+    fn get_naive_time_opt(&self, column: &str) -> Result<Option<time::Time>, RowError> {
         Err(unsupported_get(column, "naive_time_opt"))
     }
     fn get_uuid(&self, column: &str) -> Result<uuid::Uuid, RowError> {
@@ -456,22 +453,22 @@ impl FromColumn for Vec<u8> {
     }
 }
 
-impl FromColumn for chrono::DateTime<chrono::Utc> {
+impl FromColumn for time::OffsetDateTime {
     fn from_column(row: &impl RowRef, column: &str) -> Result<Self, RowError> {
         row.get_datetime_utc(column)
     }
 }
-impl FromColumn for chrono::NaiveDateTime {
+impl FromColumn for time::PrimitiveDateTime {
     fn from_column(row: &impl RowRef, column: &str) -> Result<Self, RowError> {
         row.get_naive_datetime(column)
     }
 }
-impl FromColumn for chrono::NaiveDate {
+impl FromColumn for time::Date {
     fn from_column(row: &impl RowRef, column: &str) -> Result<Self, RowError> {
         row.get_naive_date(column)
     }
 }
-impl FromColumn for chrono::NaiveTime {
+impl FromColumn for time::Time {
     fn from_column(row: &impl RowRef, column: &str) -> Result<Self, RowError> {
         row.get_naive_time(column)
     }

@@ -50,27 +50,27 @@ impl<'a> FromSql<'a> for AnyText {
 }
 
 /// `FromSql` shim decoding TIMESTAMPTZ *and* TIMESTAMP into
-/// `DateTime<Utc>`.
+/// `OffsetDateTime` (always UTC).
 ///
-/// `chrono::DateTime<Utc>: FromSql` only accepts TIMESTAMPTZ, but schemas
+/// `time::OffsetDateTime: FromSql` only accepts TIMESTAMPTZ, but schemas
 /// (Prisma's `DateTime` maps to `timestamp(3)`) often store UTC wall time
 /// in `timestamp without time zone` columns that generated models declare
-/// as `DateTime<Utc>`. A TIMESTAMP value is read as UTC, matching how
-/// `PgString` binds a `DateTime<Utc>` to a TIMESTAMP parameter.
-struct UtcDateTime(chrono::DateTime<chrono::Utc>);
+/// as `OffsetDateTime`. A TIMESTAMP value is read as UTC, matching how
+/// `PgString` binds an `OffsetDateTime` to a TIMESTAMP parameter.
+struct UtcDateTime(time::OffsetDateTime);
 
 impl<'a> FromSql<'a> for UtcDateTime {
     fn from_sql(ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
         if *ty == Type::TIMESTAMP {
-            let naive = chrono::NaiveDateTime::from_sql(ty, raw)?;
-            return Ok(UtcDateTime(naive.and_utc()));
+            let naive = time::PrimitiveDateTime::from_sql(ty, raw)?;
+            return Ok(UtcDateTime(naive.assume_utc()));
         }
-        Ok(UtcDateTime(chrono::DateTime::<chrono::Utc>::from_sql(
-            ty, raw,
-        )?))
+        Ok(UtcDateTime(
+            time::OffsetDateTime::from_sql(ty, raw)?.to_offset(time::UtcOffset::UTC),
+        ))
     }
     fn accepts(ty: &Type) -> bool {
-        *ty == Type::TIMESTAMP || <chrono::DateTime<chrono::Utc> as FromSql>::accepts(ty)
+        *ty == Type::TIMESTAMP || <time::OffsetDateTime as FromSql>::accepts(ty)
     }
 }
 
@@ -223,36 +223,33 @@ impl RowRef for PgRow {
     fn get_bytes_opt(&self, c: &str) -> Result<Option<&[u8]>, RowError> {
         into_row_error(c, self.try_get::<_, Option<&[u8]>>(c))
     }
-    fn get_datetime_utc(&self, c: &str) -> Result<chrono::DateTime<chrono::Utc>, RowError> {
+    fn get_datetime_utc(&self, c: &str) -> Result<time::OffsetDateTime, RowError> {
         into_row_error(c, self.try_get::<_, UtcDateTime>(c).map(|v| v.0))
     }
-    fn get_datetime_utc_opt(
-        &self,
-        c: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, RowError> {
+    fn get_datetime_utc_opt(&self, c: &str) -> Result<Option<time::OffsetDateTime>, RowError> {
         into_row_error(
             c,
             self.try_get::<_, Option<UtcDateTime>>(c)
                 .map(|v| v.map(|v| v.0)),
         )
     }
-    fn get_naive_datetime(&self, c: &str) -> Result<chrono::NaiveDateTime, RowError> {
-        into_row_error(c, self.try_get::<_, chrono::NaiveDateTime>(c))
+    fn get_naive_datetime(&self, c: &str) -> Result<time::PrimitiveDateTime, RowError> {
+        into_row_error(c, self.try_get::<_, time::PrimitiveDateTime>(c))
     }
-    fn get_naive_datetime_opt(&self, c: &str) -> Result<Option<chrono::NaiveDateTime>, RowError> {
-        into_row_error(c, self.try_get::<_, Option<chrono::NaiveDateTime>>(c))
+    fn get_naive_datetime_opt(&self, c: &str) -> Result<Option<time::PrimitiveDateTime>, RowError> {
+        into_row_error(c, self.try_get::<_, Option<time::PrimitiveDateTime>>(c))
     }
-    fn get_naive_date(&self, c: &str) -> Result<chrono::NaiveDate, RowError> {
-        into_row_error(c, self.try_get::<_, chrono::NaiveDate>(c))
+    fn get_naive_date(&self, c: &str) -> Result<time::Date, RowError> {
+        into_row_error(c, self.try_get::<_, time::Date>(c))
     }
-    fn get_naive_date_opt(&self, c: &str) -> Result<Option<chrono::NaiveDate>, RowError> {
-        into_row_error(c, self.try_get::<_, Option<chrono::NaiveDate>>(c))
+    fn get_naive_date_opt(&self, c: &str) -> Result<Option<time::Date>, RowError> {
+        into_row_error(c, self.try_get::<_, Option<time::Date>>(c))
     }
-    fn get_naive_time(&self, c: &str) -> Result<chrono::NaiveTime, RowError> {
-        into_row_error(c, self.try_get::<_, chrono::NaiveTime>(c))
+    fn get_naive_time(&self, c: &str) -> Result<time::Time, RowError> {
+        into_row_error(c, self.try_get::<_, time::Time>(c))
     }
-    fn get_naive_time_opt(&self, c: &str) -> Result<Option<chrono::NaiveTime>, RowError> {
-        into_row_error(c, self.try_get::<_, Option<chrono::NaiveTime>>(c))
+    fn get_naive_time_opt(&self, c: &str) -> Result<Option<time::Time>, RowError> {
+        into_row_error(c, self.try_get::<_, Option<time::Time>>(c))
     }
     fn get_uuid(&self, c: &str) -> Result<uuid::Uuid, RowError> {
         into_row_error(c, self.try_get::<_, uuid::Uuid>(c))
@@ -292,20 +289,23 @@ mod tests {
 
     #[test]
     fn utc_datetime_reads_timestamp_as_utc() {
-        let naive = chrono::NaiveDate::from_ymd_opt(2024, 1, 2)
-            .unwrap()
-            .and_hms_micro_opt(3, 4, 5, 123_456)
-            .unwrap();
+        let naive = time::PrimitiveDateTime::new(
+            time::macros::date!(2024 - 01 - 02),
+            time::Time::from_hms_micro(3, 4, 5, 123_456).unwrap(),
+        );
         let buf = encode(&naive, &Type::TIMESTAMP);
         let decoded = UtcDateTime::from_sql(&Type::TIMESTAMP, &buf).unwrap();
-        assert_eq!(decoded.0, naive.and_utc());
+        assert_eq!(decoded.0, naive.assume_utc());
     }
 
     #[test]
     fn utc_datetime_reads_timestamptz_unchanged() {
-        let at = chrono::DateTime::parse_from_rfc3339("2024-01-02T03:04:05+02:00")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let at = time::OffsetDateTime::parse(
+            "2024-01-02T03:04:05+02:00",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+        .to_offset(time::UtcOffset::UTC);
         let buf = encode(&at, &Type::TIMESTAMPTZ);
         let decoded = UtcDateTime::from_sql(&Type::TIMESTAMPTZ, &buf).unwrap();
         assert_eq!(decoded.0, at);

@@ -153,7 +153,8 @@ pub fn new_object_id() -> ObjectId {
 /// BSON type helpers.
 pub mod bson_types {
     use super::*;
-    use chrono::{DateTime, Utc};
+    use time::OffsetDateTime;
+    use time::UtcOffset;
     use uuid::Uuid;
 
     /// Convert a UUID to BSON Binary.
@@ -184,14 +185,14 @@ pub mod bson_types {
     }
 
     /// Convert a DateTime to BSON DateTime.
-    pub fn datetime_to_bson(dt: DateTime<Utc>) -> Bson {
-        Bson::DateTime(bson::DateTime::from_chrono(dt))
+    pub fn datetime_to_bson(dt: OffsetDateTime) -> Bson {
+        Bson::DateTime(bson::DateTime::from_time_0_3(dt))
     }
 
-    /// Convert BSON DateTime to chrono DateTime.
-    pub fn bson_to_datetime(bson: &Bson) -> MongoResult<DateTime<Utc>> {
+    /// Convert BSON DateTime to a UTC `time::OffsetDateTime`.
+    pub fn bson_to_datetime(bson: &Bson) -> MongoResult<OffsetDateTime> {
         match bson {
-            Bson::DateTime(dt) => Ok(dt.to_chrono()),
+            Bson::DateTime(dt) => Ok(dt.to_time_0_3().to_offset(UtcOffset::UTC)),
             _ => Err(MongoError::serialization("expected DateTime")),
         }
     }

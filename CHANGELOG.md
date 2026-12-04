@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING** (`workspace`): replaced the `chrono` dependency with the
+  [`time`](https://docs.rs/time) crate (0.3) across every crate. Generated
+  models and filters now use `time` types instead of `chrono`:
+  `chrono::DateTime<Utc>` → `time::OffsetDateTime`, `NaiveDateTime` →
+  `time::PrimitiveDateTime`, `NaiveDate` → `time::Date`, `NaiveTime` →
+  `time::Time`. Default-value generation emits `time::OffsetDateTime::now_utc()`
+  (and `.date()` / `.time()`) in place of `chrono::Utc::now()`. Driver
+  features were switched to their `time` variants (`tokio-postgres`
+  `with-time-0_3`, `tiberius`/`sqlx` `time`, `bson` `time-0_3`). Temporal
+  values still round-trip as RFC3339/ISO-8601 strings with microsecond
+  precision, so stored data is unaffected; application code that names
+  `chrono` types must migrate to the `time` equivalents. See
+  `docs/chrono-to-time-migration.md`.
+
 ## [0.13.3] - 2026-11-16
 
 ### Fixed

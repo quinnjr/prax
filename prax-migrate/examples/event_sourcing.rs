@@ -9,10 +9,15 @@
 //! Run this example with:
 //!     cargo run --example event_sourcing
 
-use chrono::Utc;
 use prax_migrate::event::{EventData, EventType};
 use prax_migrate::event_store::{InMemoryEventStore, MigrationEventStore};
 use prax_migrate::state::MigrationState;
+use time::OffsetDateTime;
+use time::macros::format_description;
+
+/// Human-readable display format: `YYYY-MM-DD HH:MM:SS`.
+const DISPLAY_FORMAT: &[time::format_description::FormatItem<'_>] =
+    format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -126,7 +131,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let events = store.get_all_events().await?;
     for event in &events {
         let event_type_str = format!("{:12}", event.event_type.as_str().to_uppercase());
-        let timestamp = event.created_at.format("%Y-%m-%d %H:%M:%S");
+        let timestamp = event.created_at.format(DISPLAY_FORMAT).unwrap_or_default();
 
         println!(
             "   [{}] {} - {}",
@@ -203,7 +208,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(timestamp) = status.last_applied_at {
             println!(
                 "         Applied at: {}",
-                timestamp.format("%Y-%m-%d %H:%M:%S")
+                timestamp.format(DISPLAY_FORMAT).unwrap_or_default()
             );
         }
     }
@@ -231,7 +236,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "   [{}] {} at {}",
             event.event_id,
             event.event_type.as_str().to_uppercase(),
-            event.created_at.format("%Y-%m-%d %H:%M:%S")
+            event.created_at.format(DISPLAY_FORMAT).unwrap_or_default()
         );
     }
 
@@ -239,7 +244,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\n12. Recent events (last 5 seconds):");
     println!("   {}", "=".repeat(60));
 
-    let cutoff = Utc::now() - chrono::Duration::seconds(5);
+    let cutoff = OffsetDateTime::now_utc() - time::Duration::seconds(5);
     let recent = store.get_events_since(cutoff).await?;
     println!("   {} events occurred in the last 5 seconds", recent.len());
 

@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 
 use crate::event::{EventData, EventType, MigrationEvent};
 
@@ -16,9 +16,9 @@ pub struct MigrationStatus {
     /// Whether the migration is currently applied.
     pub is_applied: bool,
     /// Last time it was applied.
-    pub last_applied_at: Option<DateTime<Utc>>,
+    pub last_applied_at: Option<OffsetDateTime>,
     /// Last time it was rolled back.
-    pub last_rolled_back_at: Option<DateTime<Utc>>,
+    pub last_rolled_back_at: Option<OffsetDateTime>,
     /// Number of times applied.
     pub apply_count: u32,
     /// Number of times rolled back.
@@ -118,7 +118,7 @@ impl MigrationState {
 mod tests {
     use super::*;
     use crate::event::{EventData, EventType, MigrationEvent};
-    use chrono::Utc;
+    use time::OffsetDateTime;
 
     #[test]
     fn test_migration_status_new() {
@@ -146,7 +146,7 @@ mod tests {
                 up_sql_preview: None,
                 auto_generated: true,
             },
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         }];
 
         let state = MigrationState::from_events(events);
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn test_state_apply_rollback_cycle() {
-        let now = Utc::now();
+        let now = OffsetDateTime::now_utc();
         let events = vec![
             MigrationEvent {
                 event_id: 1,
@@ -231,7 +231,7 @@ mod tests {
                 up_sql_preview: None,
                 auto_generated: true,
             },
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         }
     }
 
@@ -252,7 +252,7 @@ mod tests {
                 parent_event_id,
                 down_sql_preview: None,
             },
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         }
     }
 
@@ -279,7 +279,7 @@ mod tests {
                             up_sql_preview: None,
                             auto_generated: true,
                         },
-                        created_at: Utc::now(),
+                        created_at: OffsetDateTime::now_utc(),
                     },
                     MigrationEvent {
                         event_id: 2,
@@ -293,7 +293,7 @@ mod tests {
                             parent_event_id: 1,
                             down_sql_preview: None,
                         },
-                        created_at: Utc::now(),
+                        created_at: OffsetDateTime::now_utc(),
                     },
                 ];
 
@@ -328,7 +328,7 @@ mod tests {
                             up_sql_preview: None,
                             auto_generated: true,
                         },
-                        created_at: Utc::now(),
+                        created_at: OffsetDateTime::now_utc(),
                     });
                 }
 
@@ -366,7 +366,7 @@ mod tests {
                             up_sql_preview: None,
                             auto_generated: true,
                         },
-                        created_at: Utc::now(),
+                        created_at: OffsetDateTime::now_utc(),
                     });
                     event_id += 1;
 
@@ -382,7 +382,7 @@ mod tests {
                             parent_event_id: event_id - 1,
                             down_sql_preview: None,
                         },
-                        created_at: Utc::now(),
+                        created_at: OffsetDateTime::now_utc(),
                     });
                     event_id += 1;
                 }
@@ -400,7 +400,7 @@ mod tests {
                             up_sql_preview: None,
                             auto_generated: true,
                         },
-                        created_at: Utc::now(),
+                        created_at: OffsetDateTime::now_utc(),
                     });
                 }
 
@@ -442,7 +442,7 @@ mod tests {
                             up_sql_preview: None,
                             auto_generated: true,
                         },
-                        created_at: Utc::now(),
+                        created_at: OffsetDateTime::now_utc(),
                     });
                     event_id += 1;
                 }
@@ -458,7 +458,7 @@ mod tests {
                             attempted_by: None,
                             sql_preview: None,
                         },
-                        created_at: Utc::now(),
+                        created_at: OffsetDateTime::now_utc(),
                     });
                 }
 
@@ -485,7 +485,7 @@ mod tests {
                             up_sql_preview: None,
                             auto_generated: true,
                         },
-                        created_at: Utc::now(),
+                        created_at: OffsetDateTime::now_utc(),
                     },
                     MigrationEvent {
                         event_id: 2,
@@ -498,7 +498,7 @@ mod tests {
                             reason: "Fixed".to_string(),
                             resolved_by: None,
                         },
-                        created_at: Utc::now(),
+                        created_at: OffsetDateTime::now_utc(),
                     },
                 ];
 
