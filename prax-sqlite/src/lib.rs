@@ -47,6 +47,10 @@ pub mod types;
 #[cfg(feature = "vector")]
 pub mod vector;
 
+/// The `rusqlite` this crate is built on. Depend on it through this re-export
+/// to share prax-sqlite's SQLite (only one `libsqlite3-sys` can be linked).
+pub use rusqlite;
+
 pub use async_conn::{AsyncConnection, AsyncConnectionError};
 pub use config::{DatabasePath, JournalMode, SqliteConfig, SynchronousMode};
 pub use connection::SqliteConnection;
