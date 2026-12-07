@@ -45,6 +45,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **repo**: the cargo-husky `pre-commit` and `pre-push` hooks used the
   bash-only `&>` redirect under `#!/bin/sh`, so on systems where `sh` is
   dash they always reported "cargo not found".
+- **sqlite**: BLOB columns read through the JSON row paths
+  (`SqliteConnection::query*`, `SqliteRawEngine`, `FromSqliteRow for
+  serde_json::Value`) are now always standard base64, the same encoding as
+  `FilterValue::Bytes`. A blob that happened to be valid UTF-8 used to come
+  back as plain text, indistinguishable from base64, so its bytes could not be
+  recovered. Callers that relied on UTF-8 blobs reading as text must decode
+  the base64 or store the value as TEXT.
+- **sqlite**: `aggregate_query` returns a BLOB result (e.g. `MAX` over a BLOB
+  column) as `FilterValue::Bytes` instead of `FilterValue::Null`.
 
 ## [0.13.3] - 2026-11-16
 

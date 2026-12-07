@@ -393,18 +393,16 @@ impl QueryEngine for SqliteEngine {
                             // SQLite storage classes are dynamic per-row:
                             // INTEGER, REAL, TEXT, BLOB, NULL. Pull each
                             // cell as an untyped `Value` and project into
-                            // the closest `FilterValue` variant. BLOB
-                            // becomes `Null` — aggregate results never
-                            // return BLOB in practice, and surfacing raw
-                            // bytes through FilterValue doesn't buy
-                            // anything for the caller.
+                            // the closest `FilterValue` variant. BLOB keeps
+                            // its bytes (e.g. `MIN`/`MAX` over a BLOB
+                            // column) rather than collapsing to `Null`.
                             let v: SqlValue = row.get(i).unwrap_or(SqlValue::Null);
                             let fv = match v {
                                 SqlValue::Null => FilterValue::Null,
                                 SqlValue::Integer(n) => FilterValue::Int(n),
                                 SqlValue::Real(f) => FilterValue::Float(f),
                                 SqlValue::Text(s) => FilterValue::String(s),
-                                SqlValue::Blob(_) => FilterValue::Null,
+                                SqlValue::Blob(b) => FilterValue::Bytes(b),
                             };
                             map.insert(name.clone(), fv);
                         }

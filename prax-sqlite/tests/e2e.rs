@@ -391,3 +391,69 @@ async fn e2e_query_one_with_multiple_rows_behavior() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+#[ignore = "SQLite E2E — run via `docker compose run --rm test-sqlite`"]
+async fn e2e_blob_round_trips_through_json_and_aggregates() {
+    use prax_query::base64::{Engine as _, engine::general_purpose::STANDARD};
+    use prax_query::filter::FilterValue;
+    use prax_query::traits::QueryEngine;
+    use prax_sqlite::SqliteEngine;
+
+    if !skip_unless_e2e() {
+        return;
+    }
+    let db = test_db().await;
+    let conn = db.pool.get().await.expect("acquire");
+    conn.execute_batch("CREATE TABLE e2e_blobs (id INTEGER PRIMARY KEY, b BLOB NOT NULL)")
+        .await
+        .expect("create table");
+
+    // UTF-8-valid bytes, JSON-looking bytes, base64-looking bytes, empty and
+    // non-UTF-8 bytes must all come back exactly as stored.
+    let cases: Vec<Vec<u8>> = vec![
+        b"hello".to_vec(),
+        br#"{"a":1}"#.to_vec(),
+        b"aGVsbG8=".to_vec(),
+        Vec::new(),
+        vec![0x00, 0x9F, 0xFF],
+    ];
+    for (id, bytes) in cases.iter().enumerate() {
+        conn.execute_params(
+            "INSERT INTO e2e_blobs (id, b) VALUES (?, ?)",
+            vec![
+                rusqlite::types::Value::Integer(id as i64),
+                rusqlite::types::Value::Blob(bytes.clone()),
+            ],
+        )
+        .await
+        .expect("insert blob");
+    }
+
+    let rows = conn
+        .query("SELECT b FROM e2e_blobs ORDER BY id")
+        .await
+        .expect("select blobs");
+    let decoded: Vec<Vec<u8>> = rows
+        .iter()
+        .map(|row| {
+            let encoded = row["b"].as_str().expect("blob as a base64 string");
+            STANDARD.decode(encoded).expect("valid base64")
+        })
+        .collect();
+    assert_eq!(decoded, cases);
+    drop(conn);
+
+    // Aggregates over a BLOB column keep the bytes instead of returning NULL.
+    let engine = SqliteEngine::new(db.pool.clone());
+    let agg = engine
+        .aggregate_query("SELECT MAX(b) AS max_b FROM e2e_blobs", vec![])
+        .await
+        .expect("aggregate");
+    assert_eq!(agg.len(), 1);
+    // SQLite orders BLOBs with memcmp, so `{"a":1}` (0x7B...) is the largest.
+    assert_eq!(
+        agg[0].get("max_b"),
+        Some(&FilterValue::Bytes(br#"{"a":1}"#.to_vec()))
+    );
+}
