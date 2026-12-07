@@ -6,9 +6,11 @@
 //! results. Closures run one at a time, in the order they were sent, which
 //! the transaction code relies on (see `engine.rs`).
 //!
-//! This replaces the `tokio-rusqlite` dependency used before 0.13.1: no
-//! `tokio-rusqlite` release supports rusqlite 0.41, the first rusqlite whose
-//! bundled SQLite is patched for RUSTSEC-2026-0459.
+//! This replaces the `tokio-rusqlite` dependency used through 0.13.x. Each
+//! `tokio-rusqlite` release pins one rusqlite minor, which held prax-sqlite on
+//! rusqlite 0.32, and its bundled SQLite affected by RUSTSEC-2026-0459, after
+//! patched releases were out. Owning the handle lets prax-sqlite follow
+//! rusqlite directly.
 
 use std::fmt;
 use std::path::Path;

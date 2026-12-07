@@ -24,7 +24,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.13.1"
+version = "0.13.3"
 edition = "2024"
 rust-version = "1.94"
 authors = ["Joseph Quinn <quinn.josephr@protonmail.com>"]
@@ -34,25 +34,25 @@ homepage = "https://github.com/quinnjr/prax"
 
 [workspace.dependencies]
 # Internal crates
-prax-schema = { path = "prax-schema", version = "0.13.1" }
-prax-codegen = { path = "prax-codegen", version = "0.13.1" }
-prax-query = { path = "prax-query", version = "0.13.1" }
-prax-postgres = { path = "prax-postgres", version = "0.13.1" }
-prax-mysql = { path = "prax-mysql", version = "0.13.1" }
-prax-sqlite = { path = "prax-sqlite", version = "0.13.1" }
-prax-mssql = { path = "prax-mssql", version = "0.13.1" }
-prax-mongodb = { path = "prax-mongodb", version = "0.13.1" }
-prax-duckdb = { path = "prax-duckdb", version = "0.13.1" }
-prax-scylladb = { path = "prax-scylladb", version = "0.13.1" }
-prax-cassandra = { path = "prax-cassandra", version = "0.13.1" }
-prax-migrate = { path = "prax-migrate", version = "0.13.1" }
-prax-orm-cli = { path = "prax-cli", version = "0.13.1" }
-prax-sqlx = { path = "prax-sqlx", version = "0.13.1" }
-prax-armature = { path = "prax-armature", version = "0.13.1" }
-prax-axum = { path = "prax-axum", version = "0.13.1" }
-prax-actix = { path = "prax-actix", version = "0.13.1" }
-prax-import = { path = "prax-import", version = "0.13.1" }
-prax-pgvector = { path = "prax-pgvector", version = "0.13.1" }
+prax-schema = { path = "prax-schema", version = "0.13.3" }
+prax-codegen = { path = "prax-codegen", version = "0.13.3" }
+prax-query = { path = "prax-query", version = "0.13.3" }
+prax-postgres = { path = "prax-postgres", version = "0.13.3" }
+prax-mysql = { path = "prax-mysql", version = "0.13.3" }
+prax-sqlite = { path = "prax-sqlite", version = "0.13.3" }
+prax-mssql = { path = "prax-mssql", version = "0.13.3" }
+prax-mongodb = { path = "prax-mongodb", version = "0.13.3" }
+prax-duckdb = { path = "prax-duckdb", version = "0.13.3" }
+prax-scylladb = { path = "prax-scylladb", version = "0.13.3" }
+prax-cassandra = { path = "prax-cassandra", version = "0.13.3" }
+prax-migrate = { path = "prax-migrate", version = "0.13.3" }
+prax-orm-cli = { path = "prax-cli", version = "0.13.3" }
+prax-sqlx = { path = "prax-sqlx", version = "0.13.3" }
+prax-armature = { path = "prax-armature", version = "0.13.3" }
+prax-axum = { path = "prax-axum", version = "0.13.3" }
+prax-actix = { path = "prax-actix", version = "0.13.3" }
+prax-import = { path = "prax-import", version = "0.13.3" }
+prax-pgvector = { path = "prax-pgvector", version = "0.13.3" }
 
 # Code generation (proc-macros)
 proc-macro2 = "1.0"
@@ -67,7 +67,7 @@ futures = "0.3"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 toml = "0.9"
 
 # Error handling
@@ -87,28 +87,29 @@ parking_lot = "0.12"
 regex-lite = "0.1"
 
 # Database drivers
-tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-chrono-0_4", "with-uuid-1"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-time-0_3", "with-uuid-1"] }
 deadpool-postgres = { version = "0.14", features = ["serde"] }
 postgres-types = { version = "0.2", features = ["derive"] }
 mysql_async = { version = "0.36", default-features = false, features = ["default-rustls"] }
-# rusqlite 0.41 bundles libsqlite3-sys 0.39 (SQLite 3.54), the first release
-# patched for RUSTSEC-2026-0459. Stay on 0.41 (not 0.42 / libsqlite3-sys 0.40)
-# so the graph stays compatible with sqlx-sqlite, which allows `< 0.40`.
-rusqlite = { version = "0.41", features = ["bundled"] }
-tiberius = { version = "0.12", default-features = false, features = ["rustls", "chrono", "tds73"] }
+# rusqlite 0.43 bundles libsqlite3-sys 0.40 (SQLite 3.54), patched for
+# RUSTSEC-2026-0459 (fixed in libsqlite3-sys 0.39). Only one libsqlite3-sys can
+# be linked (`links = "sqlite3"`); sqlx-sqlite 0.9.1 and diesel 2.4 both allow
+# `< 0.41`, so they share it.
+rusqlite = { version = "0.43", features = ["bundled"] }
+tiberius = { version = "0.12", default-features = false, features = ["rustls", "time", "tds73"] }
 bb8 = "0.8"
 bb8-tiberius = "0.15"
 mongodb = { version = "2.8", default-features = false, features = ["tokio-runtime"] }
-bson = { version = "2.13", features = ["chrono-0_4", "uuid-1", "serde_with"] }
+bson = { version = "2.13", features = ["time-0_3", "uuid-1", "serde_with"] }
 
 # SQLx (alternative backend with compile-time checking)
-sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "macros", "json", "chrono", "uuid"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "macros", "json", "time", "uuid"] }
 
 # pgvector (vector similarity search)
 pgvector = { version = "0.4", features = ["postgres"] }
 
 # DuckDB (analytical database)
-duckdb = { version = "1.4", features = ["bundled", "json", "parquet", "chrono", "serde_json", "uuid"] }
+duckdb = { version = "1.20001", features = ["bundled", "json", "parquet", "serde_json", "uuid"] }
 
 # ScyllaDB (high-performance Cassandra-compatible)
 scylla = "0.14"
@@ -123,7 +124,7 @@ base64 = "0.22"
 rust_decimal = { version = "1.37", features = ["serde"] }
 
 # URL parsing
-url = "2.5"
+url = "2.5.9"
 
 # Async utilities
 async-trait = "0.1.92"
@@ -135,7 +136,7 @@ tracing = "0.1"
 uuid = { version = "1.10", features = ["v4", "serde"] }
 
 # Date/time
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["serde", "formatting", "parsing", "macros"] }
 
 # Filesystem
 walkdir = "2.5"
@@ -216,7 +217,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 toml = { workspace = true }
-chrono = { workspace = true }
+time = { workspace = true }
 uuid = { workspace = true }
 rust_decimal = { workspace = true }
 trybuild = { workspace = true }
@@ -338,20 +339,3 @@ opt-level = 0
 [profile.dev-opt]
 inherits = "dev"
 opt-level = 2
-
-# TODO(sqlite-cve): TEMPORARY - must be removed before this branch is merged.
-# sqlx 0.9.0 (crates.io) caps libsqlite3-sys at < 0.38, which conflicts with the
-# patched libsqlite3-sys 0.39 that rusqlite 0.41 needs (`links = "sqlite3"`).
-# launchbadge/sqlx#4502 (https://github.com/launchbadge/sqlx/pull/4502) raised
-# the cap to < 0.40 on main but is not released yet. Swap this git pin for the
-# first crates.io sqlx release that contains #4502 (bump `sqlx` above to it) and
-# delete this whole section; crates published from this workspace cannot depend
-# on git sources.
-[patch.crates-io]
-sqlx = { git = "https://github.com/launchbadge/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
-sqlx-core = { git = "https://github.com/launchbadge/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
-sqlx-macros = { git = "https://github.com/launchbadge/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
-sqlx-macros-core = { git = "https://github.com/launchbadge/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
-sqlx-mysql = { git = "https://github.com/launchbadge/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
-sqlx-postgres = { git = "https://github.com/launchbadge/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }
-sqlx-sqlite = { git = "https://github.com/launchbadge/sqlx", rev = "10462fa4414c6c7f1ed1d39bb31678e3b726878c" }

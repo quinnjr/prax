@@ -28,7 +28,7 @@ mod generated {
         pub email: String,
         pub name: Option<String>,
         pub active: bool,
-        pub created_at: chrono::DateTime<chrono::Utc>,
+        pub created_at: ::time::OffsetDateTime,
     }
 
     /// Post model representing a blog post
@@ -194,14 +194,14 @@ impl FindManyBuilder<User> {
                 email: "alice@example.com".to_string(),
                 name: Some("Alice".to_string()),
                 active: true,
-                created_at: chrono::Utc::now(),
+                created_at: ::time::OffsetDateTime::now_utc(),
             },
             User {
                 id: 2,
                 email: "bob@example.com".to_string(),
                 name: Some("Bob".to_string()),
                 active: true,
-                created_at: chrono::Utc::now(),
+                created_at: ::time::OffsetDateTime::now_utc(),
             },
         ])
     }
@@ -231,7 +231,7 @@ impl FindUniqueBuilder<User> {
             email: "alice@example.com".to_string(),
             name: Some("Alice".to_string()),
             active: true,
-            created_at: chrono::Utc::now(),
+            created_at: ::time::OffsetDateTime::now_utc(),
         }))
     }
 }
@@ -260,7 +260,7 @@ impl FindFirstBuilder<User> {
             email: "alice@company.com".to_string(),
             name: Some("Alice".to_string()),
             active: true,
-            created_at: chrono::Utc::now(),
+            created_at: ::time::OffsetDateTime::now_utc(),
         }))
     }
 }
@@ -301,7 +301,7 @@ impl CreateBuilder<User> {
             email: "new@example.com".to_string(),
             name: Some("New User".to_string()),
             active: true,
-            created_at: chrono::Utc::now(),
+            created_at: ::time::OffsetDateTime::now_utc(),
         })
     }
 }
@@ -351,7 +351,7 @@ impl UpdateBuilder<User> {
             email: "alice@example.com".to_string(),
             name: Some("Alice Updated".to_string()),
             active: true,
-            created_at: chrono::Utc::now(),
+            created_at: ::time::OffsetDateTime::now_utc(),
         })
     }
 }
@@ -380,7 +380,7 @@ impl DeleteBuilder<User> {
             email: "alice@example.com".to_string(),
             name: Some("Alice".to_string()),
             active: true,
-            created_at: chrono::Utc::now(),
+            created_at: ::time::OffsetDateTime::now_utc(),
         })
     }
 }

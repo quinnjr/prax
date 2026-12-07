@@ -50,9 +50,9 @@ pub enum FilterCategory {
 /// Accepts multiple spellings because two call sites converge here:
 /// - The `#[derive(Model)]` path's `extract_inner_type_name` returns
 ///   the last path segment after unwrapping `Option<T>` — bare idents
-///   like `"i32"`, `"Vec"` (for `Vec<u8>`), `"DateTime"` (for
-///   `chrono::DateTime<_>`), `"Value"` (for `serde_json::Value`),
-///   `"NaiveDate"` / `"NaiveTime"`, `"Uuid"`, `"Decimal"`.
+///   like `"i32"`, `"Vec"` (for `Vec<u8>`), `"OffsetDateTime"` (for
+///   `::time::OffsetDateTime`), `"Value"` (for `serde_json::Value`),
+///   `"Date"` / `"Time"`, `"Uuid"`, `"Decimal"`.
 /// - The `prax_schema!` path maps `ScalarType` to schema-level names
 ///   (e.g. `"Int"`, `"Boolean"`, `"DateTime"`, `"Bytes"`) before
 ///   calling this.
@@ -80,13 +80,14 @@ pub fn filter_category_for(type_name: &str) -> Option<FilterCategory> {
         // Derive path emits "Value" (last segment of `serde_json::Value`);
         // schema path emits "Json".
         "Json" | "serde_json::Value" | "Value" => Some(FilterCategory::Json),
-        // Derive path emits "NaiveDateTime" for `chrono::NaiveDateTime`
-        // (last segment); same bucket as the `DateTime` spellings.
-        "DateTime" | "chrono::DateTime<chrono::Utc>" | "NaiveDateTime" => {
+        // Derive path emits "OffsetDateTime" for `::time::OffsetDateTime`
+        // (last segment); same bucket as the schema `DateTime` spelling.
+        // `NaiveDateTime` kept for any `time::PrimitiveDateTime` usage.
+        "DateTime" | "OffsetDateTime" | "PrimitiveDateTime" | "NaiveDateTime" => {
             Some(FilterCategory::DateTime)
         }
-        "Date" | "chrono::NaiveDate" | "NaiveDate" => Some(FilterCategory::Date),
-        "Time" | "chrono::NaiveTime" | "NaiveTime" => Some(FilterCategory::Time),
+        "Date" => Some(FilterCategory::Date),
+        "Time" => Some(FilterCategory::Time),
         _ => None,
     }
 }
@@ -170,6 +171,30 @@ pub fn update_wrapper_ident(cat: FilterCategory, nullable: bool) -> Ident {
     format_ident!("{}", name)
 }
 
+/// Expression for the `Default` value of a required scalar payload.
+///
+/// The `time` types have no `Default` impl, so required temporal fields
+/// get the values chrono's `Default` impls produced before the move to
+/// `time`: the Unix epoch, 1970-01-01 and midnight. Every other payload
+/// type implements `Default`.
+pub fn payload_default_expr(cat: FilterCategory) -> TokenStream {
+    match cat {
+        FilterCategory::DateTime => quote! { ::time::OffsetDateTime::UNIX_EPOCH },
+        FilterCategory::Date => quote! { ::time::OffsetDateTime::UNIX_EPOCH.date() },
+        FilterCategory::Time => quote! { ::time::Time::MIDNIGHT },
+        FilterCategory::String
+        | FilterCategory::Int
+        | FilterCategory::BigInt
+        | FilterCategory::Float
+        | FilterCategory::Decimal
+        | FilterCategory::Bool
+        | FilterCategory::Bytes
+        | FilterCategory::Uuid
+        | FilterCategory::Json
+        | FilterCategory::Enum => quote! { ::core::default::Default::default() },
+    }
+}
+
 /// Resolve the Rust scalar payload type that the filter / update wrapper
 /// expects.
 ///
@@ -189,9 +214,9 @@ pub fn scalar_payload_type(cat: FilterCategory) -> Option<TokenStream> {
         FilterCategory::Bytes => quote! { ::std::vec::Vec<u8> },
         FilterCategory::Uuid => quote! { ::uuid::Uuid },
         FilterCategory::Json => quote! { ::serde_json::Value },
-        FilterCategory::DateTime => quote! { ::chrono::DateTime<::chrono::Utc> },
-        FilterCategory::Date => quote! { ::chrono::NaiveDate },
-        FilterCategory::Time => quote! { ::chrono::NaiveTime },
+        FilterCategory::DateTime => quote! { ::time::OffsetDateTime },
+        FilterCategory::Date => quote! { ::time::Date },
+        FilterCategory::Time => quote! { ::time::Time },
         FilterCategory::Enum => return None,
     })
 }
@@ -254,7 +279,7 @@ mod tests {
             Some(FilterCategory::DateTime)
         );
         assert_eq!(
-            filter_category_for("chrono::DateTime<chrono::Utc>"),
+            filter_category_for("OffsetDateTime"),
             Some(FilterCategory::DateTime)
         );
         assert_eq!(
@@ -262,9 +287,7 @@ mod tests {
             Some(FilterCategory::DateTime)
         );
         assert_eq!(filter_category_for("Date"), Some(FilterCategory::Date));
-        assert_eq!(filter_category_for("NaiveDate"), Some(FilterCategory::Date));
         assert_eq!(filter_category_for("Time"), Some(FilterCategory::Time));
-        assert_eq!(filter_category_for("NaiveTime"), Some(FilterCategory::Time));
         // Unknown types must return None — silently dropping is the
         // documented behavior for relation/unsupported fields.
         assert_eq!(filter_category_for("UnknownType"), None);

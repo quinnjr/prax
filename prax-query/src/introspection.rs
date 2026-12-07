@@ -1475,7 +1475,7 @@ pub mod mongodb {
         })
     }
 
-    /// Simple ISO datetime detection without chrono dependency.
+    /// Simple ISO datetime detection without a datetime-library dependency.
     fn is_iso_datetime(s: &str) -> bool {
         // Check for ISO 8601 format: YYYY-MM-DDTHH:MM:SS or similar
         if s.len() < 10 {

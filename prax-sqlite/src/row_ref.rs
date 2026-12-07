@@ -4,6 +4,31 @@ use prax_query::row::{RowError, RowRef};
 use rusqlite::Row;
 use rusqlite::types::{Value, ValueRef};
 
+/// Format descriptors for parsing SQLite text temporal columns. SQLite
+/// stores dates/times as text in several shapes; `time` has no
+/// variable-precision `%.f`, so we try fixed descriptors in sequence,
+/// with and without a fractional-seconds component (the `[subsecond]`
+/// component consumes however many fractional digits are present).
+mod fmt {
+    use time::format_description::BorrowedFormatItem;
+    use time::macros::format_description;
+
+    /// Naive datetime descriptors, tried in order.
+    pub(super) const NAIVE_DATETIME: &[&[BorrowedFormatItem<'_>]] = &[
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond]"),
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second]"),
+        format_description!("[year]-[month]-[day] [hour]:[minute]:[second].[subsecond]"),
+        format_description!("[year]-[month]-[day] [hour]:[minute]:[second]"),
+    ];
+    /// `YYYY-MM-DD` date descriptor.
+    pub(super) const DATE: &[BorrowedFormatItem<'_>] = format_description!("[year]-[month]-[day]");
+    /// Time-of-day descriptors, tried in order.
+    pub(super) const TIME: &[&[BorrowedFormatItem<'_>]] = &[
+        format_description!("[hour]:[minute]:[second].[subsecond]"),
+        format_description!("[hour]:[minute]:[second]"),
+    ];
+}
+
 pub struct SqliteRowRef {
     values: Vec<(Box<str>, Value)>,
 }
@@ -154,36 +179,34 @@ impl RowRef for SqliteRowRef {
             Some(_) => Err(Self::tc(c, "not blob")),
         }
     }
-    fn get_datetime_utc(&self, c: &str) -> Result<chrono::DateTime<chrono::Utc>, RowError> {
+    fn get_datetime_utc(&self, c: &str) -> Result<time::OffsetDateTime, RowError> {
         let s = self.get_str(c)?;
-        chrono::DateTime::parse_from_rfc3339(s)
-            .map(|d| d.with_timezone(&chrono::Utc))
+        time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+            .map(|d| d.to_offset(time::UtcOffset::UTC))
             .map_err(|e| Self::tc(c, e.to_string()))
     }
-    fn get_datetime_utc_opt(
-        &self,
-        c: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, RowError> {
+    fn get_datetime_utc_opt(&self, c: &str) -> Result<Option<time::OffsetDateTime>, RowError> {
         match self.get_str_opt(c)? {
             None => Ok(None),
-            Some(s) => chrono::DateTime::parse_from_rfc3339(s)
-                .map(|d| Some(d.with_timezone(&chrono::Utc)))
-                .map_err(|e| Self::tc(c, e.to_string())),
+            Some(s) => {
+                time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                    .map(|d| Some(d.to_offset(time::UtcOffset::UTC)))
+                    .map_err(|e| Self::tc(c, e.to_string()))
+            }
         }
     }
-    fn get_naive_datetime(&self, c: &str) -> Result<chrono::NaiveDateTime, RowError> {
+    fn get_naive_datetime(&self, c: &str) -> Result<time::PrimitiveDateTime, RowError> {
         let s = self.get_str(c)?;
-        // Accept RFC3339 (strip tz to naive) OR naive "YYYY-MM-DD HH:MM:SS[.fff]" / "YYYY-MM-DDTHH:MM:SS[.fff]" formats.
-        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-            return Ok(dt.naive_utc());
+        // Accept RFC3339 (strip tz to naive UTC) OR naive
+        // "YYYY-MM-DD HH:MM:SS[.fff]" / "YYYY-MM-DDTHH:MM:SS[.fff]" formats.
+        if let Ok(dt) =
+            time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        {
+            let utc = dt.to_offset(time::UtcOffset::UTC);
+            return Ok(time::PrimitiveDateTime::new(utc.date(), utc.time()));
         }
-        for fmt in [
-            "%Y-%m-%dT%H:%M:%S%.f",
-            "%Y-%m-%dT%H:%M:%S",
-            "%Y-%m-%d %H:%M:%S%.f",
-            "%Y-%m-%d %H:%M:%S",
-        ] {
-            if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(s, fmt) {
+        for desc in fmt::NAIVE_DATETIME {
+            if let Ok(dt) = time::PrimitiveDateTime::parse(s, desc) {
                 return Ok(dt);
             }
         }
@@ -192,34 +215,34 @@ impl RowRef for SqliteRowRef {
             format!("unrecognized naive datetime format: {s}"),
         ))
     }
-    fn get_naive_datetime_opt(&self, c: &str) -> Result<Option<chrono::NaiveDateTime>, RowError> {
+    fn get_naive_datetime_opt(&self, c: &str) -> Result<Option<time::PrimitiveDateTime>, RowError> {
         match self.get_str_opt(c)? {
             None => Ok(None),
             Some(_) => self.get_naive_datetime(c).map(Some),
         }
     }
-    fn get_naive_date(&self, c: &str) -> Result<chrono::NaiveDate, RowError> {
+    fn get_naive_date(&self, c: &str) -> Result<time::Date, RowError> {
         let s = self.get_str(c)?;
-        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").map_err(|e| Self::tc(c, e.to_string()))
+        time::Date::parse(s, fmt::DATE).map_err(|e| Self::tc(c, e.to_string()))
     }
-    fn get_naive_date_opt(&self, c: &str) -> Result<Option<chrono::NaiveDate>, RowError> {
+    fn get_naive_date_opt(&self, c: &str) -> Result<Option<time::Date>, RowError> {
         match self.get_str_opt(c)? {
             None => Ok(None),
-            Some(s) => chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+            Some(s) => time::Date::parse(s, fmt::DATE)
                 .map(Some)
                 .map_err(|e| Self::tc(c, e.to_string())),
         }
     }
-    fn get_naive_time(&self, c: &str) -> Result<chrono::NaiveTime, RowError> {
+    fn get_naive_time(&self, c: &str) -> Result<time::Time, RowError> {
         let s = self.get_str(c)?;
-        for fmt in ["%H:%M:%S%.f", "%H:%M:%S"] {
-            if let Ok(t) = chrono::NaiveTime::parse_from_str(s, fmt) {
+        for desc in fmt::TIME {
+            if let Ok(t) = time::Time::parse(s, desc) {
                 return Ok(t);
             }
         }
         Err(Self::tc(c, format!("unrecognized naive time format: {s}")))
     }
-    fn get_naive_time_opt(&self, c: &str) -> Result<Option<chrono::NaiveTime>, RowError> {
+    fn get_naive_time_opt(&self, c: &str) -> Result<Option<time::Time>, RowError> {
         match self.get_str_opt(c)? {
             None => Ok(None),
             Some(_) => self.get_naive_time(c).map(Some),
@@ -281,7 +304,6 @@ mod tests {
 
     #[test]
     fn materializes_naive_temporal_values() {
-        use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
         let conn = Connection::open_in_memory().unwrap();
         let mut stmt = conn
             .prepare("SELECT '2026-04-27T15:30:45' AS dt, '2026-04-27' AS d, '15:30:45' AS t")
@@ -291,15 +313,15 @@ mod tests {
         let r = SqliteRowRef::from_rusqlite(row).unwrap();
         assert_eq!(
             r.get_naive_datetime("dt").unwrap(),
-            NaiveDateTime::parse_from_str("2026-04-27 15:30:45", "%Y-%m-%d %H:%M:%S").unwrap()
+            time::macros::datetime!(2026 - 04 - 27 15:30:45)
         );
         assert_eq!(
             r.get_naive_date("d").unwrap(),
-            NaiveDate::from_ymd_opt(2026, 4, 27).unwrap()
+            time::macros::date!(2026 - 04 - 27)
         );
         assert_eq!(
             r.get_naive_time("t").unwrap(),
-            NaiveTime::from_hms_opt(15, 30, 45).unwrap()
+            time::macros::time!(15:30:45)
         );
     }
 

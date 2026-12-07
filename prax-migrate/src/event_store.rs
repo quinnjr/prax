@@ -1,8 +1,8 @@
 //! Event store for migration events.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use std::sync::{Arc, Mutex};
+use time::OffsetDateTime;
 
 use crate::error::MigrateResult;
 use crate::event::{EventData, EventType, MigrationEvent};
@@ -30,7 +30,7 @@ pub trait MigrationEventStore: Send + Sync {
     -> MigrateResult<Vec<MigrationEvent>>;
 
     /// Get all events since a specific timestamp.
-    async fn get_events_since(&self, since: DateTime<Utc>) -> MigrateResult<Vec<MigrationEvent>>;
+    async fn get_events_since(&self, since: OffsetDateTime) -> MigrateResult<Vec<MigrationEvent>>;
 
     /// Initialize the event store (create tables, etc.).
     async fn initialize(&self) -> MigrateResult<()>;
@@ -82,7 +82,7 @@ impl MigrationEventStore for InMemoryEventStore {
             migration_id: migration_id.to_string(),
             event_type,
             event_data,
-            created_at: Utc::now(),
+            created_at: OffsetDateTime::now_utc(),
         };
 
         self.events.lock().unwrap().push(event);
@@ -115,7 +115,7 @@ impl MigrationEventStore for InMemoryEventStore {
             .collect())
     }
 
-    async fn get_events_since(&self, since: DateTime<Utc>) -> MigrateResult<Vec<MigrationEvent>> {
+    async fn get_events_since(&self, since: OffsetDateTime) -> MigrateResult<Vec<MigrationEvent>> {
         let events = self.events.lock().unwrap();
         Ok(events
             .iter()
@@ -301,7 +301,7 @@ mod tests {
     async fn test_get_events_since() {
         let store = InMemoryEventStore::new();
 
-        let before = Utc::now();
+        let before = OffsetDateTime::now_utc();
 
         store
             .append_event(
@@ -321,7 +321,7 @@ mod tests {
         // Sleep briefly to ensure timestamp difference
         tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
 
-        let cutoff = Utc::now();
+        let cutoff = OffsetDateTime::now_utc();
 
         store
             .append_event(

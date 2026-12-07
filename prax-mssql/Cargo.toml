@@ -23,7 +23,7 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 
 # SQL Server driver (tiberius)
-tiberius = { version = "0.12", default-features = false, features = ["rustls", "chrono", "tds73"] }
+tiberius = { version = "0.12", default-features = false, features = ["rustls", "time", "tds73"] }
 bb8 = "0.9"
 bb8-tiberius = "0.16"
 
@@ -36,7 +36,7 @@ rust_decimal = { workspace = true }
 thiserror = { workspace = true }
 
 # Date/time
-chrono = { workspace = true, features = ["serde"] }
+time = { workspace = true }
 
 # UUID
 uuid = { workspace = true, features = ["v4", "serde"] }

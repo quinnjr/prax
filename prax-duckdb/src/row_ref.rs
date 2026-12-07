@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use duckdb::Row;
 use duckdb::types::{TimeUnit, Value, ValueRef};
 use prax_query::row::{RowError, RowRef};
+use time::format_description::well_known::Rfc3339;
+use time::macros::format_description;
 
 pub struct DuckDbRowRef {
     values: HashMap<String, Value>,
@@ -50,38 +52,44 @@ fn tc(column: &str, msg: impl Into<String>) -> RowError {
 
 /// Convert a native `Timestamp(unit, v)` cell — an integer count of `unit`
 /// since the Unix epoch — into a UTC datetime. Returns `None` when the count
-/// falls outside chrono's representable range.
-fn timestamp_to_datetime_utc(unit: TimeUnit, v: i64) -> Option<chrono::DateTime<chrono::Utc>> {
-    match unit {
-        TimeUnit::Second => chrono::DateTime::from_timestamp(v, 0),
-        TimeUnit::Millisecond => chrono::DateTime::from_timestamp_millis(v),
-        TimeUnit::Microsecond => chrono::DateTime::from_timestamp_micros(v),
-        TimeUnit::Nanosecond => Some(chrono::DateTime::from_timestamp_nanos(v)),
-    }
+/// falls outside `time`'s representable range.
+fn timestamp_to_datetime_utc(unit: TimeUnit, v: i64) -> Option<time::OffsetDateTime> {
+    let nanos: i128 = match unit {
+        TimeUnit::Second => (v as i128).checked_mul(1_000_000_000)?,
+        TimeUnit::Millisecond => (v as i128).checked_mul(1_000_000)?,
+        TimeUnit::Microsecond => (v as i128).checked_mul(1_000)?,
+        TimeUnit::Nanosecond => v as i128,
+    };
+    time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()
 }
 
 /// Convert a native `Date32(days)` cell — days since the Unix epoch — into a
-/// naive date. `719_163` is the day number of 1970-01-01 in chrono's
-/// days-from-CE counting, matching `types::duckdb_value_to_json`.
-/// `checked_add` keeps extreme `days` values from overflowing `i32`.
-fn date32_to_naive_date(days: i32) -> Option<chrono::NaiveDate> {
-    days.checked_add(719_163)
-        .and_then(chrono::NaiveDate::from_num_days_from_ce_opt)
+/// date. `2_440_588` is the Julian day number of 1970-01-01, matching
+/// `types::duckdb_value_to_json`. `checked_add` keeps extreme `days` values
+/// from overflowing `i32`.
+fn date32_to_naive_date(days: i32) -> Option<time::Date> {
+    days.checked_add(2_440_588)
+        .and_then(|jd| time::Date::from_julian_day(jd).ok())
 }
 
 /// Convert a native `Time64(unit, v)` cell — an integer count of `unit`
-/// since midnight — into a naive wall-clock time.
-fn time64_to_naive_time(unit: TimeUnit, v: i64) -> Option<chrono::NaiveTime> {
+/// since midnight — into a wall-clock time.
+fn time64_to_naive_time(unit: TimeUnit, v: i64) -> Option<time::Time> {
     let (secs, nanos) = match unit {
         TimeUnit::Second => (v, 0),
         TimeUnit::Millisecond => (v / 1_000, (v % 1_000) * 1_000_000),
         TimeUnit::Microsecond => (v / 1_000_000, (v % 1_000_000) * 1_000),
         TimeUnit::Nanosecond => (v / 1_000_000_000, v % 1_000_000_000),
     };
-    chrono::NaiveTime::from_num_seconds_from_midnight_opt(
-        u32::try_from(secs).ok()?,
-        u32::try_from(nanos).ok()?,
+    let secs = u32::try_from(secs).ok()?;
+    let nanos = u32::try_from(nanos).ok()?;
+    time::Time::from_hms_nano(
+        (secs / 3600) as u8,
+        ((secs % 3600) / 60) as u8,
+        (secs % 60) as u8,
+        nanos,
     )
+    .ok()
 }
 
 /// Read an integer cell, coercing across DuckDB's width-specific variants.
@@ -208,7 +216,7 @@ impl RowRef for DuckDbRowRef {
             Some(_) => Err(tc(c, "not blob")),
         }
     }
-    fn get_datetime_utc(&self, c: &str) -> Result<chrono::DateTime<chrono::Utc>, RowError> {
+    fn get_datetime_utc(&self, c: &str) -> Result<time::OffsetDateTime, RowError> {
         match self
             .values
             .get(c)
@@ -217,47 +225,48 @@ impl RowRef for DuckDbRowRef {
             Value::Timestamp(unit, v) => {
                 timestamp_to_datetime_utc(*unit, *v).ok_or_else(|| tc(c, "timestamp out of range"))
             }
-            Value::Text(s) => chrono::DateTime::parse_from_rfc3339(s)
-                .map(|d| d.with_timezone(&chrono::Utc))
+            Value::Text(s) => time::OffsetDateTime::parse(s, &Rfc3339)
+                .map(|d| d.to_offset(time::UtcOffset::UTC))
                 .map_err(|e| tc(c, e.to_string())),
             Value::Null => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(tc(c, "not a timestamp")),
         }
     }
-    fn get_datetime_utc_opt(
-        &self,
-        c: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, RowError> {
+    fn get_datetime_utc_opt(&self, c: &str) -> Result<Option<time::OffsetDateTime>, RowError> {
         match self.values.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(Value::Null) => Ok(None),
             Some(_) => self.get_datetime_utc(c).map(Some),
         }
     }
-    fn get_naive_datetime(&self, c: &str) -> Result<chrono::NaiveDateTime, RowError> {
+    fn get_naive_datetime(&self, c: &str) -> Result<time::PrimitiveDateTime, RowError> {
         match self
             .values
             .get(c)
             .ok_or_else(|| RowError::ColumnNotFound(c.into()))?
         {
             Value::Timestamp(unit, v) => timestamp_to_datetime_utc(*unit, *v)
-                .map(|d| d.naive_utc())
+                .map(|d| time::PrimitiveDateTime::new(d.date(), d.time()))
                 .ok_or_else(|| tc(c, "timestamp out of range")),
-            Value::Text(s) => s
-                .parse::<chrono::NaiveDateTime>()
-                .map_err(|e| tc(c, e.to_string())),
+            Value::Text(s) => time::PrimitiveDateTime::parse(
+                s,
+                format_description!(
+                    "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]"
+                ),
+            )
+            .map_err(|e| tc(c, e.to_string())),
             Value::Null => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(tc(c, "not a timestamp")),
         }
     }
-    fn get_naive_datetime_opt(&self, c: &str) -> Result<Option<chrono::NaiveDateTime>, RowError> {
+    fn get_naive_datetime_opt(&self, c: &str) -> Result<Option<time::PrimitiveDateTime>, RowError> {
         match self.values.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(Value::Null) => Ok(None),
             Some(_) => self.get_naive_datetime(c).map(Some),
         }
     }
-    fn get_naive_date(&self, c: &str) -> Result<chrono::NaiveDate, RowError> {
+    fn get_naive_date(&self, c: &str) -> Result<time::Date, RowError> {
         match self
             .values
             .get(c)
@@ -266,21 +275,20 @@ impl RowRef for DuckDbRowRef {
             Value::Date32(days) => {
                 date32_to_naive_date(*days).ok_or_else(|| tc(c, "date out of range"))
             }
-            Value::Text(s) => s
-                .parse::<chrono::NaiveDate>()
+            Value::Text(s) => time::Date::parse(s, format_description!("[year]-[month]-[day]"))
                 .map_err(|e| tc(c, e.to_string())),
             Value::Null => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(tc(c, "not a date")),
         }
     }
-    fn get_naive_date_opt(&self, c: &str) -> Result<Option<chrono::NaiveDate>, RowError> {
+    fn get_naive_date_opt(&self, c: &str) -> Result<Option<time::Date>, RowError> {
         match self.values.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(Value::Null) => Ok(None),
             Some(_) => self.get_naive_date(c).map(Some),
         }
     }
-    fn get_naive_time(&self, c: &str) -> Result<chrono::NaiveTime, RowError> {
+    fn get_naive_time(&self, c: &str) -> Result<time::Time, RowError> {
         match self
             .values
             .get(c)
@@ -289,14 +297,16 @@ impl RowRef for DuckDbRowRef {
             Value::Time64(unit, v) => {
                 time64_to_naive_time(*unit, *v).ok_or_else(|| tc(c, "time out of range"))
             }
-            Value::Text(s) => s
-                .parse::<chrono::NaiveTime>()
-                .map_err(|e| tc(c, e.to_string())),
+            Value::Text(s) => time::Time::parse(
+                s,
+                format_description!("[hour]:[minute]:[second].[subsecond digits:6]"),
+            )
+            .map_err(|e| tc(c, e.to_string())),
             Value::Null => Err(RowError::UnexpectedNull(c.into())),
             _ => Err(tc(c, "not a time")),
         }
     }
-    fn get_naive_time_opt(&self, c: &str) -> Result<Option<chrono::NaiveTime>, RowError> {
+    fn get_naive_time_opt(&self, c: &str) -> Result<Option<time::Time>, RowError> {
         match self.values.get(c) {
             None => Err(RowError::ColumnNotFound(c.into())),
             Some(Value::Null) => Ok(None),
@@ -331,7 +341,10 @@ impl RowRef for DuckDbRowRef {
             .get(c)
             .ok_or_else(|| RowError::ColumnNotFound(c.into()))?
         {
-            Value::Decimal(d) => Ok(*d),
+            Value::Decimal(d) => {
+                rust_decimal::Decimal::try_from_i128_with_scale(d.value(), u32::from(d.scale()))
+                    .map_err(|e| tc(c, e.to_string()))
+            }
             Value::Text(s) => s
                 .parse::<rust_decimal::Decimal>()
                 .map_err(|e| tc(c, e.to_string())),
@@ -372,16 +385,13 @@ mod tests {
         assert_eq!(row.get_i32("id").unwrap(), 1);
 
         let ts = row.get_datetime_utc("ts").unwrap();
-        let expected = chrono::DateTime::parse_from_rfc3339("2024-03-15T10:30:45.123456+00:00")
+        let expected = time::OffsetDateTime::parse("2024-03-15T10:30:45.123456+00:00", &Rfc3339)
             .unwrap()
-            .with_timezone(&chrono::Utc);
+            .to_offset(time::UtcOffset::UTC);
         assert_eq!(ts, expected);
         assert_eq!(
             row.get_naive_datetime("ts").unwrap(),
-            chrono::NaiveDate::from_ymd_opt(2024, 3, 15)
-                .unwrap()
-                .and_hms_micro_opt(10, 30, 45, 123456)
-                .unwrap()
+            time::macros::datetime!(2024-03-15 10:30:45.123456)
         );
 
         let amount = row.get_decimal("amount").unwrap();

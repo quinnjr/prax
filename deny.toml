@@ -19,6 +19,7 @@ ignore = [
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained (via mysql_async); resolves when mysql_async upgrades" },
     { id = "RUSTSEC-2024-0388", reason = "derivative is unmaintained (via mongodb 2.8.x); resolves on mongodb 3.x migration" },
     { id = "RUSTSEC-2025-0057", reason = "fxhash is unmaintained (via cdrs-tokio); no safe upgrade — cdrs-tokio would need to migrate to rustc-hash upstream" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; prax itself uses `time`, but arrow (duckdb), mongodb 2.8, scylla, cassandra-protocol and the mssql driver still depend on chrono; no safe upgrade" },
 
     # --- Vulnerable / unsound transitive deps scoped to backends ---
     { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 is unmaintained (build-time proc-macro via mysql-common-derive and sea-bae, both reached only through the dev-only ORM benchmark crates); no safe upgrade and not in the runtime dep tree" },
@@ -105,6 +106,4 @@ unknown-registry = "warn"
 unknown-git = "warn"
 # List of allowed registries
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# TODO(sqlite-cve): TEMPORARY - remove with the `[patch.crates-io]` sqlx git
-# pin in Cargo.toml once an sqlx release contains launchbadge/sqlx#4502.
-allow-git = ["https://github.com/launchbadge/sqlx"]
+allow-git = []

@@ -358,27 +358,57 @@ impl From<f32> for FilterValue {
 // `RowRef` bridges read. Callers that need different precision or format
 // should build their own `FilterValue::String` value.
 
-impl From<chrono::DateTime<chrono::Utc>> for FilterValue {
-    fn from(v: chrono::DateTime<chrono::Utc>) -> Self {
+/// Format descriptors for temporal round-trip strings. These must stay
+/// byte-compatible with what the driver `RowRef` bridges parse back and
+/// with the formats the codegen emits. See
+/// `docs/chrono-to-time-migration.md`.
+pub(crate) mod temporal_fmt {
+    use time::format_description::BorrowedFormatItem;
+    use time::macros::format_description;
+
+    /// `2020-01-15T10:30:00.000000Z` — UTC offset datetime, microsecond
+    /// precision, `Z` suffix (equivalent to chrono's
+    /// `to_rfc3339_opts(Micros, true)`).
+    pub(crate) const OFFSET_DATETIME: &[BorrowedFormatItem<'_>] =
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z");
+    /// `2020-01-15T10:30:00.000000` — naive datetime, microsecond precision.
+    pub(crate) const PRIMITIVE_DATETIME: &[BorrowedFormatItem<'_>] =
+        format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]");
+    /// `2020-01-15` — date only.
+    pub(crate) const DATE: &[BorrowedFormatItem<'_>] = format_description!("[year]-[month]-[day]");
+    /// `10:30:00.000000` — time, microsecond precision.
+    pub(crate) const TIME_MICROS: &[BorrowedFormatItem<'_>] =
+        format_description!("[hour]:[minute]:[second].[subsecond digits:6]");
+}
+
+impl From<time::OffsetDateTime> for FilterValue {
+    fn from(v: time::OffsetDateTime) -> Self {
         // RFC3339 with microsecond precision: 2020-01-15T10:30:00.000000Z
-        Self::String(v.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+        Self::String(
+            v.to_offset(time::UtcOffset::UTC)
+                .format(temporal_fmt::OFFSET_DATETIME)
+                .unwrap_or_default(),
+        )
     }
 }
-impl From<chrono::NaiveDateTime> for FilterValue {
-    fn from(v: chrono::NaiveDateTime) -> Self {
+impl From<time::PrimitiveDateTime> for FilterValue {
+    fn from(v: time::PrimitiveDateTime) -> Self {
         // ISO-8601 without timezone. Six fractional-second digits for
         // bit-parity with Postgres/MySQL microsecond storage.
-        Self::String(v.format("%Y-%m-%dT%H:%M:%S%.6f").to_string())
+        Self::String(
+            v.format(temporal_fmt::PRIMITIVE_DATETIME)
+                .unwrap_or_default(),
+        )
     }
 }
-impl From<chrono::NaiveDate> for FilterValue {
-    fn from(v: chrono::NaiveDate) -> Self {
-        Self::String(v.format("%Y-%m-%d").to_string())
+impl From<time::Date> for FilterValue {
+    fn from(v: time::Date) -> Self {
+        Self::String(v.format(temporal_fmt::DATE).unwrap_or_default())
     }
 }
-impl From<chrono::NaiveTime> for FilterValue {
-    fn from(v: chrono::NaiveTime) -> Self {
-        Self::String(v.format("%H:%M:%S%.6f").to_string())
+impl From<time::Time> for FilterValue {
+    fn from(v: time::Time) -> Self {
+        Self::String(v.format(temporal_fmt::TIME_MICROS).unwrap_or_default())
     }
 }
 
@@ -490,25 +520,32 @@ impl ToFilterValue for rust_decimal::Decimal {
         FilterValue::String(self.to_string())
     }
 }
-impl ToFilterValue for chrono::DateTime<chrono::Utc> {
+impl ToFilterValue for time::OffsetDateTime {
     fn to_filter_value(&self) -> FilterValue {
-        // Mirrors From<DateTime<Utc>>: RFC3339 with microsecond precision.
-        FilterValue::String(self.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+        // Mirrors From<OffsetDateTime>: RFC3339 with microsecond precision.
+        FilterValue::String(
+            self.to_offset(time::UtcOffset::UTC)
+                .format(temporal_fmt::OFFSET_DATETIME)
+                .unwrap_or_default(),
+        )
     }
 }
-impl ToFilterValue for chrono::NaiveDateTime {
+impl ToFilterValue for time::PrimitiveDateTime {
     fn to_filter_value(&self) -> FilterValue {
-        FilterValue::String(self.format("%Y-%m-%dT%H:%M:%S%.6f").to_string())
+        FilterValue::String(
+            self.format(temporal_fmt::PRIMITIVE_DATETIME)
+                .unwrap_or_default(),
+        )
     }
 }
-impl ToFilterValue for chrono::NaiveDate {
+impl ToFilterValue for time::Date {
     fn to_filter_value(&self) -> FilterValue {
-        FilterValue::String(self.format("%Y-%m-%d").to_string())
+        FilterValue::String(self.format(temporal_fmt::DATE).unwrap_or_default())
     }
 }
-impl ToFilterValue for chrono::NaiveTime {
+impl ToFilterValue for time::Time {
     fn to_filter_value(&self) -> FilterValue {
-        FilterValue::String(self.format("%H:%M:%S%.6f").to_string())
+        FilterValue::String(self.format(temporal_fmt::TIME_MICROS).unwrap_or_default())
     }
 }
 impl ToFilterValue for serde_json::Value {
@@ -3017,8 +3054,8 @@ mod tests {
 
     #[test]
     fn filter_value_from_chrono_datetime_utc_rfc3339() {
-        use chrono::{TimeZone, Utc};
-        let dt = Utc.with_ymd_and_hms(2020, 1, 15, 10, 30, 45).unwrap();
+        use time::macros::datetime;
+        let dt = datetime!(2020-01-15 10:30:45 UTC);
         let fv = FilterValue::from(dt);
         assert_eq!(
             fv,
@@ -3028,11 +3065,8 @@ mod tests {
 
     #[test]
     fn filter_value_from_chrono_naive_datetime_iso() {
-        use chrono::NaiveDate;
-        let dt = NaiveDate::from_ymd_opt(2020, 1, 15)
-            .unwrap()
-            .and_hms_opt(10, 30, 45)
-            .unwrap();
+        use time::macros::datetime;
+        let dt = datetime!(2020-01-15 10:30:45);
         let fv = FilterValue::from(dt);
         assert_eq!(
             fv,
@@ -3042,8 +3076,8 @@ mod tests {
 
     #[test]
     fn filter_value_from_chrono_naive_date() {
-        use chrono::NaiveDate;
-        let d = NaiveDate::from_ymd_opt(2020, 1, 15).unwrap();
+        use time::macros::date;
+        let d = date!(2020 - 01 - 15);
         assert_eq!(
             FilterValue::from(d),
             FilterValue::String("2020-01-15".to_string())
@@ -3052,8 +3086,8 @@ mod tests {
 
     #[test]
     fn filter_value_from_chrono_naive_time() {
-        use chrono::NaiveTime;
-        let t = NaiveTime::from_hms_opt(10, 30, 45).unwrap();
+        use time::macros::time;
+        let t = time!(10:30:45);
         assert_eq!(
             FilterValue::from(t),
             FilterValue::String("10:30:45.000000".to_string())

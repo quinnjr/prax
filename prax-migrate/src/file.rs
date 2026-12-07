@@ -2,11 +2,16 @@
 
 use std::path::{Path, PathBuf};
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use time::macros::format_description;
 
 use crate::error::{MigrateResult, MigrationError};
 use crate::sql::MigrationSql;
+
+/// Timestamp format for migration IDs: `YYYYMMDDHHMMSS` (14 digits).
+const MIGRATION_ID_FORMAT: &[time::format_description::FormatItem<'_>] =
+    format_description!("[year][month][day][hour][minute][second]");
 
 /// A migration file on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,7 +172,9 @@ impl MigrationFileManager {
     pub async fn write_migration(&self, migration: &MigrationFile) -> MigrateResult<PathBuf> {
         self.ensure_dir().await?;
 
-        let timestamp = Utc::now().format("%Y%m%d%H%M%S");
+        let timestamp = OffsetDateTime::now_utc()
+            .format(MIGRATION_ID_FORMAT)
+            .unwrap_or_default();
         let dir_name = format!("{}_{}", timestamp, migration.name);
         let migration_dir = self.migrations_dir.join(&dir_name);
 
@@ -193,7 +200,9 @@ impl MigrationFileManager {
 
     /// Generate a new migration ID.
     pub fn generate_id(&self) -> String {
-        Utc::now().format("%Y%m%d%H%M%S").to_string()
+        OffsetDateTime::now_utc()
+            .format(MIGRATION_ID_FORMAT)
+            .unwrap_or_default()
     }
 }
 

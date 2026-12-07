@@ -38,25 +38,26 @@ impl Plugin for SerdePlugin {
                 pub mod iso_date {
                     use serde::{self, Deserialize, Deserializer, Serializer};
 
-                    const FORMAT: &str = "%Y-%m-%d";
+                    const FORMAT: &[::time::format_description::BorrowedFormatItem<'_>] =
+                        ::time::macros::format_description!("[year]-[month]-[day]");
 
                     pub fn serialize<S>(
-                        date: &chrono::NaiveDate,
+                        date: &::time::Date,
                         serializer: S,
                     ) -> Result<S::Ok, S::Error>
                     where
                         S: Serializer,
                     {
-                        let s = date.format(FORMAT).to_string();
+                        let s = date.format(FORMAT).map_err(serde::ser::Error::custom)?;
                         serializer.serialize_str(&s)
                     }
 
-                    pub fn deserialize<'de, D>(deserializer: D) -> Result<chrono::NaiveDate, D::Error>
+                    pub fn deserialize<'de, D>(deserializer: D) -> Result<::time::Date, D::Error>
                     where
                         D: Deserializer<'de>,
                     {
                         let s = String::deserialize(deserializer)?;
-                        chrono::NaiveDate::parse_from_str(&s, FORMAT)
+                        ::time::Date::parse(&s, FORMAT)
                             .map_err(serde::de::Error::custom)
                     }
                 }
@@ -66,25 +67,32 @@ impl Plugin for SerdePlugin {
                     use serde::{self, Deserialize, Deserializer, Serializer};
 
                     pub fn serialize<S>(
-                        dt: &chrono::DateTime<chrono::Utc>,
+                        dt: &::time::OffsetDateTime,
                         serializer: S,
                     ) -> Result<S::Ok, S::Error>
                     where
                         S: Serializer,
                     {
-                        serializer.serialize_str(&dt.to_rfc3339())
+                        let s = dt
+                            .to_offset(::time::UtcOffset::UTC)
+                            .format(&::time::format_description::well_known::Rfc3339)
+                            .map_err(serde::ser::Error::custom)?;
+                        serializer.serialize_str(&s)
                     }
 
                     pub fn deserialize<'de, D>(
                         deserializer: D,
-                    ) -> Result<chrono::DateTime<chrono::Utc>, D::Error>
+                    ) -> Result<::time::OffsetDateTime, D::Error>
                     where
                         D: Deserializer<'de>,
                     {
                         let s = String::deserialize(deserializer)?;
-                        chrono::DateTime::parse_from_rfc3339(&s)
-                            .map(|dt| dt.with_timezone(&chrono::Utc))
-                            .map_err(serde::de::Error::custom)
+                        ::time::OffsetDateTime::parse(
+                            &s,
+                            &::time::format_description::well_known::Rfc3339,
+                        )
+                        .map(|dt| dt.to_offset(::time::UtcOffset::UTC))
+                        .map_err(serde::de::Error::custom)
                     }
                 }
 

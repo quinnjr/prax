@@ -85,9 +85,7 @@ pub mod mongo_types {
             "bool" => Some("bool"),
             "String" | "&str" => Some("string"),
             "Vec<u8>" | "&[u8]" => Some("binData"),
-            "chrono::NaiveDate" | "chrono::NaiveDateTime" | "chrono::DateTime<chrono::Utc>" => {
-                Some("date")
-            }
+            "time::Date" | "time::PrimitiveDateTime" | "time::OffsetDateTime" => Some("date"),
             "uuid::Uuid" => Some("binData"), // UUID subtype
             "serde_json::Value" => Some("object"),
             "bson::oid::ObjectId" => Some("objectId"),
@@ -106,7 +104,7 @@ pub mod mongo_types {
             "binData" => "Vec<u8>",
             "objectId" => "bson::oid::ObjectId",
             "bool" => "bool",
-            "date" => "chrono::DateTime<chrono::Utc>",
+            "date" => "time::OffsetDateTime",
             "null" => "Option<()>",
             "int" => "i32",
             "long" => "i64",

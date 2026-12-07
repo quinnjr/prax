@@ -827,7 +827,7 @@ fn generate_types_module(schema: &prax_schema::ast::Schema) -> CliResult<String>
     let mut code = String::new();
 
     code.push_str("//! Common type definitions\n\n");
-    code.push_str("#[allow(unused_imports)]\npub use chrono::{DateTime, Utc};\n");
+    code.push_str("#[allow(unused_imports)]\npub use time::{Date, OffsetDateTime, Time};\n");
     code.push_str("#[allow(unused_imports)]\npub use uuid::Uuid;\n");
     code.push_str("#[allow(unused_imports)]\npub use serde_json::Value as Json;\n");
     code.push('\n');
@@ -941,9 +941,9 @@ fn field_type_to_rust(
             ScalarType::Float => "f64".to_string(),
             ScalarType::String => "String".to_string(),
             ScalarType::Boolean => "bool".to_string(),
-            ScalarType::DateTime => "chrono::DateTime<chrono::Utc>".to_string(),
-            ScalarType::Date => "chrono::NaiveDate".to_string(),
-            ScalarType::Time => "chrono::NaiveTime".to_string(),
+            ScalarType::DateTime => "::time::OffsetDateTime".to_string(),
+            ScalarType::Date => "::time::Date".to_string(),
+            ScalarType::Time => "::time::Time".to_string(),
             ScalarType::Json => "serde_json::Value".to_string(),
             ScalarType::Bytes => "Vec<u8>".to_string(),
             ScalarType::Decimal => "rust_decimal::Decimal".to_string(),
@@ -1018,9 +1018,9 @@ fn field_to_filter_type(field_type: &prax_schema::ast::FieldType) -> String {
             | ScalarType::NanoId
             | ScalarType::Ulid => "ScalarFilter<String>".to_string(),
             ScalarType::Boolean => "ScalarFilter<bool>".to_string(),
-            ScalarType::DateTime => "ScalarFilter<chrono::DateTime<chrono::Utc>>".to_string(),
-            ScalarType::Date => "ScalarFilter<chrono::NaiveDate>".to_string(),
-            ScalarType::Time => "ScalarFilter<chrono::NaiveTime>".to_string(),
+            ScalarType::DateTime => "ScalarFilter<::time::OffsetDateTime>".to_string(),
+            ScalarType::Date => "ScalarFilter<::time::Date>".to_string(),
+            ScalarType::Time => "ScalarFilter<::time::Time>".to_string(),
             ScalarType::Json => "ScalarFilter<serde_json::Value>".to_string(),
             ScalarType::Bytes => "ScalarFilter<Vec<u8>>".to_string(),
             // pgvector scalars. Only `VectorFilter` exists in prax-pgvector

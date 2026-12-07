@@ -1,7 +1,7 @@
 //! Migration history tracking.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::error::MigrateResult;
 
@@ -13,7 +13,8 @@ pub struct MigrationRecord {
     /// Checksum of the migration content.
     pub checksum: String,
     /// When the migration was applied.
-    pub applied_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub applied_at: OffsetDateTime,
     /// Duration of the migration in milliseconds.
     pub duration_ms: i64,
     /// Whether this migration was rolled back.
@@ -138,7 +139,7 @@ mod tests {
         let record = MigrationRecord {
             id: "20231215_create_users".to_string(),
             checksum: "abc123".to_string(),
-            applied_at: Utc::now(),
+            applied_at: OffsetDateTime::now_utc(),
             duration_ms: 150,
             rolled_back: false,
         };

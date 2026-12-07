@@ -7,35 +7,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-> **Merge blocker:** this depends on a temporary `[patch.crates-io]` git pin
-> of sqlx (launchbadge/sqlx#4502). Swap it for the first sqlx release that
-> contains #4502 before merging or releasing.
-
 ### Breaking
 
 - **sqlite**: prax-sqlite moves from rusqlite 0.32 / tokio-rusqlite to
-  rusqlite 0.41 (libsqlite3-sys 0.39.1, bundled SQLite 3.54.1), fixing
-  RUSTSEC-2026-0459 (CVE-2026-119375). tokio-rusqlite has no release for
-  rusqlite 0.41, so prax-sqlite runs each connection on its own thread
-  through a new `prax_sqlite::AsyncConnection` (`call(|conn| ...)` takes a
-  closure returning `rusqlite::Result`).
+  rusqlite 0.43 (libsqlite3-sys 0.40, bundled SQLite 3.54), fixing
+  RUSTSEC-2026-0459 (CVE-2026-119375). prax-sqlite no longer depends on
+  tokio-rusqlite, whose releases each pin one rusqlite minor: it runs each
+  connection on its own thread through a new `prax_sqlite::AsyncConnection`
+  (`call(|conn| ...)` takes a closure returning `rusqlite::Result`), and
+  re-exports the `rusqlite` it uses as `prax_sqlite::rusqlite`.
   - `SqliteConnection::inner()` returns `&AsyncConnection` (was
     `&tokio_rusqlite::Connection`).
   - `SqliteError::Sqlite` wraps `rusqlite::Error` (was
     `tokio_rusqlite::Error`); a stopped connection thread is the new
     `SqliteError::ConnectionClosed`. `From<tokio_rusqlite::Error>` is
     replaced by `From<AsyncConnectionError>`.
-  - rusqlite 0.41 changes some of its own API (e.g.
+  - rusqlite's own API changed between 0.32 and 0.43 (e.g.
     `Statement::column_names()` returns an iterator).
 - **sqlite**: the `vector` feature no longer depends on the
   `sqlite-vector-rs` crate (its library API pins rusqlite < 0.40). prax-sqlite
   loads the extension library itself (`find_vector_extension`,
   `load_vector_extension`, `VECTOR_LIB_ENV`); it is found the same way as
   before (`SQLITE_VECTOR_RS_LIB`, next to the executable, or `target/`).
-- **sqlx**: prax-sqlx moves to sqlx 0.9 (its `sqlite` feature now links
-  libsqlite3-sys 0.39). Raw SQL passed to sqlx is wrapped in
+- **sqlx**: prax-sqlx moves to sqlx 0.9.1 (its `sqlite` feature now links
+  libsqlite3-sys 0.40). Raw SQL passed to sqlx is wrapped in
   `AssertSqlSafe`; `SqliteHelpers::get_columns` quotes the table name.
 - **build**: MSRV is now Rust 1.94 (required by sqlx 0.9).
+
+### Changed
+
+- **BREAKING** (`workspace`): replaced the `chrono` dependency with the
+  [`time`](https://docs.rs/time) crate (0.3) across every crate. Generated
+  models and filters now use `time` types instead of `chrono`:
+  `chrono::DateTime<Utc>` → `time::OffsetDateTime`, `NaiveDateTime` →
+  `time::PrimitiveDateTime`, `NaiveDate` → `time::Date`, `NaiveTime` →
+  `time::Time`. Default-value generation emits `time::OffsetDateTime::now_utc()`
+  (and `.date()` / `.time()`) in place of `chrono::Utc::now()`. Driver
+  features were switched to their `time` variants (`tokio-postgres`
+  `with-time-0_3`, `tiberius`/`sqlx` `time`, `bson` `time-0_3`). Temporal
+  values still round-trip as RFC3339/ISO-8601 strings with microsecond
+  precision, so stored data is unaffected; application code that names
+  `chrono` types must migrate to the `time` equivalents. See
+  `docs/chrono-to-time-migration.md`.
+
+### Fixed
+
+- **codegen**: models with a required `time::OffsetDateTime`, `time::Date` or
+  `time::Time` field compile again. The generated `CreateInput` types
+  derived `Default`, which the `time` types don't implement; `Default` is
+  now written out, giving required temporal fields the values chrono's
+  `Default` gave (the Unix epoch, 1970-01-01, midnight).
+- **codegen**: `#[derive(Model)]` fields of type `time::OffsetDateTime`,
+  `time::PrimitiveDateTime`, `time::Date` and `time::Time` get comparison
+  filters (`gt`, `gte`, `lt`, `lte`, `in_`, `not_in`) again, and count as
+  sortable for `min`/`max` aggregates.
+- **duckdb**: builds against duckdb 1.20001: `DECIMAL` values convert from
+  duckdb's own `Decimal` type, and `UHUGEINT` / `GEOMETRY` values map to JSON
+  text.
+- **security** (`deps`): require `url` 2.5.9 (RUSTSEC-2026-0592), `serde_json`
+  1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650) and duckdb 1.20001, whose
+  build no longer uses `zip` 6.0.0 (RUSTSEC-2026-0545, -0547, -0548).
+  `cargo deny` ignores RUSTSEC-2026-0543 (chrono unmaintained) because
+  chrono now arrives only through third-party drivers.
+- **repo**: the cargo-husky `pre-commit` and `pre-push` hooks used the
+  bash-only `&>` redirect under `#!/bin/sh`, so on systems where `sh` is
+  dash they always reported "cargo not found".
+
+## [0.13.3] - 2026-11-16
+
+### Fixed
+
+- **postgres**: a `PgEngine::transaction()` future cancelled (e.g. by
+  `tokio::time::timeout`) or panicking while `BEGIN`, `COMMIT` or
+  `ROLLBACK` was in flight could return its connection to the pool inside
+  an open transaction, so the next borrower's autocommit statements ran in
+  it; `Verified` recycling cannot detect this. The transaction guard is now
+  armed before `BEGIN` is sent and disarmed only once the transaction is
+  settled, so a cancellation at any of those awaits retires the connection
+  instead of recycling it. A failed `BEGIN`, or a `COMMIT` that fails with a
+  transport (non-server) error, also retires the connection.
+
+## [0.13.2] - 2026-11-15
 
 ### Fixed
 
