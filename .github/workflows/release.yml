@@ -1,0 +1,109 @@
+# Publishes the prax crates to crates.io with Trusted Publishing (OIDC).
+#
+# No registry token is stored anywhere: the job asks GitHub for an OIDC token,
+# and crates.io exchanges it for a publish token that lives about 30 minutes
+# and is revoked when the job ends. crates.io accepts it only from this repo,
+# this workflow file (release.yml) and the `crates-io` environment, as set in
+# each crate's Trusted Publishing settings on crates.io.
+#
+# Release flow: merge release/<version> into main, then push the tag
+# v<version> on that merge commit. The job refuses a tag that does not match
+# the workspace version or is not on main.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Full history, so the tag can be checked against main.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      # No build cache here on purpose: a restored target/ from another run
+      # must not be able to influence what gets published.
+
+      - name: Check the tag and find the crates to publish
+        id: plan
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          meta=$(cargo metadata --no-deps --format-version 1)
+          # Every publishable crate carries the workspace version.
+          mismatched=$(jq -r --arg v "${TAG#v}" '.packages[] | select(.publish != []) | select(.version != $v) | "\(.name) \(.version)"' <<<"$meta")
+          if [ -n "$mismatched" ]; then
+            echo "::error::Tag $TAG does not match these crates' versions: $mismatched"
+            exit 1
+          fi
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $TAG is not on main"
+            exit 1
+          fi
+          # A re-run after a partial or full publish must not fail on
+          # "already exists": crates already on crates.io are left out, and
+          # so are members with publish = false.
+          todo=()
+          mapfile -t skip < <(jq -r '.packages[] | select(.publish == []) | .name' <<<"$meta")
+          while read -r name version; do
+            status=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -A 'prax-release-workflow (+https://github.com/quinnjr/prax)' \
+              "https://crates.io/api/v1/crates/$name/$version")
+            if [ "$status" = "200" ]; then
+              echo "::notice::$name $version is already on crates.io"
+              skip+=("$name")
+            elif [ "$status" = "404" ]; then
+              todo+=("$name")
+            else
+              echo "::error::crates.io answered HTTP $status for $name $version"
+              exit 1
+            fi
+            sleep 1
+          done < <(jq -r '.packages[] | select(.publish != []) | "\(.name) \(.version)"' <<<"$meta")
+          echo "todo=${todo[*]}" >> "$GITHUB_OUTPUT"
+          echo "skip=${skip[*]}" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate with crates.io
+        if: steps.plan.outputs.todo != ''
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish
+        if: steps.plan.outputs.todo != ''
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+          SKIP: ${{ steps.plan.outputs.skip }}
+        run: |
+          set -euo pipefail
+          args=()
+          for name in $SKIP; do
+            args+=(--exclude "$name")
+          done
+          # Publishes the remaining crates in dependency order.
+          cargo publish --workspace --locked "${args[@]}"
