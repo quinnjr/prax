@@ -13,6 +13,17 @@
 //! - Row deserialization into Prax models
 //! - Row-Level Security (RLS) policy generation
 //!
+//! ## Driver versions
+//!
+//! prax-mssql is built on `tiberius` 0.13 (TLS through rustls 0.23 and
+//! rustls-webpki 0.103) pooled with `bb8` 0.9 and `bb8-tiberius` 0.17. The
+//! driver types it exposes, [`MssqlConfig::to_tiberius_config`]'s
+//! `tiberius::Config`, [`MssqlError::SqlServer`]'s `tiberius::error::Error`
+//! and [`MssqlConnection::inner`]'s pooled `bb8_tiberius::ConnectionManager`
+//! connection, are those versions' (prax-mssql 0.14 used tiberius 0.12 and
+//! bb8-tiberius 0.16). As before, server certificates are checked against the
+//! platform's trust store unless `trustservercertificate=true` is set.
+//!
 //! ## Example
 //!
 //! ```rust,ignore
