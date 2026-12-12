@@ -91,6 +91,11 @@ jobs:
     runs-on: ubuntu-latest
     env:
       PRAX_E2E: "1"
+      # The full-feature test build plus trybuild's second copy of it (with
+      # bundled DuckDB) outgrows the runner's free disk with full debuginfo.
+      # Line tables keep backtraces readable at a fraction of the size.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
       POSTGRES_URL: postgres://prax:prax_test_password@localhost:5432/prax_test
       MYSQL_URL: mysql://prax:prax_test_password@localhost:3307/prax_test
       MSSQL_URL: "server=localhost,1433;database=master;user=sa;password=Prax_Test_Password123!;trustservercertificate=true"
@@ -147,6 +152,16 @@ jobs:
           toolchain: stable
           components: clippy
 
+      # The runner image ships SDKs this job never uses; drop them so the
+      # test build (and trybuild's copy of it) has room on the disk.
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/share/swift /usr/local/julia* /opt/az /usr/local/share/powershell
+          df -h /
+
       - name: Cache cargo registry
         uses: actions/cache@v5
         with:
@@ -160,7 +175,7 @@ jobs:
 
       - name: Wait for MSSQL
         run: |
-          for i in $(seq 1 60); do
+          for _ in $(seq 1 60); do
             if nc -z localhost 1433; then echo "MSSQL up"; exit 0; fi
             sleep 2
           done
