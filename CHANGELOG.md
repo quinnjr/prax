@@ -34,6 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AssertSqlSafe`; `SqliteHelpers::get_columns` quotes the table name.
 - **build**: MSRV is now Rust 1.94 (required by sqlx 0.9).
 
+## [0.14.0] - 2026-12-04
+
 ### Changed
 
 - **BREAKING** (`workspace`): replaced the `chrono` dependency with the
@@ -2290,7 +2292,8 @@ partial-struct complexity. Leave `.select(...)` unset to keep the old
 - N/A
 -->
 
-[Unreleased]: https://github.com/quinnjr/prax/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/quinnjr/prax/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/quinnjr/prax/compare/v0.13.3...v0.14.0
 [0.11.0]: https://github.com/quinnjr/prax/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/quinnjr/prax/compare/v0.6.0...v0.10.0
 [0.6.0]: https://github.com/quinnjr/prax/compare/v0.5.0...v0.6.0
