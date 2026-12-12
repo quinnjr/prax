@@ -67,7 +67,7 @@ futures = "0.3"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 toml = "0.9"
 
 # Error handling
@@ -109,7 +109,7 @@ pgvector = { version = "0.4", features = ["postgres"] }
 sqlite-vector-rs = "0.2.2"
 
 # DuckDB (analytical database)
-duckdb = { version = "1.4", features = ["bundled", "json", "parquet", "serde_json", "uuid"] }
+duckdb = { version = "1.20001", features = ["bundled", "json", "parquet", "serde_json", "uuid"] }
 
 # ScyllaDB (high-performance Cassandra-compatible)
 scylla = "0.14"
@@ -124,7 +124,7 @@ base64 = "0.22"
 rust_decimal = { version = "1.37", features = ["serde"] }
 
 # URL parsing
-url = "2.5"
+url = "2.5.9"
 
 # Async utilities
 async-trait = "0.1.92"

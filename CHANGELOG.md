@@ -25,6 +25,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `chrono` types must migrate to the `time` equivalents. See
   `docs/chrono-to-time-migration.md`.
 
+### Fixed
+
+- **codegen**: models with a required `time::OffsetDateTime`, `time::Date` or
+  `time::Time` field compile again. The generated `CreateInput` types
+  derived `Default`, which the `time` types don't implement; `Default` is
+  now written out, giving required temporal fields the values chrono's
+  `Default` gave (the Unix epoch, 1970-01-01, midnight).
+- **codegen**: `#[derive(Model)]` fields of type `time::OffsetDateTime`,
+  `time::PrimitiveDateTime`, `time::Date` and `time::Time` get comparison
+  filters (`gt`, `gte`, `lt`, `lte`, `in_`, `not_in`) again, and count as
+  sortable for `min`/`max` aggregates.
+- **duckdb**: builds against duckdb 1.20001: `DECIMAL` values convert from
+  duckdb's own `Decimal` type, and `UHUGEINT` / `GEOMETRY` values map to JSON
+  text.
+- **security** (`deps`): require `url` 2.5.9 (RUSTSEC-2026-0592), `serde_json`
+  1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650) and duckdb 1.20001, whose
+  build no longer uses `zip` 6.0.0 (RUSTSEC-2026-0545, -0547, -0548).
+  `cargo deny` ignores RUSTSEC-2026-0543 (chrono unmaintained) because
+  chrono now arrives only through third-party drivers.
+- **repo**: the cargo-husky `pre-commit` and `pre-push` hooks used the
+  bash-only `&>` redirect under `#!/bin/sh`, so on systems where `sh` is
+  dash they always reported "cargo not found".
+
 ## [0.13.3] - 2026-11-16
 
 ### Fixed
