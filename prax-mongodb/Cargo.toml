@@ -2,7 +2,7 @@
 name = "prax-mongodb"
 version.workspace = true
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.94.1"
 authors = ["Joseph Quinn <quinn.josephr@protonmail.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/quinnjr/prax"
@@ -22,10 +22,8 @@ futures = { workspace = true }
 async-trait = { workspace = true }
 
 # MongoDB driver
-# Note: mongodb 3.x has compatibility issues with Rust 2024 edition
-# Using 2.x for now until upstream fixes
-mongodb = { version = "2.8", default-features = false, features = ["tokio-runtime"] }
-bson = { version = "2.13", features = ["time-0_3", "uuid-1", "serde_with"] }
+mongodb = { workspace = true }
+bson = { workspace = true }
 
 # Serialization
 serde = { workspace = true, features = ["derive"] }

@@ -32,7 +32,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **sqlx**: prax-sqlx moves to sqlx 0.9.1 (its `sqlite` feature now links
   libsqlite3-sys 0.40). Raw SQL passed to sqlx is wrapped in
   `AssertSqlSafe`; `SqliteHelpers::get_columns` quotes the table name.
-- **build**: MSRV is now Rust 1.94 (required by sqlx 0.9).
+- **mongodb**: prax-mongodb moves from `mongodb` 2.8 / `bson` 2 to
+  `mongodb` 3.11 / `bson` 3.1, and `prax-query`'s `mongodb` feature to
+  `bson` 3. This drops rustls 0.21, rustls-webpki 0.101, webpki-roots 0.25
+  and trust-dns/idna 0.2 from the MongoDB dependency tree, fixing
+  RUSTSEC-2024-0421 (idna), RUSTSEC-2026-0346 / -0349 (rustls 0.21) and
+  RUSTSEC-2026-0381 (webpki-roots 0.25) for MongoDB users.
+  - Driver and BSON types re-exported or returned by prax-mongodb
+    (`Bson`, `Document`, `ObjectId`, `mongodb::Collection`,
+    `mongodb::ClientSession`, ...) are the 3.x types. Driver calls no longer
+    take a trailing options argument (`find(filter).await`,
+    `insert_one(doc).session(&mut s).await`).
+  - `MongoError::Bson` wraps `bson::error::Error`; `MongoError::BsonDe` is
+    removed (bson 3 has one error type for both directions). ObjectId parse
+    failures still map to `MongoError::InvalidObjectId`.
+  - `FilterBuilder::by_id_str` and `filter::by_id_str` return
+    `bson::error::Error` instead of `bson::oid::Error`.
+- **build**: MSRV is now Rust 1.94.1 (required by mongodb 3.11).
 
 ## [0.14.0] - 2026-12-04
 
