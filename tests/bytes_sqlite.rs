@@ -104,6 +104,30 @@ async fn bytes_create_and_update_store_blob() {
         ("blob".to_string(), created_bytes)
     );
 
+    // UTF-8-valid bytes stay bytes when read back through the client.
+    let utf8_bytes = b"hello".to_vec();
+    let utf8 = client
+        .blob()
+        .create()
+        .set("b", utf8_bytes.clone())
+        .exec()
+        .await
+        .expect("create utf-8 blob");
+    let found = client
+        .blob()
+        .find_many()
+        .exec()
+        .await
+        .expect("find_many blobs");
+    assert_eq!(
+        found.iter().find(|row| row.id == utf8.id).map(|row| &row.b),
+        Some(&utf8_bytes)
+    );
+    assert_eq!(
+        raw_typeof_and_bytes(&t.pool, utf8.id).await,
+        ("blob".to_string(), utf8_bytes)
+    );
+
     // BytesFieldUpdate through the update-input IR.
     let updated_bytes = vec![0xFFu8, 0x00, 0x80, 0x01];
     let v = blob::BlobUpdateInput {

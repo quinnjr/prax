@@ -39,6 +39,11 @@ pub fn filter_value_to_sqlite(value: &FilterValue) -> Value {
 /// fails). A stored string that legitimately starts with one of those
 /// characters is therefore returned as parsed JSON rather than as the
 /// stored string.
+///
+/// # Blobs
+///
+/// BLOB values are always returned as a standard (padded) base64 string,
+/// whatever their contents, so decoding it yields the stored bytes.
 pub fn from_sqlite_value(value: ValueRef<'_>) -> JsonValue {
     match value {
         ValueRef::Null => JsonValue::Null,
@@ -55,16 +60,11 @@ pub fn from_sqlite_value(value: ValueRef<'_>) -> JsonValue {
                 JsonValue::String(s)
             }
         }
-        ValueRef::Blob(bytes) => {
-            // Try to decode as UTF-8 string first
-            match std::str::from_utf8(bytes) {
-                Ok(s) => JsonValue::String(s.to_string()),
-                Err(_) => {
-                    // Binary data, encode as base64
-                    JsonValue::String(STANDARD.encode(bytes))
-                }
-            }
-        }
+        // Always standard base64, the same encoding as
+        // `FilterValue::Bytes::to_json_value`. Decoding the string gives back
+        // the stored bytes exactly; returning UTF-8-valid blobs as text would
+        // make them indistinguishable from base64 and lose the original.
+        ValueRef::Blob(bytes) => JsonValue::String(STANDARD.encode(bytes)),
     }
 }
 
@@ -201,6 +201,29 @@ mod tests {
             );
         } else {
             panic!("Expected Object");
+        }
+    }
+
+    #[test]
+    fn utf8_blob_renders_as_base64_not_text() {
+        let result = from_sqlite_value(ValueRef::Blob(b"hello"));
+        assert_eq!(result, serde_json::json!("aGVsbG8="));
+        let json_like = from_sqlite_value(ValueRef::Blob(b"{\"a\":1}"));
+        assert_eq!(json_like, serde_json::json!("eyJhIjoxfQ=="));
+        let empty = from_sqlite_value(ValueRef::Blob(b""));
+        assert_eq!(empty, serde_json::json!(""));
+    }
+
+    #[test]
+    fn blob_json_matches_filter_value_bytes_and_round_trips() {
+        let cases: [&[u8]; 5] = [b"", b"hello", b"{\"a\":1}", &[0, 255, 159], b"aGVsbG8="];
+        for bytes in cases {
+            let json = from_sqlite_value(ValueRef::Blob(bytes));
+            assert_eq!(json, FilterValue::Bytes(bytes.to_vec()).to_json_value());
+            let JsonValue::String(encoded) = json else {
+                panic!("expected a string for {bytes:?}");
+            };
+            assert_eq!(STANDARD.decode(encoded).unwrap(), bytes);
         }
     }
 
