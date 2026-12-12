@@ -264,7 +264,8 @@ main() {
 
     echo "Next steps:"
     echo "  1. Create PR from release branch to main"
-    echo "  2. After merge, run: ./scripts/publish.sh"
+    echo "  2. After merge, tag the merge commit on main as v$VERSION and push the"
+    echo "     tag: the release workflow publishes the crates to crates.io"
     echo "  3. Create GitHub release at https://github.com/quinnjr/prax/releases/new"
     echo ""
 }
