@@ -96,9 +96,11 @@ mysql_async = { version = "0.36", default-features = false, features = ["default
 # be linked (`links = "sqlite3"`); sqlx-sqlite 0.9.1 and diesel 2.4 both allow
 # `< 0.41`, so they share it.
 rusqlite = { version = "0.43", features = ["bundled"] }
-tiberius = { version = "0.12", default-features = false, features = ["rustls", "time", "tds73"] }
-bb8 = "0.8"
-bb8-tiberius = "0.15"
+# tiberius 0.13 moves TLS to rustls 0.23 / rustls-webpki 0.103 (0.12 used
+# rustls 0.21 / rustls-webpki 0.101, which have open advisories).
+tiberius = { version = "0.13", default-features = false, features = ["rustls", "time", "tds73"] }
+bb8 = "0.9"
+bb8-tiberius = "0.17"
 # mongodb 3 with bson 3 and rustls 0.23 (mongodb 2.8 pulled in rustls 0.21,
 # webpki-roots 0.25 and trust-dns/idna 0.2, all with open advisories).
 mongodb = { version = "3.11", default-features = false, features = ["compat-3-3-0", "bson-3", "rustls-tls", "dns-resolver"] }

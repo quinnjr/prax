@@ -16,7 +16,7 @@
 # version range, and the expected path to removal.
 ignore = [
     # --- Unmaintained transitive deps ---
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained (via mysql_async); resolves when mysql_async upgrades" },
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained (via mysql_async 0.36); resolves when mysql_async upgrades" },
     { id = "RUSTSEC-2024-0388", reason = "derivative is unmaintained (build-time proc-macro via cassandra-protocol / cdrs-tokio); no safe upgrade" },
     { id = "RUSTSEC-2025-0057", reason = "fxhash is unmaintained (via cdrs-tokio); no safe upgrade — cdrs-tokio would need to migrate to rustc-hash upstream" },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; prax itself uses `time`, but arrow (duckdb), scylla, cassandra-protocol and the mssql driver still depend on chrono; no safe upgrade" },
@@ -24,17 +24,6 @@ ignore = [
     # --- Vulnerable / unsound transitive deps scoped to backends ---
     { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 is unmaintained (build-time proc-macro via mysql-common-derive and sea-bae, both reached only through the dev-only ORM benchmark crates); no safe upgrade and not in the runtime dep tree" },
 
-    # rustls-webpki 0.101 name-constraint / CRL panic advisories: reached via
-    # rustls 0.21 -> tiberius 0.12 (MSSQL); tiberius 0.13 moves to
-    # rustls 0.23 / rustls-webpki 0.103+.
-    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.101 URI name-constraint issue (via rustls 0.21 via tiberius 0.12); resolves on tiberius 0.13+" },
-    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.101 wildcard name-constraint issue (via rustls 0.21 via tiberius 0.12); resolves on tiberius 0.13+" },
-    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.101 CRL parsing panic (via rustls 0.21 via tiberius 0.12); resolves on tiberius 0.13+" },
-    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.101 distrusted-intermediate acceptance (via rustls 0.21 via tiberius 0.12); the 0.103 line is patched in Cargo.lock; resolves on tiberius 0.13+" },
-    # rustls 0.21 advisories: only the rustls 0.21 copy pulled in by tiberius
-    # 0.12 is affected; the rustls 0.23 line is patched (>= 0.23.46) in Cargo.lock.
-    { id = "RUSTSEC-2026-0346", reason = "rustls 0.21 Debug impls expose TLS secrets (via tiberius 0.12); rustls 0.23 is patched; resolves on tiberius 0.13+" },
-    { id = "RUSTSEC-2026-0349", reason = "rustls 0.21 ServerHello key-exchange downgrade (via tiberius 0.12); rustls 0.23 is patched; resolves on tiberius 0.13+" },
     # zip < 9: only reached as a build-dependency of libduckdb-sys, which
     # extracts its own bundled DuckDB source archive at build time. No
     # user-supplied archives are ever extracted.

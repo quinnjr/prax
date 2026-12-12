@@ -49,6 +49,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `FilterBuilder::by_id_str` and `filter::by_id_str` return
     `bson::error::Error` instead of `bson::oid::Error`.
 - **build**: MSRV is now Rust 1.94.1 (required by mongodb 3.11).
+- **mssql**: prax-mssql moves from `tiberius` 0.12 / `bb8-tiberius` 0.16 to
+  `tiberius` 0.13 / `bb8-tiberius` 0.17, whose TLS runs on rustls 0.23 and
+  rustls-webpki 0.103. This drops rustls 0.21 and rustls-webpki 0.101 from
+  the SQL Server dependency tree, fixing RUSTSEC-2026-0098, -0099, -0104,
+  -0382 (rustls-webpki 0.101) and RUSTSEC-2026-0346, -0349 (rustls 0.21) for
+  SQL Server users. prax-mssql's own API is unchanged, but the driver types
+  it exposes are the new versions': `MssqlConfig::to_tiberius_config()`
+  returns a tiberius 0.13 `Config`, `MssqlError::SqlServer` wraps a tiberius
+  0.13 error, and `MssqlConnection::inner()` returns a bb8-tiberius 0.17
+  pooled connection. prax-mssql's MSRV is now Rust 1.88 (tiberius 0.13's).
 
 ## [0.14.0] - 2026-12-04
 
