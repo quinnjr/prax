@@ -49,7 +49,7 @@ tokio = { version = "1", features = ["full"] }`;
             <svg class="w-5 h-5 text-success-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"/>
             </svg>
-            A supported database (PostgreSQL, MySQL, SQLite, MSSQL, MongoDB, DuckDB, ScyllaDB, or Cassandra)
+            A supported database (PostgreSQL, MySQL, SQLite, MSSQL, MongoDB, DuckDB, redb, ScyllaDB, or Cassandra)
           </li>
         </ul>
       </section>
@@ -116,6 +116,10 @@ tokio = { version = "1", features = ["full"] }`;
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">duckdb</code></td>
                 <td class="py-3 px-4">DuckDB driver support (analytics)</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">redb</code></td>
+                <td class="py-3 px-4">redb driver support (embedded, pure Rust)</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">scylladb</code></td>

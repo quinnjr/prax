@@ -1,0 +1,31 @@
+[package]
+name = "prax-redb"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "redb embedded key-value store driver for Prax ORM"
+documentation = "https://docs.rs/prax-redb"
+readme = "README.md"
+keywords = ["orm", "redb", "embedded", "database", "async"]
+categories = ["database", "asynchronous"]
+
+[dependencies]
+prax-query = { workspace = true }
+redb = { workspace = true }
+sqlparser = { workspace = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+serde = { workspace = true }
+# Index keys are rebuilt from stored rows, so floats must read back exactly.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror = { workspace = true }
+rust_decimal = { workspace = true }
+time = { workspace = true }
+uuid = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tempfile = { workspace = true }

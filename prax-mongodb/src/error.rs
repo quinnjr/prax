@@ -13,13 +13,13 @@ pub enum MongoError {
     #[error("mongodb error: {0}")]
     Driver(#[from] mongodb::error::Error),
 
-    /// BSON serialization/deserialization error.
+    /// BSON serialization or deserialization error.
+    ///
+    /// bson 3 reports both directions with one error type, so this variant
+    /// replaces the separate `Bson` (`bson::ser::Error`) and `BsonDe`
+    /// (`bson::de::Error`) variants of prax-mongodb 0.14 and earlier.
     #[error("bson error: {0}")]
-    Bson(#[from] bson::ser::Error),
-
-    /// BSON deserialization error.
-    #[error("bson deserialization error: {0}")]
-    BsonDe(#[from] bson::de::Error),
+    Bson(bson::error::Error),
 
     /// Configuration error.
     #[error("configuration error: {0}")]
@@ -101,9 +101,16 @@ impl MongoError {
     }
 }
 
-impl From<bson::oid::Error> for MongoError {
-    fn from(err: bson::oid::Error) -> Self {
-        MongoError::InvalidObjectId(err.to_string())
+impl From<bson::error::Error> for MongoError {
+    /// bson 3 reports every BSON failure as `bson::error::Error`; ObjectId
+    /// parse failures still map to [`MongoError::InvalidObjectId`], as
+    /// `bson::oid::Error` did before.
+    fn from(err: bson::error::Error) -> Self {
+        if matches!(err.kind, bson::error::ErrorKind::ObjectId { .. }) {
+            MongoError::InvalidObjectId(err.to_string())
+        } else {
+            MongoError::Bson(err)
+        }
     }
 }
 
@@ -124,7 +131,6 @@ impl From<MongoError> for QueryError {
                 QueryError::database(msg)
             }
             MongoError::Bson(e) => QueryError::serialization(e.to_string()),
-            MongoError::BsonDe(e) => QueryError::serialization(e.to_string()),
             MongoError::Config(msg) => QueryError::connection(msg),
             MongoError::Connection(msg) => QueryError::connection(msg),
             MongoError::Query(msg) => QueryError::database(msg),

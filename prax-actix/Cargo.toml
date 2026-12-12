@@ -18,7 +18,12 @@ prax-mysql = { workspace = true, optional = true }
 prax-sqlite = { workspace = true, optional = true }
 
 # Actix
-actix-web = "4"
+# Default features off: prax-actix only needs actix-web's core types
+# (extractors, `ResponseError`, `web::Data`). The defaults pull in `cookie`
+# 0.16 (RUSTSEC-2026-0594) through the `cookies` feature and `h2` 0.3
+# (RUSTSEC-2026-0258) through `http2`; applications enable whichever
+# actix-web features they use on their own actix-web dependency.
+actix-web = { version = "4.22", default-features = false }
 actix-rt = "2"
 
 # Async

@@ -18,7 +18,7 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::Ident;
 
-use crate::generators::inputs::{FilterCategory, scalar_payload_type};
+use crate::generators::inputs::{FilterCategory, payload_default_expr, scalar_payload_type};
 
 pub struct CreateField {
     /// Field name in the source code.
@@ -68,22 +68,45 @@ pub fn generate(
         })
     });
 
+    // `Default` is implemented by hand rather than derived: required
+    // temporal fields are `time` types, which have no `Default` impl.
+    let field_defaults = fields.iter().filter_map(|f| {
+        let n = &f.name;
+        if f.enum_ident.is_none() {
+            scalar_payload_type(f.category)?;
+        }
+        Some(if f.nullable || f.has_default || f.enum_ident.is_some() {
+            quote! { #n: ::core::default::Default::default() }
+        } else {
+            let value = payload_default_expr(f.category);
+            quote! { #n: #value }
+        })
+    });
+
     let create_ident_doc = format!(
         "Create-time input for a `{}`.\n\n\
-         **Warning:** this type derives `Default`. Calling `{}::default()` \
+         **Warning:** this type implements `Default`. Calling `{}::default()` \
          produces zero-valued required scalar fields (`String::new()`, `0`, \
-         `false`). Use struct-literal syntax for safety, or call \
-         `Default::default()` only when you know every required field will \
-         be overridden downstream. A strict variant is planned for the \
-         operation rework.",
+         `false`, the Unix epoch for temporal fields). Use struct-literal \
+         syntax for safety, or call `Default::default()` only when you know \
+         every required field will be overridden downstream. A strict \
+         variant is planned for the operation rework.",
         create_ident, create_ident
     );
     let struct_tokens = quote! {
         #[doc = #create_ident_doc]
-        #[derive(Debug, Clone, Default, ::serde::Serialize, ::serde::Deserialize)]
+        #[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize)]
         #[serde(rename_all = "snake_case")]
         pub struct #create_ident {
             #(#field_decls,)*
+        }
+
+        impl ::core::default::Default for #create_ident {
+            fn default() -> Self {
+                Self {
+                    #(#field_defaults,)*
+                }
+            }
         }
     };
 
@@ -144,5 +167,46 @@ pub fn generate(
     CreateInputTokens {
         struct_tokens,
         impl_tokens,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn field(name: &str, category: FilterCategory, nullable: bool) -> CreateField {
+        CreateField {
+            name: format_ident!("{}", name),
+            column: name.to_string(),
+            category,
+            nullable,
+            has_default: false,
+            enum_ident: None,
+        }
+    }
+
+    #[test]
+    fn default_is_hand_written_for_required_time_fields() {
+        let model: Ident = format_ident!("Event");
+        let module: Ident = format_ident!("event");
+        let fields = [
+            field("title", FilterCategory::String, false),
+            field("at", FilterCategory::DateTime, false),
+            field("on", FilterCategory::Date, false),
+            field("starts", FilterCategory::Time, false),
+            field("ends", FilterCategory::Time, true),
+        ];
+        let code = generate(&model, &module, &fields).struct_tokens.to_string();
+
+        assert!(
+            !code.contains("Default ,"),
+            "Default must not be derived: {code}"
+        );
+        assert!(code.contains("impl :: core :: default :: Default for EventCreateInput"));
+        assert!(code.contains("title : :: core :: default :: Default :: default ()"));
+        assert!(code.contains("at : :: time :: OffsetDateTime :: UNIX_EPOCH"));
+        assert!(code.contains("on : :: time :: OffsetDateTime :: UNIX_EPOCH . date ()"));
+        assert!(code.contains("starts : :: time :: Time :: MIDNIGHT"));
+        assert!(code.contains("ends : :: core :: default :: Default :: default ()"));
     }
 }

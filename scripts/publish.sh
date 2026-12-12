@@ -57,6 +57,7 @@ TIER_2=(
     "prax-mssql"
     "prax-mongodb"
     "prax-duckdb"
+    "prax-redb"
     "prax-scylladb"
     "prax-cassandra"
     "prax-sqlx"

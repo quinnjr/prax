@@ -341,7 +341,10 @@ impl RowRef for DuckDbRowRef {
             .get(c)
             .ok_or_else(|| RowError::ColumnNotFound(c.into()))?
         {
-            Value::Decimal(d) => Ok(*d),
+            Value::Decimal(d) => {
+                rust_decimal::Decimal::try_from_i128_with_scale(d.value(), u32::from(d.scale()))
+                    .map_err(|e| tc(c, e.to_string()))
+            }
             Value::Text(s) => s
                 .parse::<rust_decimal::Decimal>()
                 .map_err(|e| tc(c, e.to_string())),

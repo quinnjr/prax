@@ -9,7 +9,8 @@ tokio = { version = "1", features = ["full"] }
 # Database backends are cargo features on prax-orm (default: postgres)
 # prax-orm = { version = "0.11", features = ["mysql"] }   # MySQL
 # prax-orm = { version = "0.11", features = ["sqlite"] }  # SQLite
-# prax-orm = { version = "0.11", features = ["duckdb"] }  # DuckDB (analytics)`;
+# prax-orm = { version = "0.11", features = ["duckdb"] }  # DuckDB (analytics)
+# prax-orm = { version = "0.15", default-features = false, features = ["redb"] }  # redb (embedded, pure Rust)`;
 
 const step2Code = `// User model with profile relation
 model User {

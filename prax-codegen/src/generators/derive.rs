@@ -970,8 +970,8 @@ fn classify_field_type(ty: &Type) -> TypeCategory {
     match type_name.as_deref() {
         Some(
             "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128"
-            | "usize" | "f32" | "f64" | "Decimal" | "NaiveDate" | "NaiveDateTime" | "NaiveTime"
-            | "DateTime",
+            | "usize" | "f32" | "f64" | "Decimal" | "OffsetDateTime" | "PrimitiveDateTime" | "Date"
+            | "Time" | "NaiveDate" | "NaiveDateTime" | "NaiveTime" | "DateTime",
         ) => TypeCategory::Numeric,
         Some("String" | "str") => TypeCategory::String,
         Some("bool") => TypeCategory::Boolean,
@@ -1231,6 +1231,23 @@ mod tests {
         ];
         for ty in &no {
             assert!(!is_u8_type(ty), "expected not u8: {}", quote!(#ty));
+        }
+    }
+
+    #[test]
+    fn time_crate_types_get_comparison_filters() {
+        let types: Vec<Type> = vec![
+            parse_quote!(::time::OffsetDateTime),
+            parse_quote!(time::PrimitiveDateTime),
+            parse_quote!(time::Date),
+            parse_quote!(Option<time::Time>),
+        ];
+        for ty in &types {
+            assert!(
+                matches!(classify_field_type(ty), TypeCategory::Numeric),
+                "expected ordered category: {}",
+                quote!(#ty)
+            );
         }
     }
 

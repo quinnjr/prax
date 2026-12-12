@@ -171,6 +171,30 @@ pub fn update_wrapper_ident(cat: FilterCategory, nullable: bool) -> Ident {
     format_ident!("{}", name)
 }
 
+/// Expression for the `Default` value of a required scalar payload.
+///
+/// The `time` types have no `Default` impl, so required temporal fields
+/// get the values chrono's `Default` impls produced before the move to
+/// `time`: the Unix epoch, 1970-01-01 and midnight. Every other payload
+/// type implements `Default`.
+pub fn payload_default_expr(cat: FilterCategory) -> TokenStream {
+    match cat {
+        FilterCategory::DateTime => quote! { ::time::OffsetDateTime::UNIX_EPOCH },
+        FilterCategory::Date => quote! { ::time::OffsetDateTime::UNIX_EPOCH.date() },
+        FilterCategory::Time => quote! { ::time::Time::MIDNIGHT },
+        FilterCategory::String
+        | FilterCategory::Int
+        | FilterCategory::BigInt
+        | FilterCategory::Float
+        | FilterCategory::Decimal
+        | FilterCategory::Bool
+        | FilterCategory::Bytes
+        | FilterCategory::Uuid
+        | FilterCategory::Json
+        | FilterCategory::Enum => quote! { ::core::default::Default::default() },
+    }
+}
+
 /// Resolve the Rust scalar payload type that the filter / update wrapper
 /// expects.
 ///

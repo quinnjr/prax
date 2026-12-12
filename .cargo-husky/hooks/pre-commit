@@ -9,7 +9,7 @@ set -e
 echo "🔍 Running pre-commit checks..."
 
 # Check if cargo is available
-if ! command -v cargo &> /dev/null; then
+if ! command -v cargo > /dev/null 2>&1; then
     echo "❌ cargo not found. Please install Rust."
     exit 1
 fi

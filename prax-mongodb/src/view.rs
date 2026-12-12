@@ -26,7 +26,7 @@
 //!
 //! // Query the view like a regular collection
 //! let users = client.view_collection::<User>("active_users")
-//!     .find(doc! { "created_at": { "$gt": last_week } }, None)
+//!     .find(doc! { "created_at": { "$gt": last_week } })
 //!     .await?;
 //! ```
 
@@ -465,7 +465,7 @@ impl MongoClient {
         let pipeline = view.to_pipeline();
 
         let cursor = collection
-            .aggregate(pipeline, None)
+            .aggregate(pipeline)
             .await
             .map_err(MongoError::from)?;
 

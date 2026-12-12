@@ -54,6 +54,8 @@ pub fn rust_type_is_sortable(ty: &syn::Type) -> bool {
             "String"
                 | "str"
                 | "DateTime"
+                | "OffsetDateTime"
+                | "PrimitiveDateTime"
                 | "NaiveDateTime"
                 | "NaiveDate"
                 | "NaiveTime"
@@ -635,6 +637,23 @@ mod tests {
         assert!(rust_type_is_sortable(&ty));
         let ty: syn::Type = parse_quote!(serde_json::Value);
         assert!(!rust_type_is_sortable(&ty));
+    }
+
+    #[test]
+    fn sortable_includes_time_crate_types() {
+        let types: Vec<syn::Type> = vec![
+            parse_quote!(::time::OffsetDateTime),
+            parse_quote!(Option<time::PrimitiveDateTime>),
+            parse_quote!(time::Date),
+            parse_quote!(time::Time),
+        ];
+        for ty in &types {
+            assert!(
+                rust_type_is_sortable(ty),
+                "expected sortable: {}",
+                quote::quote!(#ty)
+            );
+        }
     }
 
     #[test]
