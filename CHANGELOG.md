@@ -83,6 +83,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   rustls-pki-types' `PemObject` instead of the unmaintained `rustls-pemfile`
   (RUSTSEC-2025-0134). Accepted formats and error messages are unchanged.
 
+### Added
+
+- **redb Support** (`prax-redb`) - Embedded, pure-Rust engine on the
+  [redb](https://www.redb.org) key-value store, with no C dependencies. Enable
+  the `redb` feature of `prax-orm`. It executes the SQL Prax generates, so
+  CRUD, upserts, aggregates, relation filters and includes, nested writes and
+  transactions work through the normal client. `RedbEngine::ensure_table`
+  creates a model's table; a DDL subset covers typed columns, defaults, unique
+  constraints and indexes. Foreign keys are not enforced, and joins, CTEs and
+  `prax migrate` are not supported.
+
 ## [0.14.0] - 2026-12-04
 
 ### Changed

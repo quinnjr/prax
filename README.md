@@ -34,7 +34,7 @@
 - 🔗 **Relations** - Eager and lazy loading with `include` and `select`
 - 📦 **Migrations** - Schema diffing, SQL generation, and migration tracking
 - 🛠️ **Code Generation** - Proc-macros for compile-time model generation
-- 🗄️ **Multi-Database** - PostgreSQL, MySQL, SQLite, MSSQL, MongoDB, DuckDB, ScyllaDB
+- 🗄️ **Multi-Database** - PostgreSQL, MySQL, SQLite, MSSQL, MongoDB, DuckDB, redb, ScyllaDB
 - ⏱️ **TimescaleDB** - Hypertables, columnstore, retention, and continuous aggregates declared in the schema
 - 🧠 **Vector Search** - pgvector integration for AI/ML embeddings and similarity search
 - 🔌 **Framework Integration** - First-class support for [Armature](https://github.com/quinnjr/armature), Axum, and Actix-web
@@ -71,6 +71,9 @@ prax-mongodb = "0.11"
 
 # DuckDB (analytics)
 prax-duckdb = "0.11"
+
+# redb (embedded, pure Rust)
+prax-orm = { version = "0.15", default-features = false, features = ["redb"] }
 
 # ScyllaDB (high-performance Cassandra-compatible)
 prax-scylladb = "0.11"
@@ -301,6 +304,7 @@ prax-orm/
 ├── prax-mssql/          # MSSQL (tiberius) engine
 ├── prax-mongodb/        # MongoDB engine
 ├── prax-duckdb/         # DuckDB analytical engine
+├── prax-redb/           # redb embedded pure-Rust engine
 ├── prax-scylladb/       # ScyllaDB (Cassandra-compatible) engine
 ├── prax-pgvector/       # pgvector integration (embeddings, vector search)
 ├── prax-sqlx/           # SQLx backend with compile-time checks

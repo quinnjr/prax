@@ -190,7 +190,7 @@ All commits **MUST** follow [Conventional Commits](https://conventionalcommits.o
 Every commit must include a scope. This is enforced by the `commit-msg` git hook.
 
 **Valid scopes:**
-- Crate names: `query`, `postgres`, `mysql`, `sqlite`, `mssql`, `mongodb`, `duckdb`, `schema`, `codegen`, `migrate`, `cli`
+- Crate names: `query`, `postgres`, `mysql`, `sqlite`, `mssql`, `mongodb`, `duckdb`, `redb`, `schema`, `codegen`, `migrate`, `cli`
 - Special: `deps`, `ci`, `docs`, `release`, `security`
 
 ### Valid Types

@@ -557,6 +557,7 @@
 //! | `mssql`     | MSSQL support via `tiberius`                 |
 //! | `mongodb`   | MongoDB support                              |
 //! | `duckdb`    | DuckDB analytics support                     |
+//! | `redb`      | Embedded pure-Rust storage via `redb`        |
 //! | `scylladb`  | ScyllaDB support                             |
 //! | `cassandra` | Apache Cassandra support                     |
 //! | `sqlx`      | Alternative backend with compile-time checks |
@@ -672,6 +673,8 @@ pub use prax_mysql as mysql;
 pub use prax_pgvector as pgvector;
 #[cfg(feature = "postgres")]
 pub use prax_postgres as postgres;
+#[cfg(feature = "redb")]
+pub use prax_redb as redb;
 #[cfg(feature = "scylladb")]
 pub use prax_scylladb as scylladb;
 #[cfg(feature = "sqlite")]

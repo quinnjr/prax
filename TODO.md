@@ -17,6 +17,7 @@ prax/
 ├── prax-mssql/          # MSSQL driver
 ├── prax-mongodb/        # MongoDB driver
 ├── prax-duckdb/         # DuckDB analytical driver
+├── prax-redb/           # redb embedded pure-Rust driver
 ├── prax-scylladb/       # ScyllaDB driver
 ├── prax-pgvector/       # pgvector integration (embeddings, vector search)
 ├── prax-typegen/        # TypeScript interface + Zod schema generator
@@ -35,14 +36,14 @@ prax/
 
 ## 📊 Database Support Matrix
 
-| Feature | PostgreSQL | MySQL | SQLite | MSSQL | MongoDB | DuckDB | ScyllaDB |
-|---------|------------|-------|--------|-------|---------|--------|----------|
-| CRUD Operations | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Transactions | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | LWT |
-| Connection Pooling | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Migrations | ✅ | ✅ | ✅ | ✅ | ✅ | - | - |
-| Schema Introspection | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | - |
-| Embedded Mode | - | - | ✅ | - | - | ✅ | - |
+| Feature | PostgreSQL | MySQL | SQLite | MSSQL | MongoDB | DuckDB | redb | ScyllaDB |
+|---------|------------|-------|--------|-------|---------|--------|------|----------|
+| CRUD Operations | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Transactions | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | LWT |
+| Connection Pooling | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | - | ✅ |
+| Migrations | ✅ | ✅ | ✅ | ✅ | ✅ | - | - | - |
+| Schema Introspection | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | - | - |
+| Embedded Mode | - | - | ✅ | - | - | ✅ | ✅ | - |
 
 *LWT = Lightweight Transactions*
 
@@ -121,6 +122,10 @@ prax/
 ### DuckDB Analytics (`prax-duckdb/`)
 
 In-process OLAP database with Parquet/CSV/JSON support, window functions, and async connection pooling.
+
+### redb (`prax-redb/`)
+
+Embedded, pure-Rust engine with no C dependencies. Executes the SQL emitted by `prax-query` over the redb key-value store: full client API, transactions, unique and secondary indexes, and a DDL subset. No foreign key enforcement, joins or `prax migrate` support.
 
 ### ScyllaDB (`prax-scylladb/`)
 
@@ -228,7 +233,7 @@ async fn example(client: &PraxClient) -> Result<()> {
 
 **Implemented:**
 - [Prisma](https://www.prisma.io/docs) | [tokio-postgres](https://docs.rs/tokio-postgres) | [SQLx](https://docs.rs/sqlx) | [Tiberius](https://docs.rs/tiberius) | [mongodb](https://docs.rs/mongodb)
-- [DuckDB](https://duckdb.org/) | [duckdb-rs](https://docs.rs/duckdb) | [ScyllaDB](https://www.scylladb.com/) | [scylla-rs](https://docs.rs/scylla)
+- [DuckDB](https://duckdb.org/) | [duckdb-rs](https://docs.rs/duckdb) | [redb](https://www.redb.org) | [ScyllaDB](https://www.scylladb.com/) | [scylla-rs](https://docs.rs/scylla)
 
 **Planned:**
 - [TiDB](https://www.pingcap.com/tidb/) | [MariaDB](https://mariadb.org/) | [Redshift](https://aws.amazon.com/redshift/) | [CockroachDB](https://www.cockroachlabs.com/)

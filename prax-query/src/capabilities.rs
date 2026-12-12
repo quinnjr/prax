@@ -99,7 +99,7 @@ pub trait SupportsNestedWrites: QueryEngine {}
 /// "unsupported" error.
 #[diagnostic::on_unimplemented(
     message = "the engine `{Self}` does not support row locks (FOR UPDATE / FOR SHARE)",
-    note = "SQLite, DuckDB, MongoDB and CQL engines cannot lock rows."
+    note = "SQLite, DuckDB, redb, MongoDB and CQL engines cannot lock rows."
 )]
 pub trait SupportsRowLocks: QueryEngine {}
 

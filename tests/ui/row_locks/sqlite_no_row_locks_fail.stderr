@@ -4,7 +4,7 @@ error[E0277]: the engine `SqliteEngine` does not support row locks (FOR UPDATE /
 8 |     requires::<prax_sqlite::SqliteEngine>();
   |                ^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `SupportsRowLocks` is not implemented for `SqliteEngine`
   |
-  = note: SQLite, DuckDB, MongoDB and CQL engines cannot lock rows.
+  = note: SQLite, DuckDB, redb, MongoDB and CQL engines cannot lock rows.
 note: required by a bound in `requires`
  --> tests/ui/row_locks/sqlite_no_row_locks_fail.rs:5:16
   |

@@ -1,0 +1,131 @@
+---
+import DocsLayout from '../../layouts/DocsLayout.astro';
+import CodeBlock from '../../components/CodeBlock.astro';
+
+const installCode = `cargo add prax-orm --no-default-features --features redb
+# Used by the code that #[derive(Model)] generates
+cargo add prax-query
+cargo add serde --features derive
+cargo add tokio --features macros,rt-multi-thread`;
+
+const basicCode = `use prax_orm::redb::RedbEngine;
+use prax_orm::{Model, PraxClient, client};
+
+#[derive(Model, Debug)]
+#[prax(table = "users")]
+struct User {
+    #[prax(id, auto)]
+    id: i64,
+    email: String,
+}
+
+client!(User);
+
+// Or RedbEngine::in_memory() for tests
+let engine = RedbEngine::file("app.redb").await?;
+engine.ensure_table::<User>().await?;
+
+let client = PraxClient::new(engine);
+let user = client.user().create().set("email", "a@example.com").exec().await?;`;
+
+const configCode = `use std::time::Duration;
+use prax_orm::redb::{RedbConfig, RedbEngine};
+
+let config = RedbConfig::file("app.redb")
+    .cache_size(64 * 1024 * 1024)
+    // How long a write waits for the one before it
+    .write_timeout(Duration::from_secs(10));
+let engine = RedbEngine::open(config).await?;`;
+
+const ddlCode = `use prax_query::raw::Sql;
+
+client.execute_raw(Sql::new(
+    "CREATE TABLE IF NOT EXISTS products (
+        id INTEGER PRIMARY KEY,
+        sku TEXT NOT NULL UNIQUE,
+        price DECIMAL NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )",
+)).await?;
+client.execute_raw(Sql::new(
+    "CREATE INDEX products_price ON products (price)",
+)).await?;`;
+
+const features: [string, string][] = [
+  ['CRUD, upsert and batch operations', '✅'],
+  ['Aggregates and group by', '✅'],
+  ['Relation includes and filters', '✅'],
+  ['Nested writes', '✅'],
+  ['Transactions', '✅ (nested calls join the outer one)'],
+  ['Primary key, unique and secondary indexes', '✅'],
+  ['In-memory and file storage', '✅'],
+  ['Foreign key enforcement', '❌ (accepted, not enforced)'],
+  ['Joins, CTEs and window functions in raw SQL', '❌'],
+  ['Row locks, JSON operators, full-text search', '❌'],
+  ['prax migrate', '❌'],
+];
+---
+
+<DocsLayout title="redb - Prax ORM">
+  <article class="max-w-4xl mx-auto px-6 py-12">
+    <header class="mb-12">
+      <h1 class="text-4xl font-bold mb-4">redb</h1>
+      <p class="text-xl text-muted">
+        Embedded, pure-Rust database with no C dependencies and no server.
+      </p>
+    </header>
+
+    <div class="space-y-12">
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Basic Usage</h2>
+        <CodeBlock code={installCode} lang="bash" />
+        <div class="mt-4">
+          <CodeBlock code={basicCode} lang="rust" />
+        </div>
+      </section>
+
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Configuration</h2>
+        <CodeBlock code={configCode} lang="rust" />
+      </section>
+
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Creating Tables</h2>
+        <p class="text-muted mb-4">
+          <code>ensure_table</code> creates a model's table, or adds the columns it lacks. Use DDL for unique
+          constraints, defaults, typed columns and indexes. Declare decimal columns as <code>DECIMAL</code> so
+          that they compare as numbers.
+        </p>
+        <CodeBlock code={ddlCode} lang="rust" />
+      </section>
+
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Transactions and Concurrency</h2>
+        <p class="text-muted mb-4">
+          Reads run concurrently on consistent snapshots. There is one write transaction at a time: other writes
+          wait, and fail once <code>write_timeout</code> has passed. Inside a transaction, use only the engine
+          passed to the closure. A failed write aborts its transaction, as in PostgreSQL.
+        </p>
+      </section>
+
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Features</h2>
+        <div class="overflow-x-auto">
+          <table class="w-full text-sm">
+            <thead>
+              <tr class="border-b border-border">
+                <th class="text-left py-3 px-4">Feature</th>
+                <th class="text-left py-3 px-4">Support</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-border">
+              {features.map(([name, support]) => (
+                <tr><td class="py-3 px-4">{name}</td><td class="py-3 px-4">{support}</td></tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </article>
+</DocsLayout>

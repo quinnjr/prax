@@ -10,6 +10,7 @@ members = [
     "prax-mssql",
     "prax-mongodb",
     "prax-duckdb",
+    "prax-redb",
     "prax-scylladb",
     "prax-cassandra",
     "prax-sqlx",
@@ -43,6 +44,7 @@ prax-sqlite = { path = "prax-sqlite", version = "0.14.0" }
 prax-mssql = { path = "prax-mssql", version = "0.14.0" }
 prax-mongodb = { path = "prax-mongodb", version = "0.14.0" }
 prax-duckdb = { path = "prax-duckdb", version = "0.14.0" }
+prax-redb = { path = "prax-redb", version = "0.14.0" }
 prax-scylladb = { path = "prax-scylladb", version = "0.14.0" }
 prax-cassandra = { path = "prax-cassandra", version = "0.14.0" }
 prax-migrate = { path = "prax-migrate", version = "0.14.0" }
@@ -114,6 +116,11 @@ pgvector = { version = "0.4", features = ["postgres"] }
 
 # DuckDB (analytical database)
 duckdb = { version = "1.20001", features = ["bundled", "json", "parquet", "serde_json", "uuid"] }
+
+# redb (embedded pure-Rust key-value store) and the SQL parser prax-redb
+# uses to run the statements prax-query emits
+redb = "5.0"
+sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 
 # ScyllaDB (high-performance Cassandra-compatible)
 scylla = "0.14"
@@ -209,6 +216,7 @@ prax-sqlite = { workspace = true, optional = true }
 prax-mssql = { workspace = true, optional = true }
 prax-mongodb = { workspace = true, optional = true }
 prax-duckdb = { workspace = true, optional = true }
+prax-redb = { workspace = true, optional = true }
 prax-scylladb = { workspace = true, optional = true }
 prax-cassandra = { workspace = true, optional = true }
 prax-sqlx = { workspace = true, optional = true }
@@ -243,6 +251,7 @@ prax-mssql = { workspace = true }
 prax-mongodb = { workspace = true }
 prax-sqlx = { workspace = true }
 prax-duckdb = { workspace = true }
+prax-redb = { workspace = true }
 prax-scylladb = { workspace = true }
 prax-cassandra = { workspace = true }
 rusqlite = { workspace = true }
@@ -281,6 +290,7 @@ sqlite = ["dep:prax-sqlite"]
 mssql = ["dep:prax-mssql"]
 mongodb = ["dep:prax-mongodb"]
 duckdb = ["dep:prax-duckdb"]
+redb = ["dep:prax-redb"]
 scylladb = ["dep:prax-scylladb"]
 cassandra = ["dep:prax-cassandra"]
 sqlx = ["dep:prax-sqlx"]
