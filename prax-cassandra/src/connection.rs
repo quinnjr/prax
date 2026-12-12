@@ -681,17 +681,13 @@ mod tests {
     fn pem_files_without_the_expected_item_are_rejected() {
         let cert_only = write_temp("cert-only.pem", TEST_CERT_PEM);
         let key_err = read_pem_key(&cert_only).expect_err("no key in file");
-        assert!(
-            key_err.to_string().contains("contains no private key"),
-            "{key_err}"
-        );
+        assert!(key_err.to_string().contains("contains no private key"));
         let key_only = write_temp("key-only.pem", TEST_KEY_PEM);
         let cert_err = read_pem_certs(&key_only).expect_err("no cert in file");
         assert!(
             cert_err
                 .to_string()
-                .contains("contains no PEM certificates"),
-            "{cert_err}"
+                .contains("contains no PEM certificates")
         );
         let _ = std::fs::remove_file(cert_only);
         let _ = std::fs::remove_file(key_only);
