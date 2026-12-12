@@ -33,6 +33,14 @@ cargo run --profile profiling --features cpu-profiling -- \
 
 Output: `profile/flamegraph.svg` - Interactive SVG flamegraph
 
+In-process sampling with pprof (rendered to SVG by inferno):
+
+```bash
+cargo run --profile profiling --features cpu-profiling --example profile_cpu
+```
+
+Output: `profile/cpu_flamegraph.svg`
+
 ### 2. Heap Profiling with dhat
 
 Best for: Finding memory allocations, memory leaks, allocation hotspots.
@@ -71,8 +79,6 @@ Profile specific benchmarks:
 # Profile a benchmark with flamegraph
 cargo bench --bench query_builder -- --profile-time=10
 
-# With pprof integration
-cargo bench --features cpu-profiling --bench query_builder
 ```
 
 ## Profile Configurations

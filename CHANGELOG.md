@@ -7,6 +7,82 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- **sqlite**: prax-sqlite moves from rusqlite 0.32 / tokio-rusqlite to
+  rusqlite 0.43 (libsqlite3-sys 0.40, bundled SQLite 3.54), fixing
+  RUSTSEC-2026-0459 (CVE-2026-119375). prax-sqlite no longer depends on
+  tokio-rusqlite, whose releases each pin one rusqlite minor: it runs each
+  connection on its own thread through a new `prax_sqlite::AsyncConnection`
+  (`call(|conn| ...)` takes a closure returning `rusqlite::Result`), and
+  re-exports the `rusqlite` it uses as `prax_sqlite::rusqlite`.
+  - `SqliteConnection::inner()` returns `&AsyncConnection` (was
+    `&tokio_rusqlite::Connection`).
+  - `SqliteError::Sqlite` wraps `rusqlite::Error` (was
+    `tokio_rusqlite::Error`); a stopped connection thread is the new
+    `SqliteError::ConnectionClosed`. `From<tokio_rusqlite::Error>` is
+    replaced by `From<AsyncConnectionError>`.
+  - rusqlite's own API changed between 0.32 and 0.43 (e.g.
+    `Statement::column_names()` returns an iterator).
+- **sqlite**: the `vector` feature no longer depends on the
+  `sqlite-vector-rs` crate (its library API pins rusqlite < 0.40). prax-sqlite
+  loads the extension library itself (`find_vector_extension`,
+  `load_vector_extension`, `VECTOR_LIB_ENV`); it is found the same way as
+  before (`SQLITE_VECTOR_RS_LIB`, next to the executable, or `target/`).
+- **sqlx**: prax-sqlx moves to sqlx 0.9.1 (its `sqlite` feature now links
+  libsqlite3-sys 0.40). Raw SQL passed to sqlx is wrapped in
+  `AssertSqlSafe`; `SqliteHelpers::get_columns` quotes the table name.
+- **mongodb**: prax-mongodb moves from `mongodb` 2.8 / `bson` 2 to
+  `mongodb` 3.11 / `bson` 3.1, and `prax-query`'s `mongodb` feature to
+  `bson` 3. This drops rustls 0.21, rustls-webpki 0.101, webpki-roots 0.25
+  and trust-dns/idna 0.2 from the MongoDB dependency tree, fixing
+  RUSTSEC-2024-0421 (idna), RUSTSEC-2026-0346 / -0349 (rustls 0.21) and
+  RUSTSEC-2026-0381 (webpki-roots 0.25) for MongoDB users.
+  - Driver and BSON types re-exported or returned by prax-mongodb
+    (`Bson`, `Document`, `ObjectId`, `mongodb::Collection`,
+    `mongodb::ClientSession`, ...) are the 3.x types. Driver calls no longer
+    take a trailing options argument (`find(filter).await`,
+    `insert_one(doc).session(&mut s).await`).
+  - `MongoError::Bson` wraps `bson::error::Error`; `MongoError::BsonDe` is
+    removed (bson 3 has one error type for both directions). ObjectId parse
+    failures still map to `MongoError::InvalidObjectId`.
+  - `FilterBuilder::by_id_str` and `filter::by_id_str` return
+    `bson::error::Error` instead of `bson::oid::Error`.
+- **build**: MSRV is now Rust 1.94.1 (required by mongodb 3.11).
+- **mssql**: prax-mssql moves from `tiberius` 0.12 / `bb8-tiberius` 0.16 to
+  `tiberius` 0.13 / `bb8-tiberius` 0.17, whose TLS runs on rustls 0.23 and
+  rustls-webpki 0.103. This drops rustls 0.21 and rustls-webpki 0.101 from
+  the SQL Server dependency tree, fixing RUSTSEC-2026-0098, -0099, -0104,
+  -0382 (rustls-webpki 0.101) and RUSTSEC-2026-0346, -0349 (rustls 0.21) for
+  SQL Server users. prax-mssql's own API is unchanged, but the driver types
+  it exposes are the new versions': `MssqlConfig::to_tiberius_config()`
+  returns a tiberius 0.13 `Config`, `MssqlError::SqlServer` wraps a tiberius
+  0.13 error, and `MssqlConnection::inner()` returns a bb8-tiberius 0.17
+  pooled connection. prax-mssql's MSRV is now Rust 1.88 (tiberius 0.13's).
+
+### Changed
+
+- **actix**: prax-actix depends on actix-web 4.22 with default features
+  off. It only uses actix-web's core types; the defaults pulled `cookie`
+  0.16 (RUSTSEC-2026-0594) and, through `http2`, `h2` 0.3
+  (RUSTSEC-2026-0258) into every prax-actix build. Applications enable the
+  actix-web features they use (cookies, http2, compression, ...) on their
+  own actix-web dependency, as before.
+- **profiling**: the `cpu-profiling` feature uses pprof 0.15 for sampling
+  and inferno 0.12 to render the flamegraph (`examples/profile_cpu.rs`),
+  instead of pprof's own `flamegraph` / `criterion` features, which pin
+  inferno 0.11 / quick-xml 0.26 (RUSTSEC-2026-0194, RUSTSEC-2026-0195) and
+  criterion 0.5. The flamegraph output is unchanged.
+- **deps**: mysql_async 0.37 (prax-mysql; drops lru 0.16, RUSTSEC-2026-0253,
+  and rustls-pemfile), rust_decimal 1.43 (drops the optional rkyv 0.7,
+  RUSTSEC-2026-0235, from Cargo.lock), and a `cargo update` that moves
+  anyhow, arrow, cxx, event-listener, memmap2 and rustix to patched
+  releases (RUSTSEC-2026-0190, -0442, -0202, -0221, -0186, -0486).
+  prax-import's benchmarks use the workspace criterion (0.8).
+- **cassandra**: TLS certificate and key files are parsed with
+  rustls-pki-types' `PemObject` instead of the unmaintained `rustls-pemfile`
+  (RUSTSEC-2025-0134). Accepted formats and error messages are unchanged.
+
 ## [0.14.0] - 2026-12-04
 
 ### Changed
@@ -80,6 +156,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the server's option and `?keepalives_idle=` failed the connection. An
   invalid value is a configuration error; unset or `0` keeps the previous
   driver/OS defaults.
+
+### Security
+
+- RUSTSEC-2026-0459 (bundled SQLite CVE-2026-119375) is fixed in every
+  crate that links SQLite; its `deny.toml` ignore is removed, as are eight
+  diesel ignores that diesel 2.4 made stale. The ORM-comparison benches move
+  to sea-orm 2.0, diesel 2.4 and diesel-async 0.10.
 
 ## [0.13.1] - 2026-11-15
 

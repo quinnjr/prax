@@ -30,7 +30,7 @@ fn main() {
             // Generate flamegraph SVG
             let file = File::create("profile/cpu_flamegraph.svg")
                 .expect("Failed to create flamegraph file");
-            report.flamegraph(file).expect("Failed to write flamegraph");
+            write_flamegraph(&report, file).expect("Failed to write flamegraph");
             println!("\nFlamegraph written to profile/cpu_flamegraph.svg");
 
             // Note: For pprof protobuf output, use the `protobuf-codec` feature
@@ -39,6 +39,36 @@ fn main() {
         }
         Err(e) => eprintln!("Failed to generate report: {}", e),
     }
+}
+
+/// Renders `report` as an SVG flamegraph with inferno.
+///
+/// Folds each sampled stack into inferno's `thread;outer;...;inner count`
+/// line format, as pprof's own `flamegraph` feature does, without pulling in
+/// the inferno 0.11 / quick-xml 0.26 that feature depends on.
+#[cfg(feature = "cpu-profiling")]
+fn write_flamegraph<W: std::io::Write>(report: &pprof::Report, writer: W) -> std::io::Result<()> {
+    use std::fmt::Write as _;
+
+    let lines: Vec<String> = report
+        .data
+        .iter()
+        .map(|(frames, count)| {
+            let mut line = frames.thread_name_or_id();
+            for frame in frames.frames.iter().rev() {
+                for symbol in frame.iter().rev() {
+                    let _ = write!(line, ";{symbol}");
+                }
+            }
+            let _ = write!(line, " {count}");
+            line
+        })
+        .collect();
+    if lines.is_empty() {
+        return Ok(());
+    }
+    let mut options = inferno::flamegraph::Options::default();
+    inferno::flamegraph::from_lines(&mut options, lines.iter().map(String::as_str), writer)
 }
 
 #[cfg(not(feature = "cpu-profiling"))]
