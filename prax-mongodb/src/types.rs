@@ -40,16 +40,18 @@ fn filter_value_to_bson_inner(value: &FilterValue, coerce_object_id: bool) -> Mo
         FilterValue::String(s) => {
             // ObjectId coercion applies only when the caller opted in
             // (i.e. the value is bound for an `_id`-typed field).
-            if coerce_object_id && s.len() == 24 && s.chars().all(|c| c.is_ascii_hexdigit()) {
-                if let Ok(oid) = ObjectId::parse_str(s) {
-                    return Ok(Bson::ObjectId(oid));
-                }
+            if coerce_object_id
+                && s.len() == 24
+                && s.chars().all(|c| c.is_ascii_hexdigit())
+                && let Ok(oid) = ObjectId::parse_str(s)
+            {
+                return Ok(Bson::ObjectId(oid));
             }
             Ok(Bson::String(s.clone()))
         }
         FilterValue::Json(j) => {
             // Convert JSON value to BSON
-            let bson = bson::to_bson(j).map_err(|e| {
+            let bson = bson::serialize_to_bson(j).map_err(|e| {
                 MongoError::serialization(format!("failed to convert JSON to BSON: {}", e))
             })?;
             Ok(bson)

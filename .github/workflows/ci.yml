@@ -348,7 +348,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   msrv:
-    name: MSRV (1.93.1)
+    name: MSRV (1.94.1)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -359,8 +359,8 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install 1.93.1 --profile minimal --no-self-update
-          rustup default 1.93.1
+          rustup toolchain install 1.94.1 --profile minimal --no-self-update
+          rustup default 1.94.1
 
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

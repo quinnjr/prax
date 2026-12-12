@@ -37,6 +37,25 @@
 //! }
 //! ```
 //!
+//! ## Driver versions
+//!
+//! prax-mongodb is built on the official `mongodb` 3.x driver and `bson` 3.x
+//! (TLS through rustls 0.23). Driver and BSON types it exposes (`Bson`,
+//! `Document`, `ObjectId`, `mongodb::Collection`, `mongodb::ClientSession`,
+//! ...) are those versions'. Compared with prax-mongodb 0.14, which used
+//! `mongodb` 2.8 and `bson` 2:
+//!
+//! - Driver calls take no trailing options argument; options are set on the
+//!   returned action (`collection.find(filter).limit(10).await`,
+//!   `collection.insert_one(doc).session(&mut session).await`).
+//! - [`MongoError::Bson`] wraps `bson::error::Error`, which bson 3 uses for
+//!   both directions; the separate `MongoError::BsonDe` variant is gone.
+//!   ObjectId parse failures still become [`MongoError::InvalidObjectId`].
+//! - [`FilterBuilder::by_id_str`] and [`filter::by_id_str`] return
+//!   `bson::error::Error` (was `bson::oid::Error`).
+//! - `bson::to_document` / `from_document` are now
+//!   `bson::serialize_to_document` / `deserialize_from_document`.
+//!
 //! ## Document Mapping
 //!
 //! Models can be mapped to MongoDB documents using serde:
