@@ -217,6 +217,13 @@ pub fn duckdb_value_to_json(value: Value) -> JsonValue {
             JsonValue::Object(obj)
         }
         Value::Union(u) => duckdb_value_to_json(*u),
+        // u128 does not fit a JSON number; keep it as text like HugeInt.
+        Value::UHugeInt(i) => JsonValue::String(i.to_string()),
+        // Geometry is WKB bytes; encode like a blob.
+        Value::Geometry(bytes) => JsonValue::String(bytes_to_hex(&bytes)),
+        // `Value` is `#[non_exhaustive]`; a variant added by a later duckdb
+        // release has no JSON mapping yet.
+        _ => JsonValue::Null,
     }
 }
 
@@ -267,15 +274,12 @@ pub fn duckdb_value_ref_to_json(value: ValueRef<'_>) -> JsonValue {
             nanos,
         } => JsonValue::String(format_interval(months, days, nanos)),
         // For complex types, convert to owned Value and then to JSON
-        ValueRef::List(..)
-        | ValueRef::Enum(..)
-        | ValueRef::Struct(..)
-        | ValueRef::Array(..)
-        | ValueRef::Map(..)
-        | ValueRef::Union(..) => {
-            // Use to_owned() to convert complex ValueRef types to Value
-            duckdb_value_to_json(value.to_owned())
-        }
+        ValueRef::UHugeInt(i) => JsonValue::String(i.to_string()),
+        ValueRef::Geometry(bytes) => JsonValue::String(bytes_to_hex(bytes)),
+        // Complex types (List, Enum, Struct, Array, Map, Union) and any
+        // variant a later duckdb release adds to this `#[non_exhaustive]`
+        // enum go through the owned `Value` conversion.
+        _ => duckdb_value_to_json(value.to_owned()),
     }
 }
 
