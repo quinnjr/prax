@@ -17,6 +17,14 @@ on:
         required: false
         default: ''
 
+# Every job states the token scopes it needs; nothing is granted by default.
+permissions: {}
+
+# Scheduled and manual runs never overlap for the same ref.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -24,6 +32,8 @@ jobs:
   fuzz:
     name: Fuzz ${{ matrix.target }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -37,15 +47,17 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: llvm-tools-preview
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update --component llvm-tools-preview
+          rustup default nightly
 
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -53,7 +65,7 @@ jobs:
           key: ${{ runner.os }}-cargo-fuzz-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Cache fuzz corpus
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz/corpus
           key: ${{ runner.os }}-fuzz-corpus-${{ matrix.target }}-${{ github.run_number }}
@@ -65,9 +77,11 @@ jobs:
 
       - name: Check if target should run
         id: check
+        env:
+          INPUT_TARGET: ${{ github.event.inputs.target }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
-          TARGET="${{ github.event.inputs.target }}"
-          if [ -z "$TARGET" ] || [ "$TARGET" = "${{ matrix.target }}" ]; then
+          if [ -z "$INPUT_TARGET" ] || [ "$INPUT_TARGET" = "$MATRIX_TARGET" ]; then
             echo "should_run=true" >> $GITHUB_OUTPUT
           else
             echo "should_run=false" >> $GITHUB_OUTPUT
@@ -76,19 +90,24 @@ jobs:
       - name: Run fuzzer
         if: steps.check.outputs.should_run == 'true'
         working-directory: fuzz
+        env:
+          INPUT_DURATION: ${{ github.event.inputs.duration }}
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
-          DURATION="${{ github.event.inputs.duration }}"
-          DURATION="${DURATION:-300}"
+          DURATION="${INPUT_DURATION:-300}"
+          case "$DURATION" in
+            ''|*[!0-9]*) echo "::error::duration must be a whole number of seconds"; exit 1 ;;
+          esac
 
-          echo "Fuzzing ${{ matrix.target }} for ${DURATION}s"
-          cargo +nightly fuzz run ${{ matrix.target }} -- \
-            -max_total_time=${DURATION} \
+          echo "Fuzzing ${MATRIX_TARGET} for ${DURATION}s"
+          cargo +nightly fuzz run "$MATRIX_TARGET" -- \
+            -max_total_time="${DURATION}" \
             -print_final_stats=1 \
             -dict=dict/schema.dict || true
 
       - name: Upload corpus
         if: steps.check.outputs.should_run == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: corpus-${{ matrix.target }}
           path: fuzz/corpus/${{ matrix.target }}/
@@ -97,18 +116,20 @@ jobs:
       - name: Check for crashes
         if: steps.check.outputs.should_run == 'true'
         id: crashes
+        env:
+          MATRIX_TARGET: ${{ matrix.target }}
         run: |
-          CRASH_DIR="fuzz/artifacts/${{ matrix.target }}"
-          if [ -d "$CRASH_DIR" ] && [ "$(ls -A $CRASH_DIR 2>/dev/null)" ]; then
+          CRASH_DIR="fuzz/artifacts/${MATRIX_TARGET}"
+          if [ -d "$CRASH_DIR" ] && [ "$(ls -A "$CRASH_DIR" 2>/dev/null)" ]; then
             echo "has_crashes=true" >> $GITHUB_OUTPUT
-            echo "::error::Crashes found in ${{ matrix.target }}"
+            echo "::error::Crashes found in ${MATRIX_TARGET}"
           else
             echo "has_crashes=false" >> $GITHUB_OUTPUT
           fi
 
       - name: Upload crashes
         if: steps.crashes.outputs.has_crashes == 'true'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crashes-${{ matrix.target }}
           path: fuzz/artifacts/${{ matrix.target }}/
@@ -117,23 +138,27 @@ jobs:
   coverage:
     name: Fuzz Coverage Report
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     needs: fuzz
     if: always()
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: llvm-tools-preview
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update --component llvm-tools-preview
+          rustup default nightly
 
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz
 
       - name: Download all corpus artifacts
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: corpus-*
           path: fuzz/corpus/
@@ -166,12 +191,14 @@ jobs:
   notify-crashes:
     name: Notify on Crashes
     runs-on: ubuntu-latest
+    permissions:
+      issues: write # open an issue describing the crashes
     needs: fuzz
     if: failure()
 
     steps:
       - name: Create issue for crashes
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
             const targets = [

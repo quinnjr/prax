@@ -8,6 +8,15 @@ on:
   # Allow manual trigger
   workflow_dispatch:
 
+# Every job states the token scopes it needs; nothing is granted by default.
+permissions: {}
+
+# A newer push to the same pull request supersedes the running checks; pushes
+# to main/develop always run to completion.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
@@ -17,16 +26,20 @@ jobs:
   leak-detection:
     name: Leak Detection
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
 
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -51,11 +64,17 @@ jobs:
   valgrind:
     name: Valgrind Analysis
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
 
       - name: Install Valgrind
         run: |
@@ -63,7 +82,7 @@ jobs:
           sudo apt-get install -y valgrind
 
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -106,7 +125,7 @@ jobs:
         continue-on-error: true
 
       - name: Upload Valgrind output
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: valgrind-output
@@ -117,16 +136,20 @@ jobs:
   asan:
     name: AddressSanitizer
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust nightly
-        uses: dtolnay/rust-toolchain@nightly
-        with:
-          components: rust-src
+        run: |
+          rustup toolchain install nightly --profile minimal --no-self-update --component rust-src
+          rustup default nightly
 
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -149,14 +172,20 @@ jobs:
   memory-usage:
     name: Memory Usage Analysis
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
 
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -198,14 +227,20 @@ jobs:
   dhat-profile:
     name: DHAT Heap Profiling
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
 
       - name: Cache cargo registry
-        uses: actions/cache@v5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -229,7 +264,7 @@ jobs:
         continue-on-error: true
 
       - name: Upload DHAT output
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: dhat-heap-profile
@@ -240,12 +275,17 @@ jobs:
   summary:
     name: Memory Check Summary
     runs-on: ubuntu-latest
+    # Only reads the other jobs' results; needs no token scopes.
+    permissions: {}
     needs: [leak-detection, memory-usage]
     if: always()
     steps:
       - name: Check results
+        env:
+          LEAK_DETECTION_RESULT: ${{ needs.leak-detection.result }}
+          MEMORY_USAGE_RESULT: ${{ needs.memory-usage.result }}
         run: |
-          if [ "${{ needs.leak-detection.result }}" == "failure" ]; then
+          if [ "$LEAK_DETECTION_RESULT" == "failure" ]; then
             echo "::error::Leak detection tests failed"
             exit 1
           fi
@@ -253,6 +293,6 @@ jobs:
           echo "Memory checks completed successfully"
           echo "## Memory Check Summary" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "- Leak Detection: ${{ needs.leak-detection.result }}" >> $GITHUB_STEP_SUMMARY
-          echo "- Memory Usage Analysis: ${{ needs.memory-usage.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Leak Detection: ${LEAK_DETECTION_RESULT}" >> $GITHUB_STEP_SUMMARY
+          echo "- Memory Usage Analysis: ${MEMORY_USAGE_RESULT}" >> $GITHUB_STEP_SUMMARY
 
