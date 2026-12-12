@@ -1,7 +1,7 @@
 //! `ScyllaDB` connection management.
 
 use parking_lot::RwLock;
-use scylla::Session;
+use scylla::client::session::Session;
 use std::sync::Arc;
 
 use crate::config::{ConsistencyLevel, ScyllaConfig, SerialConsistencyLevel};
@@ -79,7 +79,10 @@ impl ScyllaConnection {
     }
 
     /// Execute a raw CQL query.
-    pub async fn execute_raw(&self, query: &str) -> ScyllaResult<scylla::QueryResult> {
+    pub async fn execute_raw(
+        &self,
+        query: &str,
+    ) -> ScyllaResult<scylla::response::query_result::QueryResult> {
         self.session
             .query_unpaged(query, &[])
             .await
@@ -90,7 +93,7 @@ impl ScyllaConnection {
     pub async fn prepare(
         &self,
         query: &str,
-    ) -> ScyllaResult<scylla::prepared_statement::PreparedStatement> {
+    ) -> ScyllaResult<scylla::statement::prepared::PreparedStatement> {
         self.session.prepare(query).await.map_err(Into::into)
     }
 }
@@ -123,7 +126,7 @@ impl std::fmt::Debug for ScyllaConnection {
 
 /// Connect to a `ScyllaDB` cluster.
 pub async fn connect(config: ScyllaConfig) -> ScyllaResult<ScyllaConnection> {
-    use scylla::SessionBuilder;
+    use scylla::client::session_builder::SessionBuilder;
 
     // TLS: with the `ssl` cargo feature, build an openssl `SslContext` with
     // client-side peer verification (OpenSSL's default system root store).
@@ -155,7 +158,7 @@ pub async fn connect(config: ScyllaConfig) -> ScyllaResult<ScyllaConnection> {
 
     #[cfg(feature = "ssl")]
     {
-        builder = builder.ssl_context(ssl_context);
+        builder = builder.tls_context(ssl_context);
     }
 
     // Set default keyspace
@@ -170,7 +173,7 @@ pub async fn connect(config: ScyllaConfig) -> ScyllaResult<ScyllaConnection> {
 
     // Build the default execution profile: request timeout, consistency, serial
     // consistency, and (optionally) datacenter-aware load balancing.
-    let mut profile_builder = scylla::execution_profile::ExecutionProfile::builder()
+    let mut profile_builder = scylla::client::execution_profile::ExecutionProfile::builder()
         .request_timeout(Some(config.request_timeout()))
         .consistency(map_consistency(config.consistency()))
         .serial_consistency(config.serial_consistency().map(map_serial_consistency));
@@ -178,7 +181,7 @@ pub async fn connect(config: ScyllaConfig) -> ScyllaResult<ScyllaConnection> {
     // Set local datacenter if specified
     if let Some(dc) = config.local_datacenter() {
         profile_builder = profile_builder.load_balancing_policy(
-            scylla::load_balancing::DefaultPolicy::builder()
+            scylla::policies::load_balancing::DefaultPolicy::builder()
                 .prefer_datacenter(dc.to_string())
                 .build(),
         );
@@ -188,23 +191,22 @@ pub async fn connect(config: ScyllaConfig) -> ScyllaResult<ScyllaConnection> {
 
     // Set per-node pool size
     if let Some(size) = std::num::NonZeroUsize::new(config.pool_size()) {
-        builder = builder.pool_size(scylla::transport::session::PoolSize::PerHost(size));
+        builder = builder.pool_size(scylla::client::PoolSize::PerHost(size));
     }
 
-    // scylla 0.14's `SessionBuilder` has no application-name option (newer driver
-    // versions do), so this config field cannot be honored.
+    // Report the application name to the cluster (visible in
+    // `system_views.clients`).
     if let Some(name) = config.application_name() {
-        tracing::warn!(
-            application_name = name,
-            "application_name is not supported by scylla 0.14 SessionBuilder and will not be applied"
+        builder = builder.custom_identity(
+            scylla::client::SelfIdentity::new().with_application_name(name.to_owned()),
         );
     }
 
     // Set compression
     if let Some(compression) = config.compression() {
         let compression = match compression.to_lowercase().as_str() {
-            "lz4" => Some(scylla::transport::Compression::Lz4),
-            "snappy" => Some(scylla::transport::Compression::Snappy),
+            "lz4" => Some(scylla::client::Compression::Lz4),
+            "snappy" => Some(scylla::client::Compression::Snappy),
             _ => None, // No compression
         };
         builder = builder.compression(compression);
@@ -217,27 +219,25 @@ pub async fn connect(config: ScyllaConfig) -> ScyllaResult<ScyllaConnection> {
 }
 
 /// Map the config consistency level to the scylla driver's.
-fn map_consistency(level: ConsistencyLevel) -> scylla::frame::types::Consistency {
+fn map_consistency(level: ConsistencyLevel) -> scylla::statement::Consistency {
     match level {
-        ConsistencyLevel::Any => scylla::frame::types::Consistency::Any,
-        ConsistencyLevel::One => scylla::frame::types::Consistency::One,
-        ConsistencyLevel::Two => scylla::frame::types::Consistency::Two,
-        ConsistencyLevel::Three => scylla::frame::types::Consistency::Three,
-        ConsistencyLevel::Quorum => scylla::frame::types::Consistency::Quorum,
-        ConsistencyLevel::All => scylla::frame::types::Consistency::All,
-        ConsistencyLevel::LocalQuorum => scylla::frame::types::Consistency::LocalQuorum,
-        ConsistencyLevel::EachQuorum => scylla::frame::types::Consistency::EachQuorum,
-        ConsistencyLevel::LocalOne => scylla::frame::types::Consistency::LocalOne,
+        ConsistencyLevel::Any => scylla::statement::Consistency::Any,
+        ConsistencyLevel::One => scylla::statement::Consistency::One,
+        ConsistencyLevel::Two => scylla::statement::Consistency::Two,
+        ConsistencyLevel::Three => scylla::statement::Consistency::Three,
+        ConsistencyLevel::Quorum => scylla::statement::Consistency::Quorum,
+        ConsistencyLevel::All => scylla::statement::Consistency::All,
+        ConsistencyLevel::LocalQuorum => scylla::statement::Consistency::LocalQuorum,
+        ConsistencyLevel::EachQuorum => scylla::statement::Consistency::EachQuorum,
+        ConsistencyLevel::LocalOne => scylla::statement::Consistency::LocalOne,
     }
 }
 
 /// Map the config serial consistency level to the scylla driver's.
-fn map_serial_consistency(
-    level: SerialConsistencyLevel,
-) -> scylla::frame::types::SerialConsistency {
+fn map_serial_consistency(level: SerialConsistencyLevel) -> scylla::statement::SerialConsistency {
     match level {
-        SerialConsistencyLevel::Serial => scylla::frame::types::SerialConsistency::Serial,
-        SerialConsistencyLevel::LocalSerial => scylla::frame::types::SerialConsistency::LocalSerial,
+        SerialConsistencyLevel::Serial => scylla::statement::SerialConsistency::Serial,
+        SerialConsistencyLevel::LocalSerial => scylla::statement::SerialConsistency::LocalSerial,
     }
 }
 
@@ -310,7 +310,7 @@ mod tests {
 
     #[test]
     fn test_map_consistency() {
-        use scylla::frame::types::Consistency as S;
+        use scylla::statement::Consistency as S;
 
         assert_eq!(map_consistency(ConsistencyLevel::Any), S::Any);
         assert_eq!(map_consistency(ConsistencyLevel::One), S::One);
@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn test_map_serial_consistency() {
-        use scylla::frame::types::SerialConsistency as S;
+        use scylla::statement::SerialConsistency as S;
 
         assert_eq!(
             map_serial_consistency(SerialConsistencyLevel::Serial),

@@ -2,10 +2,10 @@
 //!
 //! Provides high-level operations for interacting with `ScyllaDB`.
 
-use scylla::batch::Batch;
-use scylla::query::Query;
 use scylla::serialize::batch::BatchValues;
 use scylla::serialize::row::SerializeRow;
+use scylla::statement::batch::Batch;
+use scylla::statement::unprepared::Statement;
 use std::marker::PhantomData;
 
 use crate::error::{ScyllaError, ScyllaResult};
@@ -36,7 +36,7 @@ impl ScyllaEngine {
     ) -> ScyllaResult<Vec<T>> {
         let result = self.pool.execute(cql, values).await?;
 
-        let rows = result.rows.unwrap_or_default();
+        let rows = crate::row::into_rows(result)?;
         rows.into_iter().map(|row| T::from_row(&row)).collect()
     }
 
@@ -48,7 +48,7 @@ impl ScyllaEngine {
     ) -> ScyllaResult<Option<T>> {
         let result = self.pool.execute(cql, values).await?;
 
-        let rows = result.rows.unwrap_or_default();
+        let rows = crate::row::into_rows(result)?;
         match rows.len() {
             0 => Ok(None),
             1 => Ok(Some(T::from_row(&rows[0])?)),
@@ -74,7 +74,10 @@ impl ScyllaEngine {
     }
 
     /// Execute a raw CQL query without preparing.
-    pub async fn execute_raw(&self, cql: &str) -> ScyllaResult<scylla::QueryResult> {
+    pub async fn execute_raw(
+        &self,
+        cql: &str,
+    ) -> ScyllaResult<scylla::response::query_result::QueryResult> {
         self.pool.query(cql, &[]).await
     }
 
@@ -161,13 +164,12 @@ impl ScyllaEngine {
         let result = self.pool.execute(&cql, values).await?;
 
         // Check if the operation was applied
-        if let Some(rows) = result.rows {
-            if let Some(first_row) = rows.first() {
-                // The [applied] column is the first column in LWT results
-                if let Some(applied) = first_row.columns.first() {
-                    if let Some(scylla::frame::response::result::CqlValue::Boolean(v)) = applied {
-                        return Ok(*v);
-                    }
+        let rows = crate::row::into_rows(result)?;
+        if let Some(first_row) = rows.first() {
+            // The [applied] column is the first column in LWT results
+            if let Some(applied) = first_row.columns.first() {
+                if let Some(scylla::value::CqlValue::Boolean(v)) = applied {
+                    return Ok(*v);
                 }
             }
         }
@@ -191,12 +193,11 @@ impl ScyllaEngine {
         let result = self.pool.execute(&cql, values).await?;
 
         // Check if the operation was applied
-        if let Some(rows) = result.rows {
-            if let Some(first_row) = rows.first() {
-                if let Some(applied) = first_row.columns.first() {
-                    if let Some(scylla::frame::response::result::CqlValue::Boolean(v)) = applied {
-                        return Ok(*v);
-                    }
+        let rows = crate::row::into_rows(result)?;
+        if let Some(first_row) = rows.first() {
+            if let Some(applied) = first_row.columns.first() {
+                if let Some(scylla::value::CqlValue::Boolean(v)) = applied {
+                    return Ok(*v);
                 }
             }
         }
@@ -220,15 +221,14 @@ impl ScyllaEngine {
 
         let result = self.pool.execute(&cql, values).await?;
 
-        if let Some(rows) = result.rows {
-            if let Some(first_row) = rows.first() {
-                if let Some(count) = first_row.columns.first() {
-                    if let Some(scylla::frame::response::result::CqlValue::BigInt(v)) = count {
-                        return Ok(*v);
-                    }
-                    if let Some(scylla::frame::response::result::CqlValue::Counter(v)) = count {
-                        return Ok(v.0);
-                    }
+        let rows = crate::row::into_rows(result)?;
+        if let Some(first_row) = rows.first() {
+            if let Some(count) = first_row.columns.first() {
+                if let Some(scylla::value::CqlValue::BigInt(v)) = count {
+                    return Ok(*v);
+                }
+                if let Some(scylla::value::CqlValue::Counter(v)) = count {
+                    return Ok(v.0);
                 }
             }
         }
@@ -249,7 +249,7 @@ impl ScyllaEngine {
         // aggregating every matching row with COUNT(*).
         let cql = format!("SELECT * FROM {table} WHERE {where_clause} LIMIT 1");
         let result = self.pool.execute(&cql, values).await?;
-        Ok(result.rows.is_some_and(|rows| !rows.is_empty()))
+        Ok(!crate::row::into_rows(result)?.is_empty())
     }
 
     /// Get a reference to the underlying pool.
@@ -273,7 +273,7 @@ impl ScyllaEngine {
         cql: &str,
         params: &[prax_query::filter::FilterValue],
     ) -> prax_query::QueryResult<Vec<T>> {
-        let cql_values: Vec<scylla::frame::response::result::CqlValue> = params
+        let cql_values: Vec<scylla::value::CqlValue> = params
             .iter()
             .map(super::types::ToCqlValue::to_cql)
             .collect::<ScyllaResult<_>>()
@@ -283,8 +283,8 @@ impl ScyllaEngine {
             .execute(cql, cql_values)
             .await
             .map_err(|e| prax_query::QueryError::database(e.to_string()).with_source(e))?;
-        let col_names: Vec<String> = result.col_specs().iter().map(|c| c.name.clone()).collect();
-        let rows = result.rows.unwrap_or_default();
+        let (col_names, rows) = crate::row::into_rows_with_column_names(result)
+            .map_err(|e| prax_query::QueryError::deserialization(e.to_string()).with_source(e))?;
         rows.into_iter()
             .map(|row| {
                 let r =
@@ -305,7 +305,7 @@ impl ScyllaEngine {
         cql: &str,
         params: &[prax_query::filter::FilterValue],
     ) -> prax_query::QueryResult<u64> {
-        let cql_values: Vec<scylla::frame::response::result::CqlValue> = params
+        let cql_values: Vec<scylla::value::CqlValue> = params
             .iter()
             .map(super::types::ToCqlValue::to_cql)
             .collect::<ScyllaResult<_>>()
@@ -487,7 +487,7 @@ impl prax_query::traits::QueryEngine for ScyllaEngine {
     ) -> prax_query::traits::BoxFuture<'_, prax_query::QueryResult<u64>> {
         let sql = sql.to_string();
         Box::pin(async move {
-            let cql_values: Vec<scylla::frame::response::result::CqlValue> = params
+            let cql_values: Vec<scylla::value::CqlValue> = params
                 .iter()
                 .map(super::types::ToCqlValue::to_cql)
                 .collect::<ScyllaResult<_>>()
@@ -497,14 +497,16 @@ impl prax_query::traits::QueryEngine for ScyllaEngine {
                 .execute(&sql, cql_values)
                 .await
                 .map_err(|e| prax_query::QueryError::database(e.to_string()).with_source(e))?;
-            let rows = result.rows.unwrap_or_default();
+            let rows = crate::row::into_rows(result).map_err(|e| {
+                prax_query::QueryError::deserialization(e.to_string()).with_source(e)
+            })?;
             let first = rows.into_iter().next().ok_or_else(|| {
                 prax_query::QueryError::deserialization("count returned no row".to_string())
             })?;
             // COUNT(*) in CQL returns a single BigInt column.
             match first.columns.first() {
-                Some(Some(scylla::frame::response::result::CqlValue::BigInt(n))) => Ok(*n as u64),
-                Some(Some(scylla::frame::response::result::CqlValue::Int(n))) => Ok(*n as u64),
+                Some(Some(scylla::value::CqlValue::BigInt(n))) => Ok(*n as u64),
+                Some(Some(scylla::value::CqlValue::Int(n))) => Ok(*n as u64),
                 _ => Err(prax_query::QueryError::deserialization(
                     "count column missing or wrong type in CQL result".to_string(),
                 )),
@@ -541,28 +543,28 @@ impl ScyllaBatch {
     /// Create a logged batch (atomic, with a performance cost).
     #[must_use]
     pub fn logged(mut self) -> Self {
-        self.batch = Batch::new(scylla::batch::BatchType::Logged);
+        self.batch = Batch::new(scylla::statement::batch::BatchType::Logged);
         self
     }
 
     /// Create an unlogged batch (not atomic, but faster).
     #[must_use]
     pub fn unlogged(mut self) -> Self {
-        self.batch = Batch::new(scylla::batch::BatchType::Unlogged);
+        self.batch = Batch::new(scylla::statement::batch::BatchType::Unlogged);
         self
     }
 
     /// Create a counter batch.
     #[must_use]
     pub fn counter(mut self) -> Self {
-        self.batch = Batch::new(scylla::batch::BatchType::Counter);
+        self.batch = Batch::new(scylla::statement::batch::BatchType::Counter);
         self
     }
 
     /// Add a statement to the batch.
     #[must_use]
     pub fn add(mut self, cql: &str) -> Self {
-        self.batch.append_statement(Query::new(cql));
+        self.batch.append_statement(Statement::new(cql));
         self.statements.push(cql.to_string());
         self
     }

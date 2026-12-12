@@ -189,8 +189,7 @@ let applied = engine.update_if(
 
 ## Features
 
-- `ssl` - Enable SSL/TLS support
-- `cloud` - Enable ScyllaDB Cloud support
+- `ssl` - Enable SSL/TLS support (OpenSSL, via scylla's `openssl-010` feature)
 
 ## License
 

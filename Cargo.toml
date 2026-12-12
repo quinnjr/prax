@@ -116,7 +116,9 @@ pgvector = { version = "0.4", features = ["postgres"] }
 duckdb = { version = "1.20001", features = ["bundled", "json", "parquet", "serde_json", "uuid"] }
 
 # ScyllaDB (high-performance Cassandra-compatible)
-scylla = "0.14"
+# scylla 1.x: 0.14 pulled in serde_yaml / unsafe-libyaml (RUSTSEC-2024-0449)
+# through its removed `cloud` feature.
+scylla = "1.10"
 
 # Apache Cassandra driver (pure Rust)
 cdrs-tokio = "9.0"

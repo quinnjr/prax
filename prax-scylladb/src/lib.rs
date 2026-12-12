@@ -40,6 +40,25 @@
 //! }
 //! ```
 //!
+//! ## Driver versions
+//!
+//! prax-scylladb is built on the `scylla` 1.x driver (1.10). Compared with
+//! prax-scylladb 0.14, which used scylla 0.14:
+//!
+//! - [`ScyllaPool::query`], [`ScyllaPool::execute`],
+//!   [`ScyllaEngine::execute_raw`] and [`ScyllaConnection::execute_raw`]
+//!   return scylla 1.x's `scylla::response::query_result::QueryResult`,
+//!   which deserializes rows on demand instead of carrying a `rows` field.
+//!   Use [`into_rows`] (or [`into_rows_with_column_names`]) to get the
+//!   untyped rows.
+//! - [`ScyllaPool::session`] returns `scylla::client::session::Session`, and
+//!   [`ScyllaPool::prepare`] `scylla::statement::prepared::PreparedStatement`.
+//! - [`FromScyllaRow::from_row`] takes `scylla::value::Row`; `CqlValue` and
+//!   the `Cql*` value types now live in `scylla::value`.
+//! - The `cloud` feature is gone (scylla 1.x dropped `ScyllaDB` Cloud
+//!   bundles); `ssl` maps to scylla's `openssl-010` feature.
+//! - `ScyllaConfig::application_name` is now sent to the cluster.
+//!
 //! ## Configuration
 //!
 //! ```rust
@@ -129,7 +148,7 @@ pub use connection::ScyllaConnection;
 pub use engine::{ScyllaBatch, ScyllaEngine};
 pub use error::{ScyllaError, ScyllaResult};
 pub use pool::ScyllaPool;
-pub use row::FromScyllaRow;
+pub use row::{FromScyllaRow, into_rows, into_rows_with_column_names};
 pub use types::{ScyllaValue, ToCqlValue};
 
 /// Prelude module for convenient imports.

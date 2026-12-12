@@ -16,7 +16,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use prax_scylladb::ScyllaPool;
-use scylla::frame::response::result::CqlValue;
+use scylla::value::CqlValue;
 
 static TABLE_COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -96,7 +96,7 @@ async fn e2e_crud_roundtrip() {
         )
         .await
         .expect("select");
-    let rows = result.rows.expect("rows");
+    let rows = prax_scylladb::into_rows(result).expect("rows");
     assert_eq!(rows.len(), 1);
     let r = &rows[0];
     let name = r.columns[0].as_ref().and_then(|v| v.as_text()).cloned();
@@ -118,7 +118,7 @@ async fn e2e_crud_roundtrip() {
         )
         .await
         .expect("select 2");
-    let rows = result.rows.expect("rows");
+    let rows = prax_scylladb::into_rows(result).expect("rows");
     let score = rows[0].columns[0].as_ref().and_then(|v| v.as_int());
     assert_eq!(score, Some(100));
 
@@ -136,7 +136,7 @@ async fn e2e_crud_roundtrip() {
         )
         .await
         .expect("select 3");
-    assert!(result.rows.unwrap_or_default().is_empty());
+    assert!(prax_scylladb::into_rows(result).expect("rows").is_empty());
 
     drop_table(&pool, &table).await;
 }
@@ -172,7 +172,7 @@ async fn e2e_lightweight_transaction_insert_if_not_exists() {
         )
         .await
         .expect("lwt1");
-    let rows = result.rows.expect("rows");
+    let rows = prax_scylladb::into_rows(result).expect("rows");
     let applied = rows[0].columns[0].as_ref().and_then(|v| match v {
         CqlValue::Boolean(b) => Some(*b),
         _ => None,
@@ -187,7 +187,7 @@ async fn e2e_lightweight_transaction_insert_if_not_exists() {
         )
         .await
         .expect("lwt2");
-    let rows = result.rows.expect("rows");
+    let rows = prax_scylladb::into_rows(result).expect("rows");
     let applied = rows[0].columns[0].as_ref().and_then(|v| match v {
         CqlValue::Boolean(b) => Some(*b),
         _ => None,
@@ -202,7 +202,7 @@ async fn e2e_lightweight_transaction_insert_if_not_exists() {
         )
         .await
         .expect("select");
-    let rows = result.rows.expect("rows");
+    let rows = prax_scylladb::into_rows(result).expect("rows");
     let v = rows[0].columns[0]
         .as_ref()
         .and_then(|v| v.as_text())
@@ -256,7 +256,7 @@ async fn e2e_logged_batch_atomicity() {
         .query(&format!("SELECT COUNT(*) FROM prax_test.{table}"), ())
         .await
         .expect("count");
-    let rows = result.rows.expect("rows");
+    let rows = prax_scylladb::into_rows(result).expect("rows");
     let count = rows[0].columns[0].as_ref().and_then(|v| match v {
         CqlValue::BigInt(n) => Some(*n),
         _ => None,

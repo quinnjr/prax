@@ -9,7 +9,7 @@ repository = "https://github.com/quinnjr/prax"
 documentation = "https://docs.rs/prax-scylladb"
 keywords = ["orm", "scylladb", "cassandra", "database", "async"]
 categories = ["database", "asynchronous"]
-rust-version = "1.85"
+rust-version = "1.94"
 
 [dependencies]
 # Internal crates
@@ -23,8 +23,9 @@ async-trait = { workspace = true }
 # ScyllaDB driver
 scylla = { workspace = true }
 
-# TLS support: scylla 0.14's `ssl_context` takes an openssl `SslContext` but
-# does not re-export the crate, so the binding needs `openssl` directly.
+# TLS support: scylla's `tls_context` takes an openssl `SslContext` (via its
+# `openssl-010` feature) but does not re-export the crate, so the binding
+# needs `openssl` directly.
 openssl = { version = "0.10", optional = true }
 
 # Serialization
@@ -67,6 +68,5 @@ harness = false
 
 [features]
 default = []
-ssl = ["scylla/ssl", "dep:openssl"]
-cloud = ["scylla/cloud"]
+ssl = ["scylla/openssl-010", "dep:openssl"]
 

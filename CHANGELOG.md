@@ -59,6 +59,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   returns a tiberius 0.13 `Config`, `MssqlError::SqlServer` wraps a tiberius
   0.13 error, and `MssqlConnection::inner()` returns a bb8-tiberius 0.17
   pooled connection. prax-mssql's MSRV is now Rust 1.88 (tiberius 0.13's).
+- **scylladb**: prax-scylladb moves from `scylla` 0.14 to `scylla` 1.10.
+  scylla 0.14's `cloud` feature pulled in `serde_yaml` and the unmaintained
+  `unsafe-libyaml` (RUSTSEC-2024-0449); scylla 1.x drops both.
+  - `ScyllaPool::query` / `execute`, `ScyllaEngine::execute_raw` and
+    `ScyllaConnection::execute_raw` return scylla 1.x's `QueryResult`, which
+    has no `rows` field: use the new `prax_scylladb::into_rows` (or
+    `into_rows_with_column_names`) to collect untyped rows.
+  - Driver types exposed by prax-scylladb move to their 1.x paths:
+    `scylla::client::session::Session`,
+    `scylla::statement::prepared::PreparedStatement`, and
+    `scylla::value::{Row, CqlValue, ...}` (used by `FromScyllaRow::from_row`
+    and `ScyllaValue`).
+  - The `cloud` cargo feature is removed (scylla 1.x has no ScyllaDB Cloud
+    bundle support); `ssl` now enables scylla's `openssl-010` feature.
+  - `ScyllaConfig::application_name` is now reported to the cluster instead
+    of being ignored with a warning.
 
 ### Changed
 

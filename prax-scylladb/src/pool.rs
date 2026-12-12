@@ -6,7 +6,7 @@
 
 use lru::LruCache;
 use parking_lot::Mutex;
-use scylla::Session;
+use scylla::client::session::Session;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -37,7 +37,7 @@ pub struct ScyllaPool {
     /// capped at [`PREPARED_CACHE_CAPACITY`] entries. A `Mutex` (not an
     /// `RwLock`) is used because every cache hit mutates the LRU order —
     /// there is no read-only path.
-    prepared_cache: Arc<Mutex<LruCache<String, scylla::prepared_statement::PreparedStatement>>>,
+    prepared_cache: Arc<Mutex<LruCache<String, scylla::statement::prepared::PreparedStatement>>>,
 }
 
 impl ScyllaPool {
@@ -99,7 +99,7 @@ impl ScyllaPool {
         &self,
         query: &str,
         values: impl scylla::serialize::row::SerializeRow,
-    ) -> ScyllaResult<scylla::QueryResult> {
+    ) -> ScyllaResult<scylla::response::query_result::QueryResult> {
         self.connection
             .session()
             .query_unpaged(query, values)
@@ -112,7 +112,7 @@ impl ScyllaPool {
         &self,
         query: &str,
         values: V,
-    ) -> ScyllaResult<scylla::QueryResult> {
+    ) -> ScyllaResult<scylla::response::query_result::QueryResult> {
         let prepared = self.prepare(query).await?;
         self.connection
             .session()
@@ -128,7 +128,7 @@ impl ScyllaPool {
     pub async fn prepare(
         &self,
         query: &str,
-    ) -> ScyllaResult<scylla::prepared_statement::PreparedStatement> {
+    ) -> ScyllaResult<scylla::statement::prepared::PreparedStatement> {
         // `LruCache::get` mutates the recency order, so the lock is
         // exclusive even on the hit path.
         if let Some(stmt) = self.prepared_cache.lock().get(query) {
