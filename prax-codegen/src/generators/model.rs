@@ -22,6 +22,22 @@ use super::inputs::where_unique_input::UniqueColumn;
 use super::{generate_doc_comment, pascal_ident, snake_ident};
 use crate::types::field_type_to_rust;
 
+/// `Default` value for a required scalar field of the legacy `CreateInput`.
+///
+/// The `time` types have no `Default` impl, so required temporal fields get
+/// the values chrono's `Default` impls produced: the Unix epoch, 1970-01-01
+/// and midnight.
+fn required_field_default(field_type: &FieldType) -> TokenStream {
+    match field_type {
+        FieldType::Scalar(ScalarType::DateTime) => quote! { ::time::OffsetDateTime::UNIX_EPOCH },
+        FieldType::Scalar(ScalarType::Date) => {
+            quote! { ::time::OffsetDateTime::UNIX_EPOCH.date() }
+        }
+        FieldType::Scalar(ScalarType::Time) => quote! { ::time::Time::MIDNIGHT },
+        _ => quote! { ::core::default::Default::default() },
+    }
+}
+
 /// Map a `ScalarType` to the string key used by `filter_category_for`.
 fn scalar_type_name(s: &ScalarType) -> &'static str {
     match s {
@@ -441,6 +457,25 @@ pub fn generate_model_module_with_style(
         })
         .collect();
 
+    // `CreateInput` implements `Default` by hand: required temporal fields
+    // are `time` types, which have no `Default` impl.
+    let create_field_defaults: Vec<_> = model
+        .fields
+        .values()
+        .filter(|f| is_mutable_scalar(f))
+        .map(|field| {
+            let field_name = snake_ident(field.name());
+            let attrs = field.extract_attributes();
+            let is_optional = field.modifier.is_optional() || attrs.default.is_some();
+            let value = if is_optional {
+                quote! { ::core::default::Default::default() }
+            } else {
+                required_field_default(&field.field_type)
+            };
+            quote! { #field_name: #value }
+        })
+        .collect();
+
     // Generate UpdateInput fields (all optional)
     let update_fields: Vec<_> = model
         .fields
@@ -574,7 +609,7 @@ pub fn generate_model_module_with_style(
                 #[graphql(name = #model_name_str)]
             },
             quote! {
-                #[derive(Debug, Clone, Default, Serialize, Deserialize, async_graphql::InputObject)]
+                #[derive(Debug, Clone, Serialize, Deserialize, async_graphql::InputObject)]
                 #[graphql(name = "CreateInput")]
             },
             quote! {
@@ -585,7 +620,7 @@ pub fn generate_model_module_with_style(
     } else {
         (
             quote! { #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] },
-            quote! { #[derive(Debug, Clone, Default, Serialize, Deserialize)] },
+            quote! { #[derive(Debug, Clone, Serialize, Deserialize)] },
             quote! { #[derive(Debug, Clone, Default, Serialize, Deserialize)] },
         )
     };
@@ -737,6 +772,14 @@ pub fn generate_model_module_with_style(
             #create_input_derives
             pub struct CreateInput {
                 #(#create_fields,)*
+            }
+
+            impl ::core::default::Default for CreateInput {
+                fn default() -> Self {
+                    Self {
+                        #(#create_field_defaults,)*
+                    }
+                }
             }
 
             /// Input type for updating a record.
@@ -1227,6 +1270,52 @@ mod tests {
         ));
         schema.add_model(user);
         schema
+    }
+
+    #[test]
+    fn create_input_default_is_hand_written_for_required_time_fields() {
+        let mut schema = Schema::new();
+        let mut event = Model::new(make_ident("Event"), make_span());
+        event.add_field(Field::new(
+            make_ident("id"),
+            FieldType::Scalar(ScalarType::Int),
+            TypeModifier::Required,
+            vec![
+                Attribute::simple(make_ident("id"), make_span()),
+                Attribute::simple(make_ident("auto"), make_span()),
+            ],
+            make_span(),
+        ));
+        for (name, scalar) in [
+            ("at", ScalarType::DateTime),
+            ("on", ScalarType::Date),
+            ("starts", ScalarType::Time),
+        ] {
+            event.add_field(Field::new(
+                make_ident(name),
+                FieldType::Scalar(scalar),
+                TypeModifier::Required,
+                vec![],
+                make_span(),
+            ));
+        }
+        event.add_field(Field::new(
+            make_ident("ends"),
+            FieldType::Scalar(ScalarType::Time),
+            TypeModifier::Optional,
+            vec![],
+            make_span(),
+        ));
+        schema.add_model(event);
+
+        let code = generate_model_module(schema.get_model("Event").unwrap(), &schema)
+            .unwrap()
+            .to_string();
+        assert!(code.contains("impl :: core :: default :: Default for CreateInput"));
+        assert!(code.contains("at : :: time :: OffsetDateTime :: UNIX_EPOCH"));
+        assert!(code.contains("on : :: time :: OffsetDateTime :: UNIX_EPOCH . date ()"));
+        assert!(code.contains("starts : :: time :: Time :: MIDNIGHT"));
+        assert!(code.contains("ends : :: core :: default :: Default :: default ()"));
     }
 
     #[test]
