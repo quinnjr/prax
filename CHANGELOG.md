@@ -60,6 +60,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   0.13 error, and `MssqlConnection::inner()` returns a bb8-tiberius 0.17
   pooled connection. prax-mssql's MSRV is now Rust 1.88 (tiberius 0.13's).
 
+### Changed
+
+- **actix**: prax-actix depends on actix-web 4.22 with default features
+  off. It only uses actix-web's core types; the defaults pulled `cookie`
+  0.16 (RUSTSEC-2026-0594) and, through `http2`, `h2` 0.3
+  (RUSTSEC-2026-0258) into every prax-actix build. Applications enable the
+  actix-web features they use (cookies, http2, compression, ...) on their
+  own actix-web dependency, as before.
+- **profiling**: the `cpu-profiling` feature uses pprof 0.15 for sampling
+  and inferno 0.12 to render the flamegraph (`examples/profile_cpu.rs`),
+  instead of pprof's own `flamegraph` / `criterion` features, which pin
+  inferno 0.11 / quick-xml 0.26 (RUSTSEC-2026-0194, RUSTSEC-2026-0195) and
+  criterion 0.5. The flamegraph output is unchanged.
+- **deps**: mysql_async 0.37 (prax-mysql; drops lru 0.16, RUSTSEC-2026-0253,
+  and rustls-pemfile), rust_decimal 1.43 (drops the optional rkyv 0.7,
+  RUSTSEC-2026-0235, from Cargo.lock), and a `cargo update` that moves
+  anyhow, arrow, cxx, event-listener, memmap2 and rustix to patched
+  releases (RUSTSEC-2026-0190, -0442, -0202, -0221, -0186, -0486).
+  prax-import's benchmarks use the workspace criterion (0.8).
+- **cassandra**: TLS certificate and key files are parsed with
+  rustls-pki-types' `PemObject` instead of the unmaintained `rustls-pemfile`
+  (RUSTSEC-2025-0134). Accepted formats and error messages are unchanged.
+
 ## [0.14.0] - 2026-12-04
 
 ### Changed

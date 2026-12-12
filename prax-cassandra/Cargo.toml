@@ -24,13 +24,14 @@ async-trait = { workspace = true }
 cdrs-tokio = { workspace = true, features = ["rust-tls"] }
 
 # TLS support (rustls, matching the workspace TLS stack). `rust-tls` on
-# cdrs-tokio pulls tokio-rustls; the direct rustls/rustls-pemfile deps are
-# needed to build the ClientConfig (root store, client certs, and the
-# verify_hostname=false custom verifier).
+# cdrs-tokio pulls tokio-rustls; the direct rustls dep is needed to build the
+# ClientConfig (root store, client certs, and the verify_hostname=false
+# custom verifier). PEM files are parsed with rustls-pki-types' `PemObject`
+# (re-exported as `rustls::pki_types`), which replaces the unmaintained
+# rustls-pemfile (RUSTSEC-2025-0134).
 rustls = { version = "0.23" }
 tokio-rustls = "0.26"
 webpki-roots = "1"
-rustls-pemfile = "2"
 
 # Serialization
 serde = { workspace = true, features = ["derive"] }
