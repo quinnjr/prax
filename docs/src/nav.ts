@@ -192,6 +192,7 @@ export const navSections: NavSection[] = [
       { href: '/database/mssql', label: 'MSSQL', icon: circleIcon, iconFill: true },
       { href: '/database/mongodb', label: 'MongoDB', icon: circleIcon, iconFill: true },
       { href: '/database/duckdb', label: 'DuckDB', icon: barChartIcon },
+      { href: '/database/redb', label: 'redb', icon: circleIcon, iconFill: true },
       {
         href: '/database/migrations',
         label: 'Migrations',

@@ -57,7 +57,7 @@ if ! echo "$FIRST_LINE" | grep -qE "$PATTERN"; then
     echo "  revert   - Reverting a previous commit"
     echo ""
     echo "Valid scopes (examples):"
-    echo "  query, postgres, mysql, sqlite, mssql, mongodb, duckdb"
+    echo "  query, postgres, mysql, sqlite, mssql, mongodb, duckdb, redb"
     echo "  schema, codegen, migrate, cli, docs, deps, ci"
     echo ""
     echo "Examples:"
