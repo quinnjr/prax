@@ -9,6 +9,7 @@ use cdrs_tokio::cluster::{NodeAddress, NodeTcpConfigBuilder, TcpConnectionManage
 use cdrs_tokio::load_balancing::RoundRobinLoadBalancingStrategy;
 use cdrs_tokio::retry::{DefaultRetryPolicy, FallthroughRetryPolicy, RetryPolicy};
 use cdrs_tokio::transport::TransportTcp;
+use rustls::pki_types::pem::PemObject;
 
 use crate::auth::PreparedSaslAuthenticatorProvider;
 use crate::config::{CassandraAuth, CassandraConfig, RetryPolicyKind, TlsConfig};
@@ -303,7 +304,7 @@ fn build_tls_client_config(tls: &TlsConfig) -> CassandraResult<rustls::ClientCon
             let pem = std::fs::read(path).map_err(|e| {
                 CassandraError::Connection(format!("read ca_cert {}: {e}", path.display()))
             })?;
-            let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut pem.as_slice())
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&pem)
                 .collect::<Result<_, _>>()
                 .map_err(|e| {
                     CassandraError::Connection(format!(
@@ -372,7 +373,7 @@ fn read_pem_certs(
     let pem = std::fs::read(path).map_err(|e| {
         CassandraError::Connection(format!("read certificate {}: {e}", path.display()))
     })?;
-    let certs: Vec<_> = rustls_pemfile::certs(&mut pem.as_slice())
+    let certs: Vec<_> = rustls::pki_types::CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<_, _>>()
         .map_err(|e| {
             CassandraError::Connection(format!("parse certificate {} as PEM: {e}", path.display()))
@@ -392,13 +393,12 @@ fn read_pem_key(
 ) -> CassandraResult<rustls::pki_types::PrivateKeyDer<'static>> {
     let pem = std::fs::read(path)
         .map_err(|e| CassandraError::Connection(format!("read key {}: {e}", path.display())))?;
-    rustls_pemfile::private_key(&mut pem.as_slice())
-        .map_err(|e| {
-            CassandraError::Connection(format!("parse key {} as PEM: {e}", path.display()))
-        })?
-        .ok_or_else(|| {
+    rustls::pki_types::PrivateKeyDer::from_pem_slice(&pem).map_err(|e| match e {
+        rustls::pki_types::pem::Error::NoItemsFound => {
             CassandraError::Connection(format!("key {} contains no private key", path.display()))
-        })
+        }
+        e => CassandraError::Connection(format!("parse key {} as PEM: {e}", path.display())),
+    })
 }
 
 /// Certificate verifier that accepts everything — used only when
@@ -649,5 +649,47 @@ mod tests {
         assert!(validate_keyspace_identifier("1app").is_err());
         assert!(validate_keyspace_identifier("my app").is_err());
         assert!(validate_keyspace_identifier(&"a".repeat(49)).is_err());
+    }
+
+    // Self-signed P-256 test certificate and its PKCS#8 key (CN=prax-test).
+    const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBfDCCASOgAwIBAgIUHqnU4fdDXj8VuHZVF+wvipSHmc8wCgYIKoZIzj0EAwIw\nFDESMBAGA1UEAwwJcHJheC10ZXN0MB4XDTI2MTIxMjEwNTc0MFoXDTM2MTIwOTEw\nNTc0MFowFDESMBAGA1UEAwwJcHJheC10ZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\nAQcDQgAERca2/c+eTfuRihAeBK/AKPhDsZibQvVxB6QnU80dXbrvfHhvkevd/vVG\nNJgixhwYnMPC4Kg6VlVhQIg3V1/W/aNTMFEwHQYDVR0OBBYEFAzaB5RT4Gcn5uVG\nZVKGFtXk/m0KMB8GA1UdIwQYMBaAFAzaB5RT4Gcn5uVGZVKGFtXk/m0KMA8GA1Ud\nEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgcrXSliITC2tl9T7fvB8SroVe\n6Oq5uJGcIWylVzSGs/wCICEx+thlA3EnMebmXx3/26hFVKYEAnaCLQau5vMpzzce\n-----END CERTIFICATE-----\n";
+    const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----\nMIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg9c/MEpXDQno6fiVG\ngOS00kKcHCeNNt30vzEveAxZ6EyhRANCAARFxrb9z55N+5GKEB4Er8Ao+EOxmJtC\n9XEHpCdTzR1duu98eG+R693+9UY0mCLGHBicw8LgqDpWVWFAiDdXX9b9\n-----END PRIVATE KEY-----\n";
+
+    fn write_temp(name: &str, contents: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("prax-cassandra-{}-{name}", std::process::id()));
+        std::fs::write(&path, contents).expect("write temp PEM");
+        path
+    }
+
+    #[test]
+    fn pem_certs_and_key_are_parsed() {
+        let cert = write_temp("cert.pem", TEST_CERT_PEM);
+        let key = write_temp("key.pem", TEST_KEY_PEM);
+        let certs = read_pem_certs(&cert).expect("certificate parses");
+        assert_eq!(certs.len(), 1);
+        let parsed_key = read_pem_key(&key).expect("key parses");
+        assert!(matches!(
+            parsed_key,
+            rustls::pki_types::PrivateKeyDer::Pkcs8(_)
+        ));
+        let _ = std::fs::remove_file(cert);
+        let _ = std::fs::remove_file(key);
+    }
+
+    #[test]
+    fn pem_files_without_the_expected_item_are_rejected() {
+        let cert_only = write_temp("cert-only.pem", TEST_CERT_PEM);
+        let key_err = read_pem_key(&cert_only).expect_err("no key in file");
+        assert!(key_err.to_string().contains("contains no private key"));
+        let key_only = write_temp("key-only.pem", TEST_KEY_PEM);
+        let cert_err = read_pem_certs(&key_only).expect_err("no cert in file");
+        assert!(
+            cert_err
+                .to_string()
+                .contains("contains no PEM certificates")
+        );
+        let _ = std::fs::remove_file(cert_only);
+        let _ = std::fs::remove_file(key_only);
     }
 }

@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use prax_query::row::{RowError, RowRef};
-use scylla::frame::response::result::{CqlValue, Row};
+use scylla::value::{CqlValue, Row};
 
 pub struct ScyllaRowRef {
     values: HashMap<String, CqlValue>,

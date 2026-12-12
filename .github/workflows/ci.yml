@@ -117,6 +117,8 @@ jobs:
       # Line tables keep backtraces readable at a fraction of the size.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      # Incremental state is never reused across runners; it only costs disk.
+      CARGO_INCREMENTAL: "0"
       POSTGRES_URL: postgres://prax:prax_test_password@localhost:5432/prax_test
       MYSQL_URL: mysql://prax:prax_test_password@localhost:3307/prax_test
       MSSQL_URL: "server=localhost,1433;database=master;user=sa;password=Prax_Test_Password123!;trustservercertificate=true"
@@ -191,9 +193,10 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
+          # No restore-keys: a `target` from another Cargo.lock is mostly dead
+          # weight (~19 GB compressed), and rebuilding on top of it fills the
+          # runner's disk until the linker dies with SIGBUS.
           key: ${{ runner.os }}-cargo-test-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-test-
 
       - name: Wait for MSSQL
         run: |
@@ -348,7 +351,7 @@ jobs:
           RUSTDOCFLAGS: -D warnings
 
   msrv:
-    name: MSRV (1.93.1)
+    name: MSRV (1.94.1)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -359,8 +362,8 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install 1.93.1 --profile minimal --no-self-update
-          rustup default 1.93.1
+          rustup toolchain install 1.94.1 --profile minimal --no-self-update
+          rustup default 1.94.1
 
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

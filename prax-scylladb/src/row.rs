@@ -1,10 +1,36 @@
 //! Row deserialization for `ScyllaDB` results.
 
-use scylla::frame::response::result::{CqlValue, Row};
+use scylla::response::query_result::QueryResult;
+use scylla::value::{CqlValue, Row};
 use serde::de::DeserializeOwned;
 
 use crate::error::{ScyllaError, ScyllaResult};
 use crate::types::ScyllaValue;
+
+/// Collect the untyped rows of a query result.
+///
+/// scylla 1.x no longer exposes `QueryResult::rows` as an
+/// `Option<Vec<Row>>`; rows are deserialized on demand. This deserializes
+/// every row as an untyped [`Row`]. A result that carries no rows (e.g. the
+/// response to an `INSERT`) yields an empty vector.
+pub fn into_rows(result: QueryResult) -> ScyllaResult<Vec<Row>> {
+    Ok(into_rows_with_column_names(result)?.1)
+}
+
+/// Like [`into_rows`], also returning the result's column names in order.
+pub fn into_rows_with_column_names(result: QueryResult) -> ScyllaResult<(Vec<String>, Vec<Row>)> {
+    if !result.is_rows() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let rows_result = result.into_rows_result()?;
+    let names = rows_result
+        .column_specs()
+        .iter()
+        .map(|spec| spec.name().to_owned())
+        .collect();
+    let rows = rows_result.rows::<Row>()?.collect::<Result<Vec<_>, _>>()?;
+    Ok((names, rows))
+}
 
 /// Trait for types that can be constructed from a `ScyllaDB` row.
 pub trait FromScyllaRow: Sized {
@@ -279,7 +305,7 @@ impl<T: DeserializeOwned> FromScyllaRow for T {
 macro_rules! impl_from_row {
     ($name:ident { $($field:ident: $ty:ty),* $(,)? }) => {
         impl $crate::row::FromScyllaRow for $name {
-            fn from_row(row: &scylla::frame::response::result::Row) -> $crate::error::ScyllaResult<Self> {
+            fn from_row(row: &scylla::value::Row) -> $crate::error::ScyllaResult<Self> {
                 let accessor = $crate::row::RowAccessor::new(row);
                 let mut idx = 0;
                 Ok(Self {
@@ -330,7 +356,7 @@ mod tests {
 
     #[test]
     fn test_from_cql_date_round_trip() {
-        use scylla::frame::value::CqlDate;
+        use scylla::value::CqlDate;
         use time::macros::date;
 
         // CQL encodes `date` as unsigned days since 1970-01-01 offset by 2^31,
@@ -349,7 +375,7 @@ mod tests {
 
     #[test]
     fn test_from_cql_date_out_of_range() {
-        use scylla::frame::value::CqlDate;
+        use scylla::value::CqlDate;
 
         // Raw value 0 is ~5.9M years BCE, far outside time's range.
         assert!(time::Date::from_cql(&CqlValue::Date(CqlDate(0))).is_err());

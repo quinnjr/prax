@@ -1,9 +1,9 @@
 //! Type conversions between Prax and ScyllaDB/CQL types.
 
 use rust_decimal::Decimal;
-use scylla::frame::response::result::CqlValue;
 #[allow(unused_imports)]
 use scylla::serialize::value::SerializeValue;
+use scylla::value::CqlValue;
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
 
@@ -47,7 +47,7 @@ pub enum ScyllaValue {
     /// Timestamp (date and time).
     Timestamp(time::OffsetDateTime),
     /// Duration.
-    Duration(scylla::frame::value::CqlDuration),
+    Duration(scylla::value::CqlDuration),
     /// List of values.
     List(Vec<ScyllaValue>),
     /// Set of values.
@@ -165,7 +165,7 @@ impl ToCqlValue for ScyllaValue {
                 let scale = v.scale();
                 let bytes = mantissa.to_be_bytes().to_vec();
                 Ok(CqlValue::Decimal(
-                    scylla::frame::value::CqlDecimal::from_signed_be_bytes_and_exponent(
+                    scylla::value::CqlDecimal::from_signed_be_bytes_and_exponent(
                         bytes,
                         -(scale as i32),
                     ),
@@ -174,9 +174,9 @@ impl ToCqlValue for ScyllaValue {
             ScyllaValue::Text(v) => Ok(CqlValue::Text(v.clone())),
             ScyllaValue::Blob(v) => Ok(CqlValue::Blob(v.clone())),
             ScyllaValue::Uuid(v) => Ok(CqlValue::Uuid(*v)),
-            ScyllaValue::TimeUuid(v) => Ok(CqlValue::Timeuuid(
-                scylla::frame::value::CqlTimeuuid::from(*v),
-            )),
+            ScyllaValue::TimeUuid(v) => {
+                Ok(CqlValue::Timeuuid(scylla::value::CqlTimeuuid::from(*v)))
+            }
             ScyllaValue::Date(v) => {
                 // CQL wire format: `date` is an unsigned 32-bit count of days
                 // since 1970-01-01 offset by 2^31, i.e. raw = days_since_unix + 2^31.
@@ -185,7 +185,7 @@ impl ToCqlValue for ScyllaValue {
                 // Unix days with `- 2_440_588` and then add the 2^31 offset.
                 // Ref: Apache Cassandra native protocol spec, `date` type:
                 // https://github.com/apache/cassandra/blob/trunk/doc/native_protocol_v4.spec
-                Ok(CqlValue::Date(scylla::frame::value::CqlDate(
+                Ok(CqlValue::Date(scylla::value::CqlDate(
                     (i64::from(v.to_julian_day() - 2_440_588) + (1i64 << 31)) as u32,
                 )))
             }
@@ -194,11 +194,11 @@ impl ToCqlValue for ScyllaValue {
                 let seconds_from_midnight =
                     u32::from(hour) * 3600 + u32::from(min) * 60 + u32::from(sec);
                 let nanos = i64::from(seconds_from_midnight) * 1_000_000_000 + i64::from(nano);
-                Ok(CqlValue::Time(scylla::frame::value::CqlTime(nanos)))
+                Ok(CqlValue::Time(scylla::value::CqlTime(nanos)))
             }
-            ScyllaValue::Timestamp(v) => Ok(CqlValue::Timestamp(
-                scylla::frame::value::CqlTimestamp((v.unix_timestamp_nanos() / 1_000_000) as i64),
-            )),
+            ScyllaValue::Timestamp(v) => Ok(CqlValue::Timestamp(scylla::value::CqlTimestamp(
+                (v.unix_timestamp_nanos() / 1_000_000) as i64,
+            ))),
             ScyllaValue::Duration(v) => Ok(CqlValue::Duration(*v)),
             ScyllaValue::List(v) => {
                 let values: ScyllaResult<Vec<CqlValue>> =
@@ -226,7 +226,7 @@ impl ToCqlValue for ScyllaValue {
 /// base-10 scale, i.e. value = mantissa * 10^-scale) to `rust_decimal`.
 /// Returns `None` when the value is not representable: a mantissa wider
 /// than 128 bits, or a magnitude/scale outside `rust_decimal`'s range.
-fn cql_decimal_to_decimal(v: &scylla::frame::value::CqlDecimal) -> Option<Decimal> {
+fn cql_decimal_to_decimal(v: &scylla::value::CqlDecimal) -> Option<Decimal> {
     let (bytes, scale) = v.as_signed_be_bytes_slice_and_exponent();
     if bytes.len() > 16 {
         return None;
@@ -542,7 +542,7 @@ mod tests {
 
     #[test]
     fn test_date_wire_encoding() {
-        use scylla::frame::value::CqlDate;
+        use scylla::value::CqlDate;
         use time::macros::date;
 
         // 1970-01-01 must encode to exactly 2^31.
@@ -564,9 +564,7 @@ mod tests {
 
     #[test]
     fn test_cql_value_read_mappings() {
-        use scylla::frame::value::{
-            Counter, CqlDate, CqlDecimal, CqlDuration, CqlTime, CqlTimestamp,
-        };
+        use scylla::value::{Counter, CqlDate, CqlDecimal, CqlDuration, CqlTime, CqlTimestamp};
 
         // Date: raw = days_since_1970 + 2^31, so 2^31 is the Unix epoch.
         let v = ScyllaValue::from(CqlValue::Date(CqlDate(1 << 31)));
@@ -615,7 +613,7 @@ mod tests {
         assert!(
             ScyllaValue::from(CqlValue::UserDefinedType {
                 keyspace: "ks".into(),
-                type_name: "udt".into(),
+                name: "udt".into(),
                 fields: vec![],
             })
             .is_null()

@@ -160,34 +160,72 @@ impl ScyllaError {
 }
 
 // Conversion from scylla driver errors
-impl From<scylla::transport::errors::NewSessionError> for ScyllaError {
-    fn from(err: scylla::transport::errors::NewSessionError) -> Self {
+impl From<scylla::errors::NewSessionError> for ScyllaError {
+    fn from(err: scylla::errors::NewSessionError) -> Self {
         Self::Connection(err.to_string())
     }
 }
 
-impl From<scylla::transport::errors::QueryError> for ScyllaError {
-    fn from(err: scylla::transport::errors::QueryError) -> Self {
-        use scylla::transport::errors::QueryError;
+impl ScyllaError {
+    /// Map a server-side error reported by one request attempt.
+    fn from_attempt(err: &scylla::errors::RequestAttemptError) -> Option<Self> {
+        use scylla::errors::{DbError, RequestAttemptError};
+
+        let RequestAttemptError::DbError(db_err, msg) = err else {
+            return None;
+        };
+        let msg = msg.clone();
+        Some(match db_err {
+            DbError::Unavailable { .. } => Self::Unavailable(msg),
+            DbError::WriteTimeout { .. } => Self::WriteTimeout(msg),
+            DbError::ReadTimeout { .. } => Self::ReadTimeout(msg),
+            DbError::Overloaded => Self::Overloaded(msg),
+            DbError::SyntaxError => Self::Syntax(msg),
+            DbError::Invalid => Self::Invalid(msg),
+            DbError::Unauthorized => Self::Authorization(msg),
+            DbError::AuthenticationError => Self::Authentication(msg),
+            _ => Self::Query(format!("{db_err}: {msg}")),
+        })
+    }
+}
+
+impl From<scylla::errors::ExecutionError> for ScyllaError {
+    fn from(err: scylla::errors::ExecutionError) -> Self {
+        use scylla::errors::ExecutionError;
 
         match &err {
-            QueryError::TimeoutError => Self::Timeout("Query timed out".into()),
-            QueryError::DbError(db_err, msg) => {
-                use scylla::transport::errors::DbError;
-                match db_err {
-                    DbError::Unavailable { .. } => Self::Unavailable(msg.clone()),
-                    DbError::WriteTimeout { .. } => Self::WriteTimeout(msg.clone()),
-                    DbError::ReadTimeout { .. } => Self::ReadTimeout(msg.clone()),
-                    DbError::Overloaded => Self::Overloaded(msg.clone()),
-                    DbError::SyntaxError => Self::Syntax(msg.clone()),
-                    DbError::Invalid => Self::Invalid(msg.clone()),
-                    DbError::Unauthorized => Self::Authorization(msg.clone()),
-                    DbError::AuthenticationError => Self::Authentication(msg.clone()),
-                    _ => Self::Query(format!("{db_err}: {msg}")),
-                }
+            ExecutionError::RequestTimeout(_) => Self::Timeout("Query timed out".into()),
+            ExecutionError::LastAttemptError(attempt) => {
+                Self::from_attempt(attempt).unwrap_or_else(|| Self::Query(err.to_string()))
+            }
+            ExecutionError::PrepareError(prepare) => Self::from(prepare.clone()),
+            _ => Self::Query(err.to_string()),
+        }
+    }
+}
+
+impl From<scylla::errors::PrepareError> for ScyllaError {
+    fn from(err: scylla::errors::PrepareError) -> Self {
+        use scylla::errors::PrepareError;
+
+        match &err {
+            PrepareError::AllAttemptsFailed { first_attempt } => {
+                Self::from_attempt(first_attempt).unwrap_or_else(|| Self::Query(err.to_string()))
             }
             _ => Self::Query(err.to_string()),
         }
+    }
+}
+
+impl From<scylla::errors::IntoRowsResultError> for ScyllaError {
+    fn from(err: scylla::errors::IntoRowsResultError) -> Self {
+        Self::Deserialization(err.to_string())
+    }
+}
+
+impl From<scylla::errors::RowsError> for ScyllaError {
+    fn from(err: scylla::errors::RowsError) -> Self {
+        Self::Deserialization(err.to_string())
     }
 }
 
