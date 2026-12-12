@@ -15,22 +15,10 @@
 # When adding new entries, include the owning upstream crate, the affected
 # version range, and the expected path to removal.
 ignore = [
-    # --- Unmaintained transitive deps ---
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained (via mysql_async 0.36); resolves when mysql_async upgrades" },
-    { id = "RUSTSEC-2024-0388", reason = "derivative is unmaintained (build-time proc-macro via cassandra-protocol / cdrs-tokio); no safe upgrade" },
-    { id = "RUSTSEC-2025-0057", reason = "fxhash is unmaintained (via cdrs-tokio); no safe upgrade — cdrs-tokio would need to migrate to rustc-hash upstream" },
+    # --- Unmaintained transitive deps with no maintained release to move to ---
+    { id = "RUSTSEC-2024-0388", reason = "derivative is unmaintained (build-time proc-macro via cassandra-protocol / cdrs-tokio, still used by cdrs-tokio 10 and cassandra-protocol 5); no safe upgrade" },
+    { id = "RUSTSEC-2025-0057", reason = "fxhash is unmaintained (via cdrs-tokio, still used by cdrs-tokio 10); no safe upgrade — cdrs-tokio would need to migrate to rustc-hash upstream" },
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; prax itself uses `time`, but arrow (duckdb), scylla, cassandra-protocol and the mssql driver still depend on chrono; no safe upgrade" },
-
-    # --- Vulnerable / unsound transitive deps scoped to backends ---
-    { id = "RUSTSEC-2026-0173", reason = "proc-macro-error2 is unmaintained (build-time proc-macro via mysql-common-derive and sea-bae, both reached only through the dev-only ORM benchmark crates); no safe upgrade and not in the runtime dep tree" },
-
-    # zip < 9: only reached as a build-dependency of libduckdb-sys, which
-    # extracts its own bundled DuckDB source archive at build time. No
-    # user-supplied archives are ever extracted.
-    { id = "RUSTSEC-2026-0367", reason = "zip SUID/SGID preservation: build-dep of libduckdb-sys (extracts its bundled source only); resolves when duckdb-rs moves to zip 9" },
-    { id = "RUSTSEC-2026-0368", reason = "zip symlink targets outside destination: build-dep of libduckdb-sys (extracts its bundled source only); resolves when duckdb-rs moves to zip 9" },
-    { id = "RUSTSEC-2026-0369", reason = "zip permissions through symlinks: build-dep of libduckdb-sys (extracts its bundled source only); resolves when duckdb-rs moves to zip 9" },
-    { id = "RUSTSEC-2026-0429", reason = "zip abort on large symlink entry: build-dep of libduckdb-sys (extracts its bundled source only); resolves when duckdb-rs moves to zip 9" },
 ]
 
 # This section is considered when running `cargo deny check licenses`
