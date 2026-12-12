@@ -177,7 +177,7 @@ impl QueryEngine for MongoEngine {
             let collection = self.client.collection_doc(T::TABLE_NAME);
 
             let cursor = collection
-                .find(filter, None)
+                .find(filter)
                 .await
                 .map_err(|e| prax_query::QueryError::database(e.to_string()))?;
 
@@ -212,7 +212,7 @@ impl QueryEngine for MongoEngine {
             let collection = self.client.collection_doc(T::TABLE_NAME);
 
             let doc = collection
-                .find_one(filter, None)
+                .find_one(filter)
                 .await
                 .map_err(|e| prax_query::QueryError::database(e.to_string()))?
                 .ok_or_else(|| prax_query::QueryError::not_found(T::MODEL_NAME))?;
@@ -239,7 +239,7 @@ impl QueryEngine for MongoEngine {
             let collection = self.client.collection_doc(T::TABLE_NAME);
 
             let doc = collection
-                .find_one(filter, None)
+                .find_one(filter)
                 .await
                 .map_err(|e| prax_query::QueryError::database(e.to_string()))?;
 
@@ -270,7 +270,7 @@ impl QueryEngine for MongoEngine {
             let collection = self.client.collection_doc(T::TABLE_NAME);
 
             let result = collection
-                .insert_one(doc.clone(), None)
+                .insert_one(doc.clone())
                 .await
                 .map_err(|e| prax_query::QueryError::database(e.to_string()))?;
 
@@ -280,7 +280,7 @@ impl QueryEngine for MongoEngine {
             // including server-generated fields.
             let id_filter = bson::doc! { "_id": result.inserted_id };
             let inserted = collection
-                .find_one(id_filter, None)
+                .find_one(id_filter)
                 .await
                 .map_err(|e| prax_query::QueryError::database(e.to_string()))?
                 .ok_or_else(|| prax_query::QueryError::not_found(T::MODEL_NAME))?;
@@ -321,13 +321,13 @@ impl QueryEngine for MongoEngine {
             if !set_doc.is_empty() {
                 let update = doc! { "$set": set_doc };
                 collection
-                    .update_many(filter.clone(), update, None)
+                    .update_many(filter.clone(), update)
                     .await
                     .map_err(|e| prax_query::QueryError::database(e.to_string()))?;
             }
 
             let cursor = collection
-                .find(filter, None)
+                .find(filter)
                 .await
                 .map_err(|e| prax_query::QueryError::database(e.to_string()))?;
             let updated: Vec<Document> = cursor
@@ -372,7 +372,7 @@ impl QueryEngine for MongoEngine {
             let collection = self.client.collection_doc(table);
 
             let result = collection
-                .delete_many(filter, None)
+                .delete_many(filter)
                 .await
                 .map_err(|e| prax_query::QueryError::database(e.to_string()))?;
 
@@ -450,7 +450,7 @@ impl QueryEngine for MongoEngine {
             let collection = self.client.collection_doc(table);
 
             let count = collection
-                .count_documents(filter, None)
+                .count_documents(filter)
                 .await
                 .map_err(|e| prax_query::QueryError::database(e.to_string()))?;
 

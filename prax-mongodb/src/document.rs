@@ -121,7 +121,8 @@ impl DocumentExt for Document {
     }
 
     fn to_struct<T: DeserializeOwned>(&self) -> MongoResult<T> {
-        bson::from_document(self.clone()).map_err(|e| MongoError::serialization(e.to_string()))
+        bson::deserialize_from_document(self.clone())
+            .map_err(|e| MongoError::serialization(e.to_string()))
     }
 
     fn id(&self) -> MongoResult<ObjectId> {
@@ -132,12 +133,12 @@ impl DocumentExt for Document {
 
 /// Convert a struct to a BSON document.
 pub fn to_document<T: Serialize>(value: &T) -> MongoResult<Document> {
-    bson::to_document(value).map_err(|e| MongoError::serialization(e.to_string()))
+    bson::serialize_to_document(value).map_err(|e| MongoError::serialization(e.to_string()))
 }
 
 /// Convert a BSON document to a struct.
 pub fn from_document<T: DeserializeOwned>(doc: Document) -> MongoResult<T> {
-    bson::from_document(doc).map_err(|e| MongoError::serialization(e.to_string()))
+    bson::deserialize_from_document(doc).map_err(|e| MongoError::serialization(e.to_string()))
 }
 
 /// Parse an ObjectId from a string.

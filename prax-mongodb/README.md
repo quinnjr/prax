@@ -178,11 +178,11 @@ Use sessions for multi-document transactions:
 ```rust
 let mut session = client.start_session().await?;
 
-session.start_transaction(None).await?;
+session.start_transaction().await?;
 
 // Perform operations within transaction
-users.insert_one_with_session(user, &mut session).await?;
-orders.insert_one_with_session(order, &mut session).await?;
+users.insert_one(user).session(&mut session).await?;
+orders.insert_one(order).session(&mut session).await?;
 
 session.commit_transaction().await?;
 ```
@@ -373,11 +373,11 @@ Use sessions for multi-document transactions:
 ```rust
 let mut session = client.start_session().await?;
 
-session.start_transaction(None).await?;
+session.start_transaction().await?;
 
 // Perform operations within transaction
-users.insert_one_with_session(user, &mut session).await?;
-orders.insert_one_with_session(order, &mut session).await?;
+users.insert_one(user).session(&mut session).await?;
+orders.insert_one(order).session(&mut session).await?;
 
 session.commit_transaction().await?;
 ```
@@ -569,11 +569,11 @@ Use sessions for multi-document transactions:
 ```rust
 let mut session = client.start_session().await?;
 
-session.start_transaction(None).await?;
+session.start_transaction().await?;
 
 // Perform operations within transaction
-users.insert_one_with_session(user, &mut session).await?;
-orders.insert_one_with_session(order, &mut session).await?;
+users.insert_one(user).session(&mut session).await?;
+orders.insert_one(order).session(&mut session).await?;
 
 session.commit_transaction().await?;
 ```
@@ -764,11 +764,11 @@ Use sessions for multi-document transactions:
 ```rust
 let mut session = client.start_session().await?;
 
-session.start_transaction(None).await?;
+session.start_transaction().await?;
 
 // Perform operations within transaction
-users.insert_one_with_session(user, &mut session).await?;
-orders.insert_one_with_session(order, &mut session).await?;
+users.insert_one(user).session(&mut session).await?;
+orders.insert_one(order).session(&mut session).await?;
 
 session.commit_transaction().await?;
 ```

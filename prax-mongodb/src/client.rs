@@ -84,17 +84,14 @@ impl MongoClient {
 
     /// Check if the client is healthy by pinging the server.
     pub async fn is_healthy(&self) -> bool {
-        self.database
-            .run_command(doc! { "ping": 1 }, None)
-            .await
-            .is_ok()
+        self.database.run_command(doc! { "ping": 1 }).await.is_ok()
     }
 
     /// List all collection names in the database.
     pub async fn list_collections(&self) -> MongoResult<Vec<String>> {
         let names = self
             .database
-            .list_collection_names(None)
+            .list_collection_names()
             .await
             .map_err(MongoError::from)?;
         Ok(names)
@@ -105,7 +102,7 @@ impl MongoClient {
         debug!(collection = %name, "Dropping collection");
         self.database
             .collection::<Document>(name)
-            .drop(None)
+            .drop()
             .await
             .map_err(MongoError::from)?;
         Ok(())
@@ -127,7 +124,7 @@ impl MongoClient {
         let result = self
             .database
             .collection::<Document>(collection)
-            .create_index(model, None)
+            .create_index(model)
             .await
             .map_err(MongoError::from)?;
 
@@ -138,7 +135,7 @@ impl MongoClient {
     pub async fn run_command(&self, command: Document) -> MongoResult<Document> {
         let result = self
             .database
-            .run_command(command, None)
+            .run_command(command)
             .await
             .map_err(MongoError::from)?;
         Ok(result)
@@ -148,7 +145,7 @@ impl MongoClient {
     pub async fn start_session(&self) -> MongoResult<mongodb::ClientSession> {
         let session = self
             .client
-            .start_session(None)
+            .start_session()
             .await
             .map_err(MongoError::from)?;
         Ok(session)

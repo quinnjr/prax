@@ -65,21 +65,18 @@ async fn e2e_crud_roundtrip() {
 
     // INSERT
     let insert = col
-        .insert_one(
-            Widget {
-                id: None,
-                name: "gadget".into(),
-                qty: 7,
-            },
-            None,
-        )
+        .insert_one(Widget {
+            id: None,
+            name: "gadget".into(),
+            qty: 7,
+        })
         .await
         .expect("insert");
     let id = insert.inserted_id.as_object_id().expect("ObjectId");
 
     // FIND one
     let found = col
-        .find_one(doc! { "_id": id }, None)
+        .find_one(doc! { "_id": id })
         .await
         .expect("find_one")
         .expect("row exists");
@@ -88,29 +85,26 @@ async fn e2e_crud_roundtrip() {
 
     // UPDATE — $set
     let res = col
-        .update_one(doc! { "_id": id }, doc! { "$set": { "qty": 42 } }, None)
+        .update_one(doc! { "_id": id }, doc! { "$set": { "qty": 42 } })
         .await
         .expect("update");
     assert_eq!(res.matched_count, 1);
     assert_eq!(res.modified_count, 1);
 
     let updated = col
-        .find_one(doc! { "_id": id }, None)
+        .find_one(doc! { "_id": id })
         .await
         .expect("find_one after update")
         .expect("row exists");
     assert_eq!(updated.qty, 42);
 
     // DELETE
-    let res = col
-        .delete_one(doc! { "_id": id }, None)
-        .await
-        .expect("delete");
+    let res = col.delete_one(doc! { "_id": id }).await.expect("delete");
     assert_eq!(res.deleted_count, 1);
 
     // verify
     let none = col
-        .find_one(doc! { "_id": id }, None)
+        .find_one(doc! { "_id": id })
         .await
         .expect("find_one after delete");
     assert!(none.is_none());
@@ -136,12 +130,12 @@ async fn e2e_bulk_insert_and_filter() {
             qty: i,
         })
         .collect();
-    let result = col.insert_many(docs, None).await.expect("insert_many");
+    let result = col.insert_many(docs).await.expect("insert_many");
     assert_eq!(result.inserted_ids.len(), 20);
 
     // Filter: only even with qty >= 10
     let mut cursor = col
-        .find(doc! { "name": "even", "qty": { "$gte": 10 } }, None)
+        .find(doc! { "name": "even", "qty": { "$gte": 10 } })
         .await
         .expect("find");
     let mut widgets = Vec::new();
@@ -170,13 +164,13 @@ async fn e2e_aggregation_group_by() {
     let docs: Vec<Document> = (0..30_i32)
         .map(|i| doc! { "category": if i % 3 == 0 { "a" } else if i % 3 == 1 { "b" } else { "c" }, "amount": i })
         .collect();
-    col.insert_many(docs, None).await.expect("insert_many");
+    col.insert_many(docs).await.expect("insert_many");
 
     let pipeline = vec![
         doc! { "$group": { "_id": "$category", "total": { "$sum": "$amount" } } },
         doc! { "$sort": { "_id": 1 } },
     ];
-    let mut cursor = col.aggregate(pipeline, None).await.expect("aggregate");
+    let mut cursor = col.aggregate(pipeline).await.expect("aggregate");
     let mut results = Vec::new();
     while let Some(d) = cursor.try_next().await.expect("cursor next") {
         results.push(d);
@@ -204,9 +198,7 @@ async fn e2e_client_is_healthy_and_lists_collections() {
     // Use a scratch collection so we don't depend on the init.js seed state.
     let name = unique_collection("listcolls");
     let col = client.collection_doc(&name);
-    col.insert_one(doc! { "ping": 1 }, None)
-        .await
-        .expect("insert");
+    col.insert_one(doc! { "ping": 1 }).await.expect("insert");
 
     let names = client.list_collections().await.expect("list_collections");
     assert!(

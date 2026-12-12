@@ -149,7 +149,7 @@ impl FilterBuilder {
     }
 
     /// Add an ObjectId filter from string.
-    pub fn by_id_str(self, id: &str) -> Result<Self, bson::oid::Error> {
+    pub fn by_id_str(self, id: &str) -> Result<Self, bson::error::Error> {
         let oid = ObjectId::parse_str(id)?;
         Ok(self.by_id(oid))
     }
@@ -257,7 +257,7 @@ pub fn by_id(id: ObjectId) -> Document {
 }
 
 /// Create an _id filter from string.
-pub fn by_id_str(id: &str) -> Result<Document, bson::oid::Error> {
+pub fn by_id_str(id: &str) -> Result<Document, bson::error::Error> {
     let oid = ObjectId::parse_str(id)?;
     Ok(doc! { "_id": oid })
 }
