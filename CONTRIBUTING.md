@@ -168,8 +168,8 @@ git checkout develop
 git pull
 git checkout -b release/0.2.0
 
-# Update versions and CHANGELOG
-./scripts/release.sh 0.2.0 --no-push
+# Update versions and CHANGELOG (the tag is created on main after the merge)
+./scripts/release.sh 0.2.0 --no-tag --no-push
 
 # Review changes, then push
 git push -u origin release/0.2.0
@@ -177,26 +177,28 @@ git push -u origin release/0.2.0
 
 ### Publishing to crates.io
 
-After the release PR is merged to `main`:
+After the release PR is merged to `main`, tag the merge commit and push the
+tag:
 
 ```bash
-# Dry run first to verify
-./scripts/publish.sh --dry-run
-
-# Publish all crates (in dependency order)
-./scripts/publish.sh
+git checkout main
+git pull
+git tag -a v0.2.0 -m "Release v0.2.0"
+git push origin v0.2.0
 ```
 
-The publish script handles:
-- Publishing crates in correct dependency order
-- Waiting for crates.io to index between tiers
-- Verifying tests pass before publishing
+The tag starts `.github/workflows/release.yml`, which publishes every crate
+whose version is not on crates.io yet, in dependency order, with crates.io
+Trusted Publishing (OIDC): no registry token is stored in the repo or in CI.
+It refuses a tag that does not match the workspace version or is not on
+`main`, and can be re-run safely after a partial failure.
 
-**Publish Order:**
-1. Tier 1 (no deps): `prax-schema`, `prax-query`
-2. Tier 2 (tier 1 deps): `prax-codegen`, `prax-migrate`, `prax-postgres`, `prax-mysql`, `prax-sqlite`, `prax-duckdb`, `prax-sqlx`
-3. Tier 3 (tier 2 deps): `prax-armature`, `prax-axum`, `prax-actix`, `prax-orm-cli`
-4. Tier 4 (main crate): `prax-orm`
+`./scripts/publish.sh` (with a `cargo login` token) remains as a manual
+fallback; run `./scripts/publish.sh --dry-run` first.
+
+The publish order is not kept by hand: `cargo publish --workspace` derives it
+from the workspace's dependency graph, so `prax-schema` and `prax-query` go
+first and `prax-orm` last.
 
 ## Code of Conduct
 
