@@ -23,6 +23,7 @@ const MONGODB_URI: &str =
     "mongodb://prax:prax_test_password@localhost:27017/prax_test?authSource=admin";
 
 /// User document model for MongoDB
+#[serde_with::serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct User {
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -31,13 +32,14 @@ struct User {
     name: Option<String>,
     role: String,
     active: bool,
-    #[serde(with = "bson::serde_helpers::time_0_3_offsetdatetime_as_bson_datetime")]
+    #[serde_as(as = "bson::serde_helpers::datetime::FromTime03OffsetDateTime")]
     created_at: ::time::OffsetDateTime,
-    #[serde(with = "bson::serde_helpers::time_0_3_offsetdatetime_as_bson_datetime")]
+    #[serde_as(as = "bson::serde_helpers::datetime::FromTime03OffsetDateTime")]
     updated_at: ::time::OffsetDateTime,
 }
 
 /// Post document model for MongoDB
+#[serde_with::serde_as]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Post {
     #[serde(rename = "_id", skip_serializing_if = "Option::is_none")]
@@ -48,9 +50,9 @@ struct Post {
     published: bool,
     views: i32,
     author_id: ObjectId,
-    #[serde(with = "bson::serde_helpers::time_0_3_offsetdatetime_as_bson_datetime")]
+    #[serde_as(as = "bson::serde_helpers::datetime::FromTime03OffsetDateTime")]
     created_at: ::time::OffsetDateTime,
-    #[serde(with = "bson::serde_helpers::time_0_3_offsetdatetime_as_bson_datetime")]
+    #[serde_as(as = "bson::serde_helpers::datetime::FromTime03OffsetDateTime")]
     updated_at: ::time::OffsetDateTime,
 }
 
@@ -116,7 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // =========================================================================
     // STEP 5: Count existing users
     // =========================================================================
-    let user_count = users_collection.count_documents(doc! {}, None).await?;
+    let user_count = users_collection.count_documents(doc! {}).await?;
     println!("   Current user count: {}", user_count);
 
     // =========================================================================
@@ -126,7 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Check if user exists first
     let existing = users_collection
-        .find_one(doc! { "email": "demo@prax.dev" }, None)
+        .find_one(doc! { "email": "demo@prax.dev" })
         .await?;
 
     let demo_user_id = if let Some(user) = existing {
@@ -144,13 +146,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             updated_at: now,
         };
 
-        let result = users_collection.insert_one(new_user, None).await?;
+        let result = users_collection.insert_one(new_user).await?;
         let new_id = result.inserted_id.as_object_id().unwrap();
         println!("   ✓ Created user with id: {}", new_id);
         new_id
     };
 
-    let new_count = users_collection.count_documents(doc! {}, None).await?;
+    let new_count = users_collection.count_documents(doc! {}).await?;
     println!("   New user count: {}\n", new_count);
 
     // =========================================================================
@@ -158,12 +160,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // =========================================================================
     println!("📚 Working with posts...\n");
 
-    let post_count = posts_collection.count_documents(doc! {}, None).await?;
+    let post_count = posts_collection.count_documents(doc! {}).await?;
     println!("   Current post count: {}", post_count);
 
     // Check if post exists
     let existing_post = posts_collection
-        .find_one(doc! { "title": "MongoDB with Prax" }, None)
+        .find_one(doc! { "title": "MongoDB with Prax" })
         .await?;
 
     if existing_post.is_none() {
@@ -180,13 +182,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             updated_at: now,
         };
 
-        posts_collection.insert_one(new_post, None).await?;
+        posts_collection.insert_one(new_post).await?;
         println!("   ✓ Created demo post");
     } else {
         println!("   ✓ Demo post already exists");
     }
 
-    let new_post_count = posts_collection.count_documents(doc! {}, None).await?;
+    let new_post_count = posts_collection.count_documents(doc! {}).await?;
     println!("   New post count: {}\n", new_post_count);
 
     // =========================================================================
@@ -194,7 +196,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // =========================================================================
     println!("🔍 Querying with filters...\n");
 
-    let mut cursor = users_collection.find(doc! { "active": true }, None).await?;
+    let mut cursor = users_collection.find(doc! { "active": true }).await?;
 
     println!("   Active users (first 5):");
     let mut count = 0;
@@ -219,7 +221,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .update_one(
             doc! { "email": "demo@prax.dev" },
             doc! { "$set": { "updated_at": bson::DateTime::now() } },
-            None,
         )
         .await?;
     println!("   ✓ Matched {} document(s)", update_result.matched_count);
@@ -249,7 +250,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
 
     let users_doc = client.collection_doc("users");
-    let mut agg_cursor = users_doc.aggregate(pipeline, None).await?;
+    let mut agg_cursor = users_doc.aggregate(pipeline).await?;
 
     println!("   User statistics by role:");
     while agg_cursor.advance().await? {
@@ -296,7 +297,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     ];
 
     let posts_doc = client.collection_doc("posts");
-    let mut join_cursor = posts_doc.aggregate(join_pipeline, None).await?;
+    let mut join_cursor = posts_doc.aggregate(join_pipeline).await?;
 
     println!("   Posts with authors:");
     while join_cursor.advance().await? {

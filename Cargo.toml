@@ -26,7 +26,7 @@ exclude = ["fuzz"]
 [workspace.package]
 version = "0.14.0"
 edition = "2024"
-rust-version = "1.93.1"
+rust-version = "1.94.1"
 authors = ["Joseph Quinn <quinn.josephr@protonmail.com>"]
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/quinnjr/prax"
@@ -91,22 +91,26 @@ tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-time-
 deadpool-postgres = { version = "0.14", features = ["serde"] }
 postgres-types = { version = "0.2", features = ["derive"] }
 mysql_async = { version = "0.36", default-features = false, features = ["default-rustls"] }
-tokio-rusqlite = "0.6"
-rusqlite = { version = "0.32", features = ["bundled"] }
-tiberius = { version = "0.12", default-features = false, features = ["rustls", "time", "tds73"] }
-bb8 = "0.8"
-bb8-tiberius = "0.15"
-mongodb = { version = "2.8", default-features = false, features = ["tokio-runtime"] }
-bson = { version = "2.13", features = ["time-0_3", "uuid-1", "serde_with"] }
+# rusqlite 0.43 bundles libsqlite3-sys 0.40 (SQLite 3.54), patched for
+# RUSTSEC-2026-0459 (fixed in libsqlite3-sys 0.39). Only one libsqlite3-sys can
+# be linked (`links = "sqlite3"`); sqlx-sqlite 0.9.1 and diesel 2.4 both allow
+# `< 0.41`, so they share it.
+rusqlite = { version = "0.43", features = ["bundled"] }
+# tiberius 0.13 moves TLS to rustls 0.23 / rustls-webpki 0.103 (0.12 used
+# rustls 0.21 / rustls-webpki 0.101, which have open advisories).
+tiberius = { version = "0.13", default-features = false, features = ["rustls", "time", "tds73"] }
+bb8 = "0.9"
+bb8-tiberius = "0.17"
+# mongodb 3 with bson 3 and rustls 0.23 (mongodb 2.8 pulled in rustls 0.21,
+# webpki-roots 0.25 and trust-dns/idna 0.2, all with open advisories).
+mongodb = { version = "3.11", default-features = false, features = ["compat-3-3-0", "bson-3", "rustls-tls", "dns-resolver"] }
+bson = { version = "3.1", features = ["serde", "serde_json-1", "time-0_3", "uuid-1", "serde_with-3"] }
 
 # SQLx (alternative backend with compile-time checking)
-sqlx = { version = "0.8", features = ["runtime-tokio", "tls-rustls", "macros", "json", "time", "uuid"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "macros", "json", "time", "uuid"] }
 
 # pgvector (vector similarity search)
 pgvector = { version = "0.4", features = ["postgres"] }
-
-# Vector store for SQLite (LLM/RAG)
-sqlite-vector-rs = "0.2.2"
 
 # DuckDB (analytical database)
 duckdb = { version = "1.20001", features = ["bundled", "json", "parquet", "serde_json", "uuid"] }
@@ -223,9 +227,9 @@ rust_decimal = { workspace = true }
 trybuild = { workspace = true }
 
 # ORM comparison benchmarks (dev-only; not exposed to downstream crates)
-diesel = { version = "2.2", features = ["postgres", "mysql", "sqlite", "r2d2"] }
-diesel-async = { version = "0.5", features = ["postgres", "mysql", "deadpool"] }
-sea-orm = { version = "1.1", features = ["sqlx-postgres", "sqlx-mysql", "sqlx-sqlite", "runtime-tokio-rustls", "macros"] }
+diesel = { version = "2.4", features = ["postgres", "mysql", "sqlite", "r2d2"] }
+diesel-async = { version = "0.10", features = ["postgres", "mysql", "deadpool"] }
+sea-orm = { version = "2.0", features = ["sqlx-postgres", "sqlx-mysql", "sqlx-sqlite", "runtime-tokio-rustls", "macros"] }
 sqlx = { workspace = true, features = ["postgres", "mysql", "sqlite", "runtime-tokio"] }
 prax-postgres = { workspace = true }
 prax-mysql = { workspace = true }
@@ -238,6 +242,8 @@ prax-scylladb = { workspace = true }
 prax-cassandra = { workspace = true }
 rusqlite = { workspace = true }
 bson = { workspace = true }
+# `#[serde_as]` for bson 3's datetime helpers in examples/mongodb_demo.rs
+serde_with = "3.25"
 futures = { workspace = true }
 tempfile = { workspace = true }
 
