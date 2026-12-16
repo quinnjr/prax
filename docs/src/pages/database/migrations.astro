@@ -90,10 +90,12 @@ const migrationFiles = `prax/
         <h4 class="font-medium mb-2">Migrations run on PostgreSQL only</h4>
         <p class="text-sm text-muted mb-2">
           <code>prax migrate deploy</code>, <code>resolve</code>, <code>history</code>,
-          <code>rollback</code>, <code>reset</code>, <code>status</code> and the apply step of
+          <code>rollback</code>, <code>reset</code> and the apply step of
           <code>prax migrate dev</code> need a PostgreSQL provider; for MySQL, SQLite and SQL Server
-          they fail with an error. Generate the SQL with
-          <code>prax migrate dev --create-only</code> and apply it with your database tool.
+          they fail with an error. <code>prax migrate status</code> reads the event log on
+          PostgreSQL and is file-based (it lists the migration directories) on the other providers.
+          Generate the SQL with <code>prax migrate dev --create-only</code> and apply it with your
+          database tool.
         </p>
         <p class="text-sm text-muted">
           A migration with a Rust data step (<code>rust = "name"</code> in

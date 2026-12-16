@@ -383,6 +383,18 @@ legacy_objects = [{ trigger = "users_credential_epoch", table = "users" }]
     }
 
     #[test]
+    fn legacy_object_rejects_unknown_keys() {
+        let doc = |obj: &str| {
+            format!(
+                "[migrate.adopt]\nlegacy_table = \"a\"\nkey_column = \"b\"\n\
+                 expected_entries_file = \"c\"\nbaseline = \"d\"\nlegacy_objects = [{obj}]\n"
+            )
+        };
+        assert!(toml::from_str::<Config>(&doc("{ trigger = \"x\", table = \"users\" }")).is_ok());
+        assert!(toml::from_str::<Config>(&doc("{ triger = \"x\", table = \"users\" }")).is_err());
+    }
+
+    #[test]
     fn migrate_table_is_optional() {
         let config: Config = toml::from_str("[database]\nurl = \"x\"\n").unwrap();
         assert!(config.migrate.schema.is_none());
