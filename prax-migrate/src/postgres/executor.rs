@@ -75,8 +75,18 @@ fn preview(sql: &str) -> String {
 }
 
 /// Message for a `Rust` step with no registered function.
+/// See [`parse_unregistered_step_message`].
 pub(crate) fn unregistered_step_message(step: &str, migration_id: &str) -> String {
     format!("unregistered data step '{step}' in migration '{migration_id}'")
+}
+
+/// Inverse of [`unregistered_step_message`]: `(step, migration_id)` when
+/// `message` is such a message. Lets callers (the CLI) re-word the error.
+pub fn parse_unregistered_step_message(message: &str) -> Option<(String, String)> {
+    let rest = message.strip_prefix("unregistered data step '")?;
+    let (step, rest) = rest.split_once("' in migration '")?;
+    let migration_id = rest.strip_suffix('\'')?;
+    Some((step.to_string(), migration_id.to_string()))
 }
 
 /// Runs migration steps on PostgreSQL. See the module docs.
@@ -370,5 +380,20 @@ where
         (Err(_), Some(err)) => Err(err),
         // BEGIN, COMMIT or connection checkout failed.
         (Err(err), None) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unregistered_step_message_round_trips() {
+        let msg = unregistered_step_message("seed", "2026_x");
+        assert_eq!(
+            parse_unregistered_step_message(&msg),
+            Some(("seed".to_string(), "2026_x".to_string()))
+        );
+        assert_eq!(parse_unregistered_step_message("something else"), None);
     }
 }

@@ -95,7 +95,7 @@ prax-query = { workspace = true }
 
 [features]
 default = ["postgres", "seaorm"]
-postgres = ["tokio-postgres", "prax-postgres"]
+postgres = ["tokio-postgres", "prax-postgres", "prax-migrate/postgres"]
 mysql = ["dep:prax-mysql"]
 sqlite = ["dep:prax-sqlite"]
 mssql = ["dep:prax-mssql"]

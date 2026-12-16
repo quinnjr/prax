@@ -655,3 +655,244 @@ fn test_import_prisma_directory_creates_mirrored_prax_directory() {
     assert!(output_dir.path().join("schema.prax").exists());
     assert!(output_dir.path().join("models/u.prax").exists());
 }
+
+// =============================================================================
+// migrate deploy / resolve / history / rollback (PRAX_E2E-gated, Postgres)
+// =============================================================================
+
+#[cfg(feature = "postgres")]
+mod migrate_e2e {
+    use super::*;
+    use tokio_postgres::NoTls;
+
+    /// `None` unless `PRAX_E2E=1`; otherwise `POSTGRES_URL` (default: the
+    /// docker-compose Postgres).
+    fn e2e_url() -> Option<String> {
+        if std::env::var("PRAX_E2E").ok().as_deref() != Some("1") {
+            return None;
+        }
+        Some(std::env::var("POSTGRES_URL").unwrap_or_else(|_| {
+            "postgres://prax:prax_test_password@localhost:5432/prax_test".to_owned()
+        }))
+    }
+
+    // The migration id is the timestamp prefix of the directory name.
+    /// A temp project with its own schema and advisory-lock key.
+    struct Project {
+        url: String,
+        schema: String,
+        dir: TempDir,
+    }
+
+    impl Project {
+        fn new(url: &str) -> Self {
+            let schema = format!("prax_t_{}", uuid::Uuid::new_v4().simple());
+            let lock_key = uuid::Uuid::new_v4().as_u64_pair().0 as i64;
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(
+                dir.path().join("prax.toml"),
+                format!(
+                    "[database]\nurl = \"{url}\"\n\n[migrate]\nschema = \"{schema}\"\nlock_key = {lock_key}\nlock_timeout_ms = 2000\nlock_retries = 1\nlock_backoff_ms = 100\n"
+                ),
+            )
+            .unwrap();
+            Self {
+                url: url.to_owned(),
+                schema,
+                dir,
+            }
+        }
+
+        fn migration(&self, name: &str, files: &[(&str, &str)]) {
+            let d = self.dir.path().join("prax/migrations").join(name);
+            fs::create_dir_all(&d).unwrap();
+            for (file, content) in files {
+                fs::write(d.join(file), content).unwrap();
+            }
+        }
+
+        fn prax(&self, args: &[&str]) -> Command {
+            let mut cmd = prax_cmd();
+            cmd.current_dir(self.dir.path())
+                .env_remove("DATABASE_URL")
+                .args(args);
+            cmd
+        }
+
+        async fn client(&self) -> tokio_postgres::Client {
+            let (client, conn) = tokio_postgres::connect(&self.url, NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client
+        }
+
+        async fn table_exists(&self, table: &str) -> bool {
+            let c = self.client().await;
+            c.query_one(
+                "SELECT count(*) FROM information_schema.tables \
+                 WHERE table_schema = $1 AND table_name = $2",
+                &[&self.schema, &table],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+                == 1
+        }
+
+        async fn teardown(self) {
+            let c = self.client().await;
+            c.batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
+                self.schema
+            ))
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn deploy_applies_and_reports() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.migration(
+            "20260101000000_one",
+            &[(
+                "up.sql",
+                &format!("CREATE TABLE \"{}\".t1 (id INT);", p.schema),
+            )],
+        );
+
+        p.prax(&["migrate", "deploy", "--dry-run"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("20260101000000"));
+        assert!(!p.table_exists("t1").await, "dry run must not apply");
+
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("20260101000000"));
+        assert!(p.table_exists("t1").await);
+
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No pending migrations"));
+        p.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn deploy_refuses_rust_step_with_message() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.migration(
+            "20260101000000_data",
+            &[("migration.toml", "[[steps]]\nrust = \"seed_users\"\n")],
+        );
+
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "migration '20260101000000' has Rust data step 'seed_users'; apply it from \
+                 the application with PgMigrator (the CLI cannot run Rust steps)",
+            ));
+        p.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn history_lists_events() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.migration(
+            "20260101000000_one",
+            &[(
+                "up.sql",
+                &format!("CREATE TABLE \"{}\".t1 (id INT);", p.schema),
+            )],
+        );
+        p.prax(&["migrate", "deploy"]).assert().success();
+
+        p.prax(&["migrate", "history"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("20260101000000"))
+            .stdout(predicate::str::contains("Applied"));
+        p.prax(&["migrate", "history", "--migration", "nope"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("20260101000000").not());
+        p.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn resolve_marks_applied() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.migration(
+            "20260101000000_one",
+            &[(
+                "up.sql",
+                &format!("CREATE TABLE \"{}\".t1 (id INT);", p.schema),
+            )],
+        );
+
+        p.prax(&["migrate", "resolve", "20260101000000", "--applied"])
+            .assert()
+            .success();
+        // Resolved as applied: deploy has nothing to run, so no table.
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No pending migrations"));
+        assert!(!p.table_exists("t1").await);
+        p.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn rollback_runs_down_sql() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.migration(
+            "20260101000000_one",
+            &[
+                (
+                    "up.sql",
+                    &format!("CREATE TABLE \"{}\".t1 (id INT);", p.schema),
+                ),
+                ("down.sql", &format!("DROP TABLE \"{}\".t1;", p.schema)),
+            ],
+        );
+        p.prax(&["migrate", "deploy"]).assert().success();
+        assert!(p.table_exists("t1").await);
+
+        p.prax(&["migrate", "rollback"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("20260101000000"));
+        assert!(!p.table_exists("t1").await);
+        p.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn reset_recreates_schema_and_deploys() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.migration(
+            "20260101000000_one",
+            &[(
+                "up.sql",
+                &format!("CREATE TABLE \"{}\".t1 (id INT);", p.schema),
+            )],
+        );
+        p.prax(&["migrate", "deploy"]).assert().success();
+        let c = p.client().await;
+        c.batch_execute(&format!("CREATE TABLE \"{}\".extra (id INT)", p.schema))
+            .await
+            .unwrap();
+
+        p.prax(&["migrate", "reset", "--force"]).assert().success();
+        assert!(p.table_exists("t1").await);
+        assert!(!p.table_exists("extra").await);
+        p.teardown().await;
+    }
+}

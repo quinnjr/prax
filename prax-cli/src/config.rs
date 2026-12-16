@@ -39,6 +39,9 @@ pub struct Config {
 
     /// Seed configuration
     pub seed: SeedConfig,
+
+    /// Migration runtime (`migrate deploy` and friends)
+    pub migrate: MigrateConfig,
 }
 
 impl Config {
@@ -144,6 +147,137 @@ impl Default for MigrationConfig {
     }
 }
 
+/// Migration runtime configuration (`[migrate]`).
+///
+/// Every field is optional; an absent field keeps the `prax-migrate`
+/// default.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MigrateConfig {
+    /// Schema holding the event log and migrated objects (default `public`)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+
+    /// Advisory lock key serialising concurrent deploys
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_key: Option<i64>,
+
+    /// Per-statement `lock_timeout`, in milliseconds
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_timeout_ms: Option<u64>,
+
+    /// Retries after a lock timeout
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_retries: Option<u32>,
+
+    /// Pause between retries, in milliseconds
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lock_backoff_ms: Option<u64>,
+
+    /// Adoption of a legacy migration tracking table
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adopt: Option<MigrateAdoptConfig>,
+}
+
+impl MigrateConfig {
+    /// The lock retry policy: configured values over the library defaults.
+    pub fn lock_retry_policy(&self) -> prax_migrate::LockRetryPolicy {
+        let mut policy = prax_migrate::LockRetryPolicy::default();
+        if let Some(ms) = self.lock_timeout_ms {
+            policy.timeout = std::time::Duration::from_millis(ms);
+        }
+        if let Some(retries) = self.lock_retries {
+            policy.retries = retries;
+        }
+        if let Some(ms) = self.lock_backoff_ms {
+            policy.backoff = std::time::Duration::from_millis(ms);
+        }
+        policy
+    }
+}
+
+/// `[migrate.adopt]`: take over a legacy tracking table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MigrateAdoptConfig {
+    /// Legacy tracking table (in the migrate schema)
+    pub legacy_table: String,
+
+    /// Column holding one entry per applied legacy migration
+    pub key_column: String,
+
+    /// Name the legacy table is renamed to (library default when absent)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename_to: Option<String>,
+
+    /// File with the expected legacy entries, one per line. Relative paths
+    /// are resolved against the project root (the directory of `prax.toml`).
+    pub expected_entries_file: PathBuf,
+
+    /// Id of the baseline migration recorded as adopted
+    pub baseline: String,
+
+    /// Legacy objects tolerated until a `drop_legacy` step removes them
+    #[serde(default)]
+    pub legacy_objects: Vec<LegacyObjectConfig>,
+}
+
+/// A legacy object in `[migrate.adopt]`: either
+/// `{ trigger = "name", table = "t", schema = "s" }` or
+/// `{ function = "name", args = "int, text", schema = "s" }`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyObjectConfig {
+    /// Trigger name
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<String>,
+
+    /// Table the trigger is attached to
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+
+    /// Function name
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+
+    /// Function argument types, as in `DROP FUNCTION name(args)`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<String>,
+
+    /// Schema of the table or function
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+}
+
+impl LegacyObjectConfig {
+    /// Convert to the library type, validating the field combination.
+    pub fn to_legacy_object(&self) -> CliResult<prax_migrate::LegacyObject> {
+        match (&self.trigger, &self.function) {
+            (Some(name), None) => {
+                let table = self.table.clone().ok_or_else(|| {
+                    crate::error::CliError::Config(format!(
+                        "migrate.adopt.legacy_objects: trigger '{name}' needs a `table`"
+                    ))
+                })?;
+                Ok(prax_migrate::LegacyObject::Trigger {
+                    name: name.clone(),
+                    table,
+                    schema: self.schema.clone(),
+                })
+            }
+            (None, Some(name)) => Ok(prax_migrate::LegacyObject::Function {
+                name: name.clone(),
+                args: self.args.clone().unwrap_or_default(),
+                schema: self.schema.clone(),
+            }),
+            _ => Err(crate::error::CliError::Config(
+                "migrate.adopt.legacy_objects: each entry needs exactly one of `trigger` or \
+                 `function`"
+                    .to_string(),
+            )),
+        }
+    }
+}
+
 /// Seed configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -183,5 +317,60 @@ impl SeedConfig {
     /// Check if seeding should run for the given environment
     pub fn should_seed(&self, environment: &str) -> bool {
         self.environments.get(environment).copied().unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_parses_migrate_table() {
+        let config: Config = toml::from_str(
+            r#"
+[migrate]
+schema = "app"
+lock_key = 7164774469752940402
+lock_timeout_ms = 5000
+lock_retries = 9
+lock_backoff_ms = 4000
+
+[migrate.adopt]
+legacy_table = "_prax_migrations"
+key_column = "filename"
+rename_to = "_prax_migrations_legacy"
+expected_entries_file = "prax/legacy_migrations.txt"
+baseline = "20261216000000_baseline"
+legacy_objects = [{ trigger = "users_credential_epoch", table = "users" }]
+"#,
+        )
+        .unwrap();
+        let m = &config.migrate;
+        assert_eq!(m.schema.as_deref(), Some("app"));
+        assert_eq!(m.lock_key, Some(7164774469752940402));
+        assert_eq!(m.lock_timeout_ms, Some(5000));
+        assert_eq!(m.lock_retries, Some(9));
+        assert_eq!(m.lock_backoff_ms, Some(4000));
+        let adopt = m.adopt.as_ref().unwrap();
+        assert_eq!(adopt.legacy_table, "_prax_migrations");
+        assert_eq!(adopt.key_column, "filename");
+        assert_eq!(adopt.rename_to.as_deref(), Some("_prax_migrations_legacy"));
+        assert_eq!(adopt.baseline, "20261216000000_baseline");
+        assert_eq!(adopt.legacy_objects.len(), 1);
+        assert_eq!(
+            adopt.legacy_objects[0].to_legacy_object().unwrap(),
+            prax_migrate::LegacyObject::Trigger {
+                name: "users_credential_epoch".into(),
+                table: "users".into(),
+                schema: None,
+            }
+        );
+    }
+
+    #[test]
+    fn migrate_table_is_optional() {
+        let config: Config = toml::from_str("[database]\nurl = \"x\"\n").unwrap();
+        assert!(config.migrate.schema.is_none());
+        assert!(config.migrate.adopt.is_none());
     }
 }

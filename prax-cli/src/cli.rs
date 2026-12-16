@@ -164,7 +164,7 @@ pub enum MigrateSubcommand {
     Dev(MigrateDevArgs),
 
     /// Deploy pending migrations to production
-    Deploy,
+    Deploy(MigrateDeployArgs),
 
     /// Reset database and re-apply all migrations
     Reset(MigrateResetArgs),
@@ -211,6 +211,14 @@ pub struct MigrateDevArgs {
     pub allow_destructive: bool,
 }
 
+/// Arguments for `migrate deploy`
+#[derive(Args, Debug)]
+pub struct MigrateDeployArgs {
+    /// Show what would be applied without changing the database
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
 /// Arguments for `migrate reset`
 #[derive(Args, Debug)]
 pub struct MigrateResetArgs {
@@ -225,6 +233,10 @@ pub struct MigrateResetArgs {
     /// Skip applying migrations (just reset)
     #[arg(long)]
     pub skip_migrations: bool,
+
+    /// Allow resetting a database that is not on localhost
+    #[arg(long)]
+    pub force_remote: bool,
 }
 
 /// Arguments for `migrate resolve`
