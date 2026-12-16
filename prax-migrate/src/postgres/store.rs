@@ -197,6 +197,24 @@ impl PgMigrationStore {
             .map_err(db_err)
     }
 
+    /// Whether the event log table exists in the configured schema.
+    pub(crate) async fn event_log_exists(&self) -> MigrateResult<bool> {
+        let row: Option<IdRow> = self
+            .engine
+            .query_optional(
+                "SELECT 1::bigint AS event_id FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2",
+                vec![
+                    FilterValue::String(self.schema.clone()),
+                    FilterValue::String(self.table.clone()),
+                ],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(row.is_some())
+    }
+
     async fn state(&self) -> MigrateResult<(Vec<MigrationEvent>, MigrationState)> {
         let events = self.get_all_events().await?;
         let state = MigrationState::from_events(events.clone());
