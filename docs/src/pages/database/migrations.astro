@@ -35,19 +35,26 @@ prax migrate rollback --to <id>
 prax migrate resolve <id> --applied
 prax migrate resolve <id> --rolled-back
 
+# Accept an applied migration whose file changed (deploy fails with a
+# checksum mismatch until then); --reason is recorded with any resolve
+prax migrate resolve <id> --checksum --reason "reformatted comments"
+
 # Print the event log, optionally for one migration
 prax migrate history --migration <id>
 
-# Drop and recreate the configured schema, then deploy (local databases only)
+# Drop and recreate the [migrate].schema schema (the one holding the event
+# log), then deploy, under the advisory lock (local databases only)
 prax migrate reset
 prax migrate reset --force-remote   # allow a database that is not local`;
 
 const migrateConfig = `# prax.toml - every [migrate] field is optional
 [migrate]
-schema = "public"              # default: [migrations].schema, then "public"
+schema = "public"              # event log schema; default: [migrations].schema, then "public"
 lock_key = 42424242            # advisory lock key (i64)
-lock_timeout_ms = 5000         # per-statement lock_timeout
+lock_timeout_ms = 5000         # per-statement lock_timeout, 1..=2147483647
+                               # (env PRAX_MIGRATE_LOCK_TIMEOUT_MS overrides)
 lock_retries = 9               # retries after a lock timeout
+                               # (env PRAX_MIGRATE_LOCK_RETRIES overrides)
 lock_backoff_ms = 4000         # pause between retries
 
 # Take over a legacy tracking table on the first deploy
@@ -94,6 +101,8 @@ const migrationFiles = `prax/
           <code>prax migrate dev</code> need a PostgreSQL provider; for MySQL, SQLite and SQL Server
           they fail with an error. <code>prax migrate status</code> reads the event log on
           PostgreSQL and is file-based (it lists the migration directories) on the other providers.
+          A prax built without the <code>postgres</code> feature tells a PostgreSQL project to
+          rebuild with <code>--features postgres</code>.
           Generate the SQL with <code>prax migrate dev --create-only</code> and apply it with your
           database tool.
         </p>
@@ -118,9 +127,25 @@ const migrationFiles = `prax/
       <section>
         <h2 class="text-2xl font-semibold mb-4">Configuration</h2>
         <p class="text-muted mb-4">
-          <code>reset</code> drops only the configured schema (with CASCADE, so its data, extensions
-          and grants go too) and refuses a database that is not on localhost, 127.0.0.1, ::1 or a
-          unix socket unless you pass <code>--force-remote</code>.
+          <code>[migrate].schema</code> is the schema holding the <code>_prax_migrations</code>
+          event log, and nothing else: migration SQL runs under the connection's
+          <code>search_path</code> (from the URL's <code>options</code>, the role or the database),
+          so unqualified objects land wherever that points. Qualify names in your migrations, or
+          set the search path, to put them in the same schema.
+        </p>
+        <p class="text-muted mb-4">
+          <code>reset</code> drops <code>[migrate].schema</code> (with CASCADE, so the event log and
+          every object, extension and grant in it go too), recreates it and redeploys, holding the
+          advisory lock throughout. Objects migrations created in other schemas are not dropped. It
+          refuses a database that is not on localhost, 127.0.0.1, ::1 or a unix socket unless you
+          pass <code>--force-remote</code>.
+        </p>
+        <p class="text-muted mb-4">
+          The environment variables <code>PRAX_MIGRATE_LOCK_TIMEOUT_MS</code> and
+          <code>PRAX_MIGRATE_LOCK_RETRIES</code> override <code>lock_timeout_ms</code> and
+          <code>lock_retries</code> (an invalid value is ignored with a warning). A
+          <code>resolutions.toml</code> in the migrations directory is honoured by every command
+          (skip, baseline, rename, accept-checksum and force-apply entries).
         </p>
         <CodeBlock code={migrateConfig} lang="toml" />
       </section>
@@ -155,7 +180,7 @@ const migrationFiles = `prax/
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate resolve</code></td>
-                <td class="py-3 px-4">Mark a migration applied (<code>--applied</code>) or rolled back (<code>--rolled-back</code>) without running it</td>
+                <td class="py-3 px-4">Mark a migration applied (<code>--applied</code>) or rolled back (<code>--rolled-back</code>) without running it, or accept a changed migration's checksum (<code>--checksum</code>); records <code>--reason</code></td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate history</code></td>
@@ -167,7 +192,7 @@ const migrationFiles = `prax/
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate reset</code></td>
-                <td class="py-3 px-4">Drop and recreate the configured schema, then deploy; local databases only unless <code>--force-remote</code></td>
+                <td class="py-3 px-4">Drop and recreate <code>[migrate].schema</code> (the event log's schema), then deploy, under the advisory lock; local databases only unless <code>--force-remote</code></td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate diff</code></td>

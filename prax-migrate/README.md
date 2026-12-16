@@ -84,12 +84,27 @@ Enable the `postgres` feature (`prax-migrate = { version = "...", features = ["p
 to apply migrations to a PostgreSQL database with `PgMigrator`:
 
 ```rust
-use prax_migrate::postgres::PgMigrator;
+use std::sync::Arc;
+
+use prax_migrate::MigrateResult;
+use prax_migrate::postgres::{BoxFuture, PgMigrator};
+use prax_postgres::PgEngine;
+
+/// A Rust data step (`rust = "backfill_slugs"` in a `migration.toml`).
+/// For a transactional step, `engine` is bound to the step's transaction.
+fn backfill_slugs(engine: &PgEngine) -> BoxFuture<'_, MigrateResult<()>> {
+    Box::pin(async move {
+        engine
+            .batch_execute("UPDATE posts SET slug = lower(title) WHERE slug IS NULL")
+            .await?;
+        Ok(())
+    })
+}
 
 let migrator = PgMigrator::builder()
     .url("postgres://user:pass@localhost/app")
     .migrations_dir("migrations")
-    .data_step("backfill_slugs", backfill_slugs) // Rust data steps
+    .data_step("backfill_slugs", Arc::new(backfill_slugs)) // a DataStepFn
     .build()
     .await?;
 
@@ -98,8 +113,24 @@ let status = migrator.status().await?;
 migrator.rollback_last().await?;
 ```
 
+(The same example is compiled as a doctest in `src/postgres/mod.rs`.)
+
 `PgMigrator` also provides dry-run (`.dry_run(true)`), `history`, `resolve`,
-`rollback_last_with` and `rollback_to`.
+`accept_checksum`, `reset` / `reset_schema`, `rollback_last_with` and
+`rollback_to`.
+
+`.schema(...)` names the schema holding the `_prax_migrations` event log
+only: migration SQL runs under the connection's `search_path`. `reset`
+drops and recreates that schema (under the advisory lock) and redeploys.
+
+A `resolutions.toml` in the migrations directory is loaded by `build()`, as
+by `MigrationEngine`: skip, baseline, rename, accept-checksum and
+force-apply entries apply to deploy, dry run and status.
+
+When an applied migration's file changes, deploy fails with
+`ChecksumMismatch`. If the change is intended, accept it with
+`PgMigrator::accept_checksum(id, reason)` (CLI: `prax migrate resolve <id>
+--checksum`); baselined and adopted migrations stay protected from rollback.
 
 ### Migration directories and `migration.toml`
 
@@ -112,6 +143,8 @@ step is recorded, so an interrupted migration resumes where it stopped; resume
 is refused if a completed step has changed.
 
 Checksums are SHA-256. Migrations recorded with the older checksum still match.
+Two migration directories with the same id are an error, as is a
+`drop_legacy = []` step.
 
 ### Locking and retry
 
@@ -119,14 +152,29 @@ Deploys hold a `pg_advisory_lock` on a dedicated session, released when the
 lock is dropped. Steps that hit a lock timeout (SQLSTATE `55P03`) or deadlock
 (`40P01`) are retried per `LockRetryPolicy` (default: 5s lock timeout, 9
 retries, 4s backoff); use `LockRetryPolicy::from_env_vars` to configure it
-from the environment.
+from the environment (the CLI reads `PRAX_MIGRATE_LOCK_TIMEOUT_MS` and
+`PRAX_MIGRATE_LOCK_RETRIES`, which override `[migrate]`). A lock timeout must
+be between 1ms and `i32::MAX` ms; `build()` refuses anything else. The lock
+session uses TCP keepalives, and deploy stops before the next migration if
+that session dies.
+
+### Shadow databases
+
+`ShadowDatabase` runs each step the way `deploy` does: transactional steps in
+a transaction with `SET LOCAL lock_timeout`, non-transactional steps as one
+plain batch, with session state reset between steps, so it predicts deploy
+failures (for example `CREATE INDEX CONCURRENTLY` in a transactional step).
+The base must be a `postgres://` URL. `auto_cleanup` drops a shadow still
+`Ready` when it is dropped, and `timeout_seconds` bounds connects and
+statements.
 
 ### Adopting a legacy tracking table
 
 `AdoptionConfig` with an `AdoptionVerifier` (for example `EntrySetVerifier`)
 lets `deploy` take over a foreign migration-tracking table. After verification
-the table is renamed to `_prax_migrations_legacy` and its entries are recorded
-as resolved (`adopted`). Adoption runs only in `deploy` and is atomic;
+the table is renamed to `_prax_migrations_legacy` and the baseline migration
+is recorded as adopted (`Resolved { "adopted" }`); the legacy table's
+individual entries are verified, not recorded. Adoption runs only in `deploy` and is atomic;
 adopted and baseline migrations cannot be rolled back.
 
 See the migrations guide (`docs/src/pages/database/migrations.astro`) for the

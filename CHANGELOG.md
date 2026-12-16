@@ -15,48 +15,115 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and legacy `AcceptChecksum` resolutions are still honoured.
 - **migrate**: `MigrationError` is not `#[non_exhaustive]`, and gains the
   variants `Sql`, `StepFailed` and `RustStepNeedsApplication`. Exhaustive matches must handle them.
-- **migrate**: `MigrationFile` carries the migration's `steps`, `baseline`
-  and `snapshot` from `migration.toml`, and the engine's state projection
-  tracks completed steps; code building these by hand needs the new fields.
+- **migrate**: `EventType::StepApplied` and `EventData::StepApplied` are new
+  variants; exhaustive matches on `EventType` / `EventData` must handle them.
+- **migrate**: `MigrationFile` gains the fields `steps`, `baseline`,
+  `snapshot` and `has_manifest`, and the engine's state projection tracks
+  completed steps; code building a `MigrationFile` by hand needs the new
+  fields. Serialized values from earlier versions still deserialize (the
+  new fields default, and `steps` is rebuilt from `up_sql`).
+- **migrate**: the new public enums `MigrationStep`, `LegacyObject` and
+  `TrackingTableShape` are `#[non_exhaustive]`: matches on them need a
+  wildcard arm.
+- **migrate**: `CHECK_V1_FORMAT_SQL` and `CHECK_V2_FORMAT_SQL` take the
+  schema as a `$1` parameter (they read `pg_catalog`, so the answer no
+  longer depends on privileges on the table).
+- **migrate**: `POSTGRES_EVENT_LOG_INIT_SQL` creates the `valid_event_type`
+  constraint with `step_applied` and no longer contains an `ALTER TABLE`;
+  upgrading a table created by an earlier version needs the new
+  `POSTGRES_EVENT_LOG_CONSTRAINT_UPGRADE_SQL` (`PgMigrationStore::initialize`
+  runs it only when the constraint lacks `step_applied`).
+- **migrate**: `ShadowDatabase::drop_sql` uses `DROP DATABASE ... WITH
+  (FORCE)`, which needs PostgreSQL 13 or later. `ShadowConfig::base_url`
+  must be a `postgres://` URL (key=value strings are refused), and
+  `auto_cleanup` now really drops a still-`Ready` shadow when its
+  `ShadowDatabase` is dropped.
+- **migrate**: `ChecksumMismatch`'s message reads "recorded ..., file now
+  ..." and points to `prax migrate resolve --checksum` /
+  `PgMigrator::accept_checksum`; when the recorded checksum is in the legacy
+  form, `actual` also shows the file's legacy form.
+- **migrate**: two migration directories with the same id, and an empty
+  `drop_legacy = []` step, are now errors.
 - **cli**: `prax migrate` writes `up.sql` and `down.sql` instead of
   `migration.sql`. `migration.sql` is still read, as an alias for `up.sql`.
 - **cli**: on PostgreSQL, `migrate deploy`, `resolve`, `history`,
   `rollback`, `reset`, `status` and `dev` now run against the database
   instead of printing a stub. Other providers get an "unsupported" error.
+  A build without the `postgres` feature tells a PostgreSQL project to
+  rebuild with `--features postgres` (and `status` no longer falls back to
+  marker files for it).
+- **cli**: `MigrateConfig::lock_retry_policy` returns a `CliResult`: a
+  `[migrate].lock_timeout_ms` outside 1..=2147483647 is a configuration
+  error. `migrate resolve` needs exactly one of `--applied`,
+  `--rolled-back` or `--checksum`.
 
 ### Added
 
 - **migrate**: `migration.toml` manifest for multi-step migrations
   (`MigrationStep::{Sql, Rust, DropLegacy}`), with `baseline` and `snapshot`
   flags. Paths are confined to the migration directory and unknown keys are
-  rejected (`deny_unknown_fields`).
+  rejected (`deny_unknown_fields`). `MigrationStep::sql_batch` renders a
+  step's SQL.
 - **migrate**: `StepApplied` events. An interrupted migration resumes at its
   first incomplete step; resume is refused if a completed step has changed.
   All checks run up front.
 - **migrate**: `postgres` feature with `PgMigrator`
   (`PgMigrator::builder()`): `deploy`, dry-run, `status`, `history`,
-  `resolve`, `rollback_last`, `rollback_last_with` and `rollback_to`
-  (`RollbackToError`). Backed by `PgMigrationStore`, `PgExecutor` and
-  Rust data steps (`DataStepFn`, registered with
-  `PgMigratorBuilder::data_step`).
+  `resolve`, `accept_checksum`, `reset`, `reset_schema`, `rollback_last`,
+  `rollback_last_with` and `rollback_to` (`RollbackToError`). Backed by
+  `PgMigrationStore`, `PgExecutor` and Rust data steps (`DataStepFn`,
+  registered with `PgMigratorBuilder::data_step`).
+- **migrate**: `PgMigrator::accept_checksum(id, reason)` accepts the current
+  content of an applied migration whose file changed, recording
+  `Resolved { "checksum" }`; baselined and adopted migrations stay protected
+  from rollback.
+- **migrate**: `PgMigratorBuilder::build` loads
+  `<migrations_dir>/resolutions.toml`, like `MigrationEngine`; deploy, dry
+  run, status and the unregistered-Rust-step check honour it. Baseline
+  resolutions are recorded as `Resolved { "baseline" }` through the new
+  `MigrationHistoryRepository::record_baseline` (defaulted), so they are
+  never rolled back. `MigrationEngine::status` honours skip and rename
+  resolutions.
+- **migrate**: `PgMigrator::reset` / `reset_schema` drop and recreate the
+  event log's schema (`PgMigratorBuilder::schema`) on a TLS-aware session
+  under the advisory lock. Migration SQL itself runs under the
+  connection's `search_path`; objects in other schemas are not dropped.
 - **migrate**: `pg_advisory_lock` on a dedicated session, released by closing
   the session when the `MigrationLock` drops. `statement_timeout`,
-  `lock_timeout` and `idle_in_transaction_session_timeout` are cleared on
-  that session.
+  `lock_timeout` and `idle_session_timeout` (PostgreSQL 14+) are cleared on
+  that session, and TCP keepalives are enabled on it. Deploy checks the
+  session before each migration and stops with `LockFailed` if it died
+  (`MigrationEngine::migrate_with_lock_check`).
 - **migrate**: `LockRetryPolicy` (5s lock timeout, 9 retries, 4s backoff by
-  default; retries SQLSTATE 55P03 and 40P01), with `from_env_vars` and
-  `from_values`.
+  default; retries SQLSTATE 55P03 and 40P01), with `from_env_vars`,
+  `from_values`, `override_from_env_vars`, `override_from_values`,
+  `validate` and `timeout_ms` (a sub-millisecond timeout never renders as
+  `0ms`), plus `LOCK_TIMEOUT_ENV`, `LOCK_RETRIES_ENV`,
+  `MAX_LOCK_TIMEOUT_MS` and `is_valid_lock_timeout_ms`. `PgMigratorBuilder::build`
+  refuses a lock timeout outside 1ms..=`i32::MAX` ms.
 - **migrate**: adoption of a foreign legacy tracking table
   (`AdoptionConfig`, `AdoptionVerifier`, `EntrySetVerifier`). Deploy-only and
   atomic; the old table is renamed to `_prax_migrations_legacy` and the
-  migrations are recorded as `Resolved { "adopted" }`. Rolling back adopted or
+  baseline migration is recorded as `Resolved { "adopted" }` (the legacy
+  table's entries are verified, not recorded). Rolling back adopted or
   baseline migrations is refused.
 - **migrate**: `normalize_migration_id` accepts a migration id or its
-  directory name; working Postgres shadow databases (`ShadowDatabaseManager`).
+  directory name; working Postgres shadow databases (`ShadowDatabase`,
+  `ShadowDatabaseManager`) that run steps the way deploy does (transactional
+  steps in a transaction with `SET LOCAL lock_timeout`, non-transactional
+  ones as a plain batch, `RESET ALL` between steps), enforce
+  `timeout_seconds` as connect and statement timeout, and mark the shadows
+  `cleanup_all` drops as `Dropped`. `ShadowConfig::validate_base_url`.
 - **postgres**: `PgEngine::batch_execute`, `connect_standalone`, and
   SQLSTATE on `QueryError` via `QueryError::sqlstate()`.
+  `connect_standalone` logs a driver error that ends the connection.
 - **cli**: `[migrate]` and `[migrate.adopt]` sections in `prax.toml`
-  (lock timeout, retries, adoption).
+  (lock timeout, retries, adoption). `PRAX_MIGRATE_LOCK_TIMEOUT_MS` and
+  `PRAX_MIGRATE_LOCK_RETRIES` override `[migrate]`.
+- **cli**: `prax migrate resolve <id> --checksum` accepts a changed
+  migration; `--reason` is recorded for every kind of resolution.
+  `prax migrate reset` holds the advisory lock and its warning names the
+  event log's schema it drops.
 
 ## [0.15.0] - 2026-12-12
 
