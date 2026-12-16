@@ -7,16 +7,20 @@ use std::time::Instant;
 
 use prax_postgres::{PgConfig, PgEngine, PgPoolBuilder, PgRecycling};
 
+use crate::adopt::AdoptionConfig;
 use crate::engine::{MigrationConfig, MigrationEngine, MigrationResult, MigrationStatus};
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::{EventData, EventType, MigrationEvent};
 use crate::event_store::MigrationEventStore;
 use crate::file::{MigrationFile, MigrationFileManager};
-use crate::history::{MigrationHistoryRepository, MigrationLock};
+use crate::history::{MigrationHistoryRepository, MigrationLock, MigrationRecord};
 use crate::retry::LockRetryPolicy;
 use crate::state::MigrationState;
 use crate::step::MigrationStep;
 
+use super::adopt::{
+    AdoptionPlan, AdoptionVerifier, EntrySetVerifier, adopt, adoption_reason, plan_adoption,
+};
 use super::executor::{DataStepFn, PgExecutor, unregistered_step_message};
 use super::lock::pg_advisory_lock;
 use super::store::PgMigrationStore;
@@ -35,6 +39,8 @@ pub struct PgMigratorBuilder {
     lock_retry: LockRetryPolicy,
     data_steps: HashMap<String, DataStepFn>,
     dry_run: bool,
+    adoption: Option<AdoptionConfig>,
+    adoption_verifiers: Vec<Arc<dyn AdoptionVerifier>>,
 }
 
 impl Default for PgMigratorBuilder {
@@ -47,6 +53,8 @@ impl Default for PgMigratorBuilder {
             lock_retry: LockRetryPolicy::default(),
             data_steps: HashMap::new(),
             dry_run: false,
+            adoption: None,
+            adoption_verifiers: Vec::new(),
         }
     }
 }
@@ -104,11 +112,39 @@ impl PgMigratorBuilder {
         self
     }
 
+    /// Adopt a legacy tracking table: when the migrator's schema has
+    /// `config.legacy_table` and no event log, verify it, then rename it,
+    /// create the event log and record `config.baseline_id` as adopted, in
+    /// one transaction. See [`crate::adopt`].
+    ///
+    /// Without this, a non-event-log `_prax_migrations` table in the schema
+    /// makes every operation fail instead of being taken over.
+    pub fn adoption(mut self, config: AdoptionConfig) -> Self {
+        self.adoption = Some(config);
+        self
+    }
+
+    /// Add a verifier that must report no problems before adoption.
+    /// [`EntrySetVerifier`] always runs first; this adds to it. Requires
+    /// [`adoption`](Self::adoption).
+    pub fn adoption_verifier(mut self, verifier: Arc<dyn AdoptionVerifier>) -> Self {
+        self.adoption_verifiers.push(verifier);
+        self
+    }
+
     /// Build the migrator and its connection pool.
     pub async fn build(self) -> MigrateResult<PgMigrator> {
         let url = self.url.ok_or_else(|| {
             MigrationError::other("PgMigrator needs a database url: call .url(...) on the builder")
         })?;
+        if self.adoption.is_none() && !self.adoption_verifiers.is_empty() {
+            return Err(MigrationError::other(
+                "adoption_verifier(...) needs adoption(...) on the builder",
+            ));
+        }
+        let mut adoption_verifiers: Vec<Arc<dyn AdoptionVerifier>> =
+            vec![Arc::new(EntrySetVerifier)];
+        adoption_verifiers.extend(self.adoption_verifiers);
         let config = PgConfig::from_url(url)
             .map_err(|e| MigrationError::Database(format!("invalid database url: {e}")))?;
         // Steps may change session state (`SET search_path`, `set_config(...,
@@ -144,6 +180,8 @@ impl PgMigratorBuilder {
             lock_key: self.lock_key,
             data_steps,
             dry_run: self.dry_run,
+            adoption: self.adoption,
+            adoption_verifiers,
         })
     }
 }
@@ -163,6 +201,8 @@ pub struct PgMigrator {
     lock_key: i64,
     data_steps: Arc<HashMap<String, DataStepFn>>,
     dry_run: bool,
+    adoption: Option<AdoptionConfig>,
+    adoption_verifiers: Vec<Arc<dyn AdoptionVerifier>>,
 }
 
 impl PgMigrator {
@@ -175,16 +215,44 @@ impl PgMigrator {
         pg_advisory_lock(&self.config, self.lock_key).await
     }
 
+    /// Read-only: whether the schema holds a legacy tracking table to adopt,
+    /// verified. Errors when it holds one that must not be touched.
+    async fn plan_adoption(&self) -> MigrateResult<AdoptionPlan> {
+        let files = if self.adoption.is_some() {
+            self.files.list_migrations().await?
+        } else {
+            Vec::new()
+        };
+        plan_adoption(
+            &self.store,
+            &files,
+            self.adoption.as_ref(),
+            &self.adoption_verifiers,
+        )
+        .await
+    }
+
     /// Prepare the event log. Must run under the advisory lock: it creates
     /// the schema if missing and upgrades the table (`ALTER TABLE`).
-    async fn prepare_locked(&self) -> MigrateResult<()> {
-        // Adoption of a legacy tracking table, when configured, belongs
-        // here: under the lock and before the event log is created.
-        // Task 8: adoption must also hook the read-only paths that skip this
-        // method, i.e. the dry-run branch of `deploy` (`dry_run_locked`) and
-        // `status()`, so they report an adoptable legacy table instead of
-        // treating the database as fresh.
-        MigrationHistoryRepository::initialize(&self.store).await
+    ///
+    /// A verified legacy tracking table is adopted first (see
+    /// [`PgMigratorBuilder::adoption`]); its baseline's id is returned.
+    async fn prepare_locked(&self) -> MigrateResult<Option<String>> {
+        match self.plan_adoption().await? {
+            AdoptionPlan::Nothing => {
+                MigrationHistoryRepository::initialize(&self.store).await?;
+                Ok(None)
+            }
+            AdoptionPlan::Adopt { baseline, .. } => {
+                let Some(config) = &self.adoption else {
+                    return Err(MigrationError::other(
+                        "adoption planned without an adoption config",
+                    ));
+                };
+                adopt(&self.store, config, &baseline).await?;
+                Ok(Some(baseline.id))
+            }
+        }
     }
 
     /// Fail if a pending migration has a `Rust` step with no registered
@@ -231,65 +299,100 @@ impl PgMigrator {
         if self.dry_run {
             return self.dry_run_locked().await;
         }
-        self.prepare_locked().await?;
+        let adopted = self.prepare_locked().await?;
         self.check_data_steps(&self.applied_ids().await?).await?;
-        self.engine.migrate_with_lock_held().await
+        let mut result = self.engine.migrate_with_lock_held().await?;
+        if let Some(id) = adopted {
+            result.baselined_migrations.insert(0, id);
+        }
+        Ok(result)
     }
 
     async fn dry_run_locked(&self) -> MigrateResult<MigrationResult> {
-        if self.store.event_log_exists().await? {
+        let adoption = self.plan_adoption().await?;
+        if matches!(adoption, AdoptionPlan::Nothing) && self.store.event_log_exists().await? {
             self.check_data_steps(&self.applied_ids().await?).await?;
             // The engine is in dry-run mode: it only reads.
             return self.engine.migrate_with_lock_held().await;
         }
-        // No event log yet: every migration is pending.
+        // No event log yet: every migration is pending, except a baseline
+        // that would be adopted.
         let start = Instant::now();
-        self.check_data_steps(&HashSet::new()).await?;
+        let mut warnings = Vec::new();
+        let mut baselined = Vec::new();
+        let mut applied = HashSet::new();
+        if let AdoptionPlan::Adopt { baseline, entries } = &adoption {
+            if let Some(config) = &self.adoption {
+                warnings.push(format!(
+                    "[DRY RUN] Would adopt: {} ({})",
+                    baseline.id,
+                    adoption_reason(config, *entries)
+                ));
+            }
+            baselined.push(baseline.id.clone());
+            applied.insert(baseline.id.clone());
+        }
+        self.check_data_steps(&applied).await?;
         let ids: Vec<String> = self
             .files
             .list_migrations()
             .await?
             .into_iter()
             .map(|f| f.id)
+            .filter(|id| !applied.contains(id))
             .collect();
+        warnings.extend(ids.iter().map(|id| format!("[DRY RUN] Would apply: {id}")));
         Ok(MigrationResult {
             applied_count: 0,
             duration_ms: start.elapsed().as_millis() as i64,
-            warnings: ids
-                .iter()
-                .map(|id| format!("[DRY RUN] Would apply: {id}"))
-                .collect(),
+            warnings,
             applied_migrations: ids,
-            baselined_migrations: Vec::new(),
+            baselined_migrations: baselined,
             skipped_migrations: Vec::new(),
         })
     }
 
     /// Applied and pending migrations. Read-only: a database without an
-    /// event log reports every migration as pending.
+    /// event log reports every migration as pending, except that a legacy
+    /// table [`adoption`](PgMigratorBuilder::adoption) would take over
+    /// reports its baseline as applied (after verifying it, read-only).
     pub async fn status(&self) -> MigrateResult<MigrationStatus> {
-        if self.store.event_log_exists().await? {
+        let adoption = self.plan_adoption().await?;
+        if matches!(adoption, AdoptionPlan::Nothing) && self.store.event_log_exists().await? {
             return self.engine.status().await;
         }
+        let applied: Vec<MigrationRecord> = match adoption {
+            AdoptionPlan::Adopt { baseline, .. } => vec![MigrationRecord {
+                id: baseline.id.clone(),
+                checksum: baseline.checksum.clone(),
+                applied_at: time::OffsetDateTime::now_utc(),
+                duration_ms: 0,
+                rolled_back: false,
+            }],
+            AdoptionPlan::Nothing => Vec::new(),
+        };
         let pending: Vec<String> = self
             .files
             .list_migrations()
             .await?
             .into_iter()
             .map(|f| f.id)
+            .filter(|id| !applied.iter().any(|r| &r.id == id))
             .collect();
         Ok(MigrationStatus {
-            applied: Vec::new(),
-            total_applied: 0,
+            total_applied: applied.len(),
+            applied,
             total_pending: pending.len(),
             pending,
         })
     }
 
     /// Every event in the log, oldest first. Read-only: empty when there is
-    /// no event log.
+    /// no event log (including when a legacy table would be adopted).
     pub async fn history(&self) -> MigrateResult<Vec<MigrationEvent>> {
-        if self.store.event_log_exists().await? {
+        if matches!(self.plan_adoption().await?, AdoptionPlan::Nothing)
+            && self.store.event_log_exists().await?
+        {
             return self.store.get_all_events().await;
         }
         Ok(Vec::new())
@@ -362,10 +465,22 @@ impl PgMigrator {
     /// dry-run mode the id is returned without running anything.
     pub async fn rollback_last(&self) -> MigrateResult<Option<String>> {
         let _lock = self.lock().await?;
-        if self.dry_run && !self.store.event_log_exists().await? {
-            return Ok(None);
-        }
-        if !self.dry_run {
+        if self.dry_run {
+            match self.plan_adoption().await? {
+                // After adoption the baseline is the only applied migration.
+                AdoptionPlan::Adopt { baseline, .. } => {
+                    if baseline.down_sql.trim().is_empty() {
+                        return Err(MigrationError::NoDownMigration(baseline.id.clone()));
+                    }
+                    return Ok(Some(baseline.id.clone()));
+                }
+                AdoptionPlan::Nothing => {
+                    if !self.store.event_log_exists().await? {
+                        return Ok(None);
+                    }
+                }
+            }
+        } else {
             self.prepare_locked().await?;
         }
 

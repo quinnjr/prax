@@ -3,28 +3,81 @@
 //! The V1 format used a single boolean `rolled_back` column to track state.
 //! The V2 format uses an event sourcing approach with `event_type` and structured event data.
 
-/// SQL to check if a V1 format migration table exists.
+/// SQL to check if a V1 format migration table exists in schema `$1`.
 /// V1 tables have a `rolled_back` boolean column.
 pub const CHECK_V1_FORMAT_SQL: &str = r#"
 SELECT EXISTS (
     SELECT 1
     FROM information_schema.columns
-    WHERE table_name = '_prax_migrations'
+    WHERE table_schema = $1
+      AND table_name = '_prax_migrations'
       AND column_name = 'rolled_back'
       AND data_type = 'boolean'
 ) AS has_v1_format;
 "#;
 
-/// SQL to check if a V2 format migration table exists.
+/// SQL to check if a V2 format migration table exists in schema `$1`.
 /// V2 tables have an `event_type` column.
 pub const CHECK_V2_FORMAT_SQL: &str = r#"
 SELECT EXISTS (
     SELECT 1
     FROM information_schema.columns
-    WHERE table_name = '_prax_migrations'
+    WHERE table_schema = $1
+      AND table_name = '_prax_migrations'
       AND column_name = 'event_type'
 ) AS has_v2_format;
 "#;
+
+/// Generic shape probe: the columns of table `$2` in schema `$1`, with
+/// their data types. No rows means the table does not exist (or is not
+/// visible to the current user).
+pub const TABLE_COLUMNS_SQL: &str = r#"
+SELECT column_name::text AS column_name, data_type::text AS data_type
+FROM information_schema.columns
+WHERE table_schema = $1
+  AND table_name = $2
+ORDER BY ordinal_position;
+"#;
+
+/// What a migration tracking table is, judged by its columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackingTableShape {
+    /// No such table.
+    Absent,
+    /// The prax event log (has `event_type`).
+    EventLog,
+    /// The prax V1 table (`rolled_back` boolean); see [`Bootstrap`].
+    V1,
+    /// A foreign tracking table with the given key column.
+    Keyed,
+    /// A table that is none of the above.
+    Unknown,
+}
+
+impl TrackingTableShape {
+    /// Classify a table from its `(column_name, data_type)` pairs, as
+    /// returned by [`TABLE_COLUMNS_SQL`]. `key_column` is the column a
+    /// foreign (legacy) tracking table keys its entries on, if known.
+    pub fn classify(columns: &[(String, String)], key_column: Option<&str>) -> Self {
+        if columns.is_empty() {
+            return Self::Absent;
+        }
+        let has = |name: &str| columns.iter().any(|(c, _)| c == name);
+        if has("event_type") {
+            return Self::EventLog;
+        }
+        if columns
+            .iter()
+            .any(|(c, t)| c == "rolled_back" && t == "boolean")
+        {
+            return Self::V1;
+        }
+        match key_column {
+            Some(key) if has(key) => Self::Keyed,
+            _ => Self::Unknown,
+        }
+    }
+}
 
 /// SQL to rename the V1 table to a backup name.
 pub const RENAME_V1_TABLE_SQL: &str = r#"
@@ -87,7 +140,7 @@ Your database uses the legacy V1 migration format. To upgrade to V2
    The migration is non-destructive (renames V1 table to backup),
    but you should always have a backup before schema changes.
 
-2. Check current format:
+2. Check current format ($1 is the table's schema, usually 'public'):
    {}
 
 3. Rename V1 table to backup:
@@ -143,6 +196,42 @@ mod tests {
     #[test]
     fn test_check_v2_format_sql_contains_event_type() {
         assert!(CHECK_V2_FORMAT_SQL.contains("event_type"));
+    }
+
+    #[test]
+    fn test_format_checks_are_schema_scoped() {
+        assert!(CHECK_V1_FORMAT_SQL.contains("table_schema = $1"));
+        assert!(CHECK_V2_FORMAT_SQL.contains("table_schema = $1"));
+        assert!(TABLE_COLUMNS_SQL.contains("table_schema = $1"));
+        assert!(TABLE_COLUMNS_SQL.contains("table_name = $2"));
+    }
+
+    fn cols(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(c, t)| (c.to_string(), t.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn test_classify_tracking_table() {
+        use TrackingTableShape as S;
+        assert_eq!(S::classify(&[], Some("filename")), S::Absent);
+        let event_log = cols(&[("event_id", "bigint"), ("event_type", "character varying")]);
+        assert_eq!(S::classify(&event_log, Some("filename")), S::EventLog);
+        let v1 = cols(&[("id", "character varying"), ("rolled_back", "boolean")]);
+        // V1 wins even when its columns include the key column.
+        assert_eq!(S::classify(&v1, Some("id")), S::V1);
+        let legacy = cols(&[
+            ("filename", "text"),
+            ("applied_at", "timestamp with time zone"),
+        ]);
+        assert_eq!(S::classify(&legacy, Some("filename")), S::Keyed);
+        assert_eq!(S::classify(&legacy, Some("name")), S::Unknown);
+        assert_eq!(S::classify(&legacy, None), S::Unknown);
+        // A text `rolled_back` is not the V1 shape.
+        let odd = cols(&[("filename", "text"), ("rolled_back", "text")]);
+        assert_eq!(S::classify(&odd, Some("filename")), S::Keyed);
     }
 
     #[test]

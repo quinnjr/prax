@@ -155,39 +155,14 @@ impl PgExecutor {
         }
     }
 
-    /// Run `body` with a transaction-bound engine. The transaction commits
-    /// only when `body` returns `Ok`; its error is returned intact. `body`
-    /// must not keep the engine beyond its own future.
+    /// Run `body` with a transaction-bound engine; see [`in_transaction`].
     async fn in_transaction<T, F, Fut>(&self, body: F) -> MigrateResult<T>
     where
         T: Send,
         F: FnOnce(PgEngine) -> Fut + Send,
         Fut: Future<Output = MigrateResult<T>> + Send,
     {
-        // `PgEngine::transaction` speaks `QueryError`; park the real error
-        // here and hand it a sentinel to trigger the rollback.
-        let failure: Mutex<Option<MigrationError>> = Mutex::new(None);
-        let failure_ref = &failure;
-        let outcome = self
-            .store
-            .engine()
-            .transaction(move |tx| async move {
-                match body(tx).await {
-                    Ok(value) => Ok(value),
-                    Err(err) => {
-                        *failure_ref.lock().unwrap_or_else(|p| p.into_inner()) = Some(err);
-                        Err(QueryError::internal("migration step failed; rolled back"))
-                    }
-                }
-            })
-            .await;
-        let parked = failure.into_inner().unwrap_or_else(|p| p.into_inner());
-        match (outcome, parked) {
-            (Ok(value), _) => Ok(value),
-            (Err(_), Some(err)) => Err(err),
-            // BEGIN, COMMIT or connection checkout failed.
-            (Err(err), None) => Err(err.into()),
-        }
+        in_transaction(self.store.engine(), body).await
     }
 
     /// Run the body of `step` on `engine`.
@@ -362,5 +337,38 @@ impl MigrationExecutor for PgExecutor {
             outcome.map_err(wrap)
         })
         .await
+    }
+}
+
+/// Run `body` with an engine bound to a new transaction on `engine`. The
+/// transaction commits only when `body` returns `Ok`; its error is returned
+/// intact. `body` must not keep the engine beyond its own future.
+pub(super) async fn in_transaction<T, F, Fut>(engine: &PgEngine, body: F) -> MigrateResult<T>
+where
+    T: Send,
+    F: FnOnce(PgEngine) -> Fut + Send,
+    Fut: Future<Output = MigrateResult<T>> + Send,
+{
+    // `PgEngine::transaction` speaks `QueryError`; park the real error
+    // here and hand it a sentinel to trigger the rollback.
+    let failure: Mutex<Option<MigrationError>> = Mutex::new(None);
+    let failure_ref = &failure;
+    let outcome = engine
+        .transaction(move |tx| async move {
+            match body(tx).await {
+                Ok(value) => Ok(value),
+                Err(err) => {
+                    *failure_ref.lock().unwrap_or_else(|p| p.into_inner()) = Some(err);
+                    Err(QueryError::internal("migration step failed; rolled back"))
+                }
+            }
+        })
+        .await;
+    let parked = failure.into_inner().unwrap_or_else(|p| p.into_inner());
+    match (outcome, parked) {
+        (Ok(value), _) => Ok(value),
+        (Err(_), Some(err)) => Err(err),
+        // BEGIN, COMMIT or connection checkout failed.
+        (Err(err), None) => Err(err.into()),
     }
 }

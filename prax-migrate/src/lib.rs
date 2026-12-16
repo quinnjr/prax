@@ -150,6 +150,7 @@
 //! resolutions.save("migrations/resolutions.toml").await?;
 //! ```
 
+pub mod adopt;
 pub mod bootstrap;
 pub mod cql;
 pub mod dialect;
@@ -174,7 +175,8 @@ pub mod step;
 pub mod timescale;
 
 // Re-exports
-pub use bootstrap::Bootstrap;
+pub use adopt::AdoptionConfig;
+pub use bootstrap::{Bootstrap, TrackingTableShape};
 pub use cql::{
     ClusteringKey, ClusteringOrder, CompactionStrategy, CqlDialect, CqlFieldAlterDiff,
     CqlFieldDiff, CqlIndexDiff, CqlIndexType, CqlMigrationGenerator, CqlSchemaDiff,

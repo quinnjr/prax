@@ -7,6 +7,7 @@ use prax_query::row::{FromRow, RowError, RowRef};
 use prax_query::traits::{Model, QueryEngine};
 use time::OffsetDateTime;
 
+use crate::bootstrap::TABLE_COLUMNS_SQL;
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::{EventData, EventType, MigrationEvent};
 use crate::event_store::MigrationEventStore;
@@ -24,7 +25,7 @@ const EVENT_COLUMNS: &str = "event_id, migration_id, event_type, event_data::tex
      (EXTRACT(EPOCH FROM created_at) * 1000000)::bigint AS created_us";
 
 /// Quote a SQL identifier.
-fn quote_ident(ident: &str) -> String {
+pub(crate) fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
@@ -87,6 +88,28 @@ impl Model for IdRow {
 impl FromRow for IdRow {
     fn from_row(row: &impl RowRef) -> Result<Self, RowError> {
         Ok(IdRow(row.get_i64("event_id")?))
+    }
+}
+
+/// Row shape for [`TABLE_COLUMNS_SQL`].
+struct ColumnRow {
+    name: String,
+    data_type: String,
+}
+
+impl Model for ColumnRow {
+    const MODEL_NAME: &'static str = "InformationSchemaColumn";
+    const TABLE_NAME: &'static str = "columns";
+    const PRIMARY_KEY: &'static [&'static str] = &["column_name"];
+    const COLUMNS: &'static [&'static str] = &["column_name", "data_type"];
+}
+
+impl FromRow for ColumnRow {
+    fn from_row(row: &impl RowRef) -> Result<Self, RowError> {
+        Ok(ColumnRow {
+            name: row.get_string("column_name")?,
+            data_type: row.get_string("data_type")?,
+        })
     }
 }
 
@@ -173,11 +196,16 @@ impl PgMigrationStore {
     }
 
     async fn init_sql(&self) -> MigrateResult<()> {
+        self.init_sql_on(&self.engine).await
+    }
+
+    /// Create the schema if missing, then create or upgrade the event log,
+    /// on `engine` (which may be bound to a transaction).
+    pub(crate) async fn init_sql_on(&self, engine: &PgEngine) -> MigrateResult<()> {
         // Postgres checks database-level CREATE before `IF NOT EXISTS`, so
         // only issue CREATE SCHEMA when the schema is actually missing
         // (`public` always exists).
-        let existing: Option<IdRow> = self
-            .engine
+        let existing: Option<IdRow> = engine
             .query_optional(
                 "SELECT 1::bigint AS event_id FROM pg_namespace WHERE nspname = $1",
                 vec![FilterValue::String(self.schema.clone())],
@@ -193,14 +221,48 @@ impl PgMigrationStore {
             POSTGRES_EVENT_LOG_INIT_SQL.replace("\"_prax_migrations\"", &self.qualified_table());
         // Index names are created in the table's schema, so the shared
         // names cannot collide across schemas.
-        self.engine
+        engine
             .batch_execute(&format!("{create_schema}{sql}"))
             .await
-            .map_err(db_err)
+            // `From` keeps the server's message and SQLSTATE.
+            .map_err(MigrationError::from)
     }
 
-    /// Whether the event log table exists in the configured schema.
-    pub(crate) async fn event_log_exists(&self) -> MigrateResult<bool> {
+    /// The schema holding the event log.
+    pub(crate) fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// The event log's table name (unqualified).
+    pub(crate) fn table(&self) -> &str {
+        &self.table
+    }
+
+    /// `"<schema>"."<name>"` for a relation in the store's schema.
+    pub(crate) fn qualify(&self, name: &str) -> String {
+        format!("{}.{}", quote_ident(&self.schema), quote_ident(name))
+    }
+
+    /// `(column_name, data_type)` of table `table` in the configured schema,
+    /// in column order; empty when there is no such table.
+    pub(crate) async fn table_columns(&self, table: &str) -> MigrateResult<Vec<(String, String)>> {
+        let rows: Vec<ColumnRow> = self
+            .engine
+            .query_many(
+                TABLE_COLUMNS_SQL,
+                vec![
+                    FilterValue::String(self.schema.clone()),
+                    FilterValue::String(table.to_string()),
+                ],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(rows.into_iter().map(|r| (r.name, r.data_type)).collect())
+    }
+
+    /// Whether any relation (table, view, index, sequence, ...) named `name`
+    /// exists in the configured schema.
+    pub(crate) async fn relation_exists(&self, name: &str) -> MigrateResult<bool> {
         let row: Option<IdRow> = self
             .engine
             .query_optional(
@@ -209,12 +271,17 @@ impl PgMigrationStore {
                  WHERE n.nspname = $1 AND c.relname = $2",
                 vec![
                     FilterValue::String(self.schema.clone()),
-                    FilterValue::String(self.table.clone()),
+                    FilterValue::String(name.to_string()),
                 ],
             )
             .await
             .map_err(db_err)?;
         Ok(row.is_some())
+    }
+
+    /// Whether the event log table exists in the configured schema.
+    pub(crate) async fn event_log_exists(&self) -> MigrateResult<bool> {
+        self.relation_exists(&self.table).await
     }
 
     async fn state(&self) -> MigrateResult<(Vec<MigrationEvent>, MigrationState)> {
