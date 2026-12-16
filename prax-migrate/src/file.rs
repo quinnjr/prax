@@ -171,6 +171,7 @@ fn is_valid_function_args(args: &str) -> bool {
 
 /// A migration file on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "MigrationFileRepr")]
 pub struct MigrationFile {
     /// Path to the migration file.
     pub path: PathBuf,
@@ -178,7 +179,9 @@ pub struct MigrationFile {
     pub id: String,
     /// Migration name (human readable).
     pub name: String,
-    /// Up SQL content.
+    /// SQL of the migration's first SQL step: `up.sql`, or with a
+    /// `migration.toml`, the first `sql` step (empty when there is none).
+    /// Kept for display and the legacy checksum; execution runs [`steps`](Self::steps).
     pub up_sql: String,
     /// Down SQL content.
     pub down_sql: String,
@@ -186,6 +189,9 @@ pub struct MigrationFile {
     pub checksum: String,
     /// Steps in execution order. Without a `migration.toml` manifest this is
     /// exactly one SQL step for `up.sql`.
+    ///
+    /// A value serialized before 0.16 has no `steps`; deserializing it
+    /// rebuilds the single `up.sql` step from `up_sql`.
     pub steps: Vec<MigrationStep>,
     /// Whether this migration is a baseline (`baseline = true` in the manifest).
     pub baseline: bool,
@@ -196,17 +202,66 @@ pub struct MigrationFile {
     pub has_manifest: bool,
 }
 
+/// Deserialized form of [`MigrationFile`]: the fields added in 0.16 default,
+/// so values serialized by earlier versions still load.
+#[derive(Deserialize)]
+struct MigrationFileRepr {
+    path: PathBuf,
+    id: String,
+    name: String,
+    up_sql: String,
+    down_sql: String,
+    checksum: String,
+    #[serde(default)]
+    steps: Vec<MigrationStep>,
+    #[serde(default)]
+    baseline: bool,
+    #[serde(default)]
+    snapshot: Option<serde_json::Value>,
+    #[serde(default)]
+    has_manifest: bool,
+}
+
+impl From<MigrationFileRepr> for MigrationFile {
+    fn from(r: MigrationFileRepr) -> Self {
+        // Before 0.16 a migration was exactly its `up.sql`.
+        let steps = if r.steps.is_empty() && !r.has_manifest {
+            vec![up_sql_step(&r.up_sql)]
+        } else {
+            r.steps
+        };
+        Self {
+            path: r.path,
+            id: r.id,
+            name: r.name,
+            up_sql: r.up_sql,
+            down_sql: r.down_sql,
+            checksum: r.checksum,
+            steps,
+            baseline: r.baseline,
+            snapshot: r.snapshot,
+            has_manifest: r.has_manifest,
+        }
+    }
+}
+
+/// The single step of a migration without a manifest: `up.sql`, in a
+/// transaction.
+fn up_sql_step(up_sql: &str) -> MigrationStep {
+    MigrationStep::Sql {
+        name: "up.sql".to_string(),
+        sql: up_sql.to_string(),
+        transactional: true,
+    }
+}
+
 impl MigrationFile {
     /// Create a new migration file.
     pub fn new(id: impl Into<String>, name: impl Into<String>, sql: MigrationSql) -> Self {
         let id = id.into();
         let name = name.into();
         let checksum = compute_checksum(&sql.up);
-        let steps = vec![MigrationStep::Sql {
-            name: "up.sql".to_string(),
-            sql: sql.up.clone(),
-            transactional: true,
-        }];
+        let steps = vec![up_sql_step(&sql.up)];
 
         Self {
             path: PathBuf::new(),
@@ -320,6 +375,7 @@ impl MigrationFileManager {
         // Sort by name (which should be timestamp-prefixed)
         paths.sort();
 
+        let mut seen: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
         for path in paths {
             let migration = self.read_migration(&path).await.map_err(|e| {
                 MigrationError::InvalidMigration(format!(
@@ -328,6 +384,15 @@ impl MigrationFileManager {
                     e
                 ))
             })?;
+            if let Some(first) = seen.insert(migration.id.clone(), path.clone()) {
+                return Err(MigrationError::InvalidMigration(format!(
+                    "two migration directories share the id '{}': '{}' and '{}'; \
+                     give one of them a different timestamp",
+                    migration.id,
+                    first.display(),
+                    path.display()
+                )));
+            }
             migrations.push(migration);
         }
 
@@ -366,11 +431,7 @@ impl MigrationFileManager {
                 .await
                 .map_err(MigrationError::Io)?;
             let checksum = compute_checksum(&up_sql);
-            let steps = vec![MigrationStep::Sql {
-                name: "up.sql".to_string(),
-                sql: up_sql.clone(),
-                transactional: true,
-            }];
+            let steps = vec![up_sql_step(&up_sql)];
 
             return Ok(MigrationFile {
                 path: path.to_path_buf(),
@@ -439,6 +500,12 @@ impl MigrationFileManager {
                     transactional,
                 });
             } else if let Some(objects) = raw.drop_legacy {
+                if objects.is_empty() {
+                    return Err(MigrationError::InvalidMigration(format!(
+                        "invalid manifest '{}': `drop_legacy` must list at least one object",
+                        manifest_path.display()
+                    )));
+                }
                 let objects = objects
                     .into_iter()
                     .map(|o| o.into_object(&manifest_path))
@@ -676,6 +743,61 @@ mod tests {
         assert_eq!(migration.id, "20231215120000");
         assert_eq!(migration.name, "create_users");
         assert!(!migration.checksum.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_migrations_rejects_duplicate_ids() {
+        let temp = tempfile::tempdir().unwrap();
+        for dir in ["20231215120000_create_users", "20231215120000_create_posts"] {
+            let d = temp.path().join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("up.sql"), "SELECT 1;").unwrap();
+        }
+        let err = MigrationFileManager::new(temp.path())
+            .list_migrations()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MigrationError::InvalidMigration(_)),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("'20231215120000'"), "{msg}");
+        assert!(msg.contains("20231215120000_create_users"), "{msg}");
+        assert!(msg.contains("20231215120000_create_posts"), "{msg}");
+    }
+
+    #[test]
+    fn pre_0_16_serialized_migration_file_deserializes() {
+        // A MigrationFile as serialized before 0.16: no steps, baseline,
+        // snapshot or has_manifest.
+        let json = r#"{"path":"m/20231215120000_a","id":"20231215120000","name":"a",
+            "up_sql":"CREATE TABLE a();","down_sql":"","checksum":"abc"}"#;
+        let m: MigrationFile = serde_json::from_str(json).unwrap();
+        assert_eq!(m.id, "20231215120000");
+        assert!(!m.baseline && !m.has_manifest && m.snapshot.is_none());
+        assert_eq!(
+            m.steps,
+            vec![MigrationStep::Sql {
+                name: "up.sql".to_string(),
+                sql: "CREATE TABLE a();".to_string(),
+                transactional: true,
+            }]
+        );
+        // A current value round-trips unchanged.
+        let current = MigrationFile::new(
+            "20231215120000",
+            "a",
+            MigrationSql {
+                up: "SELECT 1;".to_string(),
+                down: String::new(),
+                warnings: Vec::new(),
+            },
+        );
+        let back: MigrationFile =
+            serde_json::from_str(&serde_json::to_string(&current).unwrap()).unwrap();
+        assert_eq!(back.steps, current.steps);
+        assert_eq!(back.checksum, current.checksum);
     }
 
     #[tokio::test]

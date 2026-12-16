@@ -278,6 +278,16 @@ async fn step_with_zero_or_two_kinds_rejected() {
 }
 
 #[tokio::test]
+async fn empty_drop_legacy_rejected() {
+    let temp = setup("[[steps]]\ndrop_legacy = []\n");
+    let msg = load_err(temp.path()).await;
+    assert!(
+        msg.contains("`drop_legacy` must list at least one object"),
+        "got: {msg}"
+    );
+}
+
+#[tokio::test]
 async fn trigger_without_table_rejected() {
     let temp = setup("[[steps]]\ndrop_legacy = [{ trigger = \"t\" }]\n");
     assert!(load_err(temp.path()).await.contains("table"));

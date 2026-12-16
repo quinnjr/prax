@@ -62,6 +62,7 @@ ORDER BY a.attnum;
 
 /// What a migration tracking table is, judged by its columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TrackingTableShape {
     /// No such table.
     Absent,

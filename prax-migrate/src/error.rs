@@ -38,14 +38,22 @@ pub enum MigrationError {
         step_name: String,
     },
 
-    /// Migration checksum mismatch.
-    #[error("Checksum mismatch for migration '{id}': expected {expected}, got {actual}")]
+    /// An applied migration's file changed since it was applied.
+    #[error(
+        "Checksum mismatch for migration '{id}': recorded {expected}, file now {actual}. \
+         If the change is intended, accept it with `prax migrate resolve --checksum {id}` \
+         (or `PgMigrator::accept_checksum`)"
+    )]
     ChecksumMismatch {
         /// Migration ID.
         id: String,
-        /// Expected checksum.
+        /// Checksum recorded when the migration was applied: SHA-256, or the
+        /// 16-hex-digit legacy form for migrations recorded before SHA-256
+        /// checksums.
         expected: String,
-        /// Actual checksum.
+        /// The file's current SHA-256 checksum. When `expected` is in the
+        /// legacy form, the file's current legacy form follows in
+        /// parentheses, so the two can be compared directly.
         actual: String,
     },
 
@@ -302,8 +310,13 @@ mod tests {
             actual: "xyz".to_string(),
         };
         let msg = err.to_string();
-        assert!(msg.contains("abc"));
-        assert!(msg.contains("xyz"));
+        assert!(msg.contains("recorded abc"), "{msg}");
+        assert!(msg.contains("file now xyz"), "{msg}");
+        assert!(
+            msg.contains("prax migrate resolve --checksum test")
+                && msg.contains("PgMigrator::accept_checksum"),
+            "{msg}"
+        );
     }
 
     #[test]

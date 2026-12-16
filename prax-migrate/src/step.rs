@@ -6,6 +6,7 @@ use crate::file::compute_checksum;
 
 /// One step of a migration, executed in order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum MigrationStep {
     /// A SQL script read from a file in the migration directory.
     Sql {
@@ -34,6 +35,7 @@ pub enum MigrationStep {
 
 /// A legacy database object removed by a [`MigrationStep::DropLegacy`] step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub enum LegacyObject {
     /// A trigger on a table.
     Trigger {
@@ -70,6 +72,23 @@ impl MigrationStep {
             Self::Sql { transactional, .. }
             | Self::Rust { transactional, .. }
             | Self::DropLegacy { transactional, .. } => *transactional,
+        }
+    }
+
+    /// The SQL this step runs as one batch: the SQL text of a `Sql` step,
+    /// the joined `DROP ... IF EXISTS` statements of a `DropLegacy` step.
+    /// `None` for a `Rust` step, which runs a registered function instead.
+    pub fn sql_batch(&self) -> Option<String> {
+        match self {
+            Self::Sql { sql, .. } => Some(sql.clone()),
+            Self::DropLegacy { objects, .. } => Some(
+                objects
+                    .iter()
+                    .map(LegacyObject::drop_sql)
+                    .collect::<Vec<_>>()
+                    .join(";\n"),
+            ),
+            Self::Rust { .. } => None,
         }
     }
 

@@ -447,10 +447,12 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
 
                         if self.config.fail_on_checksum_mismatch {
                             plan.warnings.push(format!(
-                                "Migration '{}' has been modified since it was applied. \
-                                 Add a resolution to accept this change: \
-                                 prax migrate resolve checksum {} {} {}",
-                                file.id, file.id, record_checksum, file.checksum
+                                "Migration '{}' has been modified since it was applied \
+                                 (recorded checksum {}, file now {}). If the change is \
+                                 intended, accept it with `prax migrate resolve --checksum {}` \
+                                 (or `PgMigrator::accept_checksum`), or an `AcceptChecksum` \
+                                 entry in resolutions.toml",
+                                file.id, record_checksum, file.checksum, file.id
                             ));
                         }
                     }
@@ -561,7 +563,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
                         return Err(MigrationError::ChecksumMismatch {
                             id: file.id.clone(),
                             expected: record.checksum.clone(),
-                            actual: file.checksum.clone(),
+                            actual: current_checksum_for(&file, &record.checksum),
                         });
                     }
                     continue;
@@ -882,6 +884,22 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
     }
 }
 
+/// `file`'s current checksum for an error that compares it with `recorded`:
+/// the SHA-256 form, plus the legacy form when `recorded` is in the legacy
+/// form (16 hex digits) and the migration accepts it (no manifest).
+pub(crate) fn current_checksum_for(file: &MigrationFile, recorded: &str) -> String {
+    let legacy_recorded = recorded.len() == 16 && recorded.bytes().all(|b| b.is_ascii_hexdigit());
+    if legacy_recorded && !file.has_manifest {
+        format!(
+            "{} (legacy form: {})",
+            file.checksum,
+            crate::file::legacy_checksum(&file.up_sql)
+        )
+    } else {
+        file.checksum.clone()
+    }
+}
+
 /// Refuse to resume `migration` when a step recorded as applied no longer
 /// exists or its content changed since it ran.
 fn check_completed_steps(
@@ -1002,7 +1020,7 @@ mod tests {
     use super::*;
     use crate::event::{EventData, EventType};
     use crate::event_store::InMemoryEventStore;
-    use crate::file::legacy_checksum;
+    use crate::file::{compute_checksum, legacy_checksum};
     use crate::history::MigrationLock;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1335,6 +1353,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn checksum_mismatch_shows_legacy_form_when_legacy_was_recorded() {
+        let temp = tempfile::tempdir().unwrap();
+        let up = "CREATE TABLE users (id INT);";
+        write_migration(temp.path(), "20240101000000_create_users", up, "").await;
+        let run = |checksum: &str| {
+            let mut record = applied_record("20240101000000");
+            record.checksum = checksum.to_string();
+            let history = StubHistory {
+                applied: vec![record],
+                ..Default::default()
+            };
+            let config = MigrationConfig::new().migrations_dir(temp.path());
+            MigrationEngine::new(config, history, InMemoryEventStore::new())
+        };
+        let sha = compute_checksum(up);
+
+        // Recorded in the legacy form: both current forms are shown.
+        let err = run("0123456789abcdef").migrate().await.unwrap_err();
+        let MigrationError::ChecksumMismatch { actual, .. } = &err else {
+            panic!("expected ChecksumMismatch, got: {err:?}");
+        };
+        assert_eq!(
+            actual,
+            &format!("{sha} (legacy form: {})", legacy_checksum(up))
+        );
+
+        // Recorded as SHA-256: only the SHA-256 form.
+        let err = run(&"0".repeat(64)).migrate().await.unwrap_err();
+        let MigrationError::ChecksumMismatch { actual, .. } = &err else {
+            panic!("expected ChecksumMismatch, got: {err:?}");
+        };
+        assert_eq!(actual, &sha);
+    }
+
+    #[tokio::test]
     async fn test_manifest_migration_accepts_own_checksum_but_not_legacy() {
         let temp = tempfile::tempdir().unwrap();
         let up = "CREATE TABLE users (id INT);";
@@ -1373,8 +1426,14 @@ mod tests {
         );
         let plan = run(legacy_checksum(up))
             .plan(&prax_schema::Schema::default())
-            .await;
-        assert!(plan.is_err() || !plan.unwrap().unresolved_checksums.is_empty());
+            .await
+            .expect("plan succeeds and reports the mismatch");
+        assert_eq!(plan.unresolved_checksums.len(), 1);
+        let mismatch = &plan.unresolved_checksums[0];
+        assert_eq!(mismatch.migration_id, "20240101000000");
+        assert_eq!(mismatch.expected, legacy_checksum(up));
+        assert_eq!(mismatch.actual, file.checksum);
+        assert!(plan.pending.is_empty());
     }
 
     #[tokio::test]
