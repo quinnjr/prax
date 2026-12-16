@@ -171,13 +171,28 @@ impl PgMigrationStore {
     }
 
     async fn init_sql(&self) -> MigrateResult<()> {
-        let schema = quote_ident(&self.schema);
+        // Postgres checks database-level CREATE before `IF NOT EXISTS`, so
+        // only issue CREATE SCHEMA when the schema is actually missing
+        // (`public` always exists).
+        let existing: Option<IdRow> = self
+            .engine
+            .query_optional(
+                "SELECT 1::bigint AS event_id FROM pg_namespace WHERE nspname = $1",
+                vec![FilterValue::String(self.schema.clone())],
+            )
+            .await
+            .map_err(db_err)?;
+        let create_schema = if existing.is_none() {
+            format!("CREATE SCHEMA {};\n", quote_ident(&self.schema))
+        } else {
+            String::new()
+        };
         let sql =
             POSTGRES_EVENT_LOG_INIT_SQL.replace("\"_prax_migrations\"", &self.qualified_table());
         // Index names are created in the table's schema, so the shared
         // names cannot collide across schemas.
         self.engine
-            .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema};\n{sql}"))
+            .batch_execute(&format!("{create_schema}{sql}"))
             .await
             .map_err(db_err)
     }
@@ -227,7 +242,7 @@ impl MigrationEventStore for PgMigrationStore {
     async fn get_events_since(&self, since: OffsetDateTime) -> MigrateResult<Vec<MigrationEvent>> {
         let micros = (since.unix_timestamp_nanos() / 1_000) as i64;
         self.select_events(
-            "WHERE created_at >= to_timestamp($1::bigint / 1000000.0)",
+            "WHERE created_at >= timestamptz 'epoch' + $1::bigint * interval '1 microsecond'",
             vec![FilterValue::Int(micros)],
         )
         .await
@@ -257,7 +272,7 @@ impl MigrationHistoryRepository for PgMigrationStore {
             let last = events.iter().rev().find(|e| {
                 e.migration_id == status.migration_id && e.event_type == EventType::Applied
             });
-            let (checksum, duration_ms, applied_at, event_id) = match last {
+            let (event_checksum, duration_ms, applied_at, event_id) = match last {
                 Some(MigrationEvent {
                     event_id,
                     created_at,
@@ -281,6 +296,13 @@ impl MigrationHistoryRepository for PgMigrationStore {
                     };
                     (status.checksum.clone(), 0, e.created_at, e.event_id)
                 }
+            };
+            // The replayed status carries the latest checksum (a resolution
+            // can change it after the last Applied event).
+            let checksum = if status.checksum.is_empty() {
+                event_checksum
+            } else {
+                status.checksum.clone()
             };
             records.push((
                 event_id,

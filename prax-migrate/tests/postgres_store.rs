@@ -152,6 +152,9 @@ async fn append_and_replay() {
     );
     let since = all[0].created_at - time::Duration::seconds(5);
     assert_eq!(fx.store.get_events_since(since).await.unwrap().len(), 3);
+    // `since` equal to an event's own timestamp includes that event.
+    let exact = fx.store.get_events_since(all[2].created_at).await.unwrap();
+    assert!(exact.iter().any(|e| e.event_id == all[2].event_id));
 
     let state = MigrationState::from_events(all);
     assert_eq!(state.completed_steps("m1"), vec![0, 1]);
@@ -220,4 +223,55 @@ async fn append_in_rolls_back_with_tx() {
     let lock = MigrationEventStore::acquire_lock(&fx.store).await;
     assert!(lock.is_err());
     fx.teardown().await;
+}
+
+#[tokio::test]
+async fn initialize_without_database_create_privilege() {
+    let Some(url) = e2e_url() else { return };
+    let fx = Fixture::new(&url).await;
+    let role = format!("prax_t_role_{}", uuid::Uuid::new_v4().simple());
+    let db = url
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .split('?')
+        .next()
+        .unwrap()
+        .to_string();
+    fx.engine
+        .batch_execute(&format!(
+            "CREATE ROLE \"{role}\" LOGIN PASSWORD 'pw'; \
+             GRANT CONNECT ON DATABASE \"{db}\" TO \"{role}\"; \
+             REVOKE CREATE ON DATABASE \"{db}\" FROM \"{role}\"; \
+             GRANT USAGE, CREATE ON SCHEMA \"{}\" TO \"{role}\"",
+            fx.schema
+        ))
+        .await
+        .expect("create role");
+
+    let (scheme_user, rest) = url.split_once('@').expect("url has credentials");
+    let scheme = scheme_user.split("://").next().unwrap();
+    let role_url = format!("{scheme}://{role}:pw@{rest}");
+    let pool = PgPoolBuilder::new()
+        .url(role_url)
+        .max_connections(1)
+        .connection_timeout(Duration::from_secs(10))
+        .build()
+        .await
+        .expect("connect as limited role");
+    let store = PgMigrationStore::new(PgEngine::new(pool.clone())).with_schema(fx.schema.clone());
+    let result = MigrationEventStore::initialize(&store).await;
+    pool.close();
+
+    let cleanup = fx
+        .engine
+        .batch_execute(&format!(
+            "DROP SCHEMA \"{}\" CASCADE; \
+             REVOKE ALL ON DATABASE \"{db}\" FROM \"{role}\"; \
+             DROP ROLE \"{role}\"",
+            fx.schema
+        ))
+        .await;
+    result.expect("initialize succeeds without database CREATE");
+    cleanup.expect("cleanup");
 }
