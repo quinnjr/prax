@@ -166,13 +166,20 @@ pub enum MigrateSubcommand {
     /// Deploy pending migrations to production
     Deploy(MigrateDeployArgs),
 
-    /// Reset database and re-apply all migrations
+    /// Drop and recreate the `[migrate].schema` schema, then re-apply all
+    /// migrations
+    ///
+    /// `[migrate].schema` is the schema holding the `_prax_migrations` event
+    /// log; it is dropped with CASCADE, with everything in it. Migration SQL
+    /// runs under the connection's search_path, so objects migrations
+    /// created in other schemas are not dropped.
     Reset(MigrateResetArgs),
 
     /// Show migration status
     Status,
 
-    /// Resolve migration issues
+    /// Resolve migration issues: mark a migration applied or rolled back,
+    /// or accept a changed migration's checksum
     Resolve(MigrateResolveArgs),
 
     /// Generate migration diff without applying
@@ -252,6 +259,15 @@ pub struct MigrateResolveArgs {
     /// Mark migration as rolled back
     #[arg(long)]
     pub rolled_back: bool,
+
+    /// Accept the current content of an applied migration whose file
+    /// changed (deploy fails with a checksum mismatch until then)
+    #[arg(long)]
+    pub checksum: bool,
+
+    /// Why, recorded in the migration's history
+    #[arg(long)]
+    pub reason: Option<String>,
 }
 
 /// Arguments for `migrate diff`

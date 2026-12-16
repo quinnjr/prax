@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 
 /// Default config file name (lives in project root)
 pub const CONFIG_FILE_NAME: &str = "prax.toml";
@@ -154,8 +154,13 @@ impl Default for MigrationConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MigrateConfig {
-    /// Schema holding the event log and migrated objects. When absent,
+    /// Schema holding the `_prax_migrations` event log. When absent,
     /// `[migrations].schema` is used, then `public`; set one or the other.
+    ///
+    /// Only the event log lives here: migration SQL runs under the
+    /// connection's `search_path`, so qualify names (or set the search path
+    /// in the URL's `options`) to put migrated objects in this schema.
+    /// `prax migrate reset` drops and recreates this schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
 
@@ -163,11 +168,13 @@ pub struct MigrateConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_key: Option<i64>,
 
-    /// Per-statement `lock_timeout`, in milliseconds
+    /// Per-statement `lock_timeout`, in milliseconds (1 to 2147483647).
+    /// The `PRAX_MIGRATE_LOCK_TIMEOUT_MS` environment variable overrides it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_timeout_ms: Option<u64>,
 
-    /// Retries after a lock timeout
+    /// Retries after a lock timeout. The `PRAX_MIGRATE_LOCK_RETRIES`
+    /// environment variable overrides it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lock_retries: Option<u32>,
 
@@ -181,10 +188,34 @@ pub struct MigrateConfig {
 }
 
 impl MigrateConfig {
-    /// The lock retry policy: configured values over the library defaults.
-    pub fn lock_retry_policy(&self) -> prax_migrate::LockRetryPolicy {
+    /// The lock retry policy: the library defaults, overridden by the
+    /// configured values, overridden in turn by `PRAX_MIGRATE_LOCK_TIMEOUT_MS`
+    /// and `PRAX_MIGRATE_LOCK_RETRIES` when set.
+    ///
+    /// A configured `lock_timeout_ms` outside 1..=2147483647 is an error. An
+    /// invalid environment value is ignored with a warning (the configured
+    /// value stays), as `LockRetryPolicy::from_env_vars` does.
+    pub fn lock_retry_policy(&self) -> CliResult<prax_migrate::LockRetryPolicy> {
+        let timeout = std::env::var(prax_migrate::LOCK_TIMEOUT_ENV).ok();
+        let retries = std::env::var(prax_migrate::LOCK_RETRIES_ENV).ok();
+        self.lock_retry_policy_with_env(timeout.as_deref(), retries.as_deref())
+    }
+
+    /// [`lock_retry_policy`](Self::lock_retry_policy) with the environment
+    /// values passed in.
+    pub fn lock_retry_policy_with_env(
+        &self,
+        env_timeout_ms: Option<&str>,
+        env_retries: Option<&str>,
+    ) -> CliResult<prax_migrate::LockRetryPolicy> {
         let mut policy = prax_migrate::LockRetryPolicy::default();
         if let Some(ms) = self.lock_timeout_ms {
+            if !prax_migrate::is_valid_lock_timeout_ms(ms) {
+                return Err(CliError::Config(format!(
+                    "[migrate].lock_timeout_ms must be between 1 and {} (got {ms})",
+                    prax_migrate::MAX_LOCK_TIMEOUT_MS
+                )));
+            }
             policy.timeout = std::time::Duration::from_millis(ms);
         }
         if let Some(retries) = self.lock_retries {
@@ -193,7 +224,30 @@ impl MigrateConfig {
         if let Some(ms) = self.lock_backoff_ms {
             policy.backoff = std::time::Duration::from_millis(ms);
         }
-        policy
+        if let Some(raw) = env_timeout_ms
+            && !raw
+                .trim()
+                .parse::<u64>()
+                .is_ok_and(prax_migrate::is_valid_lock_timeout_ms)
+        {
+            crate::output::warn(&format!(
+                "ignoring {}={raw:?}: expected milliseconds between 1 and {}",
+                prax_migrate::LOCK_TIMEOUT_ENV,
+                prax_migrate::MAX_LOCK_TIMEOUT_MS
+            ));
+        }
+        if let Some(raw) = env_retries
+            && raw.trim().parse::<u32>().is_err()
+        {
+            crate::output::warn(&format!(
+                "ignoring {}={raw:?}: expected a non-negative integer",
+                prax_migrate::LOCK_RETRIES_ENV
+            ));
+        }
+        Ok(policy.override_from_values(
+            env_timeout_ms.map(|v| (prax_migrate::LOCK_TIMEOUT_ENV, v)),
+            env_retries.map(|v| (prax_migrate::LOCK_RETRIES_ENV, v)),
+        ))
     }
 }
 
@@ -368,6 +422,54 @@ legacy_objects = [{ trigger = "users_credential_epoch", table = "users" }]
                 schema: None,
             }
         );
+    }
+
+    #[test]
+    fn lock_timeout_is_validated() {
+        for bad in [0, prax_migrate::MAX_LOCK_TIMEOUT_MS + 1] {
+            let m = MigrateConfig {
+                lock_timeout_ms: Some(bad),
+                ..Default::default()
+            };
+            match m.lock_retry_policy_with_env(None, None) {
+                Err(CliError::Config(msg)) => {
+                    assert!(msg.contains("lock_timeout_ms"), "{msg}");
+                }
+                other => panic!("expected CliError::Config, got {other:?}"),
+            }
+        }
+        for good in [1, prax_migrate::MAX_LOCK_TIMEOUT_MS] {
+            let m = MigrateConfig {
+                lock_timeout_ms: Some(good),
+                ..Default::default()
+            };
+            let policy = m.lock_retry_policy_with_env(None, None).unwrap();
+            assert_eq!(policy.timeout, std::time::Duration::from_millis(good));
+        }
+    }
+
+    #[test]
+    fn env_overrides_migrate_config() {
+        let m = MigrateConfig {
+            lock_timeout_ms: Some(2000),
+            lock_retries: Some(1),
+            lock_backoff_ms: Some(100),
+            ..Default::default()
+        };
+        let base = m.lock_retry_policy_with_env(None, None).unwrap();
+        assert_eq!(base.timeout, std::time::Duration::from_millis(2000));
+        assert_eq!(base.retries, 1);
+
+        let env = m
+            .lock_retry_policy_with_env(Some("750"), Some("6"))
+            .unwrap();
+        assert_eq!(env.timeout, std::time::Duration::from_millis(750));
+        assert_eq!(env.retries, 6);
+        assert_eq!(env.backoff, std::time::Duration::from_millis(100));
+
+        // Invalid environment values keep the configured ones.
+        let bad = m.lock_retry_policy_with_env(Some("0"), Some("x")).unwrap();
+        assert_eq!(bad, base);
     }
 
     #[test]

@@ -58,7 +58,7 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 
     // 2. Check for pending migrations
     output::step(2, total_steps, "Checking migration status...");
-    if pg::supports(&config.database.provider) {
+    if is_postgres_provider(&config.database.provider) {
         // Informational only: the database may not exist yet (greenfield).
         match pending_migrations(&cwd, &config).await {
             Ok(pending) if !pending.is_empty() => {
@@ -107,7 +107,8 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
     // 5. Apply migration (if not --create-only)
     if !args.create_only {
         output::step(5, total_steps, "Applying migration...");
-        if pg::supports(&config.database.provider) {
+        if is_postgres_provider(&config.database.provider) {
+            require_postgres("dev", &config)?;
             let url = get_database_url(&config)?;
             let migrator = pg::build(&cwd, &config, &url, false).await?;
             let result = migrator.deploy().await.map_err(cli_migrate_error)?;
@@ -222,10 +223,7 @@ async fn run_reset(args: crate::cli::MigrateResetArgs) -> CliResult<()> {
     let schema = migrate_schema(&config);
 
     if !args.force {
-        warn(&format!(
-            "This will drop schema \"{schema}\" with CASCADE: all its data, and any \
-             extensions and grants in it, will be deleted!"
-        ));
+        warn(&reset_warning(&schema));
         output::newline();
         if !output::confirm("Are you sure you want to reset the database?") {
             output::newline();
@@ -235,17 +233,18 @@ async fn run_reset(args: crate::cli::MigrateResetArgs) -> CliResult<()> {
     }
 
     output::newline();
-    pg::recreate_schema(&url, &schema).await?;
-    output::list_item(&format!("Recreated schema \"{schema}\""));
-
+    // Drop, recreate and redeploy under the migration advisory lock, so a
+    // concurrent deploy cannot interleave.
+    let migrator = pg::build(&cwd, &config, &url, false).await?;
     if args.skip_migrations {
+        migrator.reset_schema().await.map_err(cli_migrate_error)?;
+        output::list_item(&format!("Recreated schema \"{schema}\""));
         output::newline();
         success("Schema reset.");
         return Ok(());
     }
-
-    let migrator = pg::build(&cwd, &config, &url, false).await?;
-    let result = migrator.deploy().await.map_err(cli_migrate_error)?;
+    let result = migrator.reset().await.map_err(cli_migrate_error)?;
+    output::list_item(&format!("Recreated schema \"{schema}\""));
     report_deploy(&result, false);
 
     if args.seed {
@@ -263,6 +262,17 @@ async fn run_reset(args: crate::cli::MigrateResetArgs) -> CliResult<()> {
         }
     }
     Ok(())
+}
+
+/// What `reset` is about to destroy, for the confirmation prompt.
+fn reset_warning(schema: &str) -> String {
+    format!(
+        "This will drop schema \"{schema}\" with CASCADE. It is the schema holding the \
+         `_prax_migrations` event log (`[migrate].schema`): every table, view, function \
+         and other object in it, with their data, extensions and grants, will be deleted! \
+         Objects your migrations created in other schemas (migration SQL runs under the \
+         connection's search_path) are not dropped."
+    )
 }
 
 /// Checks before `reset` touches anything: PostgreSQL provider first, then
@@ -317,11 +327,20 @@ fn is_local_database_url(url: &str) -> bool {
 
 /// Run `prax migrate status` - show migration status
 async fn run_status() -> CliResult<()> {
+    let cwd = std::env::current_dir()?;
+    run_status_in(&cwd).await
+}
+
+/// `migrate status` for the project in `cwd`.
+async fn run_status_in(cwd: &Path) -> CliResult<()> {
     output::header("Migration Status");
 
-    let cwd = std::env::current_dir()?;
+    let cwd = cwd.to_path_buf();
     let config = load_config(&cwd)?;
-    if pg::supports(&config.database.provider) {
+    if is_postgres_provider(&config.database.provider) {
+        // Never fall back to marker files for PostgreSQL: a build without
+        // the `postgres` feature says so instead.
+        require_postgres("status", &config)?;
         return run_status_pg(&cwd, &config).await;
     }
     let migrations_dir = migrations_dir(&cwd, &config);
@@ -425,9 +444,13 @@ async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
 async fn run_resolve(args: crate::cli::MigrateResolveArgs) -> CliResult<()> {
     output::header("Migrate Resolve");
 
-    if args.applied == args.rolled_back {
+    let chosen = [args.applied, args.rolled_back, args.checksum]
+        .into_iter()
+        .filter(|flag| *flag)
+        .count();
+    if chosen != 1 {
         return Err(CliError::Command(
-            "Must specify --applied or --rolled-back (not both)".to_string(),
+            "Must specify exactly one of --applied, --rolled-back or --checksum".to_string(),
         ));
     }
 
@@ -436,26 +459,32 @@ async fn run_resolve(args: crate::cli::MigrateResolveArgs) -> CliResult<()> {
     require_postgres("resolve", &config)?;
     let url = get_database_url(&config)?;
     let migrator = pg::build(&cwd, &config, &url, false).await?;
+    let reason = args
+        .reason
+        .as_deref()
+        .unwrap_or("resolved with `prax migrate resolve`");
 
-    migrator
-        .resolve(
-            &args.migration,
-            args.applied,
-            "resolved with `prax migrate resolve`",
-        )
-        .await
-        .map_err(cli_migrate_error)?;
+    let outcome = if args.checksum {
+        migrator
+            .accept_checksum(&args.migration, reason)
+            .await
+            .map(|()| "Accepted the current checksum of")
+    } else {
+        migrator
+            .resolve(&args.migration, args.applied, reason)
+            .await
+            .map(|()| {
+                if args.applied {
+                    "Marked as applied:"
+                } else {
+                    "Marked as rolled back:"
+                }
+            })
+    };
+    let done = outcome.map_err(cli_migrate_error)?;
 
     output::newline();
-    success(&format!(
-        "Marked migration '{}' as {}.",
-        args.migration,
-        if args.applied {
-            "applied"
-        } else {
-            "rolled back"
-        }
-    ));
+    success(&format!("{done} migration '{}'.", args.migration));
     Ok(())
 }
 
@@ -642,16 +671,36 @@ fn migrate_schema(config: &Config) -> String {
         .unwrap_or_else(|| "public".to_string())
 }
 
+/// Whether `provider` names PostgreSQL, which `PgMigrator` serves.
+fn is_postgres_provider(provider: &str) -> bool {
+    matches!(
+        provider.to_lowercase().as_str(),
+        "postgresql" | "postgres" | "pg"
+    )
+}
+
 /// Fail unless the configured provider is PostgreSQL, the only one the
-/// migration runtime serves.
+/// migration runtime serves, and this build has PostgreSQL support. A
+/// PostgreSQL project on a build without the `postgres` feature is told to
+/// rebuild, not that its provider is unsupported.
 fn require_postgres(command: &str, config: &Config) -> CliResult<()> {
-    if pg::supports(&config.database.provider) {
-        return Ok(());
+    if !is_postgres_provider(&config.database.provider) {
+        return Err(CliError::Command(format!(
+            "only PostgreSQL is supported by `prax migrate {command}` (provider is '{}')",
+            config.database.provider
+        )));
     }
-    Err(CliError::Command(format!(
-        "only PostgreSQL is supported by `prax migrate {command}` (provider is '{}')",
-        config.database.provider
-    )))
+    if !cfg!(feature = "postgres") {
+        return Err(no_postgres_support());
+    }
+    Ok(())
+}
+
+/// The error for a build without the `postgres` feature.
+fn no_postgres_support() -> CliError {
+    CliError::Command(
+        "this prax build has no PostgreSQL support; rebuild with `--features postgres`".to_string(),
+    )
 }
 
 fn migrations_dir(cwd: &Path, config: &Config) -> PathBuf {
@@ -665,14 +714,6 @@ mod pg {
     use prax_migrate::AdoptionConfig;
     use prax_migrate::postgres::PgMigrator;
     pub use prax_migrate::postgres::RollbackOptions;
-
-    /// Whether `provider` is PostgreSQL, which `PgMigrator` serves.
-    pub fn supports(provider: &str) -> bool {
-        matches!(
-            provider.to_lowercase().as_str(),
-            "postgresql" | "postgres" | "pg"
-        )
-    }
 
     /// Roll back (see `PgMigrator::rollback_last_with` and `rollback_to`).
     /// Returns the ids rolled back, newest first, and the error that
@@ -728,7 +769,7 @@ mod pg {
             .url(url)
             .migrations_dir(migrations_dir(cwd, config))
             .schema(migrate_schema(config))
-            .lock_retry(config.migrate.lock_retry_policy())
+            .lock_retry(config.migrate.lock_retry_policy()?)
             .dry_run(dry_run);
         if let Some(key) = config.migrate.lock_key {
             builder = builder.lock_key(key);
@@ -737,24 +778,6 @@ mod pg {
             builder = builder.adoption(cfg);
         }
         builder.build().await.map_err(cli_migrate_error)
-    }
-
-    /// `DROP SCHEMA ... CASCADE; CREATE SCHEMA ...` for the configured schema.
-    pub async fn recreate_schema(url: &str, schema: &str) -> CliResult<()> {
-        let (client, connection) = tokio_postgres::connect(url, tokio_postgres::NoTls)
-            .await
-            .map_err(|e| CliError::Migration(format!("cannot connect to the database: {e}")))?;
-        let driver = tokio::spawn(connection);
-        let quoted = format!("\"{}\"", schema.replace('"', "\"\""));
-        let result = client
-            .batch_execute(&format!(
-                "DROP SCHEMA IF EXISTS {quoted} CASCADE; CREATE SCHEMA {quoted}"
-            ))
-            .await
-            .map_err(|e| CliError::Migration(format!("cannot recreate schema {quoted}: {e}")));
-        drop(client);
-        let _ = driver.await;
-        result
     }
 }
 
@@ -778,15 +801,23 @@ mod pg {
             unreachable!("Unsupported is never constructed")
         }
 
+        pub async fn accept_checksum(&self, _: &str, _: &str) -> prax_migrate::MigrateResult<()> {
+            unreachable!("Unsupported is never constructed")
+        }
+
+        pub async fn reset(&self) -> prax_migrate::MigrateResult<prax_migrate::MigrationResult> {
+            unreachable!("Unsupported is never constructed")
+        }
+
+        pub async fn reset_schema(&self) -> prax_migrate::MigrateResult<()> {
+            unreachable!("Unsupported is never constructed")
+        }
+
         pub async fn history(
             &self,
         ) -> prax_migrate::MigrateResult<Vec<prax_migrate::MigrationEvent>> {
             unreachable!("Unsupported is never constructed")
         }
-    }
-
-    pub fn supports(_provider: &str) -> bool {
-        false
     }
 
     #[derive(Default)]
@@ -803,19 +834,8 @@ mod pg {
         unreachable!("Unsupported is never constructed")
     }
 
-    fn unsupported() -> CliError {
-        CliError::Migration(
-            "this prax build has no PostgreSQL support; rebuild with `--features postgres`"
-                .to_string(),
-        )
-    }
-
     pub async fn build(_: &Path, _: &Config, _: &str, _: bool) -> CliResult<Unsupported> {
-        Err(unsupported())
-    }
-
-    pub async fn recreate_schema(_: &str, _: &str) -> CliResult<()> {
-        Err(unsupported())
+        Err(no_postgres_support())
     }
 }
 
@@ -2177,9 +2197,11 @@ mod tests {
                 other => panic!("expected CliError::Command, got {other:?}"),
             }
         }
+        #[cfg(feature = "postgres")]
         assert!(require_postgres("deploy", &Config::default()).is_ok());
     }
 
+    #[cfg(feature = "postgres")]
     #[test]
     fn reset_checks_provider_before_host() {
         let err = reset_preflight(&sqlite_config(), "postgres://db.example.com/x", false)
@@ -2251,15 +2273,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_run_resolve_requires_a_flag() {
-        let args = crate::cli::MigrateResolveArgs {
-            migration: "m".to_string(),
-            applied: false,
-            rolled_back: false,
-        };
+    async fn test_run_resolve_requires_exactly_one_flag() {
+        for (applied, rolled_back, checksum) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+            (false, true, true),
+        ] {
+            let args = crate::cli::MigrateResolveArgs {
+                migration: "m".to_string(),
+                applied,
+                rolled_back,
+                checksum,
+                reason: None,
+            };
+            match run_resolve(args).await {
+                Err(CliError::Command(msg)) => assert!(
+                    msg.contains("exactly one of --applied, --rolled-back or --checksum"),
+                    "{msg}"
+                ),
+                other => panic!("expected CliError::Command, got {other:?}"),
+            }
+        }
+    }
 
-        match run_resolve(args).await {
-            Err(CliError::Command(msg)) => assert!(msg.contains("--applied or --rolled-back")),
+    #[test]
+    fn reset_warning_names_the_event_log_schema_and_its_limits() {
+        let w = reset_warning("app");
+        assert!(w.contains("drop schema \"app\" with CASCADE"), "{w}");
+        assert!(w.contains("`_prax_migrations` event log"), "{w}");
+        assert!(w.contains("[migrate].schema"), "{w}");
+        assert!(w.contains("other schemas"), "{w}");
+        assert!(w.contains("search_path"), "{w}");
+    }
+
+    /// A build without the `postgres` feature tells a PostgreSQL project
+    /// to rebuild, for every command including `status`.
+    #[cfg(not(feature = "postgres"))]
+    #[test]
+    fn postgres_project_without_the_feature_is_told_to_rebuild() {
+        for cmd in [
+            "deploy", "reset", "resolve", "rollback", "history", "status",
+        ] {
+            match require_postgres(cmd, &Config::default()) {
+                Err(CliError::Command(msg)) => {
+                    assert!(msg.contains("rebuild with `--features postgres`"), "{msg}");
+                }
+                other => panic!("expected CliError::Command, got {other:?}"),
+            }
+        }
+        let err = reset_preflight(&Config::default(), "postgres://localhost/x", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rebuild with `--features postgres`"), "{err}");
+    }
+
+    /// `migrate status` on a PostgreSQL project without the feature fails
+    /// instead of reading marker files.
+    #[cfg(not(feature = "postgres"))]
+    #[tokio::test]
+    async fn status_does_not_fall_back_to_marker_files_for_postgres() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(CONFIG_FILE_NAME),
+            "[database]\nprovider = \"postgresql\"\nurl = \"postgres://localhost/x\"\n",
+        )
+        .unwrap();
+        match run_status_in(dir.path()).await {
+            Err(CliError::Command(msg)) => {
+                assert!(msg.contains("rebuild with `--features postgres`"), "{msg}");
+            }
             other => panic!("expected CliError::Command, got {other:?}"),
         }
     }

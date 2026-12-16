@@ -676,12 +676,49 @@ mod migrate_e2e {
         }))
     }
 
+    /// Drops a test schema when it goes out of scope, even if the test
+    /// panics. `Drop` cannot be async, so the `DROP SCHEMA` runs on a new
+    /// thread with its own runtime, and `Drop` waits for it.
+    struct SchemaGuard {
+        url: String,
+        schema: String,
+    }
+
+    impl Drop for SchemaGuard {
+        fn drop(&mut self) {
+            let url = std::mem::take(&mut self.url);
+            let sql = format!(
+                "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
+                self.schema.replace('"', "\"\"")
+            );
+            let _ = std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async move {
+                    if let Ok((client, conn)) = tokio_postgres::connect(&url, NoTls).await {
+                        let driver = tokio::spawn(conn);
+                        let _ = client.batch_execute(&sql).await;
+                        drop(client);
+                        let _ = driver.await;
+                    }
+                });
+            })
+            .join();
+        }
+    }
+
     // The migration id is the timestamp prefix of the directory name.
     /// A temp project with its own schema and advisory-lock key.
     struct Project {
         url: String,
         schema: String,
         dir: TempDir,
+        /// Drops the schema even if the test panics.
+        _guard: SchemaGuard,
     }
 
     impl Project {
@@ -698,6 +735,10 @@ mod migrate_e2e {
             .unwrap();
             Self {
                 url: url.to_owned(),
+                _guard: SchemaGuard {
+                    url: url.to_owned(),
+                    schema: schema.clone(),
+                },
                 schema,
                 dir,
             }
@@ -1129,6 +1170,116 @@ mod migrate_e2e {
         p.prax(&["migrate", "reset", "--force"]).assert().success();
         assert!(p.table_exists("t1").await);
         assert!(!p.table_exists("extra").await);
+        p.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn reset_warning_names_the_event_log_schema() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        // Declined at the prompt (empty stdin): nothing is dropped.
+        p.prax(&["migrate", "reset"])
+            .write_stdin("n\n")
+            .assert()
+            .stdout(
+                predicate::str::contains(format!("drop schema \"{}\"", p.schema))
+                    .and(predicate::str::contains("`_prax_migrations` event log"))
+                    .and(predicate::str::contains("search_path")),
+            );
+        p.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn resolve_checksum_accepts_a_changed_migration() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let up = format!("CREATE TABLE \"{}\".t1 (id INT);", p.schema);
+        p.migration("20260101000000_one", &[("up.sql", &up)]);
+        p.prax(&["migrate", "deploy"]).assert().success();
+
+        p.migration(
+            "20260101000000_one",
+            &[("up.sql", &format!("{up}\n-- reformatted"))],
+        );
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "prax migrate resolve --checksum 20260101000000",
+            ));
+
+        p.prax(&[
+            "migrate",
+            "resolve",
+            "20260101000000_one",
+            "--checksum",
+            "--reason",
+            "added a comment",
+        ])
+        .assert()
+        .success();
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No pending migrations"));
+        p.prax(&["migrate", "history"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("(checksum): added a comment"));
+        p.teardown().await;
+    }
+
+    /// PRAX_MIGRATE_LOCK_TIMEOUT_MS / PRAX_MIGRATE_LOCK_RETRIES override
+    /// `[migrate]`: with the environment's 1ms timeout and no retries, a
+    /// step blocked by a held lock fails at once, and `Failed` is recorded
+    /// once.
+    #[tokio::test]
+    async fn lock_env_vars_override_config() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "CREATE SCHEMA \"{}\"; CREATE TABLE \"{}\".held (id INT)",
+            p.schema, p.schema
+        ))
+        .await
+        .unwrap();
+        p.migration(
+            "20260101000000_alter",
+            &[(
+                "up.sql",
+                &format!("ALTER TABLE \"{}\".held ADD COLUMN x INT;", p.schema),
+            )],
+        );
+        let holder = p.client().await;
+        holder
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE \"{}\".held IN ACCESS EXCLUSIVE MODE",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        // prax.toml says 2000ms and 1 retry; the environment wins.
+        p.prax(&["migrate", "deploy"])
+            .env("PRAX_MIGRATE_LOCK_TIMEOUT_MS", "1")
+            .env("PRAX_MIGRATE_LOCK_RETRIES", "0")
+            .timeout(std::time::Duration::from_secs(20))
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("lock timeout"));
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        let failed: i64 = c
+            .query_one(
+                &format!(
+                    "SELECT count(*) FROM \"{}\"._prax_migrations WHERE event_type = 'failed'",
+                    p.schema
+                ),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(failed, 1, "no retry with PRAX_MIGRATE_LOCK_RETRIES=0");
         p.teardown().await;
     }
 }

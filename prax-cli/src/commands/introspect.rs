@@ -3,9 +3,18 @@
 //! This module provides the actual database introspection functionality
 //! using the `prax-query` introspection types.
 
+use prax_query::introspection::{DatabaseSchema, RenderExtras, generate_prax_schema_with};
+// Used only by the database introspectors; a build with no database
+// feature compiles none of them.
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sqlite",
+    feature = "mssql"
+))]
 use prax_query::introspection::{
-    ColumnInfo, DatabaseSchema, ForeignKeyInfo, IndexColumn, IndexInfo, ReferentialAction,
-    RenderExtras, SortOrder, TableInfo, generate_prax_schema_with, normalize_type, queries,
+    ColumnInfo, ForeignKeyInfo, IndexColumn, IndexInfo, ReferentialAction, SortOrder, TableInfo,
+    normalize_type, queries,
 };
 // `ViewInfo` is only constructed by the PostgreSQL introspector (the other
 // backends build views differently or not at all); `EnumInfo`/`NormalizedType`
