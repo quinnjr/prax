@@ -76,7 +76,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: `PgMigrator::accept_checksum(id, reason)` accepts the current
   content of an applied migration whose file changed, recording
   `Resolved { "checksum" }`; baselined and adopted migrations stay protected
-  from rollback.
+  from rollback. `accept_checksum`, `resolve` and `reset` are refused on a
+  dry-run migrator.
 - **migrate**: `PgMigratorBuilder::build` loads
   `<migrations_dir>/resolutions.toml`, like `MigrationEngine`; deploy, dry
   run, status and the unregistered-Rust-step check honour it. Baseline

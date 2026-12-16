@@ -617,7 +617,10 @@ impl PgMigrator {
     ///   hand; mark it not applied and forget any steps applied by a failed
     ///   run, so the next deploy runs it from its first step. It must be
     ///   applied or partially applied.
+    ///
+    /// Refused on a dry-run migrator.
     pub async fn resolve(&self, id: &str, as_applied: bool, reason: &str) -> MigrateResult<()> {
+        self.refuse_in_dry_run("resolve")?;
         let id = normalize_migration_id(id);
         let id = id.as_str();
         let _lock = self.lock().await?;
@@ -669,8 +672,10 @@ impl PgMigrator {
     ///
     /// Refused when the migration is not applied, or when its checksum
     /// already matches. A baselined or adopted migration stays protected
-    /// from rollback. Runs under the advisory lock.
+    /// from rollback. Runs under the advisory lock. Refused on a dry-run
+    /// migrator.
     pub async fn accept_checksum(&self, id: &str, reason: &str) -> MigrateResult<()> {
+        self.refuse_in_dry_run("accept_checksum")?;
         let id = normalize_migration_id(id);
         let id = id.as_str();
         let _lock = self.lock().await?;

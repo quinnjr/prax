@@ -1122,3 +1122,51 @@ async fn reset_recreates_the_schema_under_the_lock() {
     assert!(err.to_string().contains("dry-run"), "{err}");
     env.teardown().await;
 }
+
+/// A dry-run migrator never writes: resolve and accept_checksum are
+/// refused before the event log is created or an event is appended.
+#[tokio::test]
+async fn dry_run_refuses_resolve_and_accept_checksum() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    let up = format!("CREATE TABLE {} (id INT);", env.t("d"));
+    write_simple(env.dir.path(), "20240101000000_d", &up);
+
+    // Fresh schema: no event log is created.
+    let dry = env.migrator().dry_run(true).build().await.unwrap();
+    let err = dry.resolve("20240101000000", true, "x").await.unwrap_err();
+    assert!(err.to_string().contains("dry-run"), "{err}");
+    let err = dry
+        .accept_checksum("20240101000000", "x")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dry-run"), "{err}");
+    assert!(!env.table_exists("_prax_migrations").await);
+
+    // Existing event log: no event is appended.
+    let migrator = env.migrator().build().await.unwrap();
+    migrator.deploy().await.unwrap();
+    write_simple(
+        env.dir.path(),
+        "20240101000000_d",
+        &format!("{up} -- edited"),
+    );
+    let events_table = env.t("_prax_migrations");
+    let before = env
+        .count(&format!("SELECT count(*)::bigint AS n FROM {events_table}"))
+        .await;
+    let err = dry.resolve("20240101000000", false, "x").await.unwrap_err();
+    assert!(err.to_string().contains("dry-run"), "{err}");
+    let err = dry
+        .accept_checksum("20240101000000", "x")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dry-run"), "{err}");
+    let after = env
+        .count(&format!("SELECT count(*)::bigint AS n FROM {events_table}"))
+        .await;
+    assert_eq!(before, after);
+    env.teardown().await;
+}
