@@ -689,6 +689,7 @@ mod tests {
             steps: Vec::new(),
             baseline: false,
             snapshot: None,
+            has_manifest: false,
         };
         let err = shadow.apply_migration(&migration).await.unwrap_err();
         assert!(matches!(err, MigrationError::ExecutionUnavailable(_)));

@@ -189,3 +189,137 @@ async fn missing_sql_file_is_error() {
     assert!(matches!(err, MigrationError::InvalidMigration(_)));
     assert!(err.to_string().contains("gone.sql"), "got: {err}");
 }
+
+async fn load_err(root: &Path) -> String {
+    let err = MigrationFileManager::new(root)
+        .list_migrations()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MigrationError::InvalidMigration(_)),
+        "got: {err:?}"
+    );
+    err.to_string()
+}
+
+fn setup(manifest: &str) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = migration_dir(temp.path());
+    write(&dir, "up.sql", "SELECT 1;");
+    write(&dir, "migration.toml", manifest);
+    temp
+}
+
+#[tokio::test]
+async fn absolute_step_path_rejected() {
+    let temp = setup("[[steps]]\nsql = \"/etc/passwd\"\n");
+    assert!(load_err(temp.path()).await.contains("/etc/passwd"));
+}
+
+#[tokio::test]
+async fn parent_dir_step_path_rejected() {
+    let temp = setup("[[steps]]\nsql = \"../x.sql\"\n");
+    assert!(load_err(temp.path()).await.contains("../x.sql"));
+}
+
+#[tokio::test]
+async fn parent_dir_snapshot_path_rejected() {
+    let temp = setup("snapshot = \"../s.json\"\n[[steps]]\nsql = \"up.sql\"\n");
+    assert!(load_err(temp.path()).await.contains("../s.json"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_escaping_directory_rejected() {
+    let temp = setup("[[steps]]\nsql = \"link.sql\"\n");
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("evil.sql"), "DROP TABLE x;").unwrap();
+    let dir = temp.path().join("20240101000000_test");
+    std::os::unix::fs::symlink(outside.path().join("evil.sql"), dir.join("link.sql")).unwrap();
+    let msg = load_err(temp.path()).await;
+    assert!(
+        msg.contains("link.sql") && msg.contains("outside"),
+        "got: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn unknown_top_level_key_rejected() {
+    let temp = setup("basline = true\n[[steps]]\nsql = \"up.sql\"\n");
+    assert!(load_err(temp.path()).await.contains("basline"));
+}
+
+#[tokio::test]
+async fn unknown_step_key_rejected() {
+    let temp = setup("[[steps]]\nsql = \"up.sql\"\ntransactionl = false\n");
+    assert!(load_err(temp.path()).await.contains("transactionl"));
+}
+
+#[tokio::test]
+async fn misspelled_steps_table_rejected() {
+    let temp = setup("[[step]]\nsql = \"up.sql\"\n");
+    load_err(temp.path()).await;
+}
+
+#[tokio::test]
+async fn empty_or_missing_steps_rejected() {
+    let temp = setup("baseline = true\n");
+    assert!(load_err(temp.path()).await.contains("steps"));
+    let temp = setup("steps = []\n");
+    assert!(load_err(temp.path()).await.contains("steps"));
+}
+
+#[tokio::test]
+async fn step_with_zero_or_two_kinds_rejected() {
+    let temp = setup("[[steps]]\ntransactional = true\n");
+    assert!(load_err(temp.path()).await.contains("exactly one"));
+    let temp = setup("[[steps]]\nsql = \"up.sql\"\nrust = \"x\"\n");
+    assert!(load_err(temp.path()).await.contains("exactly one"));
+}
+
+#[tokio::test]
+async fn trigger_without_table_rejected() {
+    let temp = setup("[[steps]]\ndrop_legacy = [{ trigger = \"t\" }]\n");
+    assert!(load_err(temp.path()).await.contains("table"));
+}
+
+#[tokio::test]
+async fn malformed_toml_rejected() {
+    let temp = setup("[[steps\nsql = ");
+    assert!(load_err(temp.path()).await.contains("migration.toml"));
+}
+
+#[tokio::test]
+async fn missing_snapshot_file_rejected() {
+    let temp = setup("snapshot = \"nope.json\"\n[[steps]]\nsql = \"up.sql\"\n");
+    assert!(load_err(temp.path()).await.contains("nope.json"));
+}
+
+#[tokio::test]
+async fn function_args_validated() {
+    for bad in [
+        "integer); DROP TABLE x; --",
+        "a /* c */",
+        "int -- x",
+        "\"unbalanced",
+        "(int",
+        "int)",
+        "text'x",
+    ] {
+        let manifest = format!(
+            "[[steps]]\ndrop_legacy = [{{ function = \"f\", args = {} }}]\n",
+            serde_json::to_string(bad).unwrap()
+        );
+        let temp = setup(&manifest);
+        assert!(
+            load_err(temp.path()).await.contains("args"),
+            "accepted: {bad}"
+        );
+    }
+
+    let temp = setup(
+        "[[steps]]\ndrop_legacy = [{ function = \"f\", args = \"integer, numeric(10,2), text[], \\\"My Type\\\", public.t\" }]\n",
+    );
+    let m = &load(temp.path()).await[0];
+    assert!(matches!(&m.steps[0], MigrationStep::DropLegacy { .. }));
+}

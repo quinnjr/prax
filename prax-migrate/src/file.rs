@@ -21,6 +21,7 @@ const MANIFEST_FILE: &str = "migration.toml";
 const STEP_SEPARATOR: &str = "\n--prax-step--\n";
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Manifest {
     #[serde(default)]
     baseline: bool,
@@ -30,6 +31,7 @@ struct Manifest {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawStep {
     sql: Option<String>,
     rust: Option<String>,
@@ -38,6 +40,7 @@ struct RawStep {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawLegacyObject {
     trigger: Option<String>,
     table: Option<String>,
@@ -67,16 +70,98 @@ impl RawLegacyObject {
                     schema: self.schema,
                 })
             }
-            (None, Some(name)) => Ok(LegacyObject::Function {
-                name,
-                args: self.args.unwrap_or_default(),
-                schema: self.schema,
-            }),
+            (None, Some(name)) => {
+                let args = self.args.unwrap_or_default();
+                if !is_valid_function_args(&args) {
+                    return Err(invalid(&format!(
+                        "invalid `args` for function '{name}': {args:?} is not a comma-separated list of type names"
+                    )));
+                }
+                Ok(LegacyObject::Function {
+                    name,
+                    args,
+                    schema: self.schema,
+                })
+            }
             _ => Err(invalid(
                 "each `drop_legacy` object needs exactly one of `trigger` or `function`",
             )),
         }
     }
+}
+
+/// Resolve `rel` inside `dir`, rejecting absolute paths, `..` components and
+/// anything (e.g. a symlink) that canonicalizes to a location outside `dir`.
+fn resolve_in_dir(dir: &Path, rel: &str, what: &str) -> MigrateResult<PathBuf> {
+    use std::path::Component;
+
+    let rel_path = Path::new(rel);
+    let escapes = rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        });
+    if escapes {
+        return Err(MigrationError::InvalidMigration(format!(
+            "{what} '{rel}' must be a relative path inside the migration directory"
+        )));
+    }
+
+    let joined = dir.join(rel_path);
+    let unreadable = |e: std::io::Error| {
+        MigrationError::InvalidMigration(format!(
+            "cannot read {what} '{}': {}",
+            joined.display(),
+            e
+        ))
+    };
+    let canonical_dir = dir.canonicalize().map_err(unreadable)?;
+    let canonical = joined.canonicalize().map_err(unreadable)?;
+    if !canonical.starts_with(&canonical_dir) {
+        return Err(MigrationError::InvalidMigration(format!(
+            "{what} '{rel}' resolves outside the migration directory"
+        )));
+    }
+    Ok(canonical)
+}
+
+/// Whether `args` is a comma-separated list of type names, e.g.
+/// `integer, text`, `numeric(10,2)`, `int[]` or `"My Type"`. Empty is valid.
+fn is_valid_function_args(args: &str) -> bool {
+    if args.contains("--") || args.contains("/*") || args.contains(';') {
+        return false;
+    }
+    let mut in_quotes = false;
+    let mut depth = 0usize;
+    let mut chars = args.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            }
+            continue;
+        }
+        match c {
+            '"' => in_quotes = true,
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            c if c.is_ascii_alphanumeric() => {}
+            '_' | ' ' | '.' | '[' | ']' | ',' => {}
+            _ => return false,
+        }
+    }
+    !in_quotes && depth == 0
 }
 
 /// A migration file on disk.
@@ -101,6 +186,9 @@ pub struct MigrationFile {
     pub baseline: bool,
     /// Schema snapshot referenced by the manifest, if any.
     pub snapshot: Option<serde_json::Value>,
+    /// Whether the migration directory has a `migration.toml` manifest.
+    /// Only migrations without one accept the legacy checksum form.
+    pub has_manifest: bool,
 }
 
 impl MigrationFile {
@@ -125,17 +213,17 @@ impl MigrationFile {
             steps,
             baseline: false,
             snapshot: None,
+            has_manifest: false,
         }
     }
 
     /// Checksum forms under which a stored checksum still counts as current.
     ///
-    /// Always the current checksum. A migration without a manifest (whose
-    /// checksum is exactly the SHA-256 of `up.sql`) additionally accepts the
-    /// legacy `DefaultHasher` form of `up.sql`.
+    /// Always the current checksum. A migration without a manifest
+    /// additionally accepts the legacy `DefaultHasher` form of `up.sql`.
     pub fn current_checksums(&self) -> Vec<String> {
         let mut forms = vec![self.checksum.clone()];
-        if self.checksum == compute_checksum(&self.up_sql) {
+        if !self.has_manifest {
             forms.push(legacy_checksum(&self.up_sql));
         }
         forms
@@ -283,6 +371,7 @@ impl MigrationFileManager {
                 steps,
                 baseline: false,
                 snapshot: None,
+                has_manifest: false,
             });
         }
 
@@ -296,6 +385,13 @@ impl MigrationFileManager {
                 e
             ))
         })?;
+
+        if manifest.steps.is_empty() {
+            return Err(MigrationError::InvalidMigration(format!(
+                "invalid manifest '{}': `steps` must contain at least one step",
+                manifest_path.display()
+            )));
+        }
 
         let mut steps = Vec::with_capacity(manifest.steps.len());
         let mut checksum_parts = vec![manifest_text];
@@ -312,7 +408,7 @@ impl MigrationFileManager {
             }
 
             if let Some(file) = raw.sql {
-                let sql_path = path.join(&file);
+                let sql_path = resolve_in_dir(path, &file, "SQL step file")?;
                 let sql = tokio::fs::read_to_string(&sql_path).await.map_err(|e| {
                     MigrationError::InvalidMigration(format!(
                         "cannot read SQL step file '{}': {}",
@@ -345,7 +441,7 @@ impl MigrationFileManager {
 
         let snapshot = match manifest.snapshot {
             Some(file) => {
-                let snapshot_path = path.join(&file);
+                let snapshot_path = resolve_in_dir(path, &file, "snapshot file")?;
                 let text = tokio::fs::read_to_string(&snapshot_path)
                     .await
                     .map_err(|e| {
@@ -386,6 +482,7 @@ impl MigrationFileManager {
             steps,
             baseline: manifest.baseline,
             snapshot,
+            has_manifest: true,
         })
     }
 

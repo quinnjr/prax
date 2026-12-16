@@ -989,6 +989,7 @@ mod tests {
             steps: Vec::new(),
             baseline: false,
             snapshot: None,
+            has_manifest: false,
         });
 
         assert!(!plan.is_empty());
@@ -1192,6 +1193,49 @@ mod tests {
             matches!(err, MigrationError::ChecksumMismatch { .. }),
             "expected ChecksumMismatch, got: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_manifest_migration_accepts_own_checksum_but_not_legacy() {
+        let temp = tempfile::tempdir().unwrap();
+        let up = "CREATE TABLE users (id INT);";
+        write_migration(temp.path(), "20240101000000_create_users", up, "").await;
+        tokio::fs::write(
+            temp.path()
+                .join("20240101000000_create_users")
+                .join("migration.toml"),
+            "[[steps]]\nsql = \"up.sql\"\n",
+        )
+        .await
+        .unwrap();
+        let file = MigrationFileManager::new(temp.path())
+            .list_migrations()
+            .await
+            .unwrap()
+            .remove(0);
+        assert!(file.has_manifest);
+
+        let run = |checksum: String| {
+            let mut record = applied_record("20240101000000");
+            record.checksum = checksum;
+            let history = StubHistory {
+                applied: vec![record],
+                ..Default::default()
+            };
+            let config = MigrationConfig::new().migrations_dir(temp.path());
+            MigrationEngine::new(config, history, InMemoryEventStore::new())
+        };
+
+        run(file.checksum.clone()).migrate().await.unwrap();
+        let err = run(legacy_checksum(up)).migrate().await.unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ChecksumMismatch { .. }),
+            "expected ChecksumMismatch, got: {err:?}"
+        );
+        let plan = run(legacy_checksum(up))
+            .plan(&prax_schema::Schema::default())
+            .await;
+        assert!(plan.is_err() || !plan.unwrap().unresolved_checksums.is_empty());
     }
 
     #[tokio::test]
