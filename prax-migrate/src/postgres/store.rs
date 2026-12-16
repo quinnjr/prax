@@ -11,8 +11,8 @@ use crate::bootstrap::TABLE_COLUMNS_SQL;
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::{EventData, EventType, MigrationEvent};
 use crate::event_store::MigrationEventStore;
-use crate::history::POSTGRES_EVENT_LOG_INIT_SQL;
 use crate::history::{MigrationHistoryRepository, MigrationLock, MigrationRecord};
+use crate::history::{POSTGRES_EVENT_LOG_CONSTRAINT_UPGRADE_SQL, POSTGRES_EVENT_LOG_INIT_SQL};
 use crate::state::MigrationState;
 
 const DEFAULT_SCHEMA: &str = "public";
@@ -91,6 +91,29 @@ impl FromRow for IdRow {
     }
 }
 
+/// Row shape for a single `def` text column.
+struct DefRow(String);
+
+impl Model for DefRow {
+    const MODEL_NAME: &'static str = "ConstraintDef";
+    const TABLE_NAME: &'static str = "pg_constraint";
+    const PRIMARY_KEY: &'static [&'static str] = &["def"];
+    const COLUMNS: &'static [&'static str] = &["def"];
+}
+
+impl FromRow for DefRow {
+    fn from_row(row: &impl RowRef) -> Result<Self, RowError> {
+        Ok(DefRow(row.get_string("def")?))
+    }
+}
+
+/// An applied migration and the event id that made it applied, which
+/// orders [`MigrationHistoryRepository::get_applied`].
+struct AppliedEntry {
+    applied_by_event: i64,
+    record: MigrationRecord,
+}
+
 /// Row shape for [`TABLE_COLUMNS_SQL`].
 struct ColumnRow {
     name: String,
@@ -114,6 +137,8 @@ impl FromRow for ColumnRow {
 }
 
 /// PostgreSQL migration event store and history repository.
+///
+/// `initialize` must run under the migration advisory lock (see its docs).
 ///
 /// Events live in `"<schema>"."_prax_migrations"` (schema defaults to
 /// `public`); history is derived by replaying them through
@@ -201,6 +226,10 @@ impl PgMigrationStore {
 
     /// Create the schema if missing, then create or upgrade the event log,
     /// on `engine` (which may be bound to a transaction).
+    ///
+    /// The `valid_event_type` constraint is replaced (`ALTER TABLE`, which
+    /// needs the table's owner) only when it is missing or lacks
+    /// `step_applied`; on an up-to-date table this issues no `ALTER`.
     pub(crate) async fn init_sql_on(&self, engine: &PgEngine) -> MigrateResult<()> {
         // Postgres checks database-level CREATE before `IF NOT EXISTS`, so
         // only issue CREATE SCHEMA when the schema is actually missing
@@ -225,6 +254,24 @@ impl PgMigrationStore {
             .batch_execute(&format!("{create_schema}{sql}"))
             .await
             // `From` keeps the server's message and SQLSTATE.
+            .map_err(MigrationError::from)?;
+
+        let constraint: Option<DefRow> = engine
+            .query_optional(
+                "SELECT pg_get_constraintdef(c.oid) AS def FROM pg_constraint c \
+                 WHERE c.conrelid = to_regclass($1) AND c.conname = 'valid_event_type'",
+                vec![FilterValue::String(self.qualified_table())],
+            )
+            .await
+            .map_err(db_err)?;
+        if constraint.is_some_and(|c| c.0.contains("step_applied")) {
+            return Ok(());
+        }
+        let upgrade = POSTGRES_EVENT_LOG_CONSTRAINT_UPGRADE_SQL
+            .replace("\"_prax_migrations\"", &self.qualified_table());
+        engine
+            .batch_execute(&upgrade)
+            .await
             .map_err(MigrationError::from)
     }
 
@@ -291,6 +338,21 @@ impl PgMigrationStore {
     }
 }
 
+/// Whether `e` marks its migration applied: an `Applied` event, or a
+/// `Resolved` baseline, adoption or "applied" resolution.
+fn marks_applied(e: &MigrationEvent) -> bool {
+    match (&e.event_type, &e.event_data) {
+        (EventType::Applied, _) => true,
+        (
+            EventType::Resolved,
+            EventData::Resolved {
+                resolution_type, ..
+            },
+        ) => matches!(resolution_type.as_str(), "baseline" | "adopted" | "applied"),
+        _ => false,
+    }
+}
+
 #[async_trait]
 impl MigrationEventStore for PgMigrationStore {
     async fn append_event(
@@ -335,6 +397,14 @@ impl MigrationEventStore for PgMigrationStore {
         .await
     }
 
+    /// Create the event log's schema if missing, then create or upgrade the
+    /// event log.
+    ///
+    /// **Concurrency:** this checks whether the schema exists and then
+    /// creates it, and may `ALTER` the table: two callers racing can both
+    /// try to create the schema, and one fails. Callers must hold the
+    /// migration advisory lock ([`pg_advisory_lock`](super::pg_advisory_lock),
+    /// same key as every other migrator), as `PgMigrator` does.
     async fn initialize(&self) -> MigrateResult<()> {
         self.init_sql().await
     }
@@ -348,6 +418,14 @@ impl MigrationEventStore for PgMigrationStore {
 
 #[async_trait]
 impl MigrationHistoryRepository for PgMigrationStore {
+    /// Create the event log's schema if missing, then create or upgrade the
+    /// event log.
+    ///
+    /// **Concurrency:** this checks whether the schema exists and then
+    /// creates it, and may `ALTER` the table: two callers racing can both
+    /// try to create the schema, and one fails. Callers must hold the
+    /// migration advisory lock ([`pg_advisory_lock`](super::pg_advisory_lock),
+    /// same key as every other migrator), as `PgMigrator` does.
     async fn initialize(&self) -> MigrateResult<()> {
         self.init_sql().await
     }
@@ -371,13 +449,14 @@ impl MigrationHistoryRepository for PgMigrationStore {
                         },
                     ..
                 }) => (checksum.clone(), *duration_ms, *created_at, *event_id),
-                // Applied by resolution (baseline/adopted): use the last
-                // event for the migration.
+                // Applied by resolution (baseline/adopted/applied): the
+                // event that marked it applied, not a later one (e.g. an
+                // accepted checksum), so the order stays the apply order.
                 _ => {
                     let Some(e) = events
                         .iter()
                         .rev()
-                        .find(|e| e.migration_id == status.migration_id)
+                        .find(|e| e.migration_id == status.migration_id && marks_applied(e))
                     else {
                         continue;
                     };
@@ -391,19 +470,19 @@ impl MigrationHistoryRepository for PgMigrationStore {
             } else {
                 status.checksum.clone()
             };
-            records.push((
-                event_id,
-                MigrationRecord {
+            records.push(AppliedEntry {
+                applied_by_event: event_id,
+                record: MigrationRecord {
                     id: status.migration_id.clone(),
                     checksum,
                     applied_at,
                     duration_ms,
                     rolled_back: false,
                 },
-            ));
+            });
         }
-        records.sort_by_key(|(event_id, _)| *event_id);
-        Ok(records.into_iter().map(|(_, r)| r).collect())
+        records.sort_by_key(|entry| entry.applied_by_event);
+        Ok(records.into_iter().map(|entry| entry.record).collect())
     }
 
     async fn is_applied(&self, id: &str) -> MigrateResult<bool> {
@@ -426,6 +505,24 @@ impl MigrationHistoryRepository for PgMigrationStore {
                 applied_by: None,
                 up_sql_preview: None,
                 auto_generated: false,
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Appends `Resolved { "baseline" }`: applied without running, so
+    /// rolling it back is refused.
+    async fn record_baseline(&self, id: &str, checksum: &str, reason: &str) -> MigrateResult<()> {
+        self.append_event(
+            id,
+            EventType::Resolved,
+            EventData::Resolved {
+                resolution_type: "baseline".to_string(),
+                old_checksum: None,
+                new_checksum: Some(checksum.to_string()),
+                reason: reason.to_string(),
+                resolved_by: None,
             },
         )
         .await

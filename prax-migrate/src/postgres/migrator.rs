@@ -1,6 +1,6 @@
 //! [`PgMigrator`]: deploy, inspect and resolve migrations on PostgreSQL.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -16,7 +16,8 @@ use crate::event::{EventData, EventType, MigrationEvent};
 use crate::event_store::MigrationEventStore;
 use crate::file::normalize_migration_id;
 use crate::file::{MigrationFile, MigrationFileManager};
-use crate::history::{MigrationHistoryRepository, MigrationLock, MigrationRecord};
+use crate::history::{MigrationHistoryRepository, MigrationRecord};
+use crate::resolution::ResolutionConfig;
 use crate::retry::LockRetryPolicy;
 use crate::state::MigrationState;
 use crate::step::MigrationStep;
@@ -26,13 +27,16 @@ use super::adopt::{
     plan_adoption,
 };
 use super::executor::{DataStepFn, PgExecutor};
-use super::lock::pg_advisory_lock;
+use super::lock::PgLockSession;
 use super::store::PgMigrationStore;
 
 /// Default advisory-lock key (matches `POSTGRES_LOCK_SQL`).
 const DEFAULT_LOCK_KEY: i64 = 42424242;
 const DEFAULT_SCHEMA: &str = "public";
 const DEFAULT_MIGRATIONS_DIR: &str = "./migrations";
+/// Resolutions file read from the migrations directory, as by
+/// [`MigrationEngine`].
+const RESOLUTIONS_FILE: &str = "resolutions.toml";
 
 /// Who rolled a migration back and why, recorded in its `RolledBack` event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -117,8 +121,13 @@ impl PgMigratorBuilder {
     }
 
     /// Schema holding the `_prax_migrations` event log (default `public`).
-    /// It is created if missing. Migration SQL is not affected: it runs with
-    /// the connection's own `search_path`.
+    /// It is created if missing.
+    ///
+    /// This is **only** where the event log lives. Migration SQL is not
+    /// affected: it runs with the connection's own `search_path` (from the
+    /// URL's `options`, the role or the database), so unqualified objects it
+    /// creates land wherever that points. [`PgMigrator::reset`] drops this
+    /// schema, and so only the objects migrations created in it.
     pub fn schema(mut self, schema: impl Into<String>) -> Self {
         self.schema = schema.into();
         self
@@ -131,7 +140,9 @@ impl PgMigratorBuilder {
         self
     }
 
-    /// Per-step lock timeout and retry policy.
+    /// Per-step lock timeout and retry policy. [`build`](Self::build)
+    /// refuses a policy whose timeout is outside 1ms..=`i32::MAX` ms (see
+    /// [`LockRetryPolicy::validate`]).
     pub fn lock_retry(mut self, policy: LockRetryPolicy) -> Self {
         self.lock_retry = policy;
         self
@@ -179,6 +190,13 @@ impl PgMigratorBuilder {
     }
 
     /// Build the migrator and its connection pool.
+    ///
+    /// Reads `<migrations_dir>/resolutions.toml` when present, as
+    /// [`MigrationEngine`] does; its resolutions apply to every operation
+    /// (deploy, dry run, status, and the check for unregistered `Rust`
+    /// steps): skipped migrations never run, baselined ones are recorded
+    /// as applied without running, `AcceptChecksum` entries accept a
+    /// changed migration, and so on.
     pub async fn build(self) -> MigrateResult<PgMigrator> {
         let url = self.url.ok_or_else(|| {
             MigrationError::other("PgMigrator needs a database url: call .url(...) on the builder")
@@ -188,6 +206,7 @@ impl PgMigratorBuilder {
                 "adoption_verifier(...) needs adoption(...) on the builder",
             ));
         }
+        self.lock_retry.validate()?;
         let mut adoption_verifiers: Vec<Arc<dyn AdoptionVerifier>> =
             vec![Arc::new(EntrySetVerifier)];
         adoption_verifiers.extend(self.adoption_verifiers);
@@ -214,9 +233,11 @@ impl PgMigratorBuilder {
         ));
         let engine_config = MigrationConfig::new()
             .migrations_dir(&self.migrations_dir)
+            .resolutions_file(self.migrations_dir.join(RESOLUTIONS_FILE))
             .dry_run(self.dry_run);
-        let engine = MigrationEngine::new(engine_config, store.clone(), store.clone())
+        let mut engine = MigrationEngine::new(engine_config, store.clone(), store.clone())
             .with_executor(executor.clone());
+        engine.load_resolutions().await?;
         Ok(PgMigrator {
             config,
             store,
@@ -259,8 +280,20 @@ impl PgMigrator {
         PgMigratorBuilder::default()
     }
 
-    async fn lock(&self) -> MigrateResult<MigrationLock> {
-        pg_advisory_lock(&self.config, self.lock_key).await
+    /// Wait for the advisory lock on a dedicated session; held until the
+    /// returned session drops.
+    async fn lock(&self) -> MigrateResult<PgLockSession> {
+        PgLockSession::acquire(&self.config, self.lock_key).await
+    }
+
+    fn resolutions(&self) -> &ResolutionConfig {
+        self.engine.resolutions()
+    }
+
+    /// The id under which `file` is recorded: a `Rename` resolution maps a
+    /// renamed migration to its old id.
+    fn effective_id<'a>(&'a self, file: &'a MigrationFile) -> &'a str {
+        self.resolutions().get_renamed(&file.id).unwrap_or(&file.id)
     }
 
     /// Read-only: whether the schema holds a legacy tracking table to adopt,
@@ -339,12 +372,25 @@ impl PgMigrator {
         Ok(recorded.unwrap_or(time::OffsetDateTime::UNIX_EPOCH))
     }
 
-    /// Fail if a pending migration has a `Rust` step with no registered
-    /// function, before any migration is applied.
-    async fn check_data_steps(&self, applied: &HashSet<String>) -> MigrateResult<()> {
+    /// Fail if a migration that will run has a `Rust` step with no
+    /// registered function, before any migration is applied.
+    ///
+    /// `applied` maps applied migration ids to their recorded checksums.
+    /// Migrations that will not run need no registration: applied ones
+    /// (unless a `ForceApply` resolution re-runs a changed one), and those
+    /// a resolution skips or baselines.
+    async fn check_data_steps(&self, applied: &HashMap<String, String>) -> MigrateResult<()> {
+        let resolutions = self.resolutions();
         for file in self.files.list_migrations().await? {
-            if applied.contains(&file.id) {
+            if resolutions.should_skip(&file.id) || resolutions.is_baseline(&file.id) {
                 continue;
+            }
+            if let Some(recorded) = applied.get(self.effective_id(&file)) {
+                let rerun =
+                    !file.checksum_matches(recorded) && resolutions.is_force_applied(&file.id);
+                if !rerun {
+                    continue;
+                }
             }
             for step in &file.steps {
                 if let MigrationStep::Rust { name, .. } = step
@@ -360,13 +406,14 @@ impl PgMigrator {
         Ok(())
     }
 
-    async fn applied_ids(&self) -> MigrateResult<HashSet<String>> {
+    /// Applied migration ids and their recorded checksums.
+    async fn applied_checksums(&self) -> MigrateResult<HashMap<String, String>> {
         Ok(self
             .store
             .get_applied()
             .await?
             .into_iter()
-            .map(|r| r.id)
+            .map(|r| (r.id, r.checksum))
             .collect())
     }
 
@@ -379,14 +426,27 @@ impl PgMigrator {
     ///
     /// In dry-run mode nothing is written: the result lists the migrations
     /// that would be applied (`applied_count` is 0).
+    ///
+    /// Before each migration it checks that the advisory-lock session is
+    /// still open; if it closed (connection lost, backend terminated), the
+    /// lock is gone and deploy stops with [`MigrationError::LockFailed`]
+    /// instead of running unprotected.
     pub async fn deploy(&self) -> MigrateResult<MigrationResult> {
-        let _lock = self.lock().await?;
+        let lock = self.lock().await?;
         if self.dry_run {
             return self.dry_run_locked().await;
         }
+        self.deploy_locked(&lock).await
+    }
+
+    async fn deploy_locked(&self, lock: &PgLockSession) -> MigrateResult<MigrationResult> {
         let adopted = self.prepare_locked().await?;
-        self.check_data_steps(&self.applied_ids().await?).await?;
-        let mut result = self.engine.migrate_with_lock_held().await?;
+        self.check_data_steps(&self.applied_checksums().await?)
+            .await?;
+        let mut result = self
+            .engine
+            .migrate_with_lock_check(&|| lock.check_alive())
+            .await?;
         if let Some(id) = adopted {
             result.baselined_migrations.insert(0, id);
         }
@@ -396,16 +456,17 @@ impl PgMigrator {
     async fn dry_run_locked(&self) -> MigrateResult<MigrationResult> {
         let adoption = self.plan_adoption().await?;
         if matches!(adoption, AdoptionPlan::Nothing) && self.store.event_log_exists().await? {
-            self.check_data_steps(&self.applied_ids().await?).await?;
+            self.check_data_steps(&self.applied_checksums().await?)
+                .await?;
             // The engine is in dry-run mode: it only reads.
             return self.engine.migrate_with_lock_held().await;
         }
         // No event log yet: every migration is pending, except a baseline
-        // that would be adopted.
+        // that would be adopted and those resolutions skip or baseline.
         let start = Instant::now();
         let mut warnings = Vec::new();
         let mut baselined = Vec::new();
-        let mut applied = HashSet::new();
+        let mut applied = HashMap::new();
         if let AdoptionPlan::Adopt { baseline, entries } = &adoption {
             if let Some(config) = &self.adoption {
                 warnings.push(format!(
@@ -415,26 +476,84 @@ impl PgMigrator {
                 ));
             }
             baselined.push(baseline.id.clone());
-            applied.insert(baseline.id.clone());
+            applied.insert(baseline.id.clone(), baseline.checksum.clone());
         }
         self.check_data_steps(&applied).await?;
-        let ids: Vec<String> = self
-            .files
-            .list_migrations()
-            .await?
-            .into_iter()
-            .map(|f| f.id)
-            .filter(|id| !applied.contains(id))
-            .collect();
-        warnings.extend(ids.iter().map(|id| format!("[DRY RUN] Would apply: {id}")));
+        let mut ids = Vec::new();
+        let mut skipped = Vec::new();
+        for file in self.files.list_migrations().await? {
+            if self.resolutions().should_skip(&file.id) {
+                skipped.push(file.id);
+            } else if applied.contains_key(self.effective_id(&file)) {
+                continue;
+            } else if self.resolutions().is_baseline(&file.id) {
+                warnings.push(format!("[DRY RUN] Would baseline: {}", file.id));
+            } else {
+                warnings.push(format!("[DRY RUN] Would apply: {}", file.id));
+                ids.push(file.id);
+            }
+        }
         Ok(MigrationResult {
             applied_count: 0,
             duration_ms: start.elapsed().as_millis() as i64,
             warnings,
             applied_migrations: ids,
             baselined_migrations: baselined,
-            skipped_migrations: Vec::new(),
+            skipped_migrations: skipped,
         })
+    }
+
+    /// Drop and recreate the event log's schema (see
+    /// [`PgMigratorBuilder::schema`]), then [`deploy`](Self::deploy) every
+    /// migration, all under the advisory lock.
+    ///
+    /// `DROP SCHEMA ... CASCADE` removes everything in that schema: the
+    /// event log and whatever migrations created there. Objects migrations
+    /// created in other schemas (through the connection's `search_path` or
+    /// qualified names) are **not** dropped. Refused in dry-run mode.
+    pub async fn reset(&self) -> MigrateResult<MigrationResult> {
+        self.refuse_in_dry_run("reset")?;
+        let lock = self.lock().await?;
+        self.recreate_schema_locked().await?;
+        self.deploy_locked(&lock).await
+    }
+
+    /// [`reset`](Self::reset) without the deploy: drop and recreate the
+    /// event log's schema under the advisory lock, leaving it empty.
+    pub async fn reset_schema(&self) -> MigrateResult<()> {
+        self.refuse_in_dry_run("reset")?;
+        let _lock = self.lock().await?;
+        self.recreate_schema_locked().await
+    }
+
+    fn refuse_in_dry_run(&self, what: &str) -> MigrateResult<()> {
+        if self.dry_run {
+            return Err(MigrationError::other(format!(
+                "{what} changes the database; it is not available on a dry-run migrator"
+            )));
+        }
+        Ok(())
+    }
+
+    /// `DROP SCHEMA IF EXISTS ... CASCADE; CREATE SCHEMA ...` for the event
+    /// log's schema, on a dedicated session (same TLS settings as the pool).
+    async fn recreate_schema_locked(&self) -> MigrateResult<()> {
+        let client = prax_postgres::connect_standalone(&self.config)
+            .await
+            .map_err(|e| MigrationError::Database(format!("connect for reset: {e}")))?;
+        let schema = super::store::quote_ident(self.store.schema());
+        client
+            .batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}"
+            ))
+            .await
+            .map_err(|e| {
+                let detail = e
+                    .as_db_error()
+                    .map(|d| d.message().to_string())
+                    .unwrap_or_else(|| e.to_string());
+                MigrationError::Database(format!("recreate schema {schema}: {detail}"))
+            })
     }
 
     /// Applied and pending migrations. Read-only: a database without an
@@ -463,8 +582,12 @@ impl PgMigrator {
             .list_migrations()
             .await?
             .into_iter()
+            .filter(|f| !self.resolutions().should_skip(&f.id))
+            .filter(|f| {
+                let effective = self.effective_id(f);
+                !applied.iter().any(|r| r.id == effective)
+            })
             .map(|f| f.id)
-            .filter(|id| !applied.iter().any(|r| &r.id == id))
             .collect();
         Ok(MigrationStatus {
             total_applied: applied.len(),
@@ -530,6 +653,54 @@ impl PgMigrator {
                     resolution_type: resolution_type.to_string(),
                     old_checksum,
                     new_checksum,
+                    reason: reason.to_string(),
+                    resolved_by: None,
+                },
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// Accept the current content of applied migration `id` (a bare id or
+    /// its directory name) after its file changed: record a `Resolved {
+    /// "checksum" }` event whose `new_checksum` is the file's current
+    /// checksum, so deploy no longer fails with
+    /// [`MigrationError::ChecksumMismatch`]. Nothing is run.
+    ///
+    /// Refused when the migration is not applied, or when its checksum
+    /// already matches. A baselined or adopted migration stays protected
+    /// from rollback. Runs under the advisory lock.
+    pub async fn accept_checksum(&self, id: &str, reason: &str) -> MigrateResult<()> {
+        let id = normalize_migration_id(id);
+        let id = id.as_str();
+        let _lock = self.lock().await?;
+        self.prepare_locked_without_adoption(true).await?;
+
+        let state = MigrationState::from_events(self.store.get_events(id).await?);
+        if !state.is_applied(id) {
+            return Err(MigrationError::InvalidMigration(format!(
+                "migration '{id}' is not applied; only an applied migration's checksum can be \
+                 accepted"
+            )));
+        }
+        let file = self.find_file(id).await?;
+        let recorded = state
+            .get_status(id)
+            .map(|s| s.checksum.clone())
+            .unwrap_or_default();
+        if file.checksum_matches(&recorded) {
+            return Err(MigrationError::InvalidMigration(format!(
+                "migration '{id}' already matches its recorded checksum; nothing to accept"
+            )));
+        }
+        self.store
+            .append_event(
+                id,
+                EventType::Resolved,
+                EventData::Resolved {
+                    resolution_type: "checksum".to_string(),
+                    old_checksum: Some(recorded).filter(|c| !c.is_empty()),
+                    new_checksum: Some(file.checksum),
                     reason: reason.to_string(),
                     resolved_by: None,
                 },

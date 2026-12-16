@@ -14,6 +14,9 @@ use prax_postgres::{PgEngine, PgPoolBuilder};
 use prax_query::traits::QueryEngine;
 use tempfile::TempDir;
 
+mod common;
+use common::DropGuard;
+
 /// `None` unless `PRAX_E2E=1`; otherwise `POSTGRES_URL`, defaulting to the
 /// docker-compose Postgres.
 fn e2e_url() -> Option<String> {
@@ -38,6 +41,8 @@ struct Env {
     extra_schemas: Vec<String>,
     dir: TempDir,
     lock_key: i64,
+    /// Drop the schemas even if the test panics.
+    guards: Vec<DropGuard>,
 }
 
 impl Env {
@@ -49,10 +54,12 @@ impl Env {
             .build()
             .await
             .expect("connect to postgres");
+        let schema = new_schema_name();
         let env = Self {
             url: url.to_owned(),
             admin: PgEngine::new(pool),
-            schema: new_schema_name(),
+            guards: vec![DropGuard::schema(url, &schema)],
+            schema,
             extra_schemas: Vec::new(),
             dir: tempfile::tempdir().expect("tempdir"),
             lock_key: uuid::Uuid::new_v4().as_u64_pair().0 as i64,
@@ -269,6 +276,7 @@ async fn legacy_detection_is_schema_scoped() {
     let mut env = Env::new(&url).await;
     let other = new_schema_name();
     env.exec(&format!("CREATE SCHEMA \"{other}\"")).await;
+    env.guards.push(DropGuard::schema(&env.url, &other));
     env.extra_schemas.push(other.clone());
     env.legacy_table_in(&other, "_prax_migrations", &LEGACY_FILES)
         .await;
@@ -1017,6 +1025,7 @@ async fn detection_does_not_depend_on_table_privileges() {
     let log = new_schema_name();
     for schema in [&v1, &log] {
         env.exec(&format!("CREATE SCHEMA \"{schema}\"")).await;
+        env.guards.push(DropGuard::schema(&url, schema));
         env.extra_schemas.push(schema.clone());
     }
     env.exec(&format!(
@@ -1037,6 +1046,7 @@ async fn detection_does_not_depend_on_table_privileges() {
         .unwrap();
 
     let role = format!("prax_t_role_{}", uuid::Uuid::new_v4().simple());
+    let _role_guard = DropGuard::role(&url, &role);
     let db = url
         .rsplit('/')
         .next()

@@ -507,6 +507,17 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
     /// partially applied migration's completed steps. A run that fails a
     /// check applies nothing.
     pub async fn migrate_with_lock_held(&self) -> MigrateResult<MigrationResult> {
+        self.migrate_with_lock_check(&|| Ok(())).await
+    }
+
+    /// [`migrate_with_lock_held`](Self::migrate_with_lock_held), calling
+    /// `lock_alive` before each migration is applied or baselined: when it
+    /// fails (the caller's lock is gone, e.g. its session died), the run
+    /// stops with that error before touching the next migration.
+    pub async fn migrate_with_lock_check(
+        &self,
+        lock_alive: &(dyn Fn() -> MigrateResult<()> + Send + Sync),
+    ) -> MigrateResult<MigrationResult> {
         let mut result = MigrationResult {
             applied_count: 0,
             duration_ms: 0,
@@ -593,6 +604,9 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
         }
 
         for (file, apply) in work {
+            if !self.config.dry_run {
+                lock_alive()?;
+            }
             let Some(completed) = apply else {
                 if self.config.dry_run {
                     result
@@ -600,8 +614,13 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
                         .push(format!("[DRY RUN] Would baseline: {}", file.id));
                 } else {
                     // Record as applied without running
+                    let reason = self
+                        .resolutions
+                        .get(&file.id)
+                        .map(|r| r.reason.clone())
+                        .unwrap_or_else(|| "baseline resolution".to_string());
                     self.history
-                        .record_applied(&file.id, &file.checksum, 0)
+                        .record_baseline(&file.id, &file.checksum, &reason)
                         .await?;
                     result.baselined_migrations.push(file.id.clone());
                 }
@@ -780,6 +799,9 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
     /// event store contains events. The legacy V1 history repository is
     /// only consulted while the event store is still empty, i.e. before the
     /// first event-sourced migration run.
+    ///
+    /// Resolutions apply as in [`migrate`](Self::migrate): a skipped migration
+    /// is not pending, and a renamed one counts as applied under its old id.
     pub async fn status(&self) -> MigrateResult<MigrationStatus> {
         let events = self.event_store.get_all_events().await?;
         let files = self.file_manager.list_migrations().await?;
@@ -806,9 +828,15 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
         let applied_ids: std::collections::HashSet<_> =
             applied.iter().map(|r| r.id.as_str()).collect();
 
+        // As in `migrate`: skipped migrations are never pending, and a
+        // renamed migration is applied under its old id.
         let pending: Vec<_> = files
             .iter()
-            .filter(|f| !applied_ids.contains(f.id.as_str()))
+            .filter(|f| !self.resolutions.should_skip(&f.id))
+            .filter(|f| {
+                let effective = self.resolutions.get_renamed(&f.id).unwrap_or(&f.id);
+                !applied_ids.contains(effective)
+            })
             .map(|f| f.id.clone())
             .collect();
 
@@ -1350,6 +1378,65 @@ mod tests {
             matches!(err, MigrationError::ChecksumMismatch { .. }),
             "expected ChecksumMismatch, got: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn status_honours_skip_and_rename_resolutions() {
+        let temp = tempfile::tempdir().unwrap();
+        for dir in [
+            "20240101000000_a",
+            "20240101000001_skipped",
+            "20230101000000_renamed",
+        ] {
+            write_migration(temp.path(), dir, "SELECT 1;", "").await;
+        }
+        // The directory still carries the old id; history records the new
+        // one (`Rename { from_id }` maps the file's id to the recorded id).
+        let history = StubHistory {
+            applied: vec![
+                applied_record("20240101000000"),
+                applied_record("20240101000002"),
+            ],
+            ..Default::default()
+        };
+        let mut resolutions = ResolutionConfig::new();
+        resolutions.add(Resolution::skip("20240101000001", "not for this database"));
+        resolutions.add(Resolution::rename(
+            "20240101000002",
+            "20230101000000",
+            "renumbered",
+        ));
+        let engine = MigrationEngine::with_resolutions(
+            MigrationConfig::new().migrations_dir(temp.path()),
+            history,
+            InMemoryEventStore::new(),
+            resolutions,
+        );
+        let status = engine.status().await.unwrap();
+        assert!(status.pending.is_empty(), "{:?}", status.pending);
+        assert_eq!(status.total_pending, 0);
+    }
+
+    #[tokio::test]
+    async fn migrate_stops_when_the_lock_check_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        write_migration(temp.path(), "20240101000000_a", "SELECT 1;", "").await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let engine = MigrationEngine::new(
+            MigrationConfig::new().migrations_dir(temp.path()),
+            StubHistory::default(),
+            InMemoryEventStore::new(),
+        );
+        let seen = calls.clone();
+        let err = engine
+            .migrate_with_lock_check(&move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                Err(MigrationError::lock_failed("lock session closed"))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MigrationError::LockFailed(_)), "{err:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

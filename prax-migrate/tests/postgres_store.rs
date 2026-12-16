@@ -22,10 +22,15 @@ fn e2e_url() -> Option<String> {
     }))
 }
 
+mod common;
+use common::DropGuard;
+
 struct Fixture {
     engine: PgEngine,
     schema: String,
     store: PgMigrationStore,
+    /// Drops the schema even if the test panics.
+    _guard: DropGuard,
 }
 
 impl Fixture {
@@ -46,6 +51,7 @@ impl Fixture {
         let store = PgMigrationStore::new(engine.clone()).with_schema(schema.clone());
         Self {
             engine,
+            _guard: DropGuard::schema(url, &schema),
             schema,
             store,
         }
@@ -88,6 +94,44 @@ async fn initialize_is_idempotent() {
         .await
         .unwrap();
     assert!(fx.store.get_all_events().await.unwrap().is_empty());
+    fx.teardown().await;
+}
+
+/// `oid` of the event log's `valid_event_type` constraint. Dropping and
+/// re-adding the constraint gives it a new oid.
+async fn constraint_oid(fx: &Fixture) -> i64 {
+    let rows = fx
+        .engine
+        .aggregate_query(
+            &format!(
+                "SELECT oid::bigint AS n FROM pg_constraint \
+                 WHERE conname = 'valid_event_type' \
+                   AND conrelid = to_regclass('\"{}\"._prax_migrations')",
+                fx.schema
+            ),
+            Vec::new(),
+        )
+        .await
+        .expect("constraint oid");
+    match rows.first().and_then(|r| r.get("n")) {
+        Some(prax_query::filter::FilterValue::Int(n)) => *n,
+        other => panic!("no valid_event_type constraint: {other:?}"),
+    }
+}
+
+/// A second initialize on an up-to-date event log issues no `ALTER TABLE`:
+/// the constraint is not dropped and re-added (its oid is unchanged).
+#[tokio::test]
+async fn initialize_does_not_alter_an_up_to_date_table() {
+    let Some(url) = e2e_url() else { return };
+    let fx = Fixture::new(&url).await;
+    MigrationEventStore::initialize(&fx.store).await.unwrap();
+    let before = constraint_oid(&fx).await;
+    MigrationEventStore::initialize(&fx.store).await.unwrap();
+    MigrationHistoryRepository::initialize(&fx.store)
+        .await
+        .unwrap();
+    assert_eq!(constraint_oid(&fx).await, before);
     fx.teardown().await;
 }
 
@@ -230,6 +274,7 @@ async fn initialize_without_database_create_privilege() {
     let Some(url) = e2e_url() else { return };
     let fx = Fixture::new(&url).await;
     let role = format!("prax_t_role_{}", uuid::Uuid::new_v4().simple());
+    let _role_guard = DropGuard::role(&url, &role);
     let db = url
         .rsplit('/')
         .next()

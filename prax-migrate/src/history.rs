@@ -37,6 +37,15 @@ pub trait MigrationHistoryRepository: Send + Sync {
     async fn record_applied(&self, id: &str, checksum: &str, duration_ms: i64)
     -> MigrateResult<()>;
 
+    /// Record a migration as applied by a baseline resolution: it is
+    /// treated as applied without having been run. The default records it
+    /// like [`record_applied`](Self::record_applied) with a zero duration;
+    /// event-log stores record a `Resolved { "baseline" }` event instead, so
+    /// the migration is never rolled back.
+    async fn record_baseline(&self, id: &str, checksum: &str, _reason: &str) -> MigrateResult<()> {
+        self.record_applied(id, checksum, 0).await
+    }
+
     /// Mark a migration as rolled back.
     async fn record_rollback(&self, id: &str) -> MigrateResult<()>;
 
@@ -110,6 +119,13 @@ pub const POSTGRES_UNLOCK_SQL: &str = "SELECT pg_advisory_unlock(42424242)";
 /// a `CHECK` constraint on `event_type`. It shares the table name with the legacy
 /// V1 schema ([`POSTGRES_INIT_SQL`]); [`Bootstrap`](crate::bootstrap::Bootstrap)
 /// detects V1 tables and migrates them to this V2 format.
+///
+/// `CREATE TABLE IF NOT EXISTS` leaves an existing table alone: a table
+/// created before `step_applied` events existed keeps its old constraint
+/// until [`POSTGRES_EVENT_LOG_CONSTRAINT_UPGRADE_SQL`] runs.
+/// `PgMigrationStore::initialize` runs that upgrade only when the
+/// constraint lacks `step_applied`, so initializing an up-to-date table
+/// issues no `ALTER TABLE`.
 pub const POSTGRES_EVENT_LOG_INIT_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS "_prax_migrations" (
     event_id BIGSERIAL PRIMARY KEY,
@@ -117,12 +133,8 @@ CREATE TABLE IF NOT EXISTS "_prax_migrations" (
     event_type VARCHAR(50) NOT NULL,
     event_data JSONB NOT NULL,
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
-    CONSTRAINT valid_event_type CHECK (event_type IN ('applied', 'rolled_back', 'failed', 'resolved'))
+    CONSTRAINT valid_event_type CHECK (event_type IN ('applied', 'rolled_back', 'failed', 'resolved', 'step_applied'))
 );
-
-ALTER TABLE "_prax_migrations"
-    DROP CONSTRAINT IF EXISTS valid_event_type,
-    ADD CONSTRAINT valid_event_type CHECK (event_type IN ('applied', 'rolled_back', 'failed', 'resolved', 'step_applied'));
 
 CREATE INDEX IF NOT EXISTS "_prax_migrations_migration_id_created_at_idx"
     ON "_prax_migrations" (migration_id, created_at DESC);
@@ -134,17 +146,28 @@ CREATE INDEX IF NOT EXISTS "_prax_migrations_created_at_idx"
     ON "_prax_migrations" (created_at DESC);
 "#;
 
+/// Upgrade the `valid_event_type` constraint of an event log created before
+/// `step_applied` events existed. Needs the table's owner; idempotent.
+pub const POSTGRES_EVENT_LOG_CONSTRAINT_UPGRADE_SQL: &str = r#"
+ALTER TABLE "_prax_migrations"
+    DROP CONSTRAINT IF EXISTS valid_event_type,
+    ADD CONSTRAINT valid_event_type CHECK (event_type IN ('applied', 'rolled_back', 'failed', 'resolved', 'step_applied'));
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn event_log_init_sql_allows_step_applied() {
-        assert!(POSTGRES_EVENT_LOG_INIT_SQL.contains("DROP CONSTRAINT IF EXISTS valid_event_type"));
+        let all = "'applied', 'rolled_back', 'failed', 'resolved', 'step_applied'";
+        assert!(POSTGRES_EVENT_LOG_INIT_SQL.contains(all));
+        assert!(!POSTGRES_EVENT_LOG_INIT_SQL.contains("ALTER TABLE"));
         assert!(
-            POSTGRES_EVENT_LOG_INIT_SQL
-                .contains("'applied', 'rolled_back', 'failed', 'resolved', 'step_applied'")
+            POSTGRES_EVENT_LOG_CONSTRAINT_UPGRADE_SQL
+                .contains("DROP CONSTRAINT IF EXISTS valid_event_type")
         );
+        assert!(POSTGRES_EVENT_LOG_CONSTRAINT_UPGRADE_SQL.contains(all));
     }
 
     #[test]

@@ -12,6 +12,9 @@ use prax_postgres::{PgEngine, PgPoolBuilder};
 use prax_query::traits::QueryEngine;
 use tempfile::TempDir;
 
+mod common;
+use common::DropGuard;
+
 /// `None` unless `PRAX_E2E=1`; otherwise `POSTGRES_URL`, defaulting to the
 /// docker-compose Postgres.
 fn e2e_url() -> Option<String> {
@@ -31,6 +34,8 @@ struct Env {
     schema: String,
     dir: TempDir,
     lock_key: i64,
+    /// Drops the schema even if the test panics.
+    _guard: DropGuard,
 }
 
 impl Env {
@@ -47,6 +52,7 @@ impl Env {
         Self {
             url: url.to_owned(),
             admin: PgEngine::new(pool),
+            _guard: DropGuard::schema(url, &schema),
             schema,
             dir: tempfile::tempdir().expect("tempdir"),
             lock_key,
@@ -751,4 +757,368 @@ async fn session_settings_do_not_leak_between_steps() {
 async fn build_requires_url() {
     let err = PgMigrator::builder().build().await.err().unwrap();
     assert!(err.to_string().contains("url"), "{err}");
+}
+
+#[tokio::test]
+async fn build_refuses_an_invalid_lock_timeout() {
+    for timeout in [Duration::ZERO, Duration::from_micros(500)] {
+        let err = PgMigrator::builder()
+            .url("postgres://u@localhost/db")
+            .lock_retry(LockRetryPolicy {
+                timeout,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .err()
+            .expect("an invalid lock timeout is refused");
+        assert!(err.to_string().contains("lock timeout"), "{err}");
+    }
+}
+
+fn save_resolutions(dir: &Path, resolutions: Vec<prax_migrate::Resolution>) {
+    let mut config = prax_migrate::ResolutionConfig::new();
+    for r in resolutions {
+        config.add(r);
+    }
+    let path = dir.join("resolutions.toml");
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current()
+            .block_on(config.save(&path))
+            .expect("save resolutions.toml")
+    });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_checksum_lets_a_changed_migration_through() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    let up = format!("CREATE TABLE {} (id INT);", env.t("acc"));
+    write_simple(env.dir.path(), "20240101000000_acc", &up);
+    let migrator = env.migrator().build().await.unwrap();
+    migrator.deploy().await.unwrap();
+
+    // Not applied yet, or unchanged: nothing to accept.
+    write_simple(env.dir.path(), "20240102000000_later", "SELECT 1;");
+    let err = migrator
+        .accept_checksum("20240102000000", "x")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not applied"), "{err}");
+    std::fs::remove_dir_all(env.dir.path().join("20240102000000_later")).unwrap();
+    let err = migrator
+        .accept_checksum("20240101000000", "x")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already matches"), "{err}");
+
+    // The file changes after it was applied: deploy refuses, pointing at
+    // the fix.
+    write_simple(
+        env.dir.path(),
+        "20240101000000_acc",
+        &format!("{up}\n-- reformatted"),
+    );
+    let err = migrator.deploy().await.unwrap_err();
+    assert!(
+        matches!(err, MigrationError::ChecksumMismatch { .. }),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string()
+            .contains("prax migrate resolve --checksum 20240101000000"),
+        "{err}"
+    );
+
+    // Accept it, by directory name: deploy goes through.
+    migrator
+        .accept_checksum("20240101000000_acc", "comment added")
+        .await
+        .unwrap();
+    assert_eq!(migrator.deploy().await.unwrap().applied_count, 0);
+    let events = migrator.history().await.unwrap();
+    let resolved = of_type(&events, EventType::Resolved);
+    assert_eq!(resolved.len(), 1);
+    match &resolved[0].event_data {
+        EventData::Resolved {
+            resolution_type,
+            old_checksum,
+            new_checksum,
+            reason,
+            ..
+        } => {
+            assert_eq!(resolution_type, "checksum");
+            assert_eq!(
+                old_checksum.as_deref(),
+                Some(prax_migrate::file::compute_checksum(&up).as_str())
+            );
+            assert_eq!(
+                new_checksum.as_deref(),
+                Some(
+                    prax_migrate::file::compute_checksum(&format!("{up}\n-- reformatted")).as_str()
+                )
+            );
+            assert_eq!(reason, "comment added");
+        }
+        other => panic!("expected Resolved, got {other:?}"),
+    }
+    assert_eq!(migrator.status().await.unwrap().total_applied, 1);
+    env.teardown().await;
+}
+
+/// A baseline from resolutions.toml is recorded as a baseline (never rolled
+/// back), its Rust steps need no registration, and accepting a changed
+/// checksum keeps the rollback protection.
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_checksum_keeps_baseline_rollback_protection() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_manifest(
+        env.dir.path(),
+        "20240101000000_base",
+        "[[steps]]\nsql = \"up.sql\"\n\n[[steps]]\nrust = \"never_registered\"\n",
+        &[("up.sql", "SELECT 1;"), ("down.sql", "SELECT 1;")],
+    );
+    save_resolutions(
+        env.dir.path(),
+        vec![prax_migrate::Resolution::baseline(
+            "20240101000000",
+            "schema came from a dump",
+        )],
+    );
+    let migrator = env.migrator().build().await.unwrap();
+    let result = migrator.deploy().await.unwrap();
+    assert_eq!(result.baselined_migrations, vec!["20240101000000"]);
+    assert_eq!(result.applied_count, 0);
+
+    std::fs::write(
+        env.dir.path().join("20240101000000_base/up.sql"),
+        "SELECT 2;",
+    )
+    .unwrap();
+    migrator
+        .accept_checksum("20240101000000", "edited")
+        .await
+        .unwrap();
+    migrator.deploy().await.unwrap();
+    let err = migrator.rollback_last().await.unwrap_err();
+    assert!(err.to_string().contains("'baseline' resolution"), "{err}");
+    env.teardown().await;
+}
+
+/// resolutions.toml: a skipped migration is not run by deploy, dry run or
+/// counted pending by status, and its Rust steps need no registration.
+#[tokio::test(flavor = "multi_thread")]
+async fn skip_resolution_skips_in_deploy_dry_run_and_status() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_simple(
+        env.dir.path(),
+        "20240101000000_kept",
+        &format!("CREATE TABLE {} (id INT);", env.t("kept")),
+    );
+    write_manifest(
+        env.dir.path(),
+        "20240102000000_skipped",
+        "[[steps]]\nsql = \"up.sql\"\n\n[[steps]]\nrust = \"never_registered\"\n",
+        &[(
+            "up.sql",
+            &format!("CREATE TABLE {} (id INT);", env.t("skipped")),
+        )],
+    );
+    save_resolutions(
+        env.dir.path(),
+        vec![prax_migrate::Resolution::skip(
+            "20240102000000",
+            "not for this database",
+        )],
+    );
+
+    // Dry run with no event log yet.
+    let dry = env.migrator().dry_run(true).build().await.unwrap();
+    let plan = dry.deploy().await.unwrap();
+    assert_eq!(plan.applied_migrations, vec!["20240101000000"]);
+    assert_eq!(plan.skipped_migrations, vec!["20240102000000"]);
+    let status = dry.status().await.unwrap();
+    assert_eq!(status.pending, vec!["20240101000000"]);
+
+    let migrator = env.migrator().build().await.unwrap();
+    let result = migrator.deploy().await.unwrap();
+    assert_eq!(result.applied_migrations, vec!["20240101000000"]);
+    assert_eq!(result.skipped_migrations, vec!["20240102000000"]);
+    assert!(env.table_exists("kept").await);
+    assert!(!env.table_exists("skipped").await);
+
+    // With an event log: dry run and status agree.
+    let plan = dry.deploy().await.unwrap();
+    assert!(plan.applied_migrations.is_empty());
+    assert_eq!(plan.skipped_migrations, vec!["20240102000000"]);
+    let status = migrator.status().await.unwrap();
+    assert_eq!(status.total_pending, 0, "{:?}", status.pending);
+    env.teardown().await;
+}
+
+/// An AcceptChecksum entry in resolutions.toml lets a changed migration
+/// through.
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_checksum_resolution_in_file_lets_a_change_through() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    let up = format!("CREATE TABLE {} (id INT);", env.t("f"));
+    write_simple(env.dir.path(), "20240101000000_f", &up);
+    env.migrator()
+        .build()
+        .await
+        .unwrap()
+        .deploy()
+        .await
+        .unwrap();
+
+    let changed = format!("{up} -- edited");
+    write_simple(env.dir.path(), "20240101000000_f", &changed);
+    let err = env
+        .migrator()
+        .build()
+        .await
+        .unwrap()
+        .deploy()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MigrationError::ChecksumMismatch { .. }),
+        "{err:?}"
+    );
+
+    save_resolutions(
+        env.dir.path(),
+        vec![prax_migrate::Resolution::accept_checksum(
+            "20240101000000",
+            prax_migrate::file::compute_checksum(&up),
+            prax_migrate::file::compute_checksum(&changed),
+            "edited a comment",
+        )],
+    );
+    let result = env
+        .migrator()
+        .build()
+        .await
+        .unwrap()
+        .deploy()
+        .await
+        .unwrap();
+    assert_eq!(result.applied_count, 0);
+    env.teardown().await;
+}
+
+/// If the advisory-lock session dies mid-deploy, deploy stops before the
+/// next migration instead of running without the lock.
+#[tokio::test]
+async fn deploy_stops_when_the_lock_session_dies() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_manifest(
+        env.dir.path(),
+        "20240101000000_kill",
+        "[[steps]]\nrust = \"kill_lock_session\"\n",
+        &[],
+    );
+    write_simple(
+        env.dir.path(),
+        "20240102000000_after",
+        &format!("CREATE TABLE {} (id INT);", env.t("after")),
+    );
+    let key = env.lock_key;
+    let kill = data_step(move |engine: &PgEngine| {
+        Box::pin(async move {
+            engine
+                .batch_execute(&format!(
+                    "SELECT pg_terminate_backend(pid) FROM pg_locks \
+                     WHERE locktype = 'advisory' AND objsubid = 1 \
+                       AND ((classid::bigint << 32) | objid::bigint) = {key}"
+                ))
+                .await?;
+            // Let the lock session's driver notice the closed connection.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            Ok(())
+        })
+    });
+    let migrator = env
+        .migrator()
+        .data_step("kill_lock_session", kill)
+        .build()
+        .await
+        .unwrap();
+    let err = migrator.deploy().await.unwrap_err();
+    assert!(matches!(err, MigrationError::LockFailed(_)), "{err:?}");
+    assert!(err.to_string().contains("advisory-lock session"), "{err}");
+    assert!(!env.table_exists("after").await);
+    env.teardown().await;
+}
+
+/// reset drops and recreates the event log's schema and redeploys, under
+/// the advisory lock.
+#[tokio::test]
+async fn reset_recreates_the_schema_under_the_lock() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_simple(
+        env.dir.path(),
+        "20240101000000_r",
+        &format!("CREATE TABLE {} (id INT);", env.t("r")),
+    );
+    let migrator = env.migrator().build().await.unwrap();
+    migrator.deploy().await.unwrap();
+    env.exec(&format!("CREATE TABLE {} (id INT)", env.t("stray")))
+        .await;
+
+    // Another holder of the lock makes reset wait.
+    let holder = prax_migrate::postgres::pg_advisory_lock(
+        &prax_postgres::PgConfig::from_url(url.clone()).unwrap(),
+        env.lock_key,
+    )
+    .await
+    .unwrap();
+    let reset = tokio::spawn({
+        let migrator = env.migrator().build().await.unwrap();
+        async move { migrator.reset().await }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!reset.is_finished(), "reset must wait for the lock");
+    assert!(env.table_exists("stray").await);
+    drop(holder);
+
+    let result = reset.await.unwrap().unwrap();
+    assert_eq!(result.applied_migrations, vec!["20240101000000"]);
+    assert!(!env.table_exists("stray").await);
+    assert!(env.table_exists("r").await);
+    let events = migrator.history().await.unwrap();
+    assert_eq!(of_type(&events, EventType::Applied).len(), 1);
+
+    // reset_schema leaves it empty.
+    migrator.reset_schema().await.unwrap();
+    assert!(!env.table_exists("r").await);
+    assert!(!env.table_exists("_prax_migrations").await);
+    let err = env
+        .migrator()
+        .dry_run(true)
+        .build()
+        .await
+        .unwrap()
+        .reset()
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("dry-run"), "{err}");
+    env.teardown().await;
 }
