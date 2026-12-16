@@ -8,10 +8,76 @@ use time::macros::format_description;
 
 use crate::error::{MigrateResult, MigrationError};
 use crate::sql::MigrationSql;
+use crate::step::{LegacyObject, MigrationStep};
 
 /// Timestamp format for migration IDs: `YYYYMMDDHHMMSS` (14 digits).
 const MIGRATION_ID_FORMAT: &[time::format_description::FormatItem<'_>] =
     format_description!("[year][month][day][hour][minute][second]");
+
+/// Name of the optional manifest inside a migration directory.
+const MANIFEST_FILE: &str = "migration.toml";
+
+/// Separator between the manifest and SQL steps in the checksummed content.
+const STEP_SEPARATOR: &str = "\n--prax-step--\n";
+
+#[derive(Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    baseline: bool,
+    snapshot: Option<String>,
+    #[serde(default)]
+    steps: Vec<RawStep>,
+}
+
+#[derive(Deserialize)]
+struct RawStep {
+    sql: Option<String>,
+    rust: Option<String>,
+    drop_legacy: Option<Vec<RawLegacyObject>>,
+    transactional: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RawLegacyObject {
+    trigger: Option<String>,
+    table: Option<String>,
+    function: Option<String>,
+    args: Option<String>,
+    schema: Option<String>,
+}
+
+impl RawLegacyObject {
+    fn into_object(self, manifest_path: &Path) -> MigrateResult<LegacyObject> {
+        let invalid = |msg: &str| {
+            MigrationError::InvalidMigration(format!(
+                "invalid manifest '{}': {}",
+                manifest_path.display(),
+                msg
+            ))
+        };
+
+        match (self.trigger, self.function) {
+            (Some(name), None) => {
+                let table = self
+                    .table
+                    .ok_or_else(|| invalid("`drop_legacy` trigger requires `table`"))?;
+                Ok(LegacyObject::Trigger {
+                    name,
+                    table,
+                    schema: self.schema,
+                })
+            }
+            (None, Some(name)) => Ok(LegacyObject::Function {
+                name,
+                args: self.args.unwrap_or_default(),
+                schema: self.schema,
+            }),
+            _ => Err(invalid(
+                "each `drop_legacy` object needs exactly one of `trigger` or `function`",
+            )),
+        }
+    }
+}
 
 /// A migration file on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,8 +92,15 @@ pub struct MigrationFile {
     pub up_sql: String,
     /// Down SQL content.
     pub down_sql: String,
-    /// Checksum of the migration content.
+    /// Checksum of the migration content (manifest and all SQL steps).
     pub checksum: String,
+    /// Steps in execution order. Without a `migration.toml` manifest this is
+    /// exactly one SQL step for `up.sql`.
+    pub steps: Vec<MigrationStep>,
+    /// Whether this migration is a baseline (`baseline = true` in the manifest).
+    pub baseline: bool,
+    /// Schema snapshot referenced by the manifest, if any.
+    pub snapshot: Option<serde_json::Value>,
 }
 
 impl MigrationFile {
@@ -36,6 +109,11 @@ impl MigrationFile {
         let id = id.into();
         let name = name.into();
         let checksum = compute_checksum(&sql.up);
+        let steps = vec![MigrationStep::Sql {
+            name: "up.sql".to_string(),
+            sql: sql.up.clone(),
+            transactional: true,
+        }];
 
         Self {
             path: PathBuf::new(),
@@ -44,7 +122,28 @@ impl MigrationFile {
             up_sql: sql.up,
             down_sql: sql.down,
             checksum,
+            steps,
+            baseline: false,
+            snapshot: None,
         }
+    }
+
+    /// Checksum forms under which a stored checksum still counts as current.
+    ///
+    /// Always the current checksum. A migration without a manifest (whose
+    /// checksum is exactly the SHA-256 of `up.sql`) additionally accepts the
+    /// legacy `DefaultHasher` form of `up.sql`.
+    pub fn current_checksums(&self) -> Vec<String> {
+        let mut forms = vec![self.checksum.clone()];
+        if self.checksum == compute_checksum(&self.up_sql) {
+            forms.push(legacy_checksum(&self.up_sql));
+        }
+        forms
+    }
+
+    /// Whether `stored` (a checksum recorded in history) matches this migration.
+    pub fn checksum_matches(&self, stored: &str) -> bool {
+        self.current_checksums().iter().any(|c| c == stored)
     }
 
     /// Set the path for this migration file.
@@ -72,12 +171,6 @@ pub fn legacy_checksum(content: &str) -> String {
     let mut hasher = DefaultHasher::new();
     content.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
-}
-
-/// Whether a stored checksum matches `content`, in either the current
-/// SHA-256 form or the legacy form.
-pub fn checksums_match(stored: &str, content: &str) -> bool {
-    stored == compute_checksum(content) || stored == legacy_checksum(content)
 }
 
 /// Migration file reader/writer.
@@ -159,10 +252,7 @@ impl MigrationFileManager {
 
         let up_path = path.join("up.sql");
         let down_path = path.join("down.sql");
-
-        let up_sql = tokio::fs::read_to_string(&up_path)
-            .await
-            .map_err(MigrationError::Io)?;
+        let manifest_path = path.join(MANIFEST_FILE);
 
         let down_sql = if down_path.exists() {
             tokio::fs::read_to_string(&down_path)
@@ -172,7 +262,119 @@ impl MigrationFileManager {
             String::new()
         };
 
-        let checksum = compute_checksum(&up_sql);
+        if !manifest_path.exists() {
+            let up_sql = tokio::fs::read_to_string(&up_path)
+                .await
+                .map_err(MigrationError::Io)?;
+            let checksum = compute_checksum(&up_sql);
+            let steps = vec![MigrationStep::Sql {
+                name: "up.sql".to_string(),
+                sql: up_sql.clone(),
+                transactional: true,
+            }];
+
+            return Ok(MigrationFile {
+                path: path.to_path_buf(),
+                id,
+                name,
+                up_sql,
+                down_sql,
+                checksum,
+                steps,
+                baseline: false,
+                snapshot: None,
+            });
+        }
+
+        let manifest_text = tokio::fs::read_to_string(&manifest_path)
+            .await
+            .map_err(MigrationError::Io)?;
+        let manifest: Manifest = toml::from_str(&manifest_text).map_err(|e| {
+            MigrationError::InvalidMigration(format!(
+                "invalid manifest '{}': {}",
+                manifest_path.display(),
+                e
+            ))
+        })?;
+
+        let mut steps = Vec::with_capacity(manifest.steps.len());
+        let mut checksum_parts = vec![manifest_text];
+        for raw in manifest.steps {
+            let transactional = raw.transactional.unwrap_or(true);
+            let kinds = usize::from(raw.sql.is_some())
+                + usize::from(raw.rust.is_some())
+                + usize::from(raw.drop_legacy.is_some());
+            if kinds != 1 {
+                return Err(MigrationError::InvalidMigration(format!(
+                    "invalid manifest '{}': each step needs exactly one of `sql`, `rust` or `drop_legacy`",
+                    manifest_path.display()
+                )));
+            }
+
+            if let Some(file) = raw.sql {
+                let sql_path = path.join(&file);
+                let sql = tokio::fs::read_to_string(&sql_path).await.map_err(|e| {
+                    MigrationError::InvalidMigration(format!(
+                        "cannot read SQL step file '{}': {}",
+                        sql_path.display(),
+                        e
+                    ))
+                })?;
+                checksum_parts.push(sql.clone());
+                steps.push(MigrationStep::Sql {
+                    name: file,
+                    sql,
+                    transactional,
+                });
+            } else if let Some(name) = raw.rust {
+                steps.push(MigrationStep::Rust {
+                    name,
+                    transactional,
+                });
+            } else if let Some(objects) = raw.drop_legacy {
+                let objects = objects
+                    .into_iter()
+                    .map(|o| o.into_object(&manifest_path))
+                    .collect::<MigrateResult<Vec<_>>>()?;
+                steps.push(MigrationStep::DropLegacy {
+                    objects,
+                    transactional,
+                });
+            }
+        }
+
+        let snapshot = match manifest.snapshot {
+            Some(file) => {
+                let snapshot_path = path.join(&file);
+                let text = tokio::fs::read_to_string(&snapshot_path)
+                    .await
+                    .map_err(|e| {
+                        MigrationError::InvalidMigration(format!(
+                            "cannot read snapshot file '{}': {}",
+                            snapshot_path.display(),
+                            e
+                        ))
+                    })?;
+                let value = serde_json::from_str(&text).map_err(|e| {
+                    MigrationError::InvalidMigration(format!(
+                        "invalid snapshot file '{}': {}",
+                        snapshot_path.display(),
+                        e
+                    ))
+                })?;
+                Some(value)
+            }
+            None => None,
+        };
+
+        let up_sql = steps
+            .iter()
+            .find_map(|step| match step {
+                MigrationStep::Sql { sql, .. } => Some(sql.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let checksum = compute_checksum(&checksum_parts.join(STEP_SEPARATOR));
 
         Ok(MigrationFile {
             path: path.to_path_buf(),
@@ -181,6 +383,9 @@ impl MigrationFileManager {
             up_sql,
             down_sql,
             checksum,
+            steps,
+            baseline: manifest.baseline,
+            snapshot,
         })
     }
 
@@ -228,8 +433,8 @@ fn is_migration_dir(path: &Path) -> bool {
         return false;
     }
 
-    // Must have an up.sql file
-    path.join("up.sql").exists()
+    // Must have an up.sql file or a manifest
+    path.join("up.sql").exists() || path.join(MANIFEST_FILE).exists()
 }
 
 /// Parse a migration directory name into (id, name).
@@ -302,12 +507,31 @@ mod tests {
 
     #[test]
     fn legacy_checksum_still_matches() {
-        assert!(checksums_match(&legacy_checksum("x"), "x"));
+        let file = MigrationFile::new(
+            "20240101000000",
+            "x",
+            MigrationSql {
+                up: "x".to_string(),
+                down: String::new(),
+                warnings: Vec::new(),
+            },
+        );
+        assert!(file.checksum_matches(&legacy_checksum("x")));
+        assert!(file.checksum_matches(&compute_checksum("x")));
     }
 
     #[test]
     fn different_content_mismatches() {
-        assert!(!checksums_match(&compute_checksum("a"), "b"));
+        let file = MigrationFile::new(
+            "20240101000000",
+            "b",
+            MigrationSql {
+                up: "b".to_string(),
+                down: String::new(),
+                warnings: Vec::new(),
+            },
+        );
+        assert!(!file.checksum_matches(&compute_checksum("a")));
     }
 
     #[test]

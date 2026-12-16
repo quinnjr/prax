@@ -166,6 +166,7 @@ pub mod resolution;
 pub mod shadow;
 pub mod sql;
 pub mod state;
+pub mod step;
 pub mod timescale;
 
 // Re-exports
@@ -253,6 +254,7 @@ pub use sql::{
     SqliteGenerator,
 };
 pub use state::MigrationState;
+pub use step::{LegacyObject, MigrationStep};
 pub use timescale::{
     AggregateSetChange, CatalogRows, TimescaleCatalog, TimescaleChange, TimescaleChangeKind,
     TimescaleDiff,

@@ -686,6 +686,9 @@ mod tests {
             up_sql: String::new(),
             down_sql: String::new(),
             checksum: String::new(),
+            steps: Vec::new(),
+            baseline: false,
+            snapshot: None,
         };
         let err = shadow.apply_migration(&migration).await.unwrap_err();
         assert!(matches!(err, MigrationError::ExecutionUnavailable(_)));

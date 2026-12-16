@@ -7,7 +7,7 @@ use crate::diff::{SchemaDiff, SchemaDiffer};
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::MigrationEvent;
 use crate::event_store::MigrationEventStore;
-use crate::file::{MigrationFile, MigrationFileManager, checksums_match, legacy_checksum};
+use crate::file::{MigrationFile, MigrationFileManager};
 use crate::history::{MigrationHistoryRepository, MigrationRecord};
 use crate::resolution::{Resolution, ResolutionConfig};
 use crate::sql::{MigrationSql, PostgresSqlGenerator};
@@ -342,11 +342,9 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
     /// current content, so resolutions created before SHA-256 checksums keep
     /// working. `from_checksum` is matched against the recorded value as-is.
     fn accepts_file_checksum(&self, file: &MigrationFile, recorded: &str) -> bool {
-        self.resolutions
-            .accepts_checksum(&file.id, recorded, &file.checksum)
-            || self
-                .resolutions
-                .accepts_checksum(&file.id, recorded, &legacy_checksum(&file.up_sql))
+        file.current_checksums()
+            .iter()
+            .any(|to| self.resolutions.accepts_checksum(&file.id, recorded, to))
     }
 
     /// Plan migrations based on current schema vs database.
@@ -408,7 +406,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
                 plan.pending.push(file);
             } else if let Some(record_checksum) = applied_checksums.get(effective_id.as_str()) {
                 // Check for checksum mismatch
-                if !checksums_match(record_checksum, &file.up_sql) {
+                if !file.checksum_matches(record_checksum) {
                     // An unexpired ForceApply resolution treats the modified
                     // migration as PENDING again: it lands in `plan.pending`
                     // so `migrate()` attempts to apply it (which currently
@@ -514,8 +512,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
 
             if applied_ids.contains(effective_id.as_str()) {
                 let record = applied.iter().find(|r| r.id == effective_id);
-                let checksum_changed =
-                    record.is_some_and(|r| !checksums_match(&r.checksum, &file.up_sql));
+                let checksum_changed = record.is_some_and(|r| !file.checksum_matches(&r.checksum));
 
                 // An unexpired ForceApply resolution on a modified migration
                 // treats it as PENDING again: skip the checksum gate and fall
@@ -523,7 +520,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
                 if !(checksum_changed && self.resolutions.is_force_applied(&file.id)) {
                     // Check for unresolved checksum mismatch
                     if let Some(record) = record
-                        && !checksums_match(&record.checksum, &file.up_sql)
+                        && !file.checksum_matches(&record.checksum)
                         && !self.accepts_file_checksum(&file, &record.checksum)
                         && self.config.fail_on_checksum_mismatch
                     {
@@ -866,6 +863,7 @@ mod tests {
     use super::*;
     use crate::event::{EventData, EventType};
     use crate::event_store::InMemoryEventStore;
+    use crate::file::legacy_checksum;
     use crate::history::MigrationLock;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -988,6 +986,9 @@ mod tests {
             up_sql: "SELECT 1".to_string(),
             down_sql: String::new(),
             checksum: "abc".to_string(),
+            steps: Vec::new(),
+            baseline: false,
+            snapshot: None,
         });
 
         assert!(!plan.is_empty());
