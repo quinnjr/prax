@@ -838,12 +838,13 @@ impl PgMigrator {
         options: &RollbackOptions,
     ) -> MigrateResult<()> {
         let events = self.store.get_events(&file.id).await?;
-        // The event the rollback undoes: the last `Applied`, or for a
-        // migration applied by resolution, its latest event.
+        // The event the rollback undoes: the one that most recently made
+        // the migration applied (an `Applied` run or an `applied`
+        // resolution), as in `get_applied`.
         let parent_event_id = events
             .iter()
             .rev()
-            .find(|e| e.event_type == EventType::Applied)
+            .find(|e| super::store::marks_applied(e))
             .or_else(|| events.last())
             .map(|e| e.event_id)
             .unwrap_or_default();

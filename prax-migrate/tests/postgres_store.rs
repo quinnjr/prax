@@ -336,3 +336,54 @@ async fn append_in_keeps_sqlstate() {
     assert_eq!(err.sqlstate(), Some("42P01"), "{err:?}");
     fx.teardown().await;
 }
+
+fn resolved(resolution_type: &str, checksum: Option<&str>) -> EventData {
+    EventData::Resolved {
+        resolution_type: resolution_type.to_string(),
+        old_checksum: None,
+        new_checksum: checksum.map(str::to_string),
+        reason: "test".to_string(),
+        resolved_by: None,
+    }
+}
+
+/// get_applied orders by the event that most recently made each migration
+/// applied: an `applied` resolution after a `rolled_back` one moves the
+/// migration after one applied in between, even though its last `Applied`
+/// event is older.
+#[tokio::test]
+async fn get_applied_orders_by_the_latest_event_that_applied_it() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let fx = Fixture::new(&url).await;
+    MigrationEventStore::initialize(&fx.store).await.unwrap();
+    fx.store
+        .append_event("m1", EventType::Applied, applied("c1"))
+        .await
+        .unwrap();
+    fx.store
+        .append_event("m2", EventType::Applied, applied("c2"))
+        .await
+        .unwrap();
+    fx.store
+        .append_event("m1", EventType::Resolved, resolved("rolled_back", None))
+        .await
+        .unwrap();
+    fx.store
+        .append_event("m1", EventType::Resolved, resolved("applied", Some("c1")))
+        .await
+        .unwrap();
+
+    let ids: Vec<String> = fx
+        .store
+        .get_applied()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(ids, vec!["m2", "m1"]);
+    assert_eq!(fx.store.get_last_applied().await.unwrap().unwrap().id, "m1");
+    fx.teardown().await;
+}

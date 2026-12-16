@@ -1170,3 +1170,108 @@ async fn dry_run_refuses_resolve_and_accept_checksum() {
     assert_eq!(before, after);
     env.teardown().await;
 }
+
+/// Accepting a changed checksum for a baselined migration does not move it
+/// in the apply order: rollback_last still targets the migration applied
+/// after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_checksum_keeps_the_apply_order() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_manifest(
+        env.dir.path(),
+        "20240101000000_base",
+        "[[steps]]\nsql = \"up.sql\"\n",
+        &[("up.sql", "SELECT 1;"), ("down.sql", "SELECT 1;")],
+    );
+    save_resolutions(
+        env.dir.path(),
+        vec![prax_migrate::Resolution::baseline(
+            "20240101000000",
+            "from a dump",
+        )],
+    );
+    write_manifest(
+        env.dir.path(),
+        "20240102000000_second",
+        "[[steps]]\nsql = \"up.sql\"\n",
+        &[
+            (
+                "up.sql",
+                &format!("CREATE TABLE {} (id INT);", env.t("second")),
+            ),
+            ("down.sql", &format!("DROP TABLE {};", env.t("second"))),
+        ],
+    );
+    let migrator = env.migrator().build().await.unwrap();
+    migrator.deploy().await.unwrap();
+    std::fs::write(
+        env.dir.path().join("20240101000000_base/up.sql"),
+        "SELECT 2;",
+    )
+    .unwrap();
+    migrator
+        .accept_checksum("20240101000000", "edited")
+        .await
+        .unwrap();
+
+    let dry = env.migrator().dry_run(true).build().await.unwrap();
+    assert_eq!(
+        dry.rollback_last().await.unwrap().as_deref(),
+        Some("20240102000000")
+    );
+    assert_eq!(
+        migrator.rollback_last().await.unwrap().as_deref(),
+        Some("20240102000000")
+    );
+    assert!(!env.table_exists("second").await);
+    env.teardown().await;
+}
+
+/// A rollback undoes the event that most recently made the migration
+/// applied: after `resolve --rolled-back` then `resolve --applied`, that is
+/// the `applied` resolution, not the original `Applied` run.
+#[tokio::test]
+async fn rollback_parent_is_the_latest_event_that_applied_it() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_manifest(
+        env.dir.path(),
+        "20240101000000_p",
+        "[[steps]]\nsql = \"up.sql\"\n",
+        &[("up.sql", "SELECT 1;"), ("down.sql", "SELECT 1;")],
+    );
+    let migrator = env.migrator().build().await.unwrap();
+    migrator.deploy().await.unwrap();
+    migrator
+        .resolve("20240101000000", false, "reverted by hand")
+        .await
+        .unwrap();
+    migrator
+        .resolve("20240101000000", true, "re-applied by hand")
+        .await
+        .unwrap();
+    assert_eq!(
+        migrator.rollback_last().await.unwrap().as_deref(),
+        Some("20240101000000")
+    );
+
+    let events = migrator.history().await.unwrap();
+    let reapplied = of_type(&events, EventType::Resolved)
+        .last()
+        .unwrap()
+        .event_id;
+    let rolled_back = of_type(&events, EventType::RolledBack);
+    assert_eq!(rolled_back.len(), 1);
+    match &rolled_back[0].event_data {
+        EventData::RolledBack {
+            parent_event_id, ..
+        } => assert_eq!(*parent_event_id, reapplied),
+        other => panic!("expected RolledBack, got {other:?}"),
+    }
+    env.teardown().await;
+}

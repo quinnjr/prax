@@ -340,7 +340,7 @@ impl PgMigrationStore {
 
 /// Whether `e` marks its migration applied: an `Applied` event, or a
 /// `Resolved` baseline, adoption or "applied" resolution.
-fn marks_applied(e: &MigrationEvent) -> bool {
+pub(crate) fn marks_applied(e: &MigrationEvent) -> bool {
     match (&e.event_type, &e.event_data) {
         (EventType::Applied, _) => true,
         (
@@ -434,35 +434,25 @@ impl MigrationHistoryRepository for PgMigrationStore {
         let (events, state) = self.state().await?;
         let mut records = Vec::new();
         for status in state.get_applied() {
-            let last = events.iter().rev().find(|e| {
-                e.migration_id == status.migration_id && e.event_type == EventType::Applied
-            });
-            let (event_checksum, duration_ms, applied_at, event_id) = match last {
-                Some(MigrationEvent {
-                    event_id,
-                    created_at,
-                    event_data:
-                        EventData::Applied {
-                            checksum,
-                            duration_ms,
-                            ..
-                        },
-                    ..
-                }) => (checksum.clone(), *duration_ms, *created_at, *event_id),
-                // Applied by resolution (baseline/adopted/applied): the
-                // event that marked it applied, not a later one (e.g. an
-                // accepted checksum), so the order stays the apply order.
-                _ => {
-                    let Some(e) = events
-                        .iter()
-                        .rev()
-                        .find(|e| e.migration_id == status.migration_id && marks_applied(e))
-                    else {
-                        continue;
-                    };
-                    (status.checksum.clone(), 0, e.created_at, e.event_id)
-                }
+            // The event that most recently made it applied (an `Applied`
+            // run, or a baseline/adopted/applied resolution), not a later
+            // one such as an accepted checksum: it sets the apply order.
+            let Some(marker) = events
+                .iter()
+                .rev()
+                .find(|e| e.migration_id == status.migration_id && marks_applied(e))
+            else {
+                continue;
             };
+            let (event_checksum, duration_ms) = match &marker.event_data {
+                EventData::Applied {
+                    checksum,
+                    duration_ms,
+                    ..
+                } => (checksum.clone(), *duration_ms),
+                _ => (status.checksum.clone(), 0),
+            };
+            let (applied_at, event_id) = (marker.created_at, marker.event_id);
             // The replayed status carries the latest checksum (a resolution
             // can change it after the last Applied event).
             let checksum = if status.checksum.is_empty() {
