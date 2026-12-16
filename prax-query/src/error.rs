@@ -1003,10 +1003,16 @@ mod tests {
 mod size_tests {
     use super::*;
 
-    /// Carrying a SQLSTATE must not grow `QueryError` (measured before the
-    /// SQLSTATE accessor was added; the code lives in an `Option<String>`).
+    /// Carrying a SQLSTATE must not grow `QueryError`: the code lives in an
+    /// existing `Option<String>`, so the size stays at its base of 240 bytes
+    /// on 64-bit targets (measured before the SQLSTATE accessor was added).
+    /// The size depends on pointer width, so this only runs on 64-bit
+    /// targets, and it checks an upper bound so a layout that shrinks the
+    /// error does not fail it.
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn query_error_size_unchanged() {
-        assert_eq!(std::mem::size_of::<QueryError>(), 240);
+        let size = std::mem::size_of::<QueryError>();
+        assert!(size <= 240, "QueryError grew to {size} bytes");
     }
 }

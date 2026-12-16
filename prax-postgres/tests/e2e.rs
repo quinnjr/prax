@@ -830,8 +830,7 @@ async fn sql_state_exposed() {
     // From COMMIT: a deferred constraint fails only at commit.
     engine
         .batch_execute(&format!(
-            "ALTER TABLE {table} ADD CONSTRAINT {table}_chk CHECK (x < 100) NOT VALID; \
-             CREATE TABLE {table}_d(x int, UNIQUE (x) DEFERRABLE INITIALLY DEFERRED);"
+            "CREATE TABLE {table}_d(x int, UNIQUE (x) DEFERRABLE INITIALLY DEFERRED);"
         ))
         .await
         .expect("deferred setup");
