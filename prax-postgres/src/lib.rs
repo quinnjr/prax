@@ -64,8 +64,8 @@ pub mod tls;
 pub mod types;
 
 pub use config::{PgConfig, PgConfigBuilder};
-pub use connector::connect_standalone;
 pub use connection::PgConnection;
+pub use connector::connect_standalone;
 pub use engine::PgEngine;
 pub use error::{PgError, PgResult};
 pub use listener::{

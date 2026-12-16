@@ -47,24 +47,37 @@ impl LockRetryPolicy {
     /// values fall back to the default, with a warning when set but invalid.
     /// Backoff is not read from the environment.
     pub fn from_env_vars(timeout_ms_var: &str, retries_var: &str) -> Self {
+        let timeout = std::env::var(timeout_ms_var).ok();
+        let retries = std::env::var(retries_var).ok();
+        Self::from_values(
+            timeout.as_deref().map(|v| (timeout_ms_var, v)),
+            retries.as_deref().map(|v| (retries_var, v)),
+        )
+    }
+
+    /// Parse raw `(name, value)` settings; `None` keeps the default.
+    ///
+    /// Pure counterpart of [`from_env_vars`](Self::from_env_vars). The name is
+    /// used only in the warning for an invalid value.
+    pub fn from_values(timeout_ms: Option<(&str, &str)>, retries: Option<(&str, &str)>) -> Self {
         let mut policy = Self::default();
-        if let Ok(raw) = std::env::var(timeout_ms_var) {
+        if let Some((name, raw)) = timeout_ms {
             match raw.trim().parse::<u64>() {
                 Ok(ms) if (1..=i32::MAX as u64).contains(&ms) => {
                     policy.timeout = Duration::from_millis(ms);
                 }
                 _ => {
-                    warn_invalid(timeout_ms_var, &raw);
+                    warn_invalid(name, raw);
                 }
             }
         }
-        if let Ok(raw) = std::env::var(retries_var) {
+        if let Some((name, raw)) = retries {
             match raw.trim().parse::<u32>() {
                 Ok(n) => {
                     policy.retries = n;
                 }
                 Err(_) => {
-                    warn_invalid(retries_var, &raw);
+                    warn_invalid(name, raw);
                 }
             }
         }
@@ -97,24 +110,20 @@ mod tests {
 
     #[test]
     fn env_parsing_rejects_out_of_range() {
-        // Unique variable names: no other test touches them.
-        unsafe {
-            std::env::set_var("PRAX_RETRY_T0_MS", "0");
-            std::env::set_var("PRAX_RETRY_T0_N", "3");
-            std::env::set_var("PRAX_RETRY_T1_MS", "2147483648");
-            std::env::set_var("PRAX_RETRY_T2_MS", "2147483647");
-            std::env::set_var("PRAX_RETRY_T3_MS", "abc");
-        }
         let d = LockRetryPolicy::default();
-        let zero = LockRetryPolicy::from_env_vars("PRAX_RETRY_T0_MS", "PRAX_RETRY_T0_N");
-        assert_eq!(zero.timeout, d.timeout);
-        assert_eq!(zero.retries, 3);
-        let big = LockRetryPolicy::from_env_vars("PRAX_RETRY_T1_MS", "PRAX_RETRY_UNSET");
-        assert_eq!(big, d);
-        let max = LockRetryPolicy::from_env_vars("PRAX_RETRY_T2_MS", "PRAX_RETRY_UNSET");
-        assert_eq!(max.timeout, Duration::from_millis(2_147_483_647));
-        let junk = LockRetryPolicy::from_env_vars("PRAX_RETRY_T3_MS", "PRAX_RETRY_UNSET");
-        assert_eq!(junk, d);
+        let parse = |t: &'static str| LockRetryPolicy::from_values(Some(("T", t)), None);
+        assert_eq!(parse("0"), d);
+        assert_eq!(parse("2147483648"), d);
+        assert_eq!(parse("abc"), d);
+        assert_eq!(
+            parse("2147483647").timeout,
+            Duration::from_millis(2_147_483_647)
+        );
+        assert_eq!(parse("1").timeout, Duration::from_millis(1));
+        let r = LockRetryPolicy::from_values(Some(("T", "0")), Some(("N", "3")));
+        assert_eq!(r.timeout, d.timeout);
+        assert_eq!(r.retries, 3);
+        assert_eq!(LockRetryPolicy::from_values(None, None), d);
     }
 
     #[test]

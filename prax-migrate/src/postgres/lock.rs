@@ -16,6 +16,13 @@ pub async fn pg_advisory_lock(
     let client = prax_postgres::connect_standalone(conn)
         .await
         .map_err(|e| MigrationError::lock_failed(format!("connect for advisory lock: {e}")))?;
+    // The session inherits `statement_timeout` / `lock_timeout` from the
+    // config's options and from role/database defaults; either would abort the
+    // blocking lock wait. Waiting is the point here, so clear both.
+    client
+        .batch_execute("SET statement_timeout = 0; SET lock_timeout = 0")
+        .await
+        .map_err(|e| MigrationError::lock_failed(format!("reset timeouts: {e}")))?;
     client
         .execute("SELECT pg_advisory_lock($1)", &[&key])
         .await

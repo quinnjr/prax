@@ -62,3 +62,31 @@ async fn lock_released_when_client_dropped_without_unlock() {
         .expect("lock B");
     drop(b);
 }
+
+#[tokio::test]
+async fn lock_wait_ignores_configured_statement_timeout() {
+    let Some(base) = e2e_config() else {
+        return;
+    };
+    let mut cfg = base;
+    cfg.statement_timeout = Some(Duration::from_millis(200));
+    let key = random_key();
+    let a = pg_advisory_lock(&cfg, key).await.expect("lock A");
+
+    let cfg_b = cfg.clone();
+    let mut b = tokio::spawn(async move { pg_advisory_lock(&cfg_b, key).await });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(600), &mut b)
+            .await
+            .is_err(),
+        "B must keep waiting past statement_timeout, not error with 57014"
+    );
+
+    drop(a);
+    tokio::time::timeout(Duration::from_secs(2), b)
+        .await
+        .expect("B acquires within 2s")
+        .expect("join")
+        .expect("lock B");
+}
