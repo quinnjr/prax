@@ -7,7 +7,7 @@ use crate::diff::{SchemaDiff, SchemaDiffer};
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::MigrationEvent;
 use crate::event_store::MigrationEventStore;
-use crate::file::{MigrationFile, MigrationFileManager, checksums_match};
+use crate::file::{MigrationFile, MigrationFileManager, checksums_match, legacy_checksum};
 use crate::history::{MigrationHistoryRepository, MigrationRecord};
 use crate::resolution::{Resolution, ResolutionConfig};
 use crate::sql::{MigrationSql, PostgresSqlGenerator};
@@ -335,6 +335,20 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
         Ok(())
     }
 
+    /// Whether an `AcceptChecksum` resolution covers the change from
+    /// `recorded` to the current content of `file`.
+    ///
+    /// `to_checksum` may be either the SHA-256 form or the legacy form of the
+    /// current content, so resolutions created before SHA-256 checksums keep
+    /// working. `from_checksum` is matched against the recorded value as-is.
+    fn accepts_file_checksum(&self, file: &MigrationFile, recorded: &str) -> bool {
+        self.resolutions
+            .accepts_checksum(&file.id, recorded, &file.checksum)
+            || self
+                .resolutions
+                .accepts_checksum(&file.id, recorded, &legacy_checksum(&file.up_sql))
+    }
+
     /// Plan migrations based on current schema vs database.
     ///
     /// V1 → V2 (event sourcing) transition: applied state is derived by
@@ -401,11 +415,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
                     // fails honestly with `ExecutionUnavailable`).
                     if self.resolutions.is_force_applied(&file.id) {
                         plan.pending.push(file);
-                    } else if self.resolutions.accepts_checksum(
-                        &file.id,
-                        record_checksum,
-                        &file.checksum,
-                    ) {
+                    } else if self.accepts_file_checksum(&file, record_checksum) {
                         // Checksum change is resolved
                         if let Some(resolution) = self.resolutions.get(&file.id) {
                             plan.resolved_checksums.push(ChecksumResolution {
@@ -514,11 +524,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
                     // Check for unresolved checksum mismatch
                     if let Some(record) = record
                         && !checksums_match(&record.checksum, &file.up_sql)
-                        && !self.resolutions.accepts_checksum(
-                            &file.id,
-                            &record.checksum,
-                            &file.checksum,
-                        )
+                        && !self.accepts_file_checksum(&file, &record.checksum)
                         && self.config.fail_on_checksum_mismatch
                     {
                         return Err(MigrationError::ChecksumMismatch {
@@ -1185,6 +1191,111 @@ mod tests {
             matches!(err, MigrationError::ChecksumMismatch { .. }),
             "expected ChecksumMismatch, got: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_migrate_legacy_checksum_record_is_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let up = "CREATE TABLE users (id INT);";
+        write_migration(temp.path(), "20240101000000_create_users", up, "").await;
+        let mut record = applied_record("20240101000000");
+        record.checksum = legacy_checksum(up);
+        let history = StubHistory {
+            applied: vec![record],
+            ..Default::default()
+        };
+        let config = MigrationConfig::new().migrations_dir(temp.path());
+        let engine = MigrationEngine::new(config, history, InMemoryEventStore::new());
+        engine.migrate().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_plan_legacy_checksum_record_is_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let up = "CREATE TABLE users (id INT);";
+        write_migration(temp.path(), "20240101000000_create_users", up, "").await;
+        let mut record = applied_record("20240101000000");
+        record.checksum = legacy_checksum(up);
+        let history = StubHistory {
+            applied: vec![record],
+            ..Default::default()
+        };
+        let config = MigrationConfig::new().migrations_dir(temp.path());
+        let engine = MigrationEngine::new(config, history, InMemoryEventStore::new());
+        let plan = engine.plan(&prax_schema::Schema::default()).await.unwrap();
+        assert!(plan.pending.is_empty());
+        assert!(plan.unresolved_checksums.is_empty());
+        assert!(plan.resolved_checksums.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_changed_content_still_mismatches_in_migrate_and_plan() {
+        let temp = tempfile::tempdir().unwrap();
+        write_migration(
+            temp.path(),
+            "20240101000000_create_users",
+            "CREATE TABLE users (id INT, name TEXT);",
+            "",
+        )
+        .await;
+        let mut record = applied_record("20240101000000");
+        record.checksum = legacy_checksum("CREATE TABLE users (id INT);");
+        let history = StubHistory {
+            applied: vec![record],
+            ..Default::default()
+        };
+        let config = MigrationConfig::new()
+            .migrations_dir(temp.path())
+            .fail_on_checksum_mismatch(false);
+        let engine = MigrationEngine::new(config, history, InMemoryEventStore::new());
+        let plan = engine.plan(&prax_schema::Schema::default()).await.unwrap();
+        assert_eq!(plan.unresolved_checksums.len(), 1);
+
+        let history = StubHistory {
+            applied: engine.history.get_applied().await.unwrap(),
+            ..Default::default()
+        };
+        let config = MigrationConfig::new().migrations_dir(temp.path());
+        let engine = MigrationEngine::new(config, history, InMemoryEventStore::new());
+        let err = engine.migrate().await.unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ChecksumMismatch { .. }),
+            "expected ChecksumMismatch, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_legacy_accept_checksum_resolution_is_honoured() {
+        let temp = tempfile::tempdir().unwrap();
+        let up = "CREATE TABLE users (id INT, name TEXT);";
+        write_migration(temp.path(), "20240101000000_create_users", up, "").await;
+        let mut record = applied_record("20240101000000");
+        record.checksum = "0123456789abcdef".to_string();
+        let mk = || StubHistory {
+            applied: vec![record.clone()],
+            ..Default::default()
+        };
+        let mut resolutions = ResolutionConfig::new();
+        resolutions.add(Resolution::accept_checksum(
+            "20240101000000",
+            "0123456789abcdef",
+            legacy_checksum(up),
+            "Accepted before SHA-256 checksums",
+        ));
+        let config = MigrationConfig::new().migrations_dir(temp.path());
+        let engine = MigrationEngine::with_resolutions(
+            config.clone(),
+            mk(),
+            InMemoryEventStore::new(),
+            resolutions.clone(),
+        );
+        let plan = engine.plan(&prax_schema::Schema::default()).await.unwrap();
+        assert_eq!(plan.resolved_checksums.len(), 1);
+        assert!(plan.unresolved_checksums.is_empty());
+
+        let engine =
+            MigrationEngine::with_resolutions(config, mk(), InMemoryEventStore::new(), resolutions);
+        engine.migrate().await.unwrap();
     }
 
     #[tokio::test]

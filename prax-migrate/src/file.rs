@@ -293,6 +293,14 @@ mod tests {
     }
 
     #[test]
+    fn checksum_matches_known_vector() {
+        assert_eq!(
+            compute_checksum("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
     fn legacy_checksum_still_matches() {
         assert!(checksums_match(&legacy_checksum("x"), "x"));
     }
