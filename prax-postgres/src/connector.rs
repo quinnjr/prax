@@ -61,6 +61,33 @@ pub(crate) fn select_connector(config: &PgConfig) -> PgResult<Connector> {
     }
 }
 
+/// Open one standalone `tokio_postgres::Client` from `config`, using the same
+/// TLS selection as the pool (`ssl_mode`, `ssl_root_cert`).
+///
+/// The connection driver is spawned on the current tokio runtime. Dropping the
+/// returned client closes the session once the driver observes it, which is
+/// how session-scoped state such as advisory locks gets released.
+pub async fn connect_standalone(config: &PgConfig) -> PgResult<tokio_postgres::Client> {
+    let pg_config = config.to_pg_config();
+    match select_connector(config)? {
+        Connector::NoTls => {
+            let (client, connection) = pg_config.connect(tokio_postgres::NoTls).await?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            Ok(client)
+        }
+        #[cfg(feature = "tls")]
+        Connector::Rustls(tls) => {
+            let (client, connection) = pg_config.connect(tls).await?;
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            Ok(client)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -165,6 +165,7 @@ pub mod introspect;
 pub mod postgres;
 pub mod procedure;
 pub mod resolution;
+pub mod retry;
 pub mod shadow;
 pub mod sql;
 pub mod state;
@@ -247,6 +248,7 @@ pub use resolution::{
     ConflictStrategy, Resolution, ResolutionAction, ResolutionBuilder, ResolutionConfig,
     ResolutionCounts, ResolutionWarning,
 };
+pub use retry::{LockRetryPolicy, is_retryable_sql_state};
 pub use shadow::{
     FieldDrift, IndexDrift, SchemaDrift, ShadowConfig, ShadowDatabase, ShadowDatabaseManager,
     ShadowDiffResult, ShadowState, detect_drift,
