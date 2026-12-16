@@ -4,27 +4,39 @@
 //! The V2 format uses an event sourcing approach with `event_type` and structured event data.
 
 /// SQL to check if a V1 format migration table exists in schema `$1`.
-/// V1 tables have a `rolled_back` boolean column.
+/// V1 tables have a `rolled_back` boolean column. Reads `pg_catalog`, so the
+/// answer does not depend on privileges on the table.
 pub const CHECK_V1_FORMAT_SQL: &str = r#"
 SELECT EXISTS (
     SELECT 1
-    FROM information_schema.columns
-    WHERE table_schema = $1
-      AND table_name = '_prax_migrations'
-      AND column_name = 'rolled_back'
-      AND data_type = 'boolean'
+    FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = $1
+      AND c.relname = '_prax_migrations'
+      AND c.relkind IN ('r', 'p')
+      AND a.attname = 'rolled_back'
+      AND a.atttypid = 'boolean'::regtype
+      AND a.attnum > 0
+      AND NOT a.attisdropped
 ) AS has_v1_format;
 "#;
 
 /// SQL to check if a V2 format migration table exists in schema `$1`.
-/// V2 tables have an `event_type` column.
+/// V2 tables have an `event_type` column. Reads `pg_catalog`, so the answer
+/// does not depend on privileges on the table.
 pub const CHECK_V2_FORMAT_SQL: &str = r#"
 SELECT EXISTS (
     SELECT 1
-    FROM information_schema.columns
-    WHERE table_schema = $1
-      AND table_name = '_prax_migrations'
-      AND column_name = 'event_type'
+    FROM pg_catalog.pg_attribute a
+    JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+    JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = $1
+      AND c.relname = '_prax_migrations'
+      AND c.relkind IN ('r', 'p')
+      AND a.attname = 'event_type'
+      AND a.attnum > 0
+      AND NOT a.attisdropped
 ) AS has_v2_format;
 "#;
 
@@ -209,8 +221,11 @@ mod tests {
 
     #[test]
     fn test_format_checks_are_schema_scoped() {
-        assert!(CHECK_V1_FORMAT_SQL.contains("table_schema = $1"));
-        assert!(CHECK_V2_FORMAT_SQL.contains("table_schema = $1"));
+        for sql in [CHECK_V1_FORMAT_SQL, CHECK_V2_FORMAT_SQL, TABLE_COLUMNS_SQL] {
+            assert!(sql.contains("n.nspname = $1"), "{sql}");
+            assert!(sql.contains("pg_catalog"), "{sql}");
+            assert!(!sql.contains("information_schema"), "{sql}");
+        }
         assert!(TABLE_COLUMNS_SQL.contains("n.nspname = $1"));
         assert!(TABLE_COLUMNS_SQL.contains("c.relname = $2"));
         assert!(TABLE_COLUMNS_SQL.contains("pg_catalog"));

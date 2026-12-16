@@ -817,8 +817,17 @@ async fn adoption_lock_timeout_retries_then_fails_untouched() {
         .await
         .unwrap();
     let started = std::time::Instant::now();
-    let err = migrator.deploy().await.unwrap_err();
+    // A regression that waits on the lock forever must fail, not hang (and
+    // leak the schema and the lock holder).
+    let outcome = tokio::time::timeout(Duration::from_secs(10), migrator.deploy()).await;
     let elapsed = started.elapsed();
+    let Ok(result) = outcome else {
+        let _ = release_tx.send(());
+        let _ = holder.await;
+        env.teardown().await;
+        panic!("deploy still blocked on the legacy table lock after 10s");
+    };
+    let err = result.unwrap_err();
     assert_eq!(err.sqlstate(), Some("55P03"), "{err:?}");
     // Three attempts of ~100ms each.
     assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
@@ -963,4 +972,162 @@ async fn status_applied_at_without_legacy_timestamps_is_the_epoch() {
     );
 
     env.teardown().await;
+}
+
+/// Run `sql` (one boolean column `col`) with `$1 = schema` on `engine`.
+async fn check_format(
+    engine: &PgEngine,
+    sql: &str,
+    schema: &str,
+    col: &str,
+) -> MigrateResult<bool> {
+    let rows = engine
+        .aggregate_query(
+            sql,
+            vec![prax_query::filter::FilterValue::String(schema.to_string())],
+        )
+        .await
+        .map_err(MigrationError::from)?;
+    match rows[0].get(col) {
+        Some(prax_query::filter::FilterValue::Bool(b)) => Ok(*b),
+        other => panic!("unexpected {col} value {other:?}"),
+    }
+}
+
+/// What a role with only USAGE on the schemas, and no privilege on any
+/// tracking table, sees.
+struct LimitedRoleView {
+    legacy_status: MigrateResult<prax_migrate::MigrationStatus>,
+    v1_status: MigrateResult<prax_migrate::MigrationStatus>,
+    v1_check: MigrateResult<bool>,
+    v2_check_on_v1: MigrateResult<bool>,
+    v2_check_on_log: MigrateResult<bool>,
+    v1_check_on_log: MigrateResult<bool>,
+}
+
+#[tokio::test]
+async fn detection_does_not_depend_on_table_privileges() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let mut env = Env::new(&url).await;
+    // `env.schema`: a legacy table. `v1`: a V1 table. `log`: an event log.
+    env.legacy_table(&LEGACY_FILES).await;
+    let v1 = new_schema_name();
+    let log = new_schema_name();
+    for schema in [&v1, &log] {
+        env.exec(&format!("CREATE SCHEMA \"{schema}\"")).await;
+        env.extra_schemas.push(schema.clone());
+    }
+    env.exec(&format!(
+        "CREATE TABLE \"{v1}\"._prax_migrations (id VARCHAR(255) PRIMARY KEY, \
+         checksum VARCHAR(64) NOT NULL, rolled_back BOOLEAN NOT NULL DEFAULT FALSE)"
+    ))
+    .await;
+    PgMigrator::builder()
+        .url(url.clone())
+        .migrations_dir(env.dir.path())
+        .schema(log.clone())
+        .lock_key(env.lock_key)
+        .build()
+        .await
+        .unwrap()
+        .deploy()
+        .await
+        .unwrap();
+
+    let role = format!("prax_t_role_{}", uuid::Uuid::new_v4().simple());
+    let db = url
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .split('?')
+        .next()
+        .unwrap()
+        .to_string();
+    env.exec(&format!(
+        "CREATE ROLE \"{role}\" LOGIN PASSWORD 'pw'; \
+         GRANT CONNECT ON DATABASE \"{db}\" TO \"{role}\"; \
+         GRANT USAGE ON SCHEMA \"{}\", \"{v1}\", \"{log}\" TO \"{role}\"",
+        env.schema
+    ))
+    .await;
+    let (scheme_user, rest) = url.split_once('@').expect("url has credentials");
+    let scheme = scheme_user.split("://").next().unwrap();
+    let role_url = format!("{scheme}://{role}:pw@{rest}");
+
+    let view = {
+        let pool = PgPoolBuilder::new()
+            .url(role_url.clone())
+            .max_connections(1)
+            .connection_timeout(Duration::from_secs(10))
+            .build()
+            .await
+            .expect("connect as limited role");
+        let engine = PgEngine::new(pool.clone());
+        let as_role = |schema: &str| {
+            PgMigrator::builder()
+                .url(role_url.clone())
+                .migrations_dir(env.dir.path())
+                .schema(schema.to_string())
+                .lock_key(env.lock_key)
+        };
+        let view = LimitedRoleView {
+            legacy_status: as_role(&env.schema).build().await.unwrap().status().await,
+            v1_status: as_role(&v1).build().await.unwrap().status().await,
+            v1_check: check_format(
+                &engine,
+                prax_migrate::bootstrap::CHECK_V1_FORMAT_SQL,
+                &v1,
+                "has_v1_format",
+            )
+            .await,
+            v2_check_on_v1: check_format(
+                &engine,
+                prax_migrate::bootstrap::CHECK_V2_FORMAT_SQL,
+                &v1,
+                "has_v2_format",
+            )
+            .await,
+            v2_check_on_log: check_format(
+                &engine,
+                prax_migrate::bootstrap::CHECK_V2_FORMAT_SQL,
+                &log,
+                "has_v2_format",
+            )
+            .await,
+            v1_check_on_log: check_format(
+                &engine,
+                prax_migrate::bootstrap::CHECK_V1_FORMAT_SQL,
+                &log,
+                "has_v1_format",
+            )
+            .await,
+        };
+        pool.close();
+        view
+    };
+
+    // Clean up before asserting: drop the schemas (and with them the
+    // USAGE grants), revoke the database grant, then drop the role.
+    let admin = env.admin.clone();
+    env.teardown().await;
+    let cleanup = admin
+        .batch_execute(&format!(
+            "REVOKE ALL ON DATABASE \"{db}\" FROM \"{role}\"; DROP ROLE \"{role}\""
+        ))
+        .await;
+    cleanup.expect("drop limited role");
+
+    // A legacy table the role cannot read is still recognised (refused as
+    // an unconfigured legacy table), not taken for an empty schema.
+    let msg = expect_invalid(view.legacy_status);
+    assert!(msg.contains("Configure adoption"), "{msg}");
+    assert!(msg.contains("adoption"), "{msg}");
+    let msg = expect_invalid(view.v1_status);
+    assert!(msg.contains("V1"), "{msg}");
+    assert!(view.v1_check.unwrap());
+    assert!(!view.v2_check_on_v1.unwrap());
+    assert!(view.v2_check_on_log.unwrap());
+    assert!(!view.v1_check_on_log.unwrap());
 }
