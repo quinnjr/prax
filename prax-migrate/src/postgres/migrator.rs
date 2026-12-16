@@ -765,6 +765,8 @@ impl PgMigrator {
     ///
     /// If a rollback fails part-way, the error carries the ids already
     /// rolled back (each committed on its own); see [`RollbackToError`].
+    /// The advisory-lock session is checked before each rollback: if it
+    /// died, it stops with [`MigrationError::LockFailed`].
     pub async fn rollback_to(
         &self,
         target: &str,
@@ -783,7 +785,7 @@ impl PgMigrator {
             completed: Vec::new(),
             source,
         };
-        let _lock = self.lock().await.map_err(early)?;
+        let lock = self.lock().await.map_err(early)?;
         self.prepare_locked_without_adoption(!self.dry_run)
             .await
             .map_err(early)?;
@@ -809,6 +811,10 @@ impl PgMigrator {
         }
         let mut completed = Vec::new();
         for (file, checksum) in &plan {
+            // Stop, rather than run without the lock, if its session died.
+            if let Err(source) = lock.check_alive() {
+                return Err(RollbackToError { completed, source });
+            }
             if let Err(source) = self.run_rollback(file, checksum, &options).await {
                 return Err(RollbackToError { completed, source });
             }

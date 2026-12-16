@@ -94,7 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `lock_timeout` and `idle_session_timeout` (PostgreSQL 14+) are cleared on
   that session, and TCP keepalives are enabled on it. Deploy checks the
   session before each migration and stops with `LockFailed` if it died
-  (`MigrationEngine::migrate_with_lock_check`).
+  (`MigrationEngine::migrate_with_lock_check`); `rollback_to` checks it
+  before each rollback.
 - **migrate**: `LockRetryPolicy` (5s lock timeout, 9 retries, 4s backoff by
   default; retries SQLSTATE 55P03 and 40P01), with `from_env_vars`,
   `from_values`, `override_from_env_vars`, `override_from_values`,

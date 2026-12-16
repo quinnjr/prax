@@ -1275,3 +1275,62 @@ async fn rollback_parent_is_the_latest_event_that_applied_it() {
     }
     env.teardown().await;
 }
+
+/// If the advisory-lock session dies during rollback_to, it stops before
+/// the next rollback, reporting what it already rolled back.
+#[tokio::test]
+async fn rollback_to_stops_when_the_lock_session_dies() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    let key = env.lock_key;
+    let kill = format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_locks \
+         WHERE locktype = 'advisory' AND objsubid = 1 \
+           AND ((classid::bigint << 32) | objid::bigint) = {key}; \
+         SELECT pg_sleep(0.5);"
+    );
+    write_simple(env.dir.path(), "20240101000000_a", "SELECT 1;");
+    for (dir, table, down) in [
+        (
+            "20240102000000_b",
+            "b",
+            format!("DROP TABLE {};", env.t("b")),
+        ),
+        (
+            "20240103000000_c",
+            "c",
+            format!("DROP TABLE {}; {kill}", env.t("c")),
+        ),
+    ] {
+        write_manifest(
+            env.dir.path(),
+            dir,
+            "[[steps]]\nsql = \"up.sql\"\n",
+            &[
+                (
+                    "up.sql",
+                    &format!("CREATE TABLE {} (id INT);", env.t(table)),
+                ),
+                ("down.sql", &down),
+            ],
+        );
+    }
+    let migrator = env.migrator().build().await.unwrap();
+    migrator.deploy().await.unwrap();
+
+    let err = migrator
+        .rollback_to("20240101000000", Default::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.completed, vec!["20240103000000"]);
+    assert!(
+        matches!(err.source, MigrationError::LockFailed(_)),
+        "{:?}",
+        err.source
+    );
+    assert!(!env.table_exists("c").await);
+    assert!(env.table_exists("b").await);
+    env.teardown().await;
+}
