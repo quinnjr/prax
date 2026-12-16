@@ -1,0 +1,365 @@
+//! [`PgMigrationStore`]: the `_prax_migrations` event log in PostgreSQL.
+
+use async_trait::async_trait;
+use prax_postgres::PgEngine;
+use prax_query::filter::FilterValue;
+use prax_query::row::{FromRow, RowError, RowRef};
+use prax_query::traits::{Model, QueryEngine};
+use time::OffsetDateTime;
+
+use crate::error::{MigrateResult, MigrationError};
+use crate::event::{EventData, EventType, MigrationEvent};
+use crate::event_store::MigrationEventStore;
+use crate::history::POSTGRES_EVENT_LOG_INIT_SQL;
+use crate::history::{MigrationHistoryRepository, MigrationLock, MigrationRecord};
+use crate::state::MigrationState;
+
+const DEFAULT_SCHEMA: &str = "public";
+const TABLE: &str = "_prax_migrations";
+
+/// Columns selected for event reads. `event_data` is read as text and
+/// `created_at` as epoch microseconds so the row decoder needs no JSONB or
+/// timestamp support.
+const EVENT_COLUMNS: &str = "event_id, migration_id, event_type, event_data::text AS event_data, \
+     (EXTRACT(EPOCH FROM created_at) * 1000000)::bigint AS created_us";
+
+/// Quote a SQL identifier.
+fn quote_ident(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn db_err(e: prax_query::QueryError) -> MigrationError {
+    MigrationError::Database(e.to_string())
+}
+
+/// Row shape for event reads.
+struct EventRow(MigrationEvent);
+
+impl Model for EventRow {
+    const MODEL_NAME: &'static str = "MigrationEvent";
+    const TABLE_NAME: &'static str = TABLE;
+    const PRIMARY_KEY: &'static [&'static str] = &["event_id"];
+    const COLUMNS: &'static [&'static str] = &[
+        "event_id",
+        "migration_id",
+        "event_type",
+        "event_data",
+        "created_at",
+    ];
+}
+
+fn conversion(column: &str, message: impl ToString) -> RowError {
+    RowError::TypeConversion {
+        column: column.to_string(),
+        message: message.to_string(),
+    }
+}
+
+impl FromRow for EventRow {
+    fn from_row(row: &impl RowRef) -> Result<Self, RowError> {
+        let event_type = EventType::from_str(row.get_str("event_type")?)
+            .map_err(|e| conversion("event_type", e))?;
+        let event_data: EventData = serde_json::from_str(row.get_str("event_data")?)
+            .map_err(|e| conversion("event_data", e))?;
+        let micros = row.get_i64("created_us")?;
+        let created_at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1_000)
+            .map_err(|e| conversion("created_at", e))?;
+        Ok(EventRow(MigrationEvent {
+            event_id: row.get_i64("event_id")?,
+            migration_id: row.get_string("migration_id")?,
+            event_type,
+            event_data,
+            created_at,
+        }))
+    }
+}
+
+/// Row shape for `RETURNING event_id`.
+struct IdRow(i64);
+
+impl Model for IdRow {
+    const MODEL_NAME: &'static str = "MigrationEventId";
+    const TABLE_NAME: &'static str = TABLE;
+    const PRIMARY_KEY: &'static [&'static str] = &["event_id"];
+    const COLUMNS: &'static [&'static str] = &["event_id"];
+}
+
+impl FromRow for IdRow {
+    fn from_row(row: &impl RowRef) -> Result<Self, RowError> {
+        Ok(IdRow(row.get_i64("event_id")?))
+    }
+}
+
+/// PostgreSQL migration event store and history repository.
+///
+/// Events live in `"<schema>"."_prax_migrations"` (schema defaults to
+/// `public`); history is derived by replaying them through
+/// [`MigrationState`].
+#[derive(Clone)]
+pub struct PgMigrationStore {
+    engine: PgEngine,
+    schema: String,
+    table: String,
+}
+
+impl PgMigrationStore {
+    /// Create a store on the `public` schema.
+    pub fn new(engine: PgEngine) -> Self {
+        Self {
+            engine,
+            schema: DEFAULT_SCHEMA.to_string(),
+            table: TABLE.to_string(),
+        }
+    }
+
+    /// Use a different schema for the event log.
+    pub fn with_schema(mut self, schema: impl Into<String>) -> Self {
+        self.schema = schema.into();
+        self
+    }
+
+    /// The engine this store runs on.
+    pub fn engine(&self) -> &PgEngine {
+        &self.engine
+    }
+
+    fn qualified_table(&self) -> String {
+        format!("{}.{}", quote_ident(&self.schema), quote_ident(&self.table))
+    }
+
+    /// Append an event through `tx`, so it commits or rolls back with the
+    /// rest of that transaction. Returns the new event id.
+    pub async fn append_in(
+        &self,
+        tx: &PgEngine,
+        migration_id: &str,
+        event_type: EventType,
+        data: EventData,
+    ) -> MigrateResult<i64> {
+        let json = serde_json::to_string(&data)
+            .map_err(|e| MigrationError::Database(format!("serialize event data: {e}")))?;
+        let sql = format!(
+            "INSERT INTO {} (migration_id, event_type, event_data) \
+             VALUES ($1, $2, $3::text::jsonb) RETURNING event_id",
+            self.qualified_table()
+        );
+        let row: IdRow = tx
+            .query_one(
+                &sql,
+                vec![
+                    FilterValue::String(migration_id.to_string()),
+                    FilterValue::String(event_type.as_str().to_string()),
+                    FilterValue::String(json),
+                ],
+            )
+            .await
+            .map_err(db_err)?;
+        Ok(row.0)
+    }
+
+    async fn select_events(
+        &self,
+        where_clause: &str,
+        params: Vec<FilterValue>,
+    ) -> MigrateResult<Vec<MigrationEvent>> {
+        let sql = format!(
+            "SELECT {EVENT_COLUMNS} FROM {} {where_clause} ORDER BY event_id",
+            self.qualified_table()
+        );
+        let rows: Vec<EventRow> = self.engine.query_many(&sql, params).await.map_err(db_err)?;
+        Ok(rows.into_iter().map(|r| r.0).collect())
+    }
+
+    async fn init_sql(&self) -> MigrateResult<()> {
+        let schema = quote_ident(&self.schema);
+        let sql =
+            POSTGRES_EVENT_LOG_INIT_SQL.replace("\"_prax_migrations\"", &self.qualified_table());
+        // Index names are created in the table's schema, so the shared
+        // names cannot collide across schemas.
+        self.engine
+            .batch_execute(&format!("CREATE SCHEMA IF NOT EXISTS {schema};\n{sql}"))
+            .await
+            .map_err(db_err)
+    }
+
+    async fn state(&self) -> MigrateResult<(Vec<MigrationEvent>, MigrationState)> {
+        let events = self.get_all_events().await?;
+        let state = MigrationState::from_events(events.clone());
+        Ok((events, state))
+    }
+}
+
+#[async_trait]
+impl MigrationEventStore for PgMigrationStore {
+    async fn append_event(
+        &self,
+        migration_id: &str,
+        event_type: EventType,
+        event_data: EventData,
+    ) -> MigrateResult<i64> {
+        self.append_in(&self.engine, migration_id, event_type, event_data)
+            .await
+    }
+
+    async fn get_events(&self, migration_id: &str) -> MigrateResult<Vec<MigrationEvent>> {
+        self.select_events(
+            "WHERE migration_id = $1",
+            vec![FilterValue::String(migration_id.to_string())],
+        )
+        .await
+    }
+
+    async fn get_all_events(&self) -> MigrateResult<Vec<MigrationEvent>> {
+        self.select_events("", Vec::new()).await
+    }
+
+    async fn get_events_by_type(
+        &self,
+        event_type: EventType,
+    ) -> MigrateResult<Vec<MigrationEvent>> {
+        self.select_events(
+            "WHERE event_type = $1",
+            vec![FilterValue::String(event_type.as_str().to_string())],
+        )
+        .await
+    }
+
+    async fn get_events_since(&self, since: OffsetDateTime) -> MigrateResult<Vec<MigrationEvent>> {
+        let micros = (since.unix_timestamp_nanos() / 1_000) as i64;
+        self.select_events(
+            "WHERE created_at >= to_timestamp($1::bigint / 1000000.0)",
+            vec![FilterValue::Int(micros)],
+        )
+        .await
+    }
+
+    async fn initialize(&self) -> MigrateResult<()> {
+        self.init_sql().await
+    }
+
+    async fn acquire_lock(&self) -> MigrateResult<MigrationLock> {
+        Err(MigrationError::InvalidMigration(
+            "use pg_advisory_lock".to_string(),
+        ))
+    }
+}
+
+#[async_trait]
+impl MigrationHistoryRepository for PgMigrationStore {
+    async fn initialize(&self) -> MigrateResult<()> {
+        self.init_sql().await
+    }
+
+    async fn get_applied(&self) -> MigrateResult<Vec<MigrationRecord>> {
+        let (events, state) = self.state().await?;
+        let mut records = Vec::new();
+        for status in state.get_applied() {
+            let last = events.iter().rev().find(|e| {
+                e.migration_id == status.migration_id && e.event_type == EventType::Applied
+            });
+            let (checksum, duration_ms, applied_at, event_id) = match last {
+                Some(MigrationEvent {
+                    event_id,
+                    created_at,
+                    event_data:
+                        EventData::Applied {
+                            checksum,
+                            duration_ms,
+                            ..
+                        },
+                    ..
+                }) => (checksum.clone(), *duration_ms, *created_at, *event_id),
+                // Applied by resolution (baseline/adopted): use the last
+                // event for the migration.
+                _ => {
+                    let Some(e) = events
+                        .iter()
+                        .rev()
+                        .find(|e| e.migration_id == status.migration_id)
+                    else {
+                        continue;
+                    };
+                    (status.checksum.clone(), 0, e.created_at, e.event_id)
+                }
+            };
+            records.push((
+                event_id,
+                MigrationRecord {
+                    id: status.migration_id.clone(),
+                    checksum,
+                    applied_at,
+                    duration_ms,
+                    rolled_back: false,
+                },
+            ));
+        }
+        records.sort_by_key(|(event_id, _)| *event_id);
+        Ok(records.into_iter().map(|(_, r)| r).collect())
+    }
+
+    async fn is_applied(&self, id: &str) -> MigrateResult<bool> {
+        let events = self.get_events(id).await?;
+        Ok(MigrationState::from_events(events).is_applied(id))
+    }
+
+    async fn record_applied(
+        &self,
+        id: &str,
+        checksum: &str,
+        duration_ms: i64,
+    ) -> MigrateResult<()> {
+        self.append_event(
+            id,
+            EventType::Applied,
+            EventData::Applied {
+                checksum: checksum.to_string(),
+                duration_ms,
+                applied_by: None,
+                up_sql_preview: None,
+                auto_generated: false,
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn record_rollback(&self, id: &str) -> MigrateResult<()> {
+        let events = self.get_events(id).await?;
+        let last_applied = events
+            .iter()
+            .rev()
+            .find(|e| e.event_type == EventType::Applied);
+        let Some(MigrationEvent {
+            event_id,
+            event_data: EventData::Applied { checksum, .. },
+            ..
+        }) = last_applied
+        else {
+            return Err(MigrationError::NotFound(id.to_string()));
+        };
+        self.append_event(
+            id,
+            EventType::RolledBack,
+            EventData::RolledBack {
+                checksum: checksum.clone(),
+                duration_ms: 0,
+                rolled_back_by: None,
+                reason: None,
+                parent_event_id: *event_id,
+                down_sql_preview: None,
+            },
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn get_last_applied(&self) -> MigrateResult<Option<MigrationRecord>> {
+        Ok(self.get_applied().await?.pop())
+    }
+
+    async fn acquire_lock(&self) -> MigrateResult<MigrationLock> {
+        Err(MigrationError::InvalidMigration(
+            "use pg_advisory_lock".to_string(),
+        ))
+    }
+}

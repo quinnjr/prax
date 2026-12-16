@@ -161,6 +161,8 @@ pub mod event_store;
 pub mod file;
 pub mod history;
 pub mod introspect;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 pub mod procedure;
 pub mod resolution;
 pub mod shadow;
