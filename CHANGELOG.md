@@ -7,6 +7,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- **migrate**: migration checksums are now lowercase hex SHA-256
+  (`compute_checksum` is public). The old `DefaultHasher` value is kept as
+  `legacy_checksum`; migrations recorded with a legacy checksum still match,
+  and legacy `AcceptChecksum` resolutions are still honoured.
+- **migrate**: `MigrationError` is not `#[non_exhaustive]`, and gains the
+  variants `Sql`, `StepFailed` and `RustStepNeedsApplication`. Exhaustive matches must handle them.
+- **migrate**: `MigrationFile` carries the migration's `steps`, `baseline`
+  and `snapshot` from `migration.toml`, and the engine's state projection
+  tracks completed steps; code building these by hand needs the new fields.
+- **cli**: `prax migrate` writes `up.sql` and `down.sql` instead of
+  `migration.sql`. `migration.sql` is still read, as an alias for `up.sql`.
+- **cli**: on PostgreSQL, `migrate deploy`, `resolve`, `history`,
+  `rollback`, `reset`, `status` and `dev` now run against the database
+  instead of printing a stub. Other providers get an "unsupported" error.
+
+### Added
+
+- **migrate**: `migration.toml` manifest for multi-step migrations
+  (`MigrationStep::{Sql, Rust, DropLegacy}`), with `baseline` and `snapshot`
+  flags. Paths are confined to the migration directory and unknown keys are
+  rejected (`deny_unknown_fields`).
+- **migrate**: `StepApplied` events. An interrupted migration resumes at its
+  first incomplete step; resume is refused if a completed step has changed.
+  All checks run up front.
+- **migrate**: `postgres` feature with `PgMigrator`
+  (`PgMigrator::builder()`): `deploy`, dry-run, `status`, `history`,
+  `resolve`, `rollback_last`, `rollback_last_with` and `rollback_to`
+  (`RollbackToError`). Backed by `PgMigrationStore`, `PgExecutor` and
+  Rust data steps (`DataStepFn`, registered with
+  `PgMigratorBuilder::data_step`).
+- **migrate**: `pg_advisory_lock` on a dedicated session, released by closing
+  the session when the `MigrationLock` drops. `statement_timeout`,
+  `lock_timeout` and `idle_in_transaction_session_timeout` are cleared on
+  that session.
+- **migrate**: `LockRetryPolicy` (5s lock timeout, 9 retries, 4s backoff by
+  default; retries SQLSTATE 55P03 and 40P01), with `from_env_vars` and
+  `from_values`.
+- **migrate**: adoption of a foreign legacy tracking table
+  (`AdoptionConfig`, `AdoptionVerifier`, `EntrySetVerifier`). Deploy-only and
+  atomic; the old table is renamed to `_prax_migrations_legacy` and the
+  migrations are recorded as `Resolved { "adopted" }`. Rolling back adopted or
+  baseline migrations is refused.
+- **migrate**: `normalize_migration_id` accepts a migration id or its
+  directory name; working Postgres shadow databases (`ShadowDatabaseManager`).
+- **postgres**: `PgEngine::batch_execute`, `connect_standalone`, and
+  SQLSTATE on `QueryError` via `QueryError::sqlstate()`.
+- **cli**: `[migrate]` and `[migrate.adopt]` sections in `prax.toml`
+  (lock timeout, retries, adoption).
+
 ## [0.15.0] - 2026-12-12
 
 ### Breaking
