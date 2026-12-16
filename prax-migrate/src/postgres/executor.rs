@@ -53,7 +53,7 @@ use crate::event_store::MigrationEventStore;
 use crate::executor::MigrationExecutor;
 use crate::file::MigrationFile;
 use crate::retry::{LockRetryPolicy, is_retryable_sql_state};
-use crate::step::{LegacyObject, MigrationStep};
+use crate::step::MigrationStep;
 
 use super::store::PgMigrationStore;
 
@@ -167,25 +167,22 @@ impl PgExecutor {
         migration: &MigrationFile,
         step: &MigrationStep,
     ) -> MigrateResult<()> {
-        match step {
-            MigrationStep::Sql { sql, .. } => {
-                engine.batch_execute(sql).await?;
-            }
-            MigrationStep::Rust { name, .. } => {
-                let f = self.data_steps.get(name).ok_or_else(|| {
-                    MigrationError::RustStepNeedsApplication {
-                        migration_id: migration.id.clone(),
-                        step_name: name.clone(),
-                    }
-                })?;
-                f(engine).await?;
-            }
-            MigrationStep::DropLegacy { objects, .. } => {
-                if !objects.is_empty() {
-                    let sql: Vec<String> = objects.iter().map(LegacyObject::drop_sql).collect();
-                    engine.batch_execute(&sql.join(";\n")).await?;
+        if let MigrationStep::Rust { name, .. } = step {
+            let f = self.data_steps.get(name).ok_or_else(|| {
+                MigrationError::RustStepNeedsApplication {
+                    migration_id: migration.id.clone(),
+                    step_name: name.clone(),
                 }
-            }
+            })?;
+            f(engine).await?;
+            return Ok(());
+        }
+        // `Sql` and `DropLegacy` steps: one batch (shared with the shadow
+        // database, which runs steps the same way).
+        if let Some(sql) = step.sql_batch()
+            && !sql.is_empty()
+        {
+            engine.batch_execute(&sql).await?;
         }
         Ok(())
     }
@@ -233,7 +230,7 @@ impl PgExecutor {
         config.options.retain(|(key, _)| key != "lock_timeout");
         config.options.push((
             "lock_timeout".to_string(),
-            format!("{}ms", self.policy.timeout.as_millis()),
+            format!("{}ms", self.policy.timeout_ms()),
         ));
         let pool = PgPoolBuilder::new()
             .config(config)

@@ -262,3 +262,186 @@ async fn migrator_points_at_the_shadow_database() {
     force_drop(&admin, &name).await;
     result
 }
+
+/// A migrations directory with one migration: create `t`, then build an
+/// index on it with `CREATE INDEX CONCURRENTLY` in a step whose
+/// `transactional` flag is `transactional`.
+fn concurrently_migration(transactional: bool) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let m = dir.path().join("20260101000000_idx");
+    std::fs::create_dir_all(&m).unwrap();
+    std::fs::write(m.join("01_table.sql"), "CREATE TABLE t (c INT);").unwrap();
+    std::fs::write(
+        m.join("02_index.sql"),
+        "CREATE INDEX CONCURRENTLY t_c ON t (c);",
+    )
+    .unwrap();
+    std::fs::write(
+        m.join("migration.toml"),
+        format!(
+            "[[steps]]\nsql = \"01_table.sql\"\n\n[[steps]]\nsql = \"02_index.sql\"\ntransactional = {transactional}\n"
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+async fn files(dir: &std::path::Path) -> Vec<MigrationFile> {
+    prax_migrate::file::MigrationFileManager::new(dir)
+        .list_migrations()
+        .await
+        .expect("list migrations")
+}
+
+/// The shadow predicts deploy: `CREATE INDEX CONCURRENTLY` in a
+/// transactional step fails on both (SQLSTATE 25001), and succeeds on both
+/// when the step is `transactional = false`.
+#[tokio::test]
+async fn shadow_runs_steps_like_deploy() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    for transactional in [true, false] {
+        let dir = concurrently_migration(transactional);
+        let config = ShadowConfig::new(url.clone()).with_prefix(unique_prefix());
+        let mut shadow = ShadowDatabase::new(config.clone());
+        let mut target = ShadowDatabase::new(config);
+        shadow.create().await.expect("create shadow");
+        target.create().await.expect("create deploy target");
+
+        let on_shadow = shadow.apply_migrations(&files(dir.path()).await).await;
+        let migrator = target
+            .migrator_builder()
+            .migrations_dir(dir.path())
+            .lock_retry(prax_migrate::LockRetryPolicy {
+                retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .expect("build migrator");
+        let on_deploy = migrator.deploy().await;
+        drop(migrator);
+
+        if transactional {
+            let deploy_err = on_deploy.expect_err("deploy must fail");
+            assert_eq!(deploy_err.sqlstate(), Some("25001"), "{deploy_err}");
+            let shadow_err = on_shadow.expect_err("shadow must fail like deploy");
+            assert!(
+                shadow_err
+                    .to_string()
+                    .contains("cannot run inside a transaction block"),
+                "{shadow_err}"
+            );
+        } else {
+            on_deploy.expect("deploy succeeds");
+            on_shadow.expect("shadow succeeds");
+        }
+        shadow.drop().await.expect("drop shadow");
+        target.drop().await.expect("drop target");
+    }
+}
+
+/// Session settings made by one step do not leak into the next.
+#[tokio::test]
+async fn shadow_resets_session_state_between_steps() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let dir = tempfile::tempdir().expect("tempdir");
+    let m = dir.path().join("20260101000000_s");
+    std::fs::create_dir_all(&m).unwrap();
+    std::fs::write(m.join("01.sql"), "CREATE SCHEMA s2; SET search_path TO s2;").unwrap();
+    std::fs::write(m.join("02.sql"), "CREATE TABLE t2 (id INT);").unwrap();
+    std::fs::write(
+        m.join("migration.toml"),
+        "[[steps]]\nsql = \"01.sql\"\ntransactional = false\n\n[[steps]]\nsql = \"02.sql\"\n",
+    )
+    .unwrap();
+    let mut shadow = ShadowDatabase::new(ShadowConfig::new(url).with_prefix(unique_prefix()));
+    shadow.create().await.expect("create");
+    shadow
+        .apply_migrations(&files(dir.path()).await)
+        .await
+        .expect("apply");
+    let inside = connect(&shadow.url()).await;
+    let schema: String = inside
+        .query_one(
+            "SELECT schemaname::text FROM pg_tables WHERE tablename = 't2'",
+            &[],
+        )
+        .await
+        .expect("t2 exists")
+        .get(0);
+    assert_eq!(schema, "public");
+    drop(inside);
+    shadow.drop().await.expect("drop");
+}
+
+/// `timeout_seconds` bounds every statement on shadow connections.
+#[tokio::test]
+async fn shadow_enforces_statement_timeout() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let mut shadow = ShadowDatabase::new(
+        ShadowConfig::new(url)
+            .with_prefix(unique_prefix())
+            .with_timeout(1),
+    );
+    shadow.create().await.expect("create");
+    let err = shadow
+        .apply_migration(&migration("20260101000000", "SELECT pg_sleep(3);"))
+        .await
+        .expect_err("statement timeout");
+    assert!(err.to_string().contains("statement timeout"), "{err}");
+    shadow.drop().await.expect("drop");
+}
+
+/// Dropping a `Ready` shadow drops its database (auto_cleanup), unless
+/// auto_cleanup is off.
+#[tokio::test]
+async fn auto_cleanup_drops_the_database_on_drop() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let admin = connect(&url).await;
+
+    let mut shadow =
+        ShadowDatabase::new(ShadowConfig::new(url.clone()).with_prefix(unique_prefix()));
+    let name = shadow.name().to_owned();
+    shadow.create().await.expect("create");
+    assert!(db_exists(&admin, &name).await);
+    drop(shadow);
+    assert!(!db_exists(&admin, &name).await, "auto_cleanup must drop it");
+
+    let mut kept = ShadowDatabase::new(
+        ShadowConfig::new(url)
+            .with_prefix(unique_prefix())
+            .no_auto_cleanup(),
+    );
+    let kept_name = kept.name().to_owned();
+    kept.create().await.expect("create");
+    drop(kept);
+    assert!(
+        db_exists(&admin, &kept_name).await,
+        "no_auto_cleanup keeps it"
+    );
+    force_drop(&admin, &kept_name).await;
+}
+
+/// `cleanup_all` marks the shadows it created as dropped.
+#[tokio::test]
+async fn cleanup_all_marks_its_shadows_dropped() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let mut manager =
+        ShadowDatabaseManager::new(ShadowConfig::new(url).with_prefix(unique_prefix()));
+    let mut shadow = manager.create_shadow();
+    shadow.create().await.expect("create");
+    assert_eq!(shadow.state(), ShadowState::Ready);
+    manager.cleanup_all().await.expect("cleanup_all");
+    assert_eq!(shadow.state(), ShadowState::Dropped);
+    assert!(!shadow.is_ready_for_introspection());
+}

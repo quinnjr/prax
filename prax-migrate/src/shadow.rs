@@ -17,6 +17,19 @@
 //! `ShadowDatabase::migrator` / `migrator_builder` give a `PgMigrator`
 //! pointed at it.
 //!
+//! Each step runs the way `PgMigrator::deploy` runs it, so the shadow
+//! predicts deploy failures: a transactional step runs in a transaction with
+//! `SET LOCAL lock_timeout`, a `transactional = false` step runs as one
+//! plain batch on a session whose `lock_timeout` is set first, and session
+//! state is reset (`RESET ALL`) between steps. So a `CREATE INDEX
+//! CONCURRENTLY` in a transactional step fails on the shadow as it would in
+//! deploy (SQLSTATE `25001`). There is no lock-timeout retry: nothing else
+//! uses a shadow database.
+//!
+//! [`ShadowConfig::base_url`] must be a URL (`postgres://...`); key=value
+//! connection strings are refused, since the shadow's URL is derived by
+//! replacing the URL's database.
+//!
 //! Database names are interpolated into DDL, so every name is validated
 //! (ASCII letters, digits and `_`, at most 63 bytes) and double-quoted.
 //! `cleanup_all` drops only databases whose name starts with the
@@ -30,6 +43,8 @@
 //! - DDL statement generation (`create_sql`, `drop_sql`, `verify_schema_sql`)
 //! - Schema drift detection (`detect_drift`, `SchemaDrift`)
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{MigrateResult, MigrationError};
@@ -38,13 +53,23 @@ use crate::file::MigrationFile;
 /// Configuration for shadow database operations.
 #[derive(Debug, Clone)]
 pub struct ShadowConfig {
-    /// Base connection URL (without database name).
+    /// Connection URL (`postgres://...`) of the admin database the shadow
+    /// databases are created from. The shadow's URL replaces its database.
+    /// Key=value connection strings are not supported.
     pub base_url: String,
     /// Prefix for shadow database names.
     pub prefix: String,
-    /// Whether to auto-cleanup on drop.
+    /// Drop a shadow database that is still `Ready` when its
+    /// [`ShadowDatabase`] is dropped (default `true`). The drop runs on a
+    /// separate thread with its own runtime, and `Drop` waits for it; if it
+    /// fails, a warning naming the leaked database is logged (with the
+    /// `tracing` feature). Call [`ShadowDatabase::drop`] to handle errors
+    /// yourself.
     pub auto_cleanup: bool,
-    /// Timeout for shadow operations in seconds.
+    /// Connect and statement timeout, in seconds, for the connections
+    /// `ShadowDatabase` and `ShadowDatabaseManager` open (admin and
+    /// migration connections). A migrator from
+    /// [`ShadowDatabase::migrator_builder`] uses its own settings instead.
     pub timeout_seconds: u64,
 }
 
@@ -96,10 +121,26 @@ impl ShadowConfig {
         format!("{}{:x}_{:x}", self.prefix, timestamp, random)
     }
 
+    /// Fail unless [`base_url`](Self::base_url) is a URL (`scheme://...`).
+    /// A key=value connection string (`host=... dbname=...`) has no
+    /// database segment to replace, so it cannot name a shadow database.
+    pub fn validate_base_url(&self) -> MigrateResult<()> {
+        if self.base_url.contains("://") {
+            return Ok(());
+        }
+        Err(MigrationError::ShadowDatabaseError(
+            "shadow databases need a URL base (postgres://user@host/db); \
+             key=value connection strings are not supported"
+                .to_string(),
+        ))
+    }
+
     /// Get the full connection URL for a shadow database.
     ///
     /// The database name replaces the last path segment of the base URL; the
-    /// query string (`?sslmode=...`) is kept.
+    /// query string (`?sslmode=...`) is kept. The base must be a URL (see
+    /// [`validate_base_url`](Self::validate_base_url)); for a key=value
+    /// string the result is meaningless, and every operation refuses it.
     pub fn shadow_url(&self, db_name: &str) -> String {
         let (base, query) = match self.base_url.split_once('?') {
             Some((base, query)) => (base, Some(query)),
@@ -148,6 +189,9 @@ pub struct ShadowDatabase {
     db_name: String,
     state: ShadowState,
     applied_migrations: Vec<String>,
+    /// Set by [`ShadowDatabaseManager::cleanup_all`] when it drops this
+    /// database, so [`state`](Self::state) reports `Dropped`.
+    dropped_by_manager: Arc<AtomicBool>,
 }
 
 impl ShadowDatabase {
@@ -159,6 +203,7 @@ impl ShadowDatabase {
             db_name,
             state: ShadowState::NotCreated,
             applied_migrations: Vec::new(),
+            dropped_by_manager: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -172,9 +217,15 @@ impl ShadowDatabase {
         self.config.shadow_url(&self.db_name)
     }
 
-    /// Get the current state.
+    /// Get the current state. `Dropped` once [`drop`](Self::drop) or the
+    /// [`ShadowDatabaseManager::cleanup_all`] of the manager that created it
+    /// dropped the database.
     pub fn state(&self) -> ShadowState {
-        self.state
+        if self.dropped_by_manager.load(Ordering::SeqCst) {
+            ShadowState::Dropped
+        } else {
+            self.state
+        }
     }
 
     /// Get list of applied migrations.
@@ -190,10 +241,10 @@ impl ShadowDatabase {
     /// Without the `postgres` feature this always returns
     /// [`MigrationError::ExecutionUnavailable`].
     pub async fn create(&mut self) -> MigrateResult<String> {
-        if self.state != ShadowState::NotCreated {
+        if self.state() != ShadowState::NotCreated {
             return Err(MigrationError::ShadowDatabaseError(format!(
                 "Shadow database already in state {:?}",
-                self.state
+                self.state()
             )));
         }
 
@@ -201,11 +252,9 @@ impl ShadowDatabase {
         {
             pg::validate_prefix(&self.config.prefix)?;
             pg::validate_name(&self.db_name)?;
+            self.config.validate_base_url()?;
             let admin = pg::admin_client(&self.config).await?;
-            admin.batch_execute(&self.create_sql()).await.map_err(|e| {
-                pg::db_error(&format!("create shadow database '{}'", self.db_name), &e)
-            })?;
-            self.state = ShadowState::Ready;
+            self.create_with(&admin).await?;
             Ok(self.db_name.clone())
         }
         #[cfg(not(feature = "postgres"))]
@@ -239,44 +288,52 @@ impl ShadowDatabase {
     /// Apply a migration to the shadow database.
     ///
     /// Runs each of the migration's steps in order over a connection to the
-    /// shadow database. `Rust` steps cannot run here (there is no step
+    /// shadow database, the way `PgMigrator::deploy` runs them (see the
+    /// module docs). `Rust` steps cannot run here (there is no step
     /// registry) and fail the call; use [`Self::migrator_builder`] with
     /// registered data steps for those. A failed step leaves the migration
-    /// unrecorded. SQL runs as one simple-query batch per step, so a
-    /// transactional step is atomic.
+    /// unrecorded.
     ///
     /// Without the `postgres` feature this always returns
     /// [`MigrationError::ExecutionUnavailable`].
     pub async fn apply_migration(&mut self, migration: &MigrationFile) -> MigrateResult<()> {
+        self.apply_migrations(std::slice::from_ref(migration)).await
+    }
+
+    /// Apply multiple migrations to the shadow database, in order, over one
+    /// connection, stopping at the first failure.
+    pub async fn apply_migrations(&mut self, migrations: &[MigrationFile]) -> MigrateResult<()> {
         #[cfg(feature = "postgres")]
         {
             self.require_ready("apply migration to")?;
-            let client = pg::connect_url(&self.url()).await?;
-            pg::apply_steps(&client, migration).await.map_err(|e| {
-                MigrationError::ShadowDatabaseError(format!(
-                    "migration '{}' failed on shadow database '{}': {e}",
-                    migration.id, self.db_name
-                ))
-            })?;
-            self.applied_migrations.push(migration.id.clone());
+            if migrations.is_empty() {
+                return Ok(());
+            }
+            let mut client = pg::connect_url(&self.url(), &self.config).await?;
+            let policy = crate::retry::LockRetryPolicy::default();
+            for migration in migrations {
+                pg::apply_steps(&mut client, migration, &policy)
+                    .await
+                    .map_err(|e| {
+                        MigrationError::ShadowDatabaseError(format!(
+                            "migration '{}' failed on shadow database '{}': {e}",
+                            migration.id, self.db_name
+                        ))
+                    })?;
+                self.applied_migrations.push(migration.id.clone());
+            }
             Ok(())
         }
         #[cfg(not(feature = "postgres"))]
         {
-            Err(MigrationError::execution_unavailable(format!(
-                "cannot apply migration '{}' to shadow database '{}': the `postgres` feature is not enabled",
-                migration.id, self.db_name
-            )))
+            match migrations.first() {
+                Some(migration) => Err(MigrationError::execution_unavailable(format!(
+                    "cannot apply migration '{}' to shadow database '{}': the `postgres` feature is not enabled",
+                    migration.id, self.db_name
+                ))),
+                None => Ok(()),
+            }
         }
-    }
-
-    /// Apply multiple migrations to the shadow database, in order, stopping
-    /// at the first failure.
-    pub async fn apply_migrations(&mut self, migrations: &[MigrationFile]) -> MigrateResult<()> {
-        for migration in migrations {
-            self.apply_migration(migration).await?;
-        }
-        Ok(())
     }
 
     /// A [`PgMigratorBuilder`](crate::postgres::PgMigratorBuilder) whose URL
@@ -299,14 +356,39 @@ impl ShadowDatabase {
 
     #[cfg(feature = "postgres")]
     fn require_ready(&self, action: &str) -> MigrateResult<()> {
-        if self.state == ShadowState::Ready {
+        if self.state() == ShadowState::Ready {
             Ok(())
         } else {
             Err(MigrationError::ShadowDatabaseError(format!(
                 "cannot {action} shadow database '{}' in state {:?}",
-                self.db_name, self.state
+                self.db_name,
+                self.state()
             )))
         }
+    }
+
+    /// `CREATE DATABASE` over `admin`; the state becomes `Ready`.
+    #[cfg(feature = "postgres")]
+    async fn create_with(&mut self, admin: &tokio_postgres::Client) -> MigrateResult<()> {
+        admin
+            .batch_execute(&self.create_sql())
+            .await
+            .map_err(|e| pg::db_error(&format!("create shadow database '{}'", self.db_name), &e))?;
+        self.state = ShadowState::Ready;
+        self.dropped_by_manager.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// `DROP DATABASE` over `admin`; the state becomes `Dropped`.
+    #[cfg(feature = "postgres")]
+    async fn drop_with(&mut self, admin: &tokio_postgres::Client) -> MigrateResult<()> {
+        admin
+            .batch_execute(&self.drop_sql())
+            .await
+            .map_err(|e| pg::db_error(&format!("drop shadow database '{}'", self.db_name), &e))?;
+        self.state = ShadowState::Dropped;
+        self.applied_migrations.clear();
+        Ok(())
     }
 
     /// Check if the shadow database is ready for introspection.
@@ -314,7 +396,7 @@ impl ShadowDatabase {
     /// The actual introspection should be done through a concrete `Introspector`
     /// implementation connected to this shadow database's URL.
     pub fn is_ready_for_introspection(&self) -> bool {
-        self.state == ShadowState::Ready
+        self.state() == ShadowState::Ready
     }
 
     /// Get SQL to verify the shadow database schema matches expected structure.
@@ -338,10 +420,12 @@ impl ShadowDatabase {
     pub async fn reset(&mut self) -> MigrateResult<()> {
         #[cfg(feature = "postgres")]
         {
-            self.drop().await?;
-            self.state = ShadowState::NotCreated;
-            self.create().await?;
-            Ok(())
+            pg::validate_prefix(&self.config.prefix)?;
+            pg::validate_name(&self.db_name)?;
+            self.config.validate_base_url()?;
+            let admin = pg::admin_client(&self.config).await?;
+            self.drop_with(&admin).await?;
+            self.create_with(&admin).await
         }
         #[cfg(not(feature = "postgres"))]
         {
@@ -362,13 +446,9 @@ impl ShadowDatabase {
         #[cfg(feature = "postgres")]
         {
             pg::validate_name(&self.db_name)?;
+            self.config.validate_base_url()?;
             let admin = pg::admin_client(&self.config).await?;
-            admin.batch_execute(&self.drop_sql()).await.map_err(|e| {
-                pg::db_error(&format!("drop shadow database '{}'", self.db_name), &e)
-            })?;
-            self.state = ShadowState::Dropped;
-            self.applied_migrations.clear();
-            Ok(())
+            self.drop_with(&admin).await
         }
         #[cfg(not(feature = "postgres"))]
         {
@@ -381,15 +461,52 @@ impl ShadowDatabase {
 }
 
 impl Drop for ShadowDatabase {
+    /// With [`ShadowConfig::auto_cleanup`], drop a database that is still
+    /// `Ready`. The `DROP DATABASE` runs on a new thread with its own
+    /// runtime (so this works inside or outside a Tokio runtime, and cannot
+    /// deadlock one), and this waits for it, bounded by the connect and
+    /// statement timeout. On failure a warning names the leaked database.
     fn drop(&mut self) {
-        if self.config.auto_cleanup && self.state == ShadowState::Ready {
-            // In a real implementation, we'd spawn a task to drop the database
-            // For now, we just log
-            #[cfg(feature = "tracing")]
-            tracing::warn!(
-                "Shadow database '{}' was not explicitly dropped. Consider calling drop() explicitly.",
-                self.db_name
-            );
+        if !self.config.auto_cleanup || self.state() != ShadowState::Ready {
+            return;
+        }
+        #[cfg(feature = "postgres")]
+        {
+            let config = self.config.clone();
+            let name = self.db_name.clone();
+            let sql = self.drop_sql();
+            let outcome = std::thread::spawn(move || -> MigrateResult<()> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(MigrationError::Io)?;
+                runtime.block_on(async move {
+                    pg::validate_name(&name)?;
+                    config.validate_base_url()?;
+                    let admin = pg::admin_client(&config).await?;
+                    admin
+                        .batch_execute(&sql)
+                        .await
+                        .map_err(|e| pg::db_error(&format!("drop shadow database '{name}'"), &e))
+                })
+            })
+            .join();
+            let failure = match outcome {
+                Ok(Ok(())) => {
+                    self.state = ShadowState::Dropped;
+                    None
+                }
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("cleanup thread panicked".to_string()),
+            };
+            if let Some(_reason) = failure {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    database = %self.db_name,
+                    error = %_reason,
+                    "could not drop shadow database on drop; it is left behind"
+                );
+            }
         }
     }
 }
@@ -402,12 +519,14 @@ fn quote_identifier(name: &str) -> String {
 /// Postgres-backed lifecycle helpers.
 #[cfg(feature = "postgres")]
 mod pg {
+    use std::time::Duration;
+
     use prax_postgres::PgConfig;
 
     use super::ShadowConfig;
     use crate::error::{MigrateResult, MigrationError};
     use crate::file::MigrationFile;
-    use crate::step::MigrationStep;
+    use crate::retry::LockRetryPolicy;
 
     /// Longest identifier Postgres accepts (`NAMEDATALEN - 1`).
     const MAX_IDENT_BYTES: usize = 63;
@@ -457,10 +576,19 @@ mod pg {
         MigrationError::ShadowDatabaseError(message)
     }
 
-    pub(super) async fn connect_url(url: &str) -> MigrateResult<tokio_postgres::Client> {
-        let config = PgConfig::from_url(url).map_err(|e| {
+    /// Connect to `url`, with `shadow`'s connect and statement timeout.
+    pub(super) async fn connect_url(
+        url: &str,
+        shadow: &ShadowConfig,
+    ) -> MigrateResult<tokio_postgres::Client> {
+        let mut config = PgConfig::from_url(url).map_err(|e| {
             MigrationError::ShadowDatabaseError(format!("invalid database url: {e}"))
         })?;
+        if shadow.timeout_seconds > 0 {
+            let timeout = Duration::from_secs(shadow.timeout_seconds);
+            config.connect_timeout = timeout;
+            config.statement_timeout = Some(timeout);
+        }
         prax_postgres::connect_standalone(&config)
             .await
             .map_err(|e| db_error("connect", &e))
@@ -470,34 +598,60 @@ mod pg {
     pub(super) async fn admin_client(
         config: &ShadowConfig,
     ) -> MigrateResult<tokio_postgres::Client> {
-        connect_url(&config.base_url).await
+        config.validate_base_url()?;
+        connect_url(&config.base_url, config).await
     }
 
-    /// Run every step of `migration` on `client`.
+    /// Run every step of `migration` on `client`, as `PgMigrator::deploy`
+    /// runs it (see the module docs), resetting session state after each.
     pub(super) async fn apply_steps(
-        client: &tokio_postgres::Client,
+        client: &mut tokio_postgres::Client,
         migration: &MigrationFile,
+        policy: &LockRetryPolicy,
     ) -> MigrateResult<()> {
         for step in &migration.steps {
-            let sql = match step {
-                MigrationStep::Sql { sql, .. } => sql.clone(),
-                MigrationStep::DropLegacy { objects, .. } => objects
-                    .iter()
-                    .map(crate::step::LegacyObject::drop_sql)
-                    .collect::<Vec<_>>()
-                    .join(";\n"),
-                MigrationStep::Rust { name, .. } => {
-                    return Err(MigrationError::ShadowDatabaseError(format!(
-                        "step '{name}' is a Rust data step, which shadow databases cannot run; use migrator_builder() and register it"
-                    )));
-                }
+            let Some(sql) = step.sql_batch() else {
+                return Err(MigrationError::ShadowDatabaseError(format!(
+                    "step '{}' is a Rust data step, which shadow databases cannot run; use migrator_builder() and register it",
+                    step.name()
+                )));
             };
-            client
-                .batch_execute(&sql)
-                .await
-                .map_err(|e| db_error(&format!("step '{}'", step.name()), &e))?;
+            let context = format!("step '{}'", step.name());
+            let outcome = run_step(client, &sql, step.transactional(), policy).await;
+            // Like deploy, no step sees another step's session settings
+            // (`SET search_path`, ...). A failed transaction has already
+            // rolled back, so the reset can run.
+            let reset = client.batch_execute("RESET ALL").await;
+            outcome.map_err(|e| db_error(&context, &e))?;
+            reset.map_err(|e| db_error("reset session after step", &e))?;
         }
         Ok(())
+    }
+
+    /// One step: in a transaction with `SET LOCAL lock_timeout`, or (not
+    /// transactional) as one plain batch after a session `lock_timeout`.
+    async fn run_step(
+        client: &mut tokio_postgres::Client,
+        sql: &str,
+        transactional: bool,
+        policy: &LockRetryPolicy,
+    ) -> Result<(), tokio_postgres::Error> {
+        if transactional {
+            let tx = client.transaction().await?;
+            tx.batch_execute(&policy.lock_timeout_sql()).await?;
+            if !sql.is_empty() {
+                tx.batch_execute(sql).await?;
+            }
+            tx.commit().await
+        } else {
+            client
+                .batch_execute(&format!("SET lock_timeout = '{}ms'", policy.timeout_ms()))
+                .await?;
+            if sql.is_empty() {
+                return Ok(());
+            }
+            client.batch_execute(sql).await
+        }
     }
 
     #[cfg(test)]
@@ -523,6 +677,9 @@ mod pg {
 pub struct ShadowDatabaseManager {
     config: ShadowConfig,
     active_shadows: Vec<String>,
+    /// Per shadow handed out by `create_shadow`: its name and the flag
+    /// `cleanup_all` sets when it drops that database.
+    handles: Vec<(String, Arc<AtomicBool>)>,
 }
 
 impl ShadowDatabaseManager {
@@ -531,13 +688,19 @@ impl ShadowDatabaseManager {
         Self {
             config,
             active_shadows: Vec::new(),
+            handles: Vec::new(),
         }
     }
 
-    /// Create a new shadow database.
+    /// Create a new shadow database. When [`cleanup_all`](Self::cleanup_all)
+    /// drops it, the returned value's state becomes `Dropped`.
     pub fn create_shadow(&mut self) -> ShadowDatabase {
         let shadow = ShadowDatabase::new(self.config.clone());
         self.active_shadows.push(shadow.name().to_string());
+        self.handles.push((
+            shadow.name().to_string(),
+            Arc::clone(&shadow.dropped_by_manager),
+        ));
         shadow
     }
 
@@ -549,12 +712,19 @@ impl ShadowDatabaseManager {
     /// Databases the manager did not create but that carry the prefix (left
     /// over from a crashed run) are dropped too.
     ///
+    /// A [`ShadowDatabase`] from this manager's
+    /// [`create_shadow`](Self::create_shadow) reports `Dropped` afterwards.
+    /// One created any other way (`ShadowDatabase::new`) is not told: its
+    /// [`state`](ShadowDatabase::state) stays `Ready` although the database
+    /// is gone.
+    ///
     /// Without the `postgres` feature this always returns
     /// [`MigrationError::ExecutionUnavailable`].
     pub async fn cleanup_all(&mut self) -> MigrateResult<()> {
         #[cfg(feature = "postgres")]
         {
             pg::validate_prefix(&self.config.prefix)?;
+            self.config.validate_base_url()?;
             let admin = pg::admin_client(&self.config).await?;
             let rows = admin
                 .query(
@@ -579,7 +749,15 @@ impl ShadowDatabaseManager {
                     quote_identifier(&name)
                 );
                 match admin.batch_execute(&sql).await {
-                    Ok(()) => self.active_shadows.retain(|n| n != &name),
+                    Ok(()) => {
+                        self.active_shadows.retain(|n| n != &name);
+                        for (handle_name, dropped) in &self.handles {
+                            if handle_name == &name {
+                                dropped.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        self.handles.retain(|(n, _)| n != &name);
+                    }
                     Err(e) => {
                         first_error.get_or_insert_with(|| {
                             pg::db_error(&format!("drop shadow database '{name}'"), &e)
@@ -986,6 +1164,39 @@ mod tests {
         let err = manager.cleanup_all().await.unwrap_err();
         assert!(matches!(err, MigrationError::ExecutionUnavailable(_)));
         assert_eq!(manager.active_shadows().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn key_value_base_is_refused() {
+        let config = ShadowConfig::new("host=localhost dbname=app user=me");
+        let err = config.validate_base_url().unwrap_err();
+        assert!(
+            matches!(&err, MigrationError::ShadowDatabaseError(m) if m.contains("key=value")),
+            "{err:?}"
+        );
+        assert!(
+            ShadowConfig::new("postgres://me@localhost/app")
+                .validate_base_url()
+                .is_ok()
+        );
+        #[cfg(feature = "postgres")]
+        {
+            let mut shadow = ShadowDatabase::new(config.clone());
+            let err = shadow.create().await.unwrap_err();
+            assert!(
+                matches!(&err, MigrationError::ShadowDatabaseError(m) if m.contains("key=value")),
+                "{err:?}"
+            );
+            assert_eq!(shadow.state(), ShadowState::NotCreated);
+            let err = ShadowDatabaseManager::new(config)
+                .cleanup_all()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, MigrationError::ShadowDatabaseError(m) if m.contains("key=value")),
+                "{err:?}"
+            );
+        }
     }
 
     #[cfg(feature = "postgres")]

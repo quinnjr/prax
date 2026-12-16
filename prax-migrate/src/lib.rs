@@ -252,7 +252,10 @@ pub use resolution::{
     ConflictStrategy, Resolution, ResolutionAction, ResolutionBuilder, ResolutionConfig,
     ResolutionCounts, ResolutionWarning,
 };
-pub use retry::{LockRetryPolicy, is_retryable_sql_state};
+pub use retry::{
+    LOCK_RETRIES_ENV, LOCK_TIMEOUT_ENV, LockRetryPolicy, MAX_LOCK_TIMEOUT_MS,
+    is_retryable_sql_state, is_valid_lock_timeout_ms,
+};
 pub use shadow::{
     FieldDrift, IndexDrift, SchemaDrift, ShadowConfig, ShadowDatabase, ShadowDatabaseManager,
     ShadowDiffResult, ShadowState, detect_drift,
