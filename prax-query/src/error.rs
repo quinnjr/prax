@@ -343,6 +343,12 @@ impl QueryError {
         self.sqlstate.as_deref()
     }
 
+    /// Alias of [`sqlstate`](Self::sqlstate): the SQLSTATE of the database
+    /// error behind this one, e.g. `Some("55P03")`.
+    pub fn sql_state(&self) -> Option<&str> {
+        self.sqlstate()
+    }
+
     /// Record the SQLSTATE of the database error behind this one (see
     /// [`sqlstate`](Self::sqlstate)).
     pub fn with_sqlstate(mut self, sqlstate: impl Into<String>) -> Self {
@@ -996,5 +1002,17 @@ mod tests {
             .source()
             .expect("source() should return the chained error");
         assert!(src.to_string().contains("boom"));
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    /// Carrying a SQLSTATE must not grow `QueryError` (measured before the
+    /// `sql_state` accessor was added; the code lives in an `Option<String>`).
+    #[test]
+    fn query_error_size_unchanged() {
+        assert_eq!(std::mem::size_of::<QueryError>(), 240);
     }
 }

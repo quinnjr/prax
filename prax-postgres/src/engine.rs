@@ -94,6 +94,25 @@ impl PgEngine {
         Ok(())
     }
 
+    /// Run `sql` (which may hold several `;`-separated statements) with the
+    /// simple-query protocol, discarding any rows.
+    ///
+    /// On the transaction-bound engine that `transaction` hands its closure
+    /// it runs on the pinned transaction connection, so it is part of that
+    /// transaction. Otherwise it runs on a pooled connection. Errors carry
+    /// the server's SQLSTATE ([`QueryError::sql_state`]).
+    ///
+    /// No parameters are bound: the caller is responsible for the SQL text.
+    pub async fn batch_execute(&self, sql: &str) -> QueryResult<()> {
+        trace!(sql = %sql, "Executing batch SQL");
+        if let Some(tx) = &self.tx_conn {
+            tx.batch_execute(sql).await.map_err(map_driver_err)
+        } else {
+            let conn = self.pool.get().await.map_err(checkout_error)?;
+            conn.batch_execute(sql).await.map_err(map_driver_err)
+        }
+    }
+
     /// Convert filter values to PostgreSQL parameters.
     #[allow(clippy::result_large_err)]
     fn to_params(
