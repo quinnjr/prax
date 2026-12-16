@@ -8,7 +8,9 @@ use std::time::Instant;
 use prax_postgres::{PgConfig, PgEngine, PgPoolBuilder, PgRecycling};
 
 use crate::adopt::AdoptionConfig;
-use crate::engine::{MigrationConfig, MigrationEngine, MigrationResult, MigrationStatus};
+use crate::engine::{
+    MigrationConfig, MigrationEngine, MigrationResult, MigrationStatus, refuse_rollback_of_unrun,
+};
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::{EventData, EventType, MigrationEvent};
 use crate::event_store::MigrationEventStore;
@@ -19,7 +21,8 @@ use crate::state::MigrationState;
 use crate::step::MigrationStep;
 
 use super::adopt::{
-    AdoptionPlan, AdoptionVerifier, EntrySetVerifier, adopt, adoption_reason, plan_adoption,
+    AdoptionPlan, AdoptionVerifier, EntrySetVerifier, adopt, adoption_reason, legacy_applied_at,
+    plan_adoption,
 };
 use super::executor::{DataStepFn, PgExecutor, unregistered_step_message};
 use super::lock::pg_advisory_lock;
@@ -163,7 +166,7 @@ impl PgMigratorBuilder {
         let executor = Arc::new(PgExecutor::new(
             store.clone(),
             config.clone(),
-            self.lock_retry,
+            self.lock_retry.clone(),
             data_steps.clone(),
         ));
         let engine_config = MigrationConfig::new()
@@ -182,6 +185,7 @@ impl PgMigratorBuilder {
             dry_run: self.dry_run,
             adoption: self.adoption,
             adoption_verifiers,
+            lock_retry: self.lock_retry,
         })
     }
 }
@@ -203,6 +207,7 @@ pub struct PgMigrator {
     dry_run: bool,
     adoption: Option<AdoptionConfig>,
     adoption_verifiers: Vec<Arc<dyn AdoptionVerifier>>,
+    lock_retry: LockRetryPolicy,
 }
 
 impl PgMigrator {
@@ -249,10 +254,46 @@ impl PgMigrator {
                         "adoption planned without an adoption config",
                     ));
                 };
-                adopt(&self.store, config, &baseline).await?;
+                adopt(&self.store, config, &baseline, &self.lock_retry).await?;
                 Ok(Some(baseline.id))
             }
         }
+    }
+
+    /// Like [`prepare_locked`](Self::prepare_locked), for operations other
+    /// than `deploy`: a legacy table is adopted only by `deploy`, so when one
+    /// is waiting to be adopted this refuses and changes nothing. Also used
+    /// read-only (dry run), where it never initialises.
+    async fn prepare_locked_without_adoption(&self, initialize: bool) -> MigrateResult<()> {
+        match self.plan_adoption().await? {
+            AdoptionPlan::Nothing => {
+                if initialize {
+                    MigrationHistoryRepository::initialize(&self.store).await?;
+                }
+                Ok(())
+            }
+            AdoptionPlan::Adopt { .. } => {
+                let table = self
+                    .adoption
+                    .as_ref()
+                    .map(|c| self.store.qualify(&c.legacy_table))
+                    .unwrap_or_default();
+                Err(MigrationError::InvalidMigration(format!(
+                    "legacy table {table} not yet adopted; run deploy first"
+                )))
+            }
+        }
+    }
+
+    /// `applied_at` reported for a baseline that adoption would take over:
+    /// the legacy table's latest `applied_at` if it records one, otherwise
+    /// the Unix epoch, so the value is stable across calls.
+    async fn pending_adoption_applied_at(&self) -> MigrateResult<time::OffsetDateTime> {
+        let recorded = match &self.adoption {
+            Some(config) => legacy_applied_at(&self.store, config).await?,
+            None => None,
+        };
+        Ok(recorded.unwrap_or(time::OffsetDateTime::UNIX_EPOCH))
     }
 
     /// Fail if a pending migration has a `Rust` step with no registered
@@ -362,10 +403,12 @@ impl PgMigrator {
             return self.engine.status().await;
         }
         let applied: Vec<MigrationRecord> = match adoption {
+            // `applied_at`: the legacy table's latest `applied_at`, else the
+            // Unix epoch (a fixed value, never "now").
             AdoptionPlan::Adopt { baseline, .. } => vec![MigrationRecord {
                 id: baseline.id.clone(),
                 checksum: baseline.checksum.clone(),
-                applied_at: time::OffsetDateTime::now_utc(),
+                applied_at: self.pending_adoption_applied_at().await?,
                 duration_ms: 0,
                 rolled_back: false,
             }],
@@ -409,7 +452,7 @@ impl PgMigrator {
     ///   applied or partially applied.
     pub async fn resolve(&self, id: &str, as_applied: bool, reason: &str) -> MigrateResult<()> {
         let _lock = self.lock().await?;
-        self.prepare_locked().await?;
+        self.prepare_locked_without_adoption(true).await?;
 
         let state = MigrationState::from_events(self.store.get_events(id).await?);
         let old_checksum = state
@@ -465,28 +508,18 @@ impl PgMigrator {
     /// dry-run mode the id is returned without running anything.
     pub async fn rollback_last(&self) -> MigrateResult<Option<String>> {
         let _lock = self.lock().await?;
-        if self.dry_run {
-            match self.plan_adoption().await? {
-                // After adoption the baseline is the only applied migration.
-                AdoptionPlan::Adopt { baseline, .. } => {
-                    if baseline.down_sql.trim().is_empty() {
-                        return Err(MigrationError::NoDownMigration(baseline.id.clone()));
-                    }
-                    return Ok(Some(baseline.id.clone()));
-                }
-                AdoptionPlan::Nothing => {
-                    if !self.store.event_log_exists().await? {
-                        return Ok(None);
-                    }
-                }
-            }
-        } else {
-            self.prepare_locked().await?;
+        self.prepare_locked_without_adoption(!self.dry_run).await?;
+        if self.dry_run && !self.store.event_log_exists().await? {
+            return Ok(None);
         }
 
         let Some(last) = self.store.get_last_applied().await? else {
             return Ok(None);
         };
+        let events = self.store.get_events(&last.id).await?;
+        // A baselined or adopted migration was never run by prax: refuse,
+        // in a dry run too.
+        refuse_rollback_of_unrun(&events, &last.id)?;
         let file = self.find_file(&last.id).await?;
         if file.down_sql.trim().is_empty() {
             return Err(MigrationError::NoDownMigration(last.id));
@@ -497,7 +530,6 @@ impl PgMigrator {
 
         // The event the rollback undoes: the last `Applied`, or for a
         // migration applied by resolution, its latest event.
-        let events = self.store.get_events(&last.id).await?;
         let parent_event_id = events
             .iter()
             .rev()

@@ -179,6 +179,42 @@ impl MigrationState {
     }
 }
 
+/// If `migration_id` is applied only because a `Resolved` "baseline" or
+/// "adopted" event says so, that resolution type; `None` otherwise.
+///
+/// Such a migration was never run by prax (its changes came from elsewhere),
+/// so rolling it back would run a `down.sql` against a schema prax never
+/// built. `events` may contain other migrations' events.
+pub fn applied_without_running<'a>(
+    events: &'a [MigrationEvent],
+    migration_id: &str,
+) -> Option<&'a str> {
+    let mut source = None;
+    for event in events.iter().filter(|e| e.migration_id == migration_id) {
+        match (&event.event_type, &event.event_data) {
+            (EventType::Applied, _) | (EventType::RolledBack, _) => {
+                source = None;
+            }
+            (
+                EventType::Resolved,
+                EventData::Resolved {
+                    resolution_type, ..
+                },
+            ) => match resolution_type.as_str() {
+                "baseline" | "adopted" => {
+                    source = Some(resolution_type.as_str());
+                }
+                "applied" | "rolled_back" => {
+                    source = None;
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    source
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,5 +718,31 @@ mod tests {
                 prop_assert_eq!(&status.checksum, "resolved_checksum");
             }
         }
+    }
+
+    #[test]
+    fn applied_without_running_tracks_the_latest_applying_event() {
+        let adopted = vec![resolved_event(1, "m1", "adopted")];
+        assert_eq!(applied_without_running(&adopted, "m1"), Some("adopted"));
+        assert_eq!(applied_without_running(&adopted, "m2"), None);
+
+        let baseline = vec![resolved_event(1, "m1", "baseline")];
+        assert_eq!(applied_without_running(&baseline, "m1"), Some("baseline"));
+
+        // Resolved as rolled back, then re-marked applied by an operator:
+        // no longer an adoption.
+        let reresolved = vec![
+            resolved_event(1, "m1", "adopted"),
+            resolved_event(2, "m1", "rolled_back"),
+            resolved_event(3, "m1", "applied"),
+        ];
+        assert_eq!(applied_without_running(&reresolved, "m1"), None);
+
+        // A checksum resolution does not change where the applied state came from.
+        let checksum = vec![
+            resolved_event(1, "m1", "adopted"),
+            resolved_event(2, "m1", "checksum"),
+        ];
+        assert_eq!(applied_without_running(&checksum, "m1"), Some("adopted"));
     }
 }

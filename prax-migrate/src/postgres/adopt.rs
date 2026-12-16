@@ -4,9 +4,10 @@
 //! adoption transaction, run by [`PgMigrator`](super::PgMigrator) under its
 //! advisory lock before the event log is initialised.
 //!
-//! Detection reads only `information_schema.columns` of the migrator's own
-//! schema, so a tracking table in another schema never counts. Verification
-//! runs every verifier in a `READ ONLY` transaction. Adoption itself runs no
+//! Detection reads only `pg_catalog` entries of the migrator's own schema,
+//! so a tracking table in another schema never counts, and the answer does
+//! not depend on column privileges. Verification runs every verifier in a
+//! `READ ONLY` transaction. Adoption itself runs no
 //! DDL other than renaming the legacy table and creating the event log.
 
 use std::sync::Arc;
@@ -15,13 +16,15 @@ use async_trait::async_trait;
 use prax_postgres::PgEngine;
 use prax_query::row::{FromRow, RowError, RowRef};
 use prax_query::traits::{Model, QueryEngine};
+use time::OffsetDateTime;
 
-use crate::adopt::{AdoptionConfig, entry_set_problems};
+use crate::adopt::{AdoptionConfig, config_problems, entry_set_problems};
 use crate::bootstrap::TrackingTableShape;
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::{EventData, EventType};
 use crate::event_store::MigrationEventStore;
 use crate::file::MigrationFile;
+use crate::retry::{LockRetryPolicy, is_retryable_sql_state};
 
 use super::executor::in_transaction;
 use super::store::{PgMigrationStore, quote_ident};
@@ -227,7 +230,14 @@ pub(super) async fn plan_adoption(
             ))
         })?;
 
-    let mut problems = config_problems(store, config, files, &baseline).await?;
+    let rename_target_exists = store.relation_exists(&config.rename_to).await?;
+    let mut problems = config_problems(
+        config,
+        files,
+        &baseline,
+        store.table(),
+        rename_target_exists,
+    );
     problems.extend(run_verifiers(store, config, &baseline, verifiers).await?);
     if !problems.is_empty() {
         return Err(refuse(format!(
@@ -243,46 +253,6 @@ pub(super) async fn plan_adoption(
     })
 }
 
-/// Problems with the adoption setup itself, independent of verifiers.
-async fn config_problems(
-    store: &PgMigrationStore,
-    config: &AdoptionConfig,
-    files: &[MigrationFile],
-    baseline: &MigrationFile,
-) -> MigrateResult<Vec<String>> {
-    let mut problems = Vec::new();
-    if !baseline.baseline {
-        problems.push(format!(
-            "migration '{}' is not marked `baseline = true` in its manifest",
-            baseline.id
-        ));
-    }
-    let earlier: Vec<&str> = files
-        .iter()
-        .take_while(|f| f.id != baseline.id)
-        .map(|f| f.id.as_str())
-        .collect();
-    if !earlier.is_empty() {
-        problems.push(format!(
-            "migrations ordered before baseline '{}' would never be adopted: {}",
-            baseline.id,
-            earlier.join(", ")
-        ));
-    }
-    if config.rename_to == store.table() || config.rename_to == config.legacy_table {
-        problems.push(format!(
-            "rename target `{}` must differ from the legacy table and the event log",
-            config.rename_to
-        ));
-    } else if store.relation_exists(&config.rename_to).await? {
-        problems.push(format!(
-            "rename target {} already exists",
-            store.qualify(&config.rename_to)
-        ));
-    }
-    Ok(problems)
-}
-
 /// Run every verifier in one `READ ONLY` transaction; collect all problems.
 async fn run_verifiers(
     store: &PgMigrationStore,
@@ -290,13 +260,15 @@ async fn run_verifiers(
     baseline: &MigrationFile,
     verifiers: &[Arc<dyn AdoptionVerifier>],
 ) -> MigrateResult<Vec<String>> {
-    // The schema name as a string literal holding a quoted identifier.
-    // `pg_temp` is listed last so a session temp table cannot shadow the
-    // legacy table (unlisted, it would be searched first).
+    // The schema name as a string literal holding a quoted identifier. The
+    // path is only the migrator's schema plus the system schemas: nothing
+    // from the session's own path can shadow the legacy table, and
+    // `pg_temp` is listed last so a temp table cannot either (unlisted, it
+    // would be searched first).
     let path_head = quote_ident(store.schema()).replace('\'', "''");
     let setup = format!(
         "SET TRANSACTION READ ONLY; \
-         SELECT set_config('search_path', '{path_head}, ' || current_setting('search_path') || ', pg_temp', true);"
+         SELECT set_config('search_path', '{path_head}, pg_catalog, pg_temp', true);"
     );
     in_transaction(store.engine(), |tx| async move {
         tx.batch_execute(&setup)
@@ -332,17 +304,46 @@ pub(super) fn adoption_reason(config: &AdoptionConfig, entries: usize) -> String
 /// Adopt the verified legacy table, in one transaction: rename it, create
 /// the event log, record the baseline as adopted. Under the advisory lock.
 ///
-/// The rename takes an `ACCESS EXCLUSIVE` lock on the legacy table, so the
-/// entries are read again afterwards: a legacy runner that committed between
-/// verification and the rename aborts the adoption instead of being lost.
+/// The transaction runs under the policy's `lock_timeout`. When the rename
+/// cannot get its `ACCESS EXCLUSIVE` lock in time (or deadlocks), the whole
+/// transaction is rolled back and retried per `policy`, like a migration
+/// step; after the last retry the error is returned and nothing has changed.
+///
+/// The entries are read again after the rename, under its lock: a legacy
+/// runner that committed between verification and the rename aborts the
+/// adoption instead of being lost.
 pub(super) async fn adopt(
     store: &PgMigrationStore,
     config: &AdoptionConfig,
     baseline: &MigrationFile,
+    policy: &LockRetryPolicy,
+) -> MigrateResult<()> {
+    let mut retries_left = policy.retries;
+    loop {
+        let err = match adopt_once(store, config, baseline, policy).await {
+            Ok(()) => {
+                return Ok(());
+            }
+            Err(err) => err,
+        };
+        if retries_left == 0 || !is_retryable_sql_state(err.sqlstate()) {
+            return Err(err);
+        }
+        retries_left -= 1;
+        tokio::time::sleep(policy.backoff).await;
+    }
+}
+
+async fn adopt_once(
+    store: &PgMigrationStore,
+    config: &AdoptionConfig,
+    baseline: &MigrationFile,
+    policy: &LockRetryPolicy,
 ) -> MigrateResult<()> {
     let renamed = store.qualify(&config.rename_to);
     let rename = format!(
-        "ALTER TABLE {} RENAME TO {}",
+        "{};\nALTER TABLE {} RENAME TO {}",
+        policy.lock_timeout_sql(),
         store.qualify(&config.legacy_table),
         quote_ident(&config.rename_to)
     );
@@ -377,4 +378,51 @@ pub(super) async fn adopt(
         Ok(())
     })
     .await
+}
+
+/// Row shape for an optional epoch-microseconds value.
+struct MicrosRow(Option<i64>);
+
+impl Model for MicrosRow {
+    const MODEL_NAME: &'static str = "LegacyAppliedAt";
+    const TABLE_NAME: &'static str = "legacy";
+    const PRIMARY_KEY: &'static [&'static str] = &["us"];
+    const COLUMNS: &'static [&'static str] = &["us"];
+}
+
+impl FromRow for MicrosRow {
+    fn from_row(row: &impl RowRef) -> Result<Self, RowError> {
+        Ok(MicrosRow(row.get_i64_opt("us")?))
+    }
+}
+
+/// When the legacy runner last applied a migration: the latest
+/// `applied_at` in the legacy table, if it has a timestamp or date column of
+/// that name and any non-NULL value. Read-only.
+pub(super) async fn legacy_applied_at(
+    store: &PgMigrationStore,
+    config: &AdoptionConfig,
+) -> MigrateResult<Option<OffsetDateTime>> {
+    let columns = store.table_columns(&config.legacy_table).await?;
+    let dated = columns
+        .iter()
+        .any(|(c, t)| c == "applied_at" && (t.starts_with("timestamp") || t == "date"));
+    if !dated {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT (EXTRACT(EPOCH FROM max(\"applied_at\")) * 1000000)::bigint AS us FROM {}",
+        store.qualify(&config.legacy_table)
+    );
+    let row: MicrosRow = store
+        .engine()
+        .query_one(&sql, Vec::new())
+        .await
+        .map_err(MigrationError::from)?;
+    let Some(micros) = row.0 else {
+        return Ok(None);
+    };
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1_000)
+        .map(Some)
+        .map_err(|e| MigrationError::Database(format!("legacy applied_at out of range: {e}")))
 }

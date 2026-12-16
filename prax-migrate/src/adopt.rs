@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::error::{MigrateResult, MigrationError};
+use crate::file::MigrationFile;
 use crate::step::LegacyObject;
 
 /// Default name the legacy table is renamed to.
@@ -145,6 +146,52 @@ pub fn entry_set_problems(config: &AdoptionConfig, actual: &[Option<String>]) ->
     problems
 }
 
+/// Problems with the adoption setup itself, independent of the database's
+/// contents: the baseline must be marked `baseline = true` and be the first
+/// of `files` (anything ordered before it could never be adopted), and
+/// `rename_to` must be free and differ from the legacy table and the event
+/// log (`event_log_table`). `rename_target_exists` says whether a relation
+/// named `rename_to` already exists in the schema.
+pub fn config_problems(
+    config: &AdoptionConfig,
+    files: &[MigrationFile],
+    baseline: &MigrationFile,
+    event_log_table: &str,
+    rename_target_exists: bool,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if !baseline.baseline {
+        problems.push(format!(
+            "migration '{}' is not marked `baseline = true` in its manifest",
+            baseline.id
+        ));
+    }
+    let earlier: Vec<&str> = files
+        .iter()
+        .take_while(|f| f.id != baseline.id)
+        .map(|f| f.id.as_str())
+        .collect();
+    if !earlier.is_empty() {
+        problems.push(format!(
+            "migrations ordered before baseline '{}' would never be adopted: {}",
+            baseline.id,
+            earlier.join(", ")
+        ));
+    }
+    if config.rename_to == event_log_table || config.rename_to == config.legacy_table {
+        problems.push(format!(
+            "rename target `{}` must differ from the legacy table and the event log",
+            config.rename_to
+        ));
+    } else if rename_target_exists {
+        problems.push(format!(
+            "rename target `{}` already exists",
+            config.rename_to
+        ));
+    }
+    problems
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +277,75 @@ mod tests {
     fn empty_expected_set_is_a_problem() {
         let problems = entry_set_problems(&config(&[]), &[]);
         assert_eq!(problems.len(), 1, "{problems:?}");
+    }
+
+    fn file(id: &str, baseline: bool) -> MigrationFile {
+        let mut f = MigrationFile::new(
+            id,
+            "m",
+            crate::sql::MigrationSql {
+                up: "SELECT 1;".to_string(),
+                down: String::new(),
+                warnings: Vec::new(),
+            },
+        );
+        f.baseline = baseline;
+        f
+    }
+
+    #[test]
+    fn valid_setup_has_no_config_problems() {
+        let files = vec![file("1", true), file("2", false)];
+        let problems = config_problems(
+            &config(&["a"]),
+            &files,
+            &files[0],
+            "_prax_migrations",
+            false,
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn baseline_not_marked_is_a_config_problem() {
+        let files = vec![file("1", false)];
+        let problems = config_problems(
+            &config(&["a"]),
+            &files,
+            &files[0],
+            "_prax_migrations",
+            false,
+        );
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("baseline = true"), "{problems:?}");
+    }
+
+    #[test]
+    fn migrations_before_baseline_are_a_config_problem() {
+        let files = vec![file("0a", false), file("0b", false), file("1", true)];
+        let problems = config_problems(
+            &config(&["a"]),
+            &files,
+            &files[2],
+            "_prax_migrations",
+            false,
+        );
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("0a, 0b"), "{problems:?}");
+    }
+
+    #[test]
+    fn existing_or_clashing_rename_target_is_a_config_problem() {
+        let files = vec![file("1", true)];
+        let problems =
+            config_problems(&config(&["a"]), &files, &files[0], "_prax_migrations", true);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("already exists"), "{problems:?}");
+
+        let mut clash = config(&["a"]);
+        clash.rename_to = "_prax_migrations".to_string();
+        let problems = config_problems(&clash, &files, &files[0], "_prax_migrations", true);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("must differ"), "{problems:?}");
     }
 }

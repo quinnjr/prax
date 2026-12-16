@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use prax_migrate::adopt::AdoptionConfig;
 use prax_migrate::event::{EventData, EventType};
 use prax_migrate::postgres::{AdoptionVerifier, PgMigrator, PgMigratorBuilder};
-use prax_migrate::{MigrateResult, MigrationError, MigrationFile};
+use prax_migrate::{LockRetryPolicy, MigrateResult, MigrationError, MigrationFile};
 use prax_postgres::{PgEngine, PgPoolBuilder};
 use prax_query::traits::QueryEngine;
 use tempfile::TempDir;
@@ -147,6 +147,24 @@ impl Env {
             LEGACY_FILES.iter().map(|s| s.to_string()).collect(),
             BASELINE_ID,
         )
+    }
+
+    /// Give both migrations a `down.sql`; the baseline's would drop
+    /// `sentinel`, a table prax never created.
+    fn write_down_sql(&self) {
+        std::fs::write(
+            self.dir
+                .path()
+                .join(format!("{BASELINE_ID}_baseline"))
+                .join("down.sql"),
+            format!("DROP TABLE {};", self.t("sentinel")),
+        )
+        .unwrap();
+        std::fs::write(
+            self.dir.path().join(format!("{M2_ID}_m2")).join("down.sql"),
+            format!("DROP TABLE {};", self.t("m2_t")),
+        )
+        .unwrap();
     }
 
     async fn teardown(self) {
@@ -637,11 +655,9 @@ async fn status_and_dry_run_report_adoption_without_mutating() {
     );
     assert_eq!(result.baselined_migrations, vec![BASELINE_ID.to_string()]);
     assert!(migrator.history().await.unwrap().is_empty());
-    // The baseline has no down.sql: rolling back after adoption would fail.
-    assert!(matches!(
-        dry.rollback_last().await,
-        Err(MigrationError::NoDownMigration(id)) if id == BASELINE_ID
-    ));
+    // Only deploy adopts: a dry-run rollback refuses before adoption.
+    let msg = expect_invalid(dry.rollback_last().await);
+    assert!(msg.contains("not yet adopted"), "{msg}");
     assert_untouched(&env, "_prax_migrations").await;
 
     env.teardown().await;
@@ -673,6 +689,278 @@ async fn read_only_paths_report_verification_failure() {
         .unwrap();
     expect_invalid(dry.deploy().await);
     assert_untouched(&env, "_prax_migrations").await;
+
+    env.teardown().await;
+}
+
+#[tokio::test]
+async fn rollback_and_resolve_refuse_before_adoption() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    env.legacy_table(&LEGACY_FILES).await;
+    env.exec(&format!("CREATE TABLE {} (id INT)", env.t("sentinel")))
+        .await;
+    env.write_migrations();
+    env.write_down_sql();
+
+    let migrator = env
+        .migrator()
+        .adoption(env.adoption())
+        .build()
+        .await
+        .unwrap();
+    let msg = expect_invalid(migrator.rollback_last().await);
+    assert!(msg.contains("not yet adopted"), "{msg}");
+    assert!(msg.contains("run deploy first"), "{msg}");
+    let msg = expect_invalid(migrator.resolve(M2_ID, true, "manual").await);
+    assert!(msg.contains("not yet adopted"), "{msg}");
+    let msg = expect_invalid(migrator.resolve(BASELINE_ID, false, "manual").await);
+    assert!(msg.contains("not yet adopted"), "{msg}");
+
+    assert_untouched(&env, "_prax_migrations").await;
+    assert!(env.table_exists("sentinel").await);
+
+    env.teardown().await;
+}
+
+#[tokio::test]
+async fn rollback_of_adopted_baseline_refuses() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    env.legacy_table(&LEGACY_FILES).await;
+    env.exec(&format!("CREATE TABLE {} (id INT)", env.t("sentinel")))
+        .await;
+    env.write_migrations();
+    env.write_down_sql();
+
+    let migrator = env
+        .migrator()
+        .adoption(env.adoption())
+        .build()
+        .await
+        .unwrap();
+    migrator.deploy().await.unwrap();
+
+    // m2 was run by prax: it rolls back.
+    assert_eq!(
+        migrator.rollback_last().await.unwrap(),
+        Some(M2_ID.to_string())
+    );
+    assert!(!env.table_exists("m2_t").await);
+    let events_before = migrator.history().await.unwrap().len();
+
+    // The baseline was adopted, never run: refused, in a dry run too.
+    let dry = env
+        .migrator()
+        .adoption(env.adoption())
+        .dry_run(true)
+        .build()
+        .await
+        .unwrap();
+    let msg = expect_invalid(dry.rollback_last().await);
+    assert!(msg.contains("adopted"), "{msg}");
+    let msg = expect_invalid(migrator.rollback_last().await);
+    assert!(msg.contains("adopted"), "{msg}");
+    assert!(msg.contains(BASELINE_ID), "{msg}");
+
+    assert!(env.table_exists("sentinel").await, "baseline down.sql ran");
+    assert_eq!(migrator.history().await.unwrap().len(), events_before);
+
+    env.teardown().await;
+}
+
+#[tokio::test]
+async fn adoption_lock_timeout_retries_then_fails_untouched() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    env.legacy_table(&LEGACY_FILES).await;
+    env.write_migrations();
+
+    // Hold ACCESS SHARE on the legacy table from another connection: reads
+    // (and so verification) still work, but the rename's ACCESS EXCLUSIVE
+    // lock cannot be granted.
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder_engine = env.admin.clone();
+    let lock_sql = format!(
+        "LOCK TABLE {} IN ACCESS SHARE MODE",
+        env.t("_prax_migrations")
+    );
+    let holder = tokio::spawn(async move {
+        holder_engine
+            .transaction(move |tx| async move {
+                tx.batch_execute(&lock_sql).await?;
+                let _ = held_tx.send(());
+                let _ = release_rx.await;
+                Ok(())
+            })
+            .await
+    });
+    held_rx.await.expect("lock holder started");
+
+    let policy = LockRetryPolicy {
+        timeout: Duration::from_millis(100),
+        retries: 2,
+        backoff: Duration::from_millis(20),
+    };
+    let migrator = env
+        .migrator()
+        .adoption(env.adoption())
+        .lock_retry(policy)
+        .build()
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let err = migrator.deploy().await.unwrap_err();
+    let elapsed = started.elapsed();
+    assert_eq!(err.sqlstate(), Some("55P03"), "{err:?}");
+    // Three attempts of ~100ms each.
+    assert!(elapsed >= Duration::from_millis(300), "{elapsed:?}");
+
+    release_tx.send(()).unwrap();
+    holder.await.unwrap().unwrap();
+    assert_untouched(&env, "_prax_migrations").await;
+
+    env.teardown().await;
+}
+
+/// Commits a new row to the legacy table from another connection, after
+/// the entry set was verified and before the adoption transaction.
+struct LateLegacyInsert {
+    admin: PgEngine,
+    table: String,
+}
+
+#[async_trait]
+impl AdoptionVerifier for LateLegacyInsert {
+    async fn verify(
+        &self,
+        _engine: &PgEngine,
+        _config: &AdoptionConfig,
+        _baseline: &MigrationFile,
+    ) -> MigrateResult<Vec<String>> {
+        self.admin
+            .batch_execute(&format!(
+                "INSERT INTO {} (filename) VALUES ('004_late.sql')",
+                self.table
+            ))
+            .await
+            .map_err(MigrationError::from)?;
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn entry_set_changed_during_adoption_rolls_back_in_place() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    // The condukt case: the legacy table is `_prax_migrations` itself, so
+    // the event log is created at the very name the rename just freed.
+    let env = Env::new(&url).await;
+    env.legacy_table(&LEGACY_FILES).await;
+    env.write_migrations();
+
+    let migrator = env
+        .migrator()
+        .adoption(env.adoption())
+        .adoption_verifier(Arc::new(LateLegacyInsert {
+            admin: env.admin.clone(),
+            table: env.t("_prax_migrations"),
+        }))
+        .build()
+        .await
+        .unwrap();
+    let msg = expect_invalid(migrator.deploy().await);
+    assert!(msg.contains("changed during adoption"), "{msg}");
+    assert!(msg.contains("004_late.sql"), "{msg}");
+
+    // The rename was rolled back: the legacy table is in place with the
+    // late row, and there is no event log.
+    assert_untouched(&env, "_prax_migrations").await;
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*)::bigint AS n FROM {}",
+            env.t("_prax_migrations")
+        ))
+        .await,
+        4
+    );
+
+    env.teardown().await;
+}
+
+#[tokio::test]
+async fn status_reports_legacy_applied_at() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    env.legacy_table(&LEGACY_FILES).await;
+    env.exec(&format!(
+        "UPDATE {} SET applied_at = CASE filename \
+             WHEN '001_init.sql' THEN timestamptz '2024-05-01 00:00:00+00' \
+             ELSE timestamptz '2025-01-02 03:04:05+00' END",
+        env.t("_prax_migrations")
+    ))
+    .await;
+    env.write_migrations();
+
+    let migrator = env
+        .migrator()
+        .adoption(env.adoption())
+        .build()
+        .await
+        .unwrap();
+    let first = migrator.status().await.unwrap();
+    assert_eq!(
+        first.applied[0].applied_at,
+        time::macros::datetime!(2025-01-02 03:04:05 UTC)
+    );
+    let second = migrator.status().await.unwrap();
+    assert_eq!(first.applied[0].applied_at, second.applied[0].applied_at);
+
+    env.teardown().await;
+}
+
+#[tokio::test]
+async fn status_applied_at_without_legacy_timestamps_is_the_epoch() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    env.exec(&format!(
+        "CREATE TABLE {} (filename TEXT PRIMARY KEY)",
+        env.t("_prax_migrations")
+    ))
+    .await;
+    for f in LEGACY_FILES {
+        env.exec(&format!(
+            "INSERT INTO {} (filename) VALUES ('{}')",
+            env.t("_prax_migrations"),
+            f.replace('\'', "''")
+        ))
+        .await;
+    }
+    env.write_migrations();
+
+    let migrator = env
+        .migrator()
+        .adoption(env.adoption())
+        .build()
+        .await
+        .unwrap();
+    let status = migrator.status().await.unwrap();
+    assert_eq!(
+        status.applied[0].applied_at,
+        time::OffsetDateTime::UNIX_EPOCH
+    );
 
     env.teardown().await;
 }

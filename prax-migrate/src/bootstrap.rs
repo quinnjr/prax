@@ -29,14 +29,23 @@ SELECT EXISTS (
 "#;
 
 /// Generic shape probe: the columns of table `$2` in schema `$1`, with
-/// their data types. No rows means the table does not exist (or is not
-/// visible to the current user).
+/// their types (`format_type`, e.g. `boolean`, `text`,
+/// `timestamp with time zone`). No rows means there is no such table.
+///
+/// Reads `pg_catalog` rather than `information_schema`, so the answer does
+/// not depend on the current user's privileges on the table.
 pub const TABLE_COLUMNS_SQL: &str = r#"
-SELECT column_name::text AS column_name, data_type::text AS data_type
-FROM information_schema.columns
-WHERE table_schema = $1
-  AND table_name = $2
-ORDER BY ordinal_position;
+SELECT a.attname::text AS column_name,
+       format_type(a.atttypid, NULL)::text AS data_type
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = $1
+  AND c.relname = $2
+  AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+  AND a.attnum > 0
+  AND NOT a.attisdropped
+ORDER BY a.attnum;
 "#;
 
 /// What a migration tracking table is, judged by its columns.
@@ -202,8 +211,9 @@ mod tests {
     fn test_format_checks_are_schema_scoped() {
         assert!(CHECK_V1_FORMAT_SQL.contains("table_schema = $1"));
         assert!(CHECK_V2_FORMAT_SQL.contains("table_schema = $1"));
-        assert!(TABLE_COLUMNS_SQL.contains("table_schema = $1"));
-        assert!(TABLE_COLUMNS_SQL.contains("table_name = $2"));
+        assert!(TABLE_COLUMNS_SQL.contains("n.nspname = $1"));
+        assert!(TABLE_COLUMNS_SQL.contains("c.relname = $2"));
+        assert!(TABLE_COLUMNS_SQL.contains("pg_catalog"));
     }
 
     fn cols(pairs: &[(&str, &str)]) -> Vec<(String, String)> {

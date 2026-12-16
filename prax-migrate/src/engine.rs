@@ -688,6 +688,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
     pub async fn rollback(&self) -> MigrateResult<Option<String>> {
         if self.config.dry_run {
             if let Some(last) = self.history.get_last_applied().await? {
+                self.refuse_rollback_of_unrun(&last.id).await?;
                 return Ok(Some(format!("[DRY RUN] Would rollback: {}", last.id)));
             }
             return Ok(None);
@@ -697,6 +698,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
 
         let last = self.history.get_last_applied().await?;
         if let Some(record) = last {
+            self.refuse_rollback_of_unrun(&record.id).await?;
             // Find the migration file
             let files = self.file_manager.list_migrations().await?;
             let migration = files.into_iter().find(|f| f.id == record.id);
@@ -720,6 +722,13 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
         }
 
         Ok(None)
+    }
+
+    /// Fail if `id` is applied only by a baseline or adoption resolution:
+    /// prax never ran it, so its `down.sql` must not run either.
+    async fn refuse_rollback_of_unrun(&self, id: &str) -> MigrateResult<()> {
+        let events = self.event_store.get_events(id).await?;
+        refuse_rollback_of_unrun(&events, id)
     }
 
     /// Rollback a single migration.
@@ -973,6 +982,19 @@ fn data_loss_warnings(diff: &crate::diff::SchemaDiff) -> Vec<String> {
             .map(|note| crate::diff::append_sentence(note, proceed)),
     );
     warnings
+}
+
+/// Fail if `id` is applied only by a `Resolved` "baseline" or "adopted"
+/// event in `events`: prax never ran it, so rolling it back would run its
+/// `down.sql` against a schema prax did not build.
+pub(crate) fn refuse_rollback_of_unrun(events: &[MigrationEvent], id: &str) -> MigrateResult<()> {
+    match crate::state::applied_without_running(events, id) {
+        Some(resolution) => Err(MigrationError::InvalidMigration(format!(
+            "migration '{id}' is applied by a '{resolution}' resolution, not by running it; \
+             prax never ran it, so it refuses to roll it back"
+        ))),
+        None => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -1490,6 +1512,48 @@ mod tests {
             0,
             "record_rollback must not be called when execution never happened"
         );
+    }
+
+    #[tokio::test]
+    async fn test_rollback_refuses_adopted_migration_even_in_dry_run() {
+        let temp = tempfile::tempdir().unwrap();
+        write_migration(
+            temp.path(),
+            "20240101000000_baseline",
+            "CREATE TABLE users (id INT);",
+            "DROP TABLE users;",
+        )
+        .await;
+        for dry_run in [true, false] {
+            let history = StubHistory {
+                applied: vec![applied_record("20240101000000")],
+                ..Default::default()
+            };
+            let events = InMemoryEventStore::new();
+            events
+                .append_event(
+                    "20240101000000",
+                    EventType::Resolved,
+                    EventData::Resolved {
+                        resolution_type: "adopted".to_string(),
+                        old_checksum: None,
+                        new_checksum: None,
+                        reason: "adopted legacy table t (1 entries)".to_string(),
+                        resolved_by: None,
+                    },
+                )
+                .await
+                .unwrap();
+            let config = MigrationConfig::new()
+                .migrations_dir(temp.path())
+                .dry_run(dry_run);
+            let engine = MigrationEngine::new(config, history, events);
+            let err = engine.rollback().await.unwrap_err();
+            assert!(
+                matches!(&err, MigrationError::InvalidMigration(m) if m.contains("adopted")),
+                "dry_run={dry_run}: {err:?}"
+            );
+        }
     }
 
     #[tokio::test]
