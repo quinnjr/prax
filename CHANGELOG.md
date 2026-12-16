@@ -89,6 +89,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   event log's schema (`PgMigratorBuilder::schema`) on a TLS-aware session
   under the advisory lock. Migration SQL itself runs under the
   connection's `search_path`; objects in other schemas are not dropped.
+  `reset` loads the migration files and checks that every Rust step is
+  registered before it drops anything.
 - **migrate**: `pg_advisory_lock` on a dedicated session, released by closing
   the session when the `MigrationLock` drops. `statement_timeout`,
   `lock_timeout` and `idle_session_timeout` (PostgreSQL 14+) are cleared on

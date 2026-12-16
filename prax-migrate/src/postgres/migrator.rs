@@ -511,8 +511,17 @@ impl PgMigrator {
     /// event log and whatever migrations created there. Objects migrations
     /// created in other schemas (through the connection's `search_path` or
     /// qualified names) are **not** dropped. Refused in dry-run mode.
+    ///
+    /// Before the drop it runs every check that does not need the
+    /// database's state, so a failing one leaves the schema untouched: the
+    /// migration files load (no duplicate ids, valid manifests) and every
+    /// `Rust` step that will run is registered (after a reset nothing is
+    /// applied, so that is every migration a resolution does not skip or
+    /// baseline). `resolutions.toml` was already loaded by
+    /// [`PgMigratorBuilder::build`].
     pub async fn reset(&self) -> MigrateResult<MigrationResult> {
         self.refuse_in_dry_run("reset")?;
+        self.check_data_steps(&HashMap::new()).await?;
         let lock = self.lock().await?;
         self.recreate_schema_locked().await?;
         self.deploy_locked(&lock).await

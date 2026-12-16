@@ -1334,3 +1334,43 @@ async fn rollback_to_stops_when_the_lock_session_dies() {
     assert!(env.table_exists("b").await);
     env.teardown().await;
 }
+
+/// reset checks everything that does not need the database's state before
+/// it drops the schema: an unregistered Rust step or a duplicate migration
+/// id fails it with the schema intact.
+#[tokio::test]
+async fn reset_preflight_fails_before_dropping_the_schema() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_simple(
+        env.dir.path(),
+        "20240101000000_keep",
+        &format!("CREATE TABLE {} (id INT);", env.t("keep")),
+    );
+    let migrator = env.migrator().build().await.unwrap();
+    migrator.deploy().await.unwrap();
+
+    write_manifest(
+        env.dir.path(),
+        "20240102000000_rust",
+        "[[steps]]\nrust = \"unregistered\"\n",
+        &[],
+    );
+    let err = migrator.reset().await.unwrap_err();
+    assert!(
+        matches!(err, MigrationError::RustStepNeedsApplication { .. }),
+        "{err:?}"
+    );
+    assert!(env.table_exists("keep").await);
+    assert!(env.table_exists("_prax_migrations").await);
+    std::fs::remove_dir_all(env.dir.path().join("20240102000000_rust")).unwrap();
+
+    write_simple(env.dir.path(), "20240101000000_twin", "SELECT 1;");
+    let err = migrator.reset().await.unwrap_err();
+    assert!(err.to_string().contains("20240101000000"), "{err}");
+    assert!(env.table_exists("keep").await);
+    assert!(env.table_exists("_prax_migrations").await);
+    env.teardown().await;
+}
