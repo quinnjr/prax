@@ -24,6 +24,20 @@ pub enum MigrationError {
     #[error("Invalid migration: {0}")]
     InvalidMigration(String),
 
+    /// A pending migration has a Rust data step with no registered function.
+    /// Applications register steps with `PgMigratorBuilder::data_step`; the
+    /// CLI cannot, so it reports this as is.
+    #[error(
+        "migration '{migration_id}' has Rust data step '{step_name}'; apply it from the \
+         application with PgMigrator (the CLI cannot run Rust steps)"
+    )]
+    RustStepNeedsApplication {
+        /// Migration holding the step.
+        migration_id: String,
+        /// The unregistered step.
+        step_name: String,
+    },
+
     /// Migration checksum mismatch.
     #[error("Checksum mismatch for migration '{id}': expected {expected}, got {actual}")]
     ChecksumMismatch {
@@ -239,6 +253,19 @@ impl MigrationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_step_needs_application_display_is_exact() {
+        let err = MigrationError::RustStepNeedsApplication {
+            migration_id: "2026_x".to_string(),
+            step_name: "seed".to_string(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "migration '2026_x' has Rust data step 'seed'; apply it from the application \
+             with PgMigrator (the CLI cannot run Rust steps)"
+        );
+    }
 
     #[test]
     fn sqlstate_is_read_through_step_failed() {

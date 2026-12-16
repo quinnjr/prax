@@ -6,10 +6,10 @@ const devWorkflow = `# Generate a new migration from schema changes (does NOT ap
 prax migrate dev --name add_user_roles --create-only
 
 # This writes:
-#   prax/migrations/<timestamp>_add_user_roles/migration.sql
+#   prax/migrations/<timestamp>_add_user_roles/up.sql
 
 # Apply the SQL with an external tool, e.g.:
-psql "$DATABASE_URL" -f prax/migrations/<timestamp>_add_user_roles/migration.sql
+psql "$DATABASE_URL" -f prax/migrations/<timestamp>_add_user_roles/up.sql
 # (or: mysql ... / sqlite3 ...)
 
 # Regenerate the Prax client (never done automatically)
@@ -25,20 +25,23 @@ prax migrate status
 # "not yet implemented" for any pending migration.
 
 # Instead, apply each pending migration's SQL with an external tool:
-psql "$DATABASE_URL" -f prax/migrations/<timestamp>_add_user_roles/migration.sql`;
+psql "$DATABASE_URL" -f prax/migrations/<timestamp>_add_user_roles/up.sql`;
 
 const migrationFiles = `prax/
 ├── schema.prax          # Your schema definition
 └── migrations/          # Migration directory
     ├── 20240101_init/
-    │   └── migration.sql
+    │   └── up.sql
     ├── 20240115_add_posts/
-    │   └── migration.sql
+    │   └── up.sql
     └── 20240201_add_user_roles/
-        └── migration.sql
+        └── up.sql
 
-# Each migration.sql contains the raw SQL
-# that was generated from your schema changes`;
+# Each up.sql contains the raw SQL
+# that was generated from your schema changes.
+# A down.sql, when present, is run by \`prax migrate rollback\`.
+# Directories from older versions that hold a migration.sql
+# instead of up.sql are still read.`;
 ---
 
 <DocsLayout title="Migrations - Prax ORM">

@@ -406,13 +406,14 @@ async fn unregistered_rust_step_fails_before_any_apply() {
     let migrator = env.migrator().build().await.unwrap();
     let err = migrator.deploy().await.unwrap_err();
     match &err {
-        MigrationError::InvalidMigration(msg) => {
-            assert_eq!(
-                msg,
-                "unregistered data step 'unknown' in migration '20240102000000'"
-            );
+        MigrationError::RustStepNeedsApplication {
+            migration_id,
+            step_name,
+        } => {
+            assert_eq!(migration_id, "20240102000000");
+            assert_eq!(step_name, "unknown");
         }
-        other => panic!("expected InvalidMigration, got {other:?}"),
+        other => panic!("expected RustStepNeedsApplication, got {other:?}"),
     }
     assert!(!env.table_exists("first").await);
 

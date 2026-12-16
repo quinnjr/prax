@@ -37,7 +37,7 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
     let cwd = std::env::current_dir()?;
     let config = load_config(&cwd)?;
 
-    let migrations_dir = cwd.join(MIGRATIONS_DIR);
+    let migrations_dir = migrations_dir(&cwd, &config);
 
     let display_path = args
         .schema
@@ -58,14 +58,19 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 
     // 2. Check for pending migrations
     output::step(2, total_steps, "Checking migration status...");
-    let pending = check_pending_migrations(&migrations_dir)?;
-
-    if !pending.is_empty() {
-        output::list(&format!("{} pending migrations found:", pending.len()));
-        for migration in &pending {
-            output::list_item(&migration.display().to_string());
+    if pg::supports(&config.database.provider) {
+        // Informational only: the database may not exist yet (greenfield).
+        match pending_migrations(&cwd, &config).await {
+            Ok(pending) if !pending.is_empty() => {
+                output::list(&format!("{} pending migrations found:", pending.len()));
+                for id in &pending {
+                    output::list_item(id);
+                }
+                output::newline();
+            }
+            Ok(_) => {}
+            Err(e) => output::info(&format!("Could not read migration status: {e}")),
         }
-        output::newline();
     }
 
     // 3. Diff schema against database
@@ -92,12 +97,24 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
         return Ok(());
     };
     print_notes(&generated);
-    let migration_path = create_migration(&migrations_dir, &migration_name, migration_sql)?;
+    let migration_path = create_migration(
+        &migrations_dir,
+        &migration_name,
+        migration_sql,
+        generated.down_sql.as_deref(),
+    )?;
 
     // 5. Apply migration (if not --create-only)
     if !args.create_only {
         output::step(5, total_steps, "Applying migration...");
-        apply_migration(&migration_path, &config).await?;
+        if pg::supports(&config.database.provider) {
+            let url = get_database_url(&config)?;
+            let migrator = pg::build(&cwd, &config, &url, false).await?;
+            let result = migrator.deploy().await.map_err(cli_migrate_error)?;
+            report_deploy(&result, false);
+        } else {
+            apply_migration(&migration_path, &config).await?;
+        }
     } else {
         output::step(5, total_steps, "Skipping apply (--create-only)...");
     }
@@ -294,7 +311,10 @@ async fn run_status() -> CliResult<()> {
     output::header("Migration Status");
 
     let cwd = std::env::current_dir()?;
-    let _config = load_config(&cwd)?;
+    let config = load_config(&cwd)?;
+    if pg::supports(&config.database.provider) {
+        return run_status_pg(&cwd, &config).await;
+    }
     let migrations_dir = cwd.join(MIGRATIONS_DIR);
 
     // List all migrations
@@ -345,6 +365,50 @@ async fn run_status() -> CliResult<()> {
     output::kv("Applied", &applied_count.to_string());
     output::kv("Pending", &pending_count.to_string());
 
+    Ok(())
+}
+
+/// Ids of the migrations not yet applied, from the event log.
+async fn pending_migrations(cwd: &Path, config: &Config) -> CliResult<Vec<String>> {
+    let url = get_database_url(config)?;
+    let migrator = pg::build(cwd, config, &url, false).await?;
+    Ok(migrator.status().await.map_err(cli_migrate_error)?.pending)
+}
+
+/// `migrate status` for PostgreSQL: applied and pending migrations, read
+/// from the event log.
+async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
+    let url = get_database_url(config)?;
+    let migrator = pg::build(cwd, config, &url, false).await?;
+    let status = migrator.status().await.map_err(cli_migrate_error)?;
+
+    if status.applied.is_empty() && status.pending.is_empty() {
+        output::info("No migrations found.");
+        output::newline();
+        output::section("Getting started");
+        output::list_item("Run `prax migrate dev` to create your first migration");
+        return Ok(());
+    }
+
+    output::section("Migrations");
+    let applied = output::style_success("✓ Applied");
+    let pending = output::style_pending("○ Pending");
+    let mut n = 0;
+    for record in &status.applied {
+        n += 1;
+        output::numbered_item(n, &format!("{} - {}", record.id, applied));
+    }
+    for id in &status.pending {
+        n += 1;
+        output::numbered_item(n, &format!("{id} - {pending}"));
+    }
+    output::newline();
+    output::kv(
+        "Total",
+        &(status.total_applied + status.total_pending).to_string(),
+    );
+    output::kv("Applied", &status.total_applied.to_string());
+    output::kv("Pending", &status.total_pending.to_string());
     Ok(())
 }
 
@@ -436,17 +500,10 @@ async fn run_diff(args: crate::cli::MigrateDiffArgs) -> CliResult<()> {
     Ok(())
 }
 
-/// Run `prax migrate rollback` - rollback the last applied migration
+/// Run `prax migrate rollback` - rollback the last applied migration, or
+/// every migration newer than `--to`
 async fn run_rollback(args: crate::cli::MigrateRollbackArgs) -> CliResult<()> {
     output::header("Migrate Rollback");
-
-    if args.to.is_some() {
-        return Err(CliError::Command(
-            "--to is not supported: rollback undoes the last applied migration; run it \
-             repeatedly to go further back"
-                .to_string(),
-        ));
-    }
 
     let cwd = std::env::current_dir()?;
     let config = load_config(&cwd)?;
@@ -454,7 +511,10 @@ async fn run_rollback(args: crate::cli::MigrateRollbackArgs) -> CliResult<()> {
     let migrator = pg::build(&cwd, &config, &url, false).await?;
 
     output::newline();
-    output::info("Rolling back last applied migration...");
+    match &args.to {
+        Some(to) => output::info(&format!("Rolling back to migration: {to}")),
+        None => output::info("Rolling back last applied migration..."),
+    }
     if let Some(reason) = &args.reason {
         output::kv("Reason", reason);
     }
@@ -463,9 +523,18 @@ async fn run_rollback(args: crate::cli::MigrateRollbackArgs) -> CliResult<()> {
     }
     output::newline();
 
-    match migrator.rollback_last().await.map_err(cli_migrate_error)? {
-        Some(id) => success(&format!("Rolled back {id}")),
-        None => output::info("Nothing to roll back."),
+    let options = pg::RollbackOptions {
+        reason: args.reason.clone(),
+        user: args.user.clone(),
+    };
+    let rolled_back = pg::rollback(&migrator, args.to.as_deref(), options)
+        .await
+        .map_err(cli_migrate_error)?;
+    if rolled_back.is_empty() {
+        output::info("Nothing to roll back.");
+    }
+    for id in &rolled_back {
+        success(&format!("Rolled back {id}"));
     }
     Ok(())
 }
@@ -539,17 +608,8 @@ fn describe_event(data: &prax_migrate::EventData) -> String {
     }
 }
 
-/// Convert a library error for the CLI, re-wording the unregistered Rust
-/// data step error (the CLI cannot register steps).
+/// Convert a library error for the CLI.
 fn cli_migrate_error(err: prax_migrate::MigrationError) -> CliError {
-    if let prax_migrate::MigrationError::InvalidMigration(msg) = &err
-        && let Some((step, id)) = pg::parse_unregistered_step(msg)
-    {
-        return CliError::Migration(format!(
-            "migration '{id}' has Rust data step '{step}'; apply it from the application \
-             with PgMigrator (the CLI cannot run Rust steps)"
-        ));
-    }
     CliError::Migration(err.to_string())
 }
 
@@ -562,7 +622,8 @@ fn migrations_dir(cwd: &Path, config: &Config) -> PathBuf {
 mod pg {
     use super::*;
     use prax_migrate::AdoptionConfig;
-    use prax_migrate::postgres::{PgMigrator, parse_unregistered_step_message};
+    use prax_migrate::postgres::PgMigrator;
+    pub use prax_migrate::postgres::RollbackOptions;
 
     pub fn schema(config: &Config) -> String {
         config
@@ -572,8 +633,29 @@ mod pg {
             .unwrap_or_else(|| "public".to_string())
     }
 
-    pub fn parse_unregistered_step(msg: &str) -> Option<(String, String)> {
-        parse_unregistered_step_message(msg)
+    /// Whether `provider` is PostgreSQL, which `PgMigrator` serves.
+    pub fn supports(provider: &str) -> bool {
+        matches!(
+            provider.to_lowercase().as_str(),
+            "postgresql" | "postgres" | "pg"
+        )
+    }
+
+    /// Roll back (see `PgMigrator::rollback_last_with` and `rollback_to`);
+    /// returns the ids rolled back, newest first.
+    pub async fn rollback(
+        migrator: &PgMigrator,
+        to: Option<&str>,
+        options: RollbackOptions,
+    ) -> prax_migrate::MigrateResult<Vec<String>> {
+        match to {
+            Some(target) => migrator.rollback_to(target, options).await,
+            None => Ok(migrator
+                .rollback_last_with(options)
+                .await?
+                .into_iter()
+                .collect()),
+        }
     }
 
     fn adoption(cwd: &Path, config: &Config) -> CliResult<Option<AdoptionConfig>> {
@@ -641,12 +723,17 @@ mod pg {
 }
 
 #[cfg(not(feature = "postgres"))]
+#[allow(dead_code)]
 mod pg {
     use super::*;
 
     pub struct Unsupported;
 
     impl Unsupported {
+        pub async fn status(&self) -> prax_migrate::MigrateResult<prax_migrate::MigrationStatus> {
+            unreachable!("Unsupported is never constructed")
+        }
+
         pub async fn deploy(&self) -> prax_migrate::MigrateResult<prax_migrate::MigrationResult> {
             unreachable!("Unsupported is never constructed")
         }
@@ -674,8 +761,22 @@ mod pg {
             .unwrap_or_else(|| "public".to_string())
     }
 
-    pub fn parse_unregistered_step(_msg: &str) -> Option<(String, String)> {
-        None
+    pub fn supports(_provider: &str) -> bool {
+        false
+    }
+
+    #[derive(Default)]
+    pub struct RollbackOptions {
+        pub reason: Option<String>,
+        pub user: Option<String>,
+    }
+
+    pub async fn rollback(
+        _: &Unsupported,
+        _: Option<&str>,
+        _: RollbackOptions,
+    ) -> prax_migrate::MigrateResult<Vec<String>> {
+        unreachable!("Unsupported is never constructed")
     }
 
     fn unsupported() -> CliError {
@@ -707,25 +808,6 @@ fn load_config(cwd: &Path) -> CliResult<Config> {
     }
 }
 
-fn check_pending_migrations(migrations_dir: &Path) -> CliResult<Vec<PathBuf>> {
-    let mut pending = Vec::new();
-
-    if !migrations_dir.exists() {
-        return Ok(pending);
-    }
-
-    for entry in std::fs::read_dir(migrations_dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() && !is_migration_applied(&path)? {
-            pending.push(path);
-        }
-    }
-
-    pending.sort();
-    Ok(pending)
-}
-
 fn is_migration_applied(migration_path: &Path) -> CliResult<bool> {
     // Check for a marker file indicating the migration has been applied
     // In production, this would check the migration history table
@@ -733,7 +815,12 @@ fn is_migration_applied(migration_path: &Path) -> CliResult<bool> {
     Ok(marker.exists())
 }
 
-fn create_migration(migrations_dir: &Path, name: &str, sql: &str) -> CliResult<PathBuf> {
+fn create_migration(
+    migrations_dir: &Path,
+    name: &str,
+    sql: &str,
+    down_sql: Option<&str>,
+) -> CliResult<PathBuf> {
     // Create migration directory
     let timestamp = time::OffsetDateTime::now_utc()
         .format(MIGRATION_ID_FORMAT)
@@ -743,9 +830,12 @@ fn create_migration(migrations_dir: &Path, name: &str, sql: &str) -> CliResult<P
 
     std::fs::create_dir_all(&migration_path)?;
 
-    // Write migration.sql
-    let sql_path = migration_path.join("migration.sql");
-    std::fs::write(&sql_path, sql)?;
+    // The prax-migrate runtime format: `up.sql`, plus `down.sql` when a down
+    // migration exists.
+    std::fs::write(migration_path.join("up.sql"), sql)?;
+    if let Some(down) = down_sql {
+        std::fs::write(migration_path.join("down.sql"), down)?;
+    }
 
     Ok(migration_path)
 }
@@ -941,6 +1031,8 @@ pub struct GeneratedMigration {
     pub sql: String,
     /// Whether `up` contains any statement.
     pub has_statements: bool,
+    /// The `down` SQL (with a header), or `None` when there is none.
+    pub down_sql: Option<String>,
     /// Notes for changes skipped for lacking `--allow-destructive`.
     pub skipped: Vec<String>,
     /// Warnings raised while generating the migration.
@@ -1081,9 +1173,14 @@ pub fn generate_migration_sql(
         out.push('\n');
     }
 
+    let down = migration.down.trim_end();
+    let down_sql =
+        (!down.is_empty()).then(|| format!("-- Down migration generated by Prax\n\n{down}\n"));
+
     Ok(GeneratedMigration {
         sql: out,
         has_statements: !up.is_empty(),
+        down_sql,
         skipped,
         warnings,
     })
@@ -1167,8 +1264,11 @@ fn strip_destructive(diff: &mut prax_migrate::SchemaDiff) -> Vec<String> {
     notes
 }
 
+/// Apply a migration for a provider `PgMigrator` does not serve (MySQL,
+/// SQLite, SQL Server). No executor is wired in for those, so this fails
+/// honestly instead of reporting success for work that was not performed.
 async fn apply_migration(migration_path: &Path, _config: &Config) -> CliResult<()> {
-    let sql_path = migration_path.join("migration.sql");
+    let sql_path = migration_path.join("up.sql");
 
     if !sql_path.exists() {
         return Err(CliError::Migration(format!(
@@ -1177,13 +1277,10 @@ async fn apply_migration(migration_path: &Path, _config: &Config) -> CliResult<(
         )));
     }
 
-    // Honest failure: applying migrations requires a database executor (driver /
-    // prax-migrate engine) that is not yet wired into the CLI. Do NOT write the
-    // `.applied` marker or report success for work that was not performed.
     Err(CliError::Migration(format!(
-        "Applying migration '{}' is not yet implemented: executing migration SQL \
-         requires a database executor that is not yet wired into the CLI. The \
-         migration SQL is at {}; apply it with an external tool for now.",
+        "Applying migration '{}' is not yet implemented for this database provider: \
+         only PostgreSQL migrations can be applied by the CLI. The migration SQL is at \
+         {}; apply it with an external tool for now.",
         migration_path.display(),
         sql_path.display()
     )))
@@ -1982,11 +2079,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let migration_path = dir.path().join("20240101000000_init");
         std::fs::create_dir_all(&migration_path).unwrap();
-        std::fs::write(
-            migration_path.join("migration.sql"),
-            "CREATE TABLE t (id INT);",
-        )
-        .unwrap();
+        std::fs::write(migration_path.join("up.sql"), "CREATE TABLE t (id INT);").unwrap();
 
         let result = apply_migration(&migration_path, &Config::default()).await;
 
@@ -2017,6 +2110,31 @@ mod tests {
     // -- deploy / reset / resolve ---------------------------------------------
 
     #[test]
+    fn create_migration_writes_up_and_down_sql() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = create_migration(
+            dir.path(),
+            "init",
+            "CREATE TABLE t();",
+            Some("DROP TABLE t;"),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path.join("up.sql")).unwrap(),
+            "CREATE TABLE t();"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("down.sql")).unwrap(),
+            "DROP TABLE t;"
+        );
+        assert!(!path.join("migration.sql").exists());
+
+        let path = create_migration(dir.path(), "other", "SELECT 1;", None).unwrap();
+        assert!(path.join("up.sql").exists());
+        assert!(!path.join("down.sql").exists());
+    }
+
+    #[test]
     fn reset_refuses_remote_host() {
         let err = ensure_reset_allowed("postgres://db.example.com/x", false).unwrap_err();
         assert!(err.to_string().contains("--force-remote"), "{err}");
@@ -2044,21 +2162,6 @@ mod tests {
             "postgres://u@db.example.com/x?host=localhost",
         ] {
             assert!(ensure_reset_allowed(url, false).is_err(), "{url}");
-        }
-    }
-
-    #[test]
-    fn rust_step_error_is_reworded() {
-        let err = prax_migrate::MigrationError::InvalidMigration(
-            "unregistered data step 'seed' in migration '2026_x'".to_string(),
-        );
-        match cli_migrate_error(err) {
-            CliError::Migration(msg) => assert_eq!(
-                msg,
-                "migration '2026_x' has Rust data step 'seed'; apply it from the application \
-                 with PgMigrator (the CLI cannot run Rust steps)"
-            ),
-            other => panic!("unexpected {other:?}"),
         }
     }
 

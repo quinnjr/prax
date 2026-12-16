@@ -874,6 +874,151 @@ mod migrate_e2e {
     }
 
     #[tokio::test]
+    async fn status_reports_applied_and_pending() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.migration(
+            "20260101000000_one",
+            &[(
+                "up.sql",
+                &format!("CREATE TABLE \"{}\".t1 (id INT);", p.schema),
+            )],
+        );
+        p.prax(&["migrate", "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("20260101000000"))
+            .stdout(predicate::str::contains("Pending"));
+        p.prax(&["migrate", "deploy"]).assert().success();
+        p.migration("20260102000000_two", &[("up.sql", "SELECT 1;")]);
+        p.prax(&["migrate", "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Applied"))
+            .stdout(predicate::str::contains("Pending"))
+            .stdout(predicate::str::contains("20260102000000"));
+        p.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_migration_sql_directories_deploy() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.migration(
+            "20260101000000_old",
+            &[(
+                "migration.sql",
+                &format!("CREATE TABLE \"{}\".t1 (id INT);", p.schema),
+            )],
+        );
+        p.prax(&["migrate", "deploy"]).assert().success();
+        assert!(p.table_exists("t1").await);
+        p.teardown().await;
+    }
+
+    /// Three migrations (each creating a table, with a down), all applied.
+    async fn three_applied(p: &Project) {
+        for (id, t) in [
+            ("20260101000000", "a"),
+            ("20260102000000", "b"),
+            ("20260103000000", "c"),
+        ] {
+            p.migration(
+                &format!("{id}_{t}"),
+                &[
+                    (
+                        "up.sql",
+                        &format!("CREATE TABLE \"{}\".{t} (id INT);", p.schema),
+                    ),
+                    ("down.sql", &format!("DROP TABLE \"{}\".{t};", p.schema)),
+                ],
+            );
+        }
+        p.prax(&["migrate", "deploy"]).assert().success();
+    }
+
+    #[tokio::test]
+    async fn rollback_records_reason_and_user() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        three_applied(&p).await;
+
+        p.prax(&[
+            "migrate",
+            "rollback",
+            "--reason",
+            "bad index",
+            "--user",
+            "joseph",
+        ])
+        .assert()
+        .success();
+
+        let c = p.client().await;
+        let row = c
+            .query_one(
+                &format!(
+                    "SELECT event_data::text FROM \"{}\"._prax_migrations \
+                     WHERE migration_id = '20260103000000' AND event_type = 'rolled_back'",
+                    p.schema
+                ),
+                &[],
+            )
+            .await
+            .unwrap();
+        let data: String = row.get(0);
+        assert!(data.contains("bad index"), "{data}");
+        assert!(data.contains("joseph"), "{data}");
+        p.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn rollback_to_rolls_back_until_target_is_last() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        three_applied(&p).await;
+
+        p.prax(&["migrate", "rollback", "--to", "20260101000000"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("20260103000000"))
+            .stdout(predicate::str::contains("20260102000000"));
+        assert!(p.table_exists("a").await);
+        assert!(!p.table_exists("b").await);
+        assert!(!p.table_exists("c").await);
+        p.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn rollback_to_refuses_up_front() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        three_applied(&p).await;
+
+        // Not applied: nothing is rolled back.
+        p.prax(&["migrate", "rollback", "--to", "20990101000000"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("not applied"));
+        assert!(p.table_exists("c").await);
+
+        // A migration in the way has no down.sql: refused before rolling
+        // back the newer ones.
+        fs::remove_file(
+            p.dir
+                .path()
+                .join("prax/migrations/20260102000000_b/down.sql"),
+        )
+        .unwrap();
+        p.prax(&["migrate", "rollback", "--to", "20260101000000"])
+            .assert()
+            .failure();
+        assert!(p.table_exists("b").await);
+        assert!(p.table_exists("c").await, "nothing may be rolled back");
+        p.teardown().await;
+    }
+
+    #[tokio::test]
     async fn reset_recreates_schema_and_deploys() {
         let Some(url) = e2e_url() else { return };
         let p = Project::new(&url);

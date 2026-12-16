@@ -65,7 +65,7 @@ const step5Code = `# Create a new migration (generates SQL only)
 prax migrate dev --name init --create-only
 
 # Apply the generated SQL with your database tool, e.g.:
-# psql "$DATABASE_URL" -f prax/migrations/<timestamp>_init/migration.sql
+# psql "$DATABASE_URL" -f prax/migrations/<timestamp>_init/up.sql
 # (or mysql / sqlite3 for other backends)
 
 # Then regenerate the Prax client

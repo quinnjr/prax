@@ -143,7 +143,7 @@ prax generate
 prax migrate dev --name init --create-only
 
 # 4. Apply the generated SQL with your database tool
-psql "$DATABASE_URL" -f prax/migrations/<timestamp>_init/migration.sql
+psql "$DATABASE_URL" -f prax/migrations/<timestamp>_init/up.sql
 # (or mysql / sqlite3 for other backends)
 
 # 5. Use in your Rust code

@@ -17,6 +17,11 @@ const MIGRATION_ID_FORMAT: &[time::format_description::FormatItem<'_>] =
 /// Name of the optional manifest inside a migration directory.
 const MANIFEST_FILE: &str = "migration.toml";
 
+/// Read-time alias for `up.sql`, written by older versions of the CLI. Only
+/// used when a directory has neither `up.sql` nor a manifest; its content
+/// checksums exactly as the same content in `up.sql` would.
+const LEGACY_UP_FILE: &str = "migration.sql";
+
 /// Separator between the manifest and SQL steps in the checksummed content.
 const STEP_SEPARATOR: &str = "\n--prax-step--\n";
 
@@ -338,7 +343,13 @@ impl MigrationFileManager {
 
         let (id, name) = parse_migration_name(dir_name)?;
 
-        let up_path = path.join("up.sql");
+        let mut up_path = path.join("up.sql");
+        if !up_path.exists() && !path.join(MANIFEST_FILE).exists() {
+            let legacy = path.join(LEGACY_UP_FILE);
+            if legacy.exists() {
+                up_path = legacy;
+            }
+        }
         let down_path = path.join("down.sql");
         let manifest_path = path.join(MANIFEST_FILE);
 
@@ -530,8 +541,10 @@ fn is_migration_dir(path: &Path) -> bool {
         return false;
     }
 
-    // Must have an up.sql file or a manifest
-    path.join("up.sql").exists() || path.join(MANIFEST_FILE).exists()
+    // Must have an up.sql file (or its legacy alias) or a manifest
+    path.join("up.sql").exists()
+        || path.join(LEGACY_UP_FILE).exists()
+        || path.join(MANIFEST_FILE).exists()
 }
 
 /// Parse a migration directory name into (id, name).
@@ -675,5 +688,43 @@ mod tests {
             msg.contains("not_a_timestamp_broken"),
             "error should include the corrupt migration path, got: {msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_migration_sql_is_read_as_up_sql_with_same_checksum() {
+        let temp = tempfile::tempdir().unwrap();
+        let sql = "CREATE TABLE t (id INT);";
+
+        let legacy = temp.path().join("20240101000000_legacy");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("migration.sql"), sql).unwrap();
+
+        let current = temp.path().join("20240102000000_current");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("up.sql"), sql).unwrap();
+
+        let files = MigrationFileManager::new(temp.path())
+            .list_migrations()
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].up_sql, sql);
+        assert_eq!(files[0].checksum, files[1].checksum);
+        assert_eq!(files[0].steps, files[1].steps);
+    }
+
+    #[tokio::test]
+    async fn up_sql_wins_over_migration_sql() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("20240101000000_both");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("up.sql"), "SELECT 1;").unwrap();
+        std::fs::write(dir.join("migration.sql"), "SELECT 2;").unwrap();
+
+        let files = MigrationFileManager::new(temp.path())
+            .list_migrations()
+            .await
+            .unwrap();
+        assert_eq!(files[0].up_sql, "SELECT 1;");
     }
 }

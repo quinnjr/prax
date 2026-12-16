@@ -24,7 +24,7 @@ use super::adopt::{
     AdoptionPlan, AdoptionVerifier, EntrySetVerifier, adopt, adoption_reason, legacy_applied_at,
     plan_adoption,
 };
-use super::executor::{DataStepFn, PgExecutor, unregistered_step_message};
+use super::executor::{DataStepFn, PgExecutor};
 use super::lock::pg_advisory_lock;
 use super::store::PgMigrationStore;
 
@@ -32,6 +32,15 @@ use super::store::PgMigrationStore;
 const DEFAULT_LOCK_KEY: i64 = 42424242;
 const DEFAULT_SCHEMA: &str = "public";
 const DEFAULT_MIGRATIONS_DIR: &str = "./migrations";
+
+/// Who rolled a migration back and why, recorded in its `RolledBack` event.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RollbackOptions {
+    /// Why the migration is rolled back.
+    pub reason: Option<String>,
+    /// Who rolls it back.
+    pub user: Option<String>,
+}
 
 /// Builder for [`PgMigrator`].
 pub struct PgMigratorBuilder {
@@ -307,9 +316,10 @@ impl PgMigrator {
                 if let MigrationStep::Rust { name, .. } = step
                     && !self.data_steps.contains_key(name)
                 {
-                    return Err(MigrationError::InvalidMigration(unregistered_step_message(
-                        name, &file.id,
-                    )));
+                    return Err(MigrationError::RustStepNeedsApplication {
+                        migration_id: file.id.clone(),
+                        step_name: name.clone(),
+                    });
                 }
             }
         }
@@ -507,27 +517,93 @@ impl PgMigrator {
     /// Returns the migration's id, or `None` when nothing is applied. In
     /// dry-run mode the id is returned without running anything.
     pub async fn rollback_last(&self) -> MigrateResult<Option<String>> {
+        self.rollback_last_with(RollbackOptions::default()).await
+    }
+
+    /// [`rollback_last`](Self::rollback_last), recording `options` in the
+    /// `RolledBack` event.
+    pub async fn rollback_last_with(
+        &self,
+        options: RollbackOptions,
+    ) -> MigrateResult<Option<String>> {
         let _lock = self.lock().await?;
         self.prepare_locked_without_adoption(!self.dry_run).await?;
         if self.dry_run && !self.store.event_log_exists().await? {
             return Ok(None);
         }
-
         let Some(last) = self.store.get_last_applied().await? else {
             return Ok(None);
         };
-        let events = self.store.get_events(&last.id).await?;
-        // A baselined or adopted migration was never run by prax: refuse,
-        // in a dry run too.
-        refuse_rollback_of_unrun(&events, &last.id)?;
-        let file = self.find_file(&last.id).await?;
-        if file.down_sql.trim().is_empty() {
-            return Err(MigrationError::NoDownMigration(last.id));
-        }
+        let file = self.check_rollback(&last.id).await?;
         if self.dry_run {
             return Ok(Some(last.id));
         }
+        self.run_rollback(&file, &last.checksum, &options).await?;
+        Ok(Some(last.id))
+    }
 
+    /// Roll back applied migrations, newest first, until `target` is the
+    /// last applied migration. `target` itself stays applied.
+    ///
+    /// Everything is checked before the first rollback: `target` must be
+    /// applied, and each migration in the way must have a `down.sql` and
+    /// must not be a baselined or adopted one. Returns the ids rolled back,
+    /// newest first (empty when `target` is already last). In dry-run mode
+    /// the ids are returned without running anything.
+    pub async fn rollback_to(
+        &self,
+        target: &str,
+        options: RollbackOptions,
+    ) -> MigrateResult<Vec<String>> {
+        let _lock = self.lock().await?;
+        self.prepare_locked_without_adoption(!self.dry_run).await?;
+        let applied = if self.store.event_log_exists().await? {
+            self.store.get_applied().await?
+        } else {
+            Vec::new()
+        };
+        let Some(position) = applied.iter().position(|r| r.id == target) else {
+            return Err(MigrationError::InvalidMigration(format!(
+                "migration '{target}' is not applied; nothing to roll back to"
+            )));
+        };
+
+        let mut plan = Vec::new();
+        for record in applied[position + 1..].iter().rev() {
+            let file = self.check_rollback(&record.id).await?;
+            plan.push((file, record.checksum.clone()));
+        }
+        let ids: Vec<String> = plan.iter().map(|(f, _)| f.id.clone()).collect();
+        if self.dry_run {
+            return Ok(ids);
+        }
+        for (file, checksum) in &plan {
+            self.run_rollback(file, checksum, &options).await?;
+        }
+        Ok(ids)
+    }
+
+    /// Whether migration `id` can be rolled back: it was run by prax and
+    /// has a `down.sql`. Returns its file.
+    async fn check_rollback(&self, id: &str) -> MigrateResult<MigrationFile> {
+        let events = self.store.get_events(id).await?;
+        // A baselined or adopted migration was never run by prax: refuse,
+        // in a dry run too.
+        refuse_rollback_of_unrun(&events, id)?;
+        let file = self.find_file(id).await?;
+        if file.down_sql.trim().is_empty() {
+            return Err(MigrationError::NoDownMigration(id.to_string()));
+        }
+        Ok(file)
+    }
+
+    async fn run_rollback(
+        &self,
+        file: &MigrationFile,
+        checksum: &str,
+        options: &RollbackOptions,
+    ) -> MigrateResult<()> {
+        let events = self.store.get_events(&file.id).await?;
         // The event the rollback undoes: the last `Applied`, or for a
         // migration applied by resolution, its latest event.
         let parent_event_id = events
@@ -537,10 +613,8 @@ impl PgMigrator {
             .or_else(|| events.last())
             .map(|e| e.event_id)
             .unwrap_or_default();
-
         self.executor
-            .rollback(&file, &last.checksum, parent_event_id)
-            .await?;
-        Ok(Some(last.id))
+            .rollback(file, checksum, parent_event_id, options)
+            .await
     }
 }

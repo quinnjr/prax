@@ -74,21 +74,6 @@ fn preview(sql: &str) -> String {
     sql.chars().take(PREVIEW_CHARS).collect()
 }
 
-/// Message for a `Rust` step with no registered function.
-/// See [`parse_unregistered_step_message`].
-pub(crate) fn unregistered_step_message(step: &str, migration_id: &str) -> String {
-    format!("unregistered data step '{step}' in migration '{migration_id}'")
-}
-
-/// Inverse of [`unregistered_step_message`]: `(step, migration_id)` when
-/// `message` is such a message. Lets callers (the CLI) re-word the error.
-pub fn parse_unregistered_step_message(message: &str) -> Option<(String, String)> {
-    let rest = message.strip_prefix("unregistered data step '")?;
-    let (step, rest) = rest.split_once("' in migration '")?;
-    let migration_id = rest.strip_suffix('\'')?;
-    Some((step.to_string(), migration_id.to_string()))
-}
-
 /// Runs migration steps on PostgreSQL. See the module docs.
 pub(crate) struct PgExecutor {
     store: PgMigrationStore,
@@ -188,7 +173,10 @@ impl PgExecutor {
             }
             MigrationStep::Rust { name, .. } => {
                 let f = self.data_steps.get(name).ok_or_else(|| {
-                    MigrationError::InvalidMigration(unregistered_step_message(name, &migration.id))
+                    MigrationError::RustStepNeedsApplication {
+                        migration_id: migration.id.clone(),
+                        step_name: name.clone(),
+                    }
                 })?;
                 f(engine).await?;
             }
@@ -288,6 +276,7 @@ impl PgExecutor {
         migration: &MigrationFile,
         checksum: &str,
         parent_event_id: i64,
+        options: &super::RollbackOptions,
     ) -> MigrateResult<()> {
         let down_preview = preview(&migration.down_sql);
         let lock_timeout = self.policy.lock_timeout_sql();
@@ -306,8 +295,8 @@ impl PgExecutor {
                         EventData::RolledBack {
                             checksum: checksum.to_string(),
                             duration_ms: start.elapsed().as_millis() as i64,
-                            rolled_back_by: None,
-                            reason: None,
+                            rolled_back_by: options.user.clone(),
+                            reason: options.reason.clone(),
                             parent_event_id,
                             down_sql_preview: Some(down_preview),
                         },
@@ -380,20 +369,5 @@ where
         (Err(_), Some(err)) => Err(err),
         // BEGIN, COMMIT or connection checkout failed.
         (Err(err), None) => Err(err.into()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn unregistered_step_message_round_trips() {
-        let msg = unregistered_step_message("seed", "2026_x");
-        assert_eq!(
-            parse_unregistered_step_message(&msg),
-            Some(("seed".to_string(), "2026_x".to_string()))
-        );
-        assert_eq!(parse_unregistered_step_message("something else"), None);
     }
 }
