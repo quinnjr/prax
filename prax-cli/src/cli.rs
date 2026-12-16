@@ -242,7 +242,7 @@ pub struct MigrateResetArgs {
 /// Arguments for `migrate resolve`
 #[derive(Args, Debug)]
 pub struct MigrateResolveArgs {
-    /// Name of the migration to resolve
+    /// Migration to resolve: its id (timestamp) or directory name
     pub migration: String,
 
     /// Mark migration as applied
@@ -286,7 +286,8 @@ pub struct MigrateRollbackArgs {
     #[arg(long)]
     pub user: Option<String>,
 
-    /// Rollback to a specific migration
+    /// Roll back until this migration (id (timestamp) or directory name) is
+    /// the last applied one; it stays applied
     #[arg(long)]
     pub to: Option<String>,
 }
@@ -294,7 +295,7 @@ pub struct MigrateRollbackArgs {
 /// Arguments for `migrate history`
 #[derive(Args, Debug)]
 pub struct MigrateHistoryArgs {
-    /// Show history for a specific migration
+    /// Show history for one migration: its id (timestamp) or directory name
     #[arg(long)]
     pub migration: Option<String>,
 }

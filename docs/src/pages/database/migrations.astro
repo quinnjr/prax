@@ -2,30 +2,62 @@
 import DocsLayout from '../../layouts/DocsLayout.astro';
 import CodeBlock from '../../components/CodeBlock.astro';
 
-const devWorkflow = `# Generate a new migration from schema changes (does NOT apply it)
+const devWorkflow = `# Generate a migration from schema changes and apply it (PostgreSQL)
+prax migrate dev --name add_user_roles
+
+# Only generate the migration, do not apply it
 prax migrate dev --name add_user_roles --create-only
 
 # This writes:
 #   prax/migrations/<timestamp>_add_user_roles/up.sql
-
-# Apply the SQL with an external tool, e.g.:
-psql "$DATABASE_URL" -f prax/migrations/<timestamp>_add_user_roles/up.sql
-# (or: mysql ... / sqlite3 ...)
+#   prax/migrations/<timestamp>_add_user_roles/down.sql   (when a down exists)
 
 # Regenerate the Prax client (never done automatically)
-prax generate
+prax generate`;
 
-# WARNING: without --create-only, "prax migrate dev" fails at the apply
-# step with "not yet implemented" and exits non-zero.`;
-
-const prodWorkflow = `# Check migration status (file-based)
+const prodWorkflow = `# Show applied and pending migrations
 prax migrate status
 
-# WARNING: "prax migrate deploy" is not yet implemented — it fails with
-# "not yet implemented" for any pending migration.
+# Apply every pending migration (under an advisory lock)
+prax migrate deploy
 
-# Instead, apply each pending migration's SQL with an external tool:
-psql "$DATABASE_URL" -f prax/migrations/<timestamp>_add_user_roles/up.sql`;
+# Show what would be applied, without changing anything
+prax migrate deploy --dry-run
+
+# Roll back the last applied migration (runs its down.sql)
+prax migrate rollback --reason "bad index" --user joseph
+
+# Roll back until a migration is the last applied one
+# (<id> is the timestamp or the directory name)
+prax migrate rollback --to <id>
+
+# Record that a migration was applied / rolled back by hand
+prax migrate resolve <id> --applied
+prax migrate resolve <id> --rolled-back
+
+# Print the event log, optionally for one migration
+prax migrate history --migration <id>
+
+# Drop and recreate the configured schema, then deploy (local databases only)
+prax migrate reset
+prax migrate reset --force-remote   # allow a database that is not local`;
+
+const migrateConfig = `# prax.toml - every [migrate] field is optional
+[migrate]
+schema = "public"              # default: [migrations].schema, then "public"
+lock_key = 42424242            # advisory lock key (i64)
+lock_timeout_ms = 5000         # per-statement lock_timeout
+lock_retries = 9               # retries after a lock timeout
+lock_backoff_ms = 4000         # pause between retries
+
+# Take over a legacy tracking table on the first deploy
+[migrate.adopt]
+legacy_table = "_prax_migrations"
+key_column = "filename"
+rename_to = "_prax_migrations_legacy"
+expected_entries_file = "prax/legacy_migrations.txt"  # one entry per line
+baseline = "20261216000000_baseline"                  # id or directory name
+legacy_objects = [{ trigger = "users_credential_epoch", table = "users" }]`;
 
 const migrationFiles = `prax/
 ├── schema.prax          # Your schema definition
@@ -55,16 +87,19 @@ const migrationFiles = `prax/
 
     <div class="space-y-12">
       <div class="p-4 bg-amber-500/10 border border-amber-500/20 rounded-lg">
-        <h4 class="font-medium mb-2">⚠️ v0.11: the CLI does not execute migrations yet</h4>
+        <h4 class="font-medium mb-2">Migrations run on PostgreSQL only</h4>
         <p class="text-sm text-muted mb-2">
-          <code>prax migrate dev</code> (without <code>--create-only</code>),
-          <code>prax migrate deploy</code>, and <code>prax migrate reset</code> fail loudly with
-          "not yet implemented" and a non-zero exit code — no changes are made to the database.
+          <code>prax migrate deploy</code>, <code>resolve</code>, <code>history</code>,
+          <code>rollback</code>, <code>reset</code>, <code>status</code> and the apply step of
+          <code>prax migrate dev</code> need a PostgreSQL provider; for MySQL, SQLite and SQL Server
+          they fail with an error. Generate the SQL with
+          <code>prax migrate dev --create-only</code> and apply it with your database tool.
         </p>
         <p class="text-sm text-muted">
-          The current workflow is: generate SQL with
-          <code>prax migrate dev --name &lt;name&gt; --create-only</code>, apply it with an external
-          tool (psql, mysql, sqlite3), then run <code>prax generate</code>.
+          A migration with a Rust data step (<code>rust = "name"</code> in
+          <code>migration.toml</code>) cannot be run by the CLI: <code>deploy</code> fails and tells
+          you to apply it from your application with <code>PgMigrator</code>, which registers the
+          step.
         </p>
       </div>
 
@@ -76,6 +111,16 @@ const migrationFiles = `prax/
       <section>
         <h2 class="text-2xl font-semibold mb-4">Production Deployment</h2>
         <CodeBlock code={prodWorkflow} lang="bash" />
+      </section>
+
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Configuration</h2>
+        <p class="text-muted mb-4">
+          <code>reset</code> drops only the configured schema (with CASCADE, so its data, extensions
+          and grants go too) and refuses a database that is not on localhost, 127.0.0.1, ::1 or a
+          unix socket unless you pass <code>--force-remote</code>.
+        </p>
+        <CodeBlock code={migrateConfig} lang="toml" />
       </section>
 
       <section>
@@ -96,19 +141,31 @@ const migrationFiles = `prax/
             <tbody class="text-muted">
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate dev</code></td>
-                <td class="py-3 px-4">Generate a migration file from schema changes — in v0.11 only with <code>--create-only</code>; without it the apply step fails "not yet implemented"</td>
+                <td class="py-3 px-4">Generate a migration from schema changes and apply it (PostgreSQL); <code>--create-only</code> only generates it</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate deploy</code></td>
-                <td class="py-3 px-4">Not yet implemented — fails for any pending migration; apply the generated SQL externally</td>
-              </tr>
-              <tr class="border-b border-border">
-                <td class="py-3 px-4"><code class="text-primary-400">prax migrate reset</code></td>
-                <td class="py-3 px-4">Not yet implemented — always errors without making changes</td>
+                <td class="py-3 px-4">Apply pending migrations; <code>--dry-run</code> shows what would run. Rust data steps must be applied from the application</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate status</code></td>
-                <td class="py-3 px-4">Show migration status (file-based)</td>
+                <td class="py-3 px-4">Applied and pending migrations, from the event log (PostgreSQL)</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">prax migrate resolve</code></td>
+                <td class="py-3 px-4">Mark a migration applied (<code>--applied</code>) or rolled back (<code>--rolled-back</code>) without running it</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">prax migrate history</code></td>
+                <td class="py-3 px-4">Print the migration event log, optionally for one migration (<code>--migration</code>)</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">prax migrate rollback</code></td>
+                <td class="py-3 px-4">Roll back the last applied migration, or all newer than <code>--to</code>; records <code>--reason</code> and <code>--user</code></td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">prax migrate reset</code></td>
+                <td class="py-3 px-4">Drop and recreate the configured schema, then deploy; local databases only unless <code>--force-remote</code></td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate diff</code></td>

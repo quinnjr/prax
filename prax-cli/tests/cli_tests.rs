@@ -817,6 +817,10 @@ mod migrate_e2e {
             .success()
             .stdout(predicate::str::contains("20260101000000"))
             .stdout(predicate::str::contains("Applied"));
+        p.prax(&["migrate", "history", "--migration", "20260101000000_one"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Applied"));
         p.prax(&["migrate", "history", "--migration", "nope"])
             .assert()
             .success()
@@ -836,7 +840,7 @@ mod migrate_e2e {
             )],
         );
 
-        p.prax(&["migrate", "resolve", "20260101000000", "--applied"])
+        p.prax(&["migrate", "resolve", "20260101000000_one", "--applied"])
             .assert()
             .success();
         // Resolved as applied: deploy has nothing to run, so no table.
@@ -978,7 +982,7 @@ mod migrate_e2e {
         let p = Project::new(&url);
         three_applied(&p).await;
 
-        p.prax(&["migrate", "rollback", "--to", "20260101000000"])
+        p.prax(&["migrate", "rollback", "--to", "20260101000000_a"])
             .assert()
             .success()
             .stdout(predicate::str::contains("20260103000000"))
@@ -1015,6 +1019,93 @@ mod migrate_e2e {
             .failure();
         assert!(p.table_exists("b").await);
         assert!(p.table_exists("c").await, "nothing may be rolled back");
+        p.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn rollback_to_reports_completed_rollbacks_on_failure() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        three_applied(&p).await;
+        // `b`'s down fails, after `c`'s has committed.
+        fs::write(
+            p.dir
+                .path()
+                .join("prax/migrations/20260102000000_b/down.sql"),
+            "SELECT * FROM prax_no_such_table;",
+        )
+        .unwrap();
+
+        p.prax(&["migrate", "rollback", "--to", "20260101000000"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("Rolled back 20260103000000"))
+            .stdout(predicate::str::contains("Rolled back 20260102000000").not());
+        assert!(!p.table_exists("c").await);
+        assert!(p.table_exists("b").await);
+        p.teardown().await;
+    }
+
+    #[tokio::test]
+    async fn deploy_adopts_legacy_table_with_directory_name_baseline() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let schema = p.schema.clone();
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "CREATE SCHEMA \"{schema}\"; \
+             CREATE TABLE \"{schema}\"._prax_migrations (\
+                 filename TEXT PRIMARY KEY, \
+                 applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()); \
+             INSERT INTO \"{schema}\"._prax_migrations (filename) \
+                 VALUES ('001_init.sql'), ('002_users.sql');"
+        ))
+        .await
+        .unwrap();
+
+        fs::create_dir_all(p.dir.path().join("prax")).unwrap();
+        fs::write(
+            p.dir.path().join("prax/legacy_migrations.txt"),
+            "001_init.sql\n\n  002_users.sql  \n",
+        )
+        .unwrap();
+        let toml = p.dir.path().join("prax.toml");
+        let mut text = fs::read_to_string(&toml).unwrap();
+        text.push_str(
+            "\n[migrate.adopt]\nlegacy_table = \"_prax_migrations\"\nkey_column = \"filename\"\n\
+             expected_entries_file = \"prax/legacy_migrations.txt\"\n\
+             baseline = \"20260101000000_baseline\"\n",
+        );
+        fs::write(&toml, text).unwrap();
+
+        // The baseline must not run (it would fail); m2 must.
+        p.migration(
+            "20260101000000_baseline",
+            &[
+                (
+                    "migration.toml",
+                    "baseline = true\n\n[[steps]]\nsql = \"up.sql\"\n",
+                ),
+                ("up.sql", "SELECT 1/0;"),
+            ],
+        );
+        p.migration(
+            "20260102000000_m2",
+            &[(
+                "up.sql",
+                &format!("CREATE TABLE \"{schema}\".m2_t (id INT);"),
+            )],
+        );
+
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Adopted 20260101000000"));
+        assert!(p.table_exists("m2_t").await);
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No pending migrations"));
         p.teardown().await;
     }
 

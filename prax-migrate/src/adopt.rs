@@ -54,7 +54,7 @@ impl AdoptionConfig {
             key_column: key_column.into(),
             rename_to: DEFAULT_RENAME_TO.to_string(),
             expected_entries,
-            baseline_id: baseline_id.into(),
+            baseline_id: crate::file::normalize_migration_id(&baseline_id.into()),
             legacy_objects: Vec::new(),
         }
     }

@@ -6,7 +6,7 @@ use prax_migrate::timescale::comment_safe;
 
 use crate::cli::MigrateArgs;
 use crate::commands::seed::{SeedRunner, find_seed_file, get_database_url};
-use crate::config::{CONFIG_FILE_NAME, Config, MIGRATIONS_DIR, SCHEMA_FILE_PATH};
+use crate::config::{CONFIG_FILE_NAME, Config, SCHEMA_FILE_PATH};
 use crate::error::{CliError, CliResult};
 use crate::output::{self, success, warn};
 
@@ -162,6 +162,7 @@ async fn run_deploy(args: crate::cli::MigrateDeployArgs) -> CliResult<()> {
 
     let cwd = std::env::current_dir()?;
     let config = load_config(&cwd)?;
+    require_postgres("deploy", &config)?;
     let url = get_database_url(&config)?;
     let migrator = pg::build(&cwd, &config, &url, args.dry_run).await?;
 
@@ -169,7 +170,7 @@ async fn run_deploy(args: crate::cli::MigrateDeployArgs) -> CliResult<()> {
         "Migrations",
         &migrations_dir(&cwd, &config).display().to_string(),
     );
-    output::kv("Schema", &pg::schema(&config));
+    output::kv("Schema", &migrate_schema(&config));
     output::newline();
 
     output::step(1, 2, "Applying migrations...");
@@ -184,16 +185,16 @@ async fn run_deploy(args: crate::cli::MigrateDeployArgs) -> CliResult<()> {
 fn report_deploy(result: &prax_migrate::MigrationResult, dry_run: bool) {
     output::newline();
     for id in &result.baselined_migrations {
-        output::list_item(&format!(
-            "Adopted {id} (already applied by the legacy tool)"
-        ));
+        let verb = if dry_run { "Would adopt" } else { "Adopted" };
+        output::list_item(&format!("{verb} {id} (already applied by the legacy tool)"));
     }
     for id in &result.applied_migrations {
         let verb = if dry_run { "Would apply" } else { "Applied" };
         output::list_item(&format!("{verb} {id}"));
     }
-    for w in &result.warnings {
-        if !w.starts_with("[DRY RUN]") {
+    // A dry run's warnings only restate the lists above.
+    if !dry_run {
+        for w in &result.warnings {
             warn(w);
         }
     }
@@ -217,12 +218,13 @@ async fn run_reset(args: crate::cli::MigrateResetArgs) -> CliResult<()> {
     let cwd = std::env::current_dir()?;
     let config = load_config(&cwd)?;
     let url = get_database_url(&config)?;
-    ensure_reset_allowed(&url, args.force_remote)?;
-    let schema = pg::schema(&config);
+    reset_preflight(&config, &url, args.force_remote)?;
+    let schema = migrate_schema(&config);
 
     if !args.force {
         warn(&format!(
-            "This will delete all data in schema \"{schema}\"!"
+            "This will drop schema \"{schema}\" with CASCADE: all its data, and any \
+             extensions and grants in it, will be deleted!"
         ));
         output::newline();
         if !output::confirm("Are you sure you want to reset the database?") {
@@ -261,6 +263,13 @@ async fn run_reset(args: crate::cli::MigrateResetArgs) -> CliResult<()> {
         }
     }
     Ok(())
+}
+
+/// Checks before `reset` touches anything: PostgreSQL provider first, then
+/// the host.
+fn reset_preflight(config: &Config, url: &str, force_remote: bool) -> CliResult<()> {
+    require_postgres("reset", config)?;
+    ensure_reset_allowed(url, force_remote)
 }
 
 /// `reset` drops a schema: refuse unless the database is local or the
@@ -315,7 +324,7 @@ async fn run_status() -> CliResult<()> {
     if pg::supports(&config.database.provider) {
         return run_status_pg(&cwd, &config).await;
     }
-    let migrations_dir = cwd.join(MIGRATIONS_DIR);
+    let migrations_dir = migrations_dir(&cwd, &config);
 
     // List all migrations
     let mut migrations = Vec::new();
@@ -424,6 +433,7 @@ async fn run_resolve(args: crate::cli::MigrateResolveArgs) -> CliResult<()> {
 
     let cwd = std::env::current_dir()?;
     let config = load_config(&cwd)?;
+    require_postgres("resolve", &config)?;
     let url = get_database_url(&config)?;
     let migrator = pg::build(&cwd, &config, &url, false).await?;
 
@@ -507,6 +517,7 @@ async fn run_rollback(args: crate::cli::MigrateRollbackArgs) -> CliResult<()> {
 
     let cwd = std::env::current_dir()?;
     let config = load_config(&cwd)?;
+    require_postgres("rollback", &config)?;
     let url = get_database_url(&config)?;
     let migrator = pg::build(&cwd, &config, &url, false).await?;
 
@@ -527,16 +538,19 @@ async fn run_rollback(args: crate::cli::MigrateRollbackArgs) -> CliResult<()> {
         reason: args.reason.clone(),
         user: args.user.clone(),
     };
-    let rolled_back = pg::rollback(&migrator, args.to.as_deref(), options)
-        .await
-        .map_err(cli_migrate_error)?;
-    if rolled_back.is_empty() {
+    let (rolled_back, error) = pg::rollback(&migrator, args.to.as_deref(), options).await;
+    if rolled_back.is_empty() && error.is_none() {
         output::info("Nothing to roll back.");
     }
+    // Each rollback commits on its own: report the ones that went through
+    // before the error that stopped the rest.
     for id in &rolled_back {
         success(&format!("Rolled back {id}"));
     }
-    Ok(())
+    match error {
+        Some(e) => Err(cli_migrate_error(e)),
+        None => Ok(()),
+    }
 }
 
 /// Run `prax migrate history` - view migration history
@@ -545,6 +559,7 @@ async fn run_history(args: crate::cli::MigrateHistoryArgs) -> CliResult<()> {
 
     let cwd = std::env::current_dir()?;
     let config = load_config(&cwd)?;
+    require_postgres("history", &config)?;
     let url = get_database_url(&config)?;
     let migrator = pg::build(&cwd, &config, &url, false).await?;
 
@@ -558,11 +573,14 @@ async fn run_history(args: crate::cli::MigrateHistoryArgs) -> CliResult<()> {
 
     let events = migrator.history().await.map_err(cli_migrate_error)?;
     let mut shown = 0;
-    for event in events.iter().filter(|e| {
-        args.migration
-            .as_deref()
-            .is_none_or(|m| e.migration_id == m)
-    }) {
+    let wanted = args
+        .migration
+        .as_deref()
+        .map(prax_migrate::normalize_migration_id);
+    for event in events
+        .iter()
+        .filter(|e| wanted.as_deref().is_none_or(|m| e.migration_id == m))
+    {
         shown += 1;
         output::list_item(&format!(
             "{} {:?} {}{}",
@@ -613,6 +631,29 @@ fn cli_migrate_error(err: prax_migrate::MigrationError) -> CliError {
     CliError::Migration(err.to_string())
 }
 
+/// The schema the migrations run in: `[migrate].schema`, else
+/// `[migrations].schema`, else `public`.
+fn migrate_schema(config: &Config) -> String {
+    config
+        .migrate
+        .schema
+        .clone()
+        .or_else(|| config.migrations.schema.clone())
+        .unwrap_or_else(|| "public".to_string())
+}
+
+/// Fail unless the configured provider is PostgreSQL, the only one the
+/// migration runtime serves.
+fn require_postgres(command: &str, config: &Config) -> CliResult<()> {
+    if pg::supports(&config.database.provider) {
+        return Ok(());
+    }
+    Err(CliError::Command(format!(
+        "only PostgreSQL is supported by `prax migrate {command}` (provider is '{}')",
+        config.database.provider
+    )))
+}
+
 fn migrations_dir(cwd: &Path, config: &Config) -> PathBuf {
     cwd.join(&config.migrations.directory)
 }
@@ -625,14 +666,6 @@ mod pg {
     use prax_migrate::postgres::PgMigrator;
     pub use prax_migrate::postgres::RollbackOptions;
 
-    pub fn schema(config: &Config) -> String {
-        config
-            .migrate
-            .schema
-            .clone()
-            .unwrap_or_else(|| "public".to_string())
-    }
-
     /// Whether `provider` is PostgreSQL, which `PgMigrator` serves.
     pub fn supports(provider: &str) -> bool {
         matches!(
@@ -641,24 +674,27 @@ mod pg {
         )
     }
 
-    /// Roll back (see `PgMigrator::rollback_last_with` and `rollback_to`);
-    /// returns the ids rolled back, newest first.
+    /// Roll back (see `PgMigrator::rollback_last_with` and `rollback_to`).
+    /// Returns the ids rolled back, newest first, and the error that
+    /// stopped the rollback, if any.
     pub async fn rollback(
         migrator: &PgMigrator,
         to: Option<&str>,
         options: RollbackOptions,
-    ) -> prax_migrate::MigrateResult<Vec<String>> {
+    ) -> (Vec<String>, Option<prax_migrate::MigrationError>) {
         match to {
-            Some(target) => migrator.rollback_to(target, options).await,
-            None => Ok(migrator
-                .rollback_last_with(options)
-                .await?
-                .into_iter()
-                .collect()),
+            Some(target) => match migrator.rollback_to(target, options).await {
+                Ok(ids) => (ids, None),
+                Err(e) => (e.completed, Some(e.source)),
+            },
+            None => match migrator.rollback_last_with(options).await {
+                Ok(id) => (id.into_iter().collect(), None),
+                Err(e) => (Vec::new(), Some(e)),
+            },
         }
     }
 
-    fn adoption(cwd: &Path, config: &Config) -> CliResult<Option<AdoptionConfig>> {
+    pub(super) fn adoption(cwd: &Path, config: &Config) -> CliResult<Option<AdoptionConfig>> {
         let Some(adopt) = &config.migrate.adopt else {
             return Ok(None);
         };
@@ -691,7 +727,7 @@ mod pg {
         let mut builder = PgMigrator::builder()
             .url(url)
             .migrations_dir(migrations_dir(cwd, config))
-            .schema(schema(config))
+            .schema(migrate_schema(config))
             .lock_retry(config.migrate.lock_retry_policy())
             .dry_run(dry_run);
         if let Some(key) = config.migrate.lock_key {
@@ -742,23 +778,11 @@ mod pg {
             unreachable!("Unsupported is never constructed")
         }
 
-        pub async fn rollback_last(&self) -> prax_migrate::MigrateResult<Option<String>> {
-            unreachable!("Unsupported is never constructed")
-        }
-
         pub async fn history(
             &self,
         ) -> prax_migrate::MigrateResult<Vec<prax_migrate::MigrationEvent>> {
             unreachable!("Unsupported is never constructed")
         }
-    }
-
-    pub fn schema(config: &Config) -> String {
-        config
-            .migrate
-            .schema
-            .clone()
-            .unwrap_or_else(|| "public".to_string())
     }
 
     pub fn supports(_provider: &str) -> bool {
@@ -775,7 +799,7 @@ mod pg {
         _: &Unsupported,
         _: Option<&str>,
         _: RollbackOptions,
-    ) -> prax_migrate::MigrateResult<Vec<String>> {
+    ) -> (Vec<String>, Option<prax_migrate::MigrationError>) {
         unreachable!("Unsupported is never constructed")
     }
 
@@ -2132,6 +2156,67 @@ mod tests {
         let path = create_migration(dir.path(), "other", "SELECT 1;", None).unwrap();
         assert!(path.join("up.sql").exists());
         assert!(!path.join("down.sql").exists());
+    }
+
+    fn sqlite_config() -> Config {
+        let mut config = Config::default();
+        config.database.provider = "sqlite".to_string();
+        config
+    }
+
+    #[test]
+    fn non_postgres_provider_is_refused_with_a_consistent_message() {
+        for cmd in ["deploy", "reset", "resolve", "rollback", "history"] {
+            match require_postgres(cmd, &sqlite_config()) {
+                Err(CliError::Command(msg)) => assert!(
+                    msg.starts_with(&format!(
+                        "only PostgreSQL is supported by `prax migrate {cmd}`"
+                    )),
+                    "{msg}"
+                ),
+                other => panic!("expected CliError::Command, got {other:?}"),
+            }
+        }
+        assert!(require_postgres("deploy", &Config::default()).is_ok());
+    }
+
+    #[test]
+    fn reset_checks_provider_before_host() {
+        let err = reset_preflight(&sqlite_config(), "postgres://db.example.com/x", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only PostgreSQL"), "{err}");
+        assert!(!err.contains("--force-remote"), "{err}");
+        let err = reset_preflight(&Config::default(), "postgres://db.example.com/x", false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--force-remote"), "{err}");
+    }
+
+    #[test]
+    fn migrate_schema_prefers_migrate_then_migrations_then_public() {
+        let mut config = Config::default();
+        assert_eq!(migrate_schema(&config), "public");
+        config.migrations.schema = Some("legacy".to_string());
+        assert_eq!(migrate_schema(&config), "legacy");
+        config.migrate.schema = Some("app".to_string());
+        assert_eq!(migrate_schema(&config), "app");
+    }
+
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn adoption_baseline_accepts_directory_name() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("prax")).unwrap();
+        std::fs::write(dir.path().join("prax/e.txt"), "a\n\n b \n").unwrap();
+        let config: Config = toml::from_str(
+            "[migrate.adopt]\nlegacy_table = \"t\"\nkey_column = \"k\"\n\
+             expected_entries_file = \"prax/e.txt\"\nbaseline = \"20261216000000_baseline\"\n",
+        )
+        .unwrap();
+        let adoption = pg::adoption(dir.path(), &config).unwrap().unwrap();
+        assert_eq!(adoption.baseline_id, "20261216000000");
+        assert_eq!(adoption.expected_entries.len(), 2);
     }
 
     #[test]

@@ -14,6 +14,7 @@ use crate::engine::{
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::{EventData, EventType, MigrationEvent};
 use crate::event_store::MigrationEventStore;
+use crate::file::normalize_migration_id;
 use crate::file::{MigrationFile, MigrationFileManager};
 use crate::history::{MigrationHistoryRepository, MigrationLock, MigrationRecord};
 use crate::retry::LockRetryPolicy;
@@ -40,6 +41,37 @@ pub struct RollbackOptions {
     pub reason: Option<String>,
     /// Who rolls it back.
     pub user: Option<String>,
+}
+
+/// A failed [`PgMigrator::rollback_to`]. Each rollback commits on its own, so
+/// `completed` lists the migrations (newest first) already rolled back before
+/// `source` occurred; it is empty when the check ahead of any rollback failed.
+#[derive(Debug)]
+pub struct RollbackToError {
+    /// Migrations rolled back before the failure, newest first.
+    pub completed: Vec<String>,
+    /// What went wrong.
+    pub source: MigrationError,
+}
+
+impl std::fmt::Display for RollbackToError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.source)?;
+        if !self.completed.is_empty() {
+            write!(
+                f,
+                " (already rolled back before the failure: {})",
+                self.completed.join(", ")
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RollbackToError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 /// Builder for [`PgMigrator`].
@@ -131,7 +163,9 @@ impl PgMigratorBuilder {
     ///
     /// Without this, a non-event-log `_prax_migrations` table in the schema
     /// makes every operation fail instead of being taken over.
-    pub fn adoption(mut self, config: AdoptionConfig) -> Self {
+    pub fn adoption(mut self, mut config: AdoptionConfig) -> Self {
+        // Accept the baseline as an id or as a directory name.
+        config.baseline_id = normalize_migration_id(&config.baseline_id);
         self.adoption = Some(config);
         self
     }
@@ -461,6 +495,8 @@ impl PgMigrator {
     ///   run, so the next deploy runs it from its first step. It must be
     ///   applied or partially applied.
     pub async fn resolve(&self, id: &str, as_applied: bool, reason: &str) -> MigrateResult<()> {
+        let id = normalize_migration_id(id);
+        let id = id.as_str();
         let _lock = self.lock().await?;
         self.prepare_locked_without_adoption(true).await?;
 
@@ -550,37 +586,59 @@ impl PgMigrator {
     /// must not be a baselined or adopted one. Returns the ids rolled back,
     /// newest first (empty when `target` is already last). In dry-run mode
     /// the ids are returned without running anything.
+    ///
+    /// If a rollback fails part-way, the error carries the ids already
+    /// rolled back (each committed on its own); see [`RollbackToError`].
     pub async fn rollback_to(
         &self,
         target: &str,
         options: RollbackOptions,
-    ) -> MigrateResult<Vec<String>> {
-        let _lock = self.lock().await?;
-        self.prepare_locked_without_adoption(!self.dry_run).await?;
-        let applied = if self.store.event_log_exists().await? {
-            self.store.get_applied().await?
+    ) -> Result<Vec<String>, RollbackToError> {
+        let target = normalize_migration_id(target);
+        self.rollback_to_inner(&target, options).await
+    }
+
+    async fn rollback_to_inner(
+        &self,
+        target: &str,
+        options: RollbackOptions,
+    ) -> Result<Vec<String>, RollbackToError> {
+        let early = |source: MigrationError| RollbackToError {
+            completed: Vec::new(),
+            source,
+        };
+        let _lock = self.lock().await.map_err(early)?;
+        self.prepare_locked_without_adoption(!self.dry_run)
+            .await
+            .map_err(early)?;
+        let applied = if self.store.event_log_exists().await.map_err(early)? {
+            self.store.get_applied().await.map_err(early)?
         } else {
             Vec::new()
         };
         let Some(position) = applied.iter().position(|r| r.id == target) else {
-            return Err(MigrationError::InvalidMigration(format!(
+            return Err(early(MigrationError::InvalidMigration(format!(
                 "migration '{target}' is not applied; nothing to roll back to"
-            )));
+            ))));
         };
 
         let mut plan = Vec::new();
         for record in applied[position + 1..].iter().rev() {
-            let file = self.check_rollback(&record.id).await?;
+            let file = self.check_rollback(&record.id).await.map_err(early)?;
             plan.push((file, record.checksum.clone()));
         }
         let ids: Vec<String> = plan.iter().map(|(f, _)| f.id.clone()).collect();
         if self.dry_run {
             return Ok(ids);
         }
+        let mut completed = Vec::new();
         for (file, checksum) in &plan {
-            self.run_rollback(file, checksum, &options).await?;
+            if let Err(source) = self.run_rollback(file, checksum, &options).await {
+                return Err(RollbackToError { completed, source });
+            }
+            completed.push(file.id.clone());
         }
-        Ok(ids)
+        Ok(completed)
     }
 
     /// Whether migration `id` can be rolled back: it was run by prax and

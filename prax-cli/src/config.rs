@@ -152,9 +152,10 @@ impl Default for MigrationConfig {
 /// Every field is optional; an absent field keeps the `prax-migrate`
 /// default.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct MigrateConfig {
-    /// Schema holding the event log and migrated objects (default `public`)
+    /// Schema holding the event log and migrated objects. When absent,
+    /// `[migrations].schema` is used, then `public`; set one or the other.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<String>,
 
@@ -198,6 +199,7 @@ impl MigrateConfig {
 
 /// `[migrate.adopt]`: take over a legacy tracking table.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MigrateAdoptConfig {
     /// Legacy tracking table (in the migrate schema)
     pub legacy_table: String,
@@ -213,7 +215,8 @@ pub struct MigrateAdoptConfig {
     /// are resolved against the project root (the directory of `prax.toml`).
     pub expected_entries_file: PathBuf,
 
-    /// Id of the baseline migration recorded as adopted
+    /// The baseline migration recorded as adopted: its id (timestamp) or
+    /// directory name
     pub baseline: String,
 
     /// Legacy objects tolerated until a `drop_legacy` step removes them
@@ -364,6 +367,18 @@ legacy_objects = [{ trigger = "users_credential_epoch", table = "users" }]
                 table: "users".into(),
                 schema: None,
             }
+        );
+    }
+
+    #[test]
+    fn migrate_table_rejects_unknown_fields() {
+        assert!(toml::from_str::<Config>("[migrate]\nschem = \"x\"\n").is_err());
+        assert!(
+            toml::from_str::<Config>(
+                "[migrate.adopt]\nlegacy_table = \"a\"\nkey_column = \"b\"\n\
+                 expected_entries_file = \"c\"\nbaseline = \"d\"\nbaselin = \"e\"\n"
+            )
+            .is_err()
         );
     }
 

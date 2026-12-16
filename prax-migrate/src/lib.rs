@@ -196,7 +196,7 @@ pub use error::{MigrateResult, MigrationError};
 pub use event::{EventData, EventType, MigrationEvent};
 pub use event_store::{InMemoryEventStore, MigrationEventStore};
 pub use executor::MigrationExecutor;
-pub use file::{MigrationFile, MigrationFileManager};
+pub use file::{MigrationFile, MigrationFileManager, normalize_migration_id};
 pub use history::{MigrationHistoryRepository, MigrationLock, MigrationRecord};
 pub use introspect::{
     ColumnInfo, ConstraintInfo, EnumInfo, IndexInfo, IntrospectionConfig, IntrospectionResult,

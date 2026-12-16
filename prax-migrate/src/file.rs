@@ -547,6 +547,16 @@ fn is_migration_dir(path: &Path) -> bool {
         || path.join(MANIFEST_FILE).exists()
 }
 
+/// The migration id for `name_or_id`, which may be a bare id (the
+/// timestamp) or a full directory name (`<timestamp>_<name>`). Anything that
+/// is not a valid directory name is returned unchanged.
+pub fn normalize_migration_id(name_or_id: &str) -> String {
+    match parse_migration_name(name_or_id) {
+        Ok((id, _)) => id,
+        Err(_) => name_or_id.to_string(),
+    }
+}
+
 /// Parse a migration directory name into (id, name).
 fn parse_migration_name(name: &str) -> MigrateResult<(String, String)> {
     // Expected format: YYYYMMDDHHMMSS_name
@@ -688,6 +698,21 @@ mod tests {
             msg.contains("not_a_timestamp_broken"),
             "error should include the corrupt migration path, got: {msg}"
         );
+    }
+
+    #[test]
+    fn normalize_migration_id_accepts_id_or_directory_name() {
+        assert_eq!(normalize_migration_id("20261216000000"), "20261216000000");
+        assert_eq!(
+            normalize_migration_id("20261216000000_baseline"),
+            "20261216000000"
+        );
+        assert_eq!(
+            normalize_migration_id("20261216000000_two_words"),
+            "20261216000000"
+        );
+        assert_eq!(normalize_migration_id("whatever"), "whatever");
+        assert_eq!(normalize_migration_id("abc_def"), "abc_def");
     }
 
     #[tokio::test]
