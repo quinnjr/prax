@@ -103,9 +103,56 @@ pub enum MigrationError {
     #[error("No down migration available for: {0}")]
     NoDownMigration(String),
 
+    /// A SQL statement failed. `sqlstate` is the server's SQLSTATE code,
+    /// when it sent one.
+    #[error("SQL error: {message}")]
+    Sql {
+        /// Error message.
+        message: String,
+        /// SQLSTATE code, e.g. `55P03`.
+        sqlstate: Option<String>,
+    },
+
+    /// A migration step failed (after any lock-timeout retries).
+    #[error("Migration '{migration_id}' step {step_index} ('{step_name}') failed: {source}")]
+    StepFailed {
+        /// Migration ID.
+        migration_id: String,
+        /// Zero-based index of the step.
+        step_index: usize,
+        /// Step name.
+        step_name: String,
+        /// The underlying error.
+        source: Box<MigrationError>,
+    },
+
     /// General migration error.
     #[error("Migration error: {0}")]
     Other(String),
+}
+
+#[cfg(feature = "postgres")]
+impl From<prax_query::QueryError> for MigrationError {
+    /// Keep the message and the SQLSTATE, so lock-timeout retries can
+    /// classify errors raised inside Rust data steps too.
+    fn from(e: prax_query::QueryError) -> Self {
+        // The driver's own Display is often just "db error"; the server's
+        // message lives further down the source chain.
+        let mut message = e.to_string();
+        let mut source = std::error::Error::source(&e);
+        while let Some(cause) = source {
+            let text = cause.to_string();
+            if !message.contains(&text) {
+                message.push_str(": ");
+                message.push_str(&text);
+            }
+            source = cause.source();
+        }
+        Self::Sql {
+            sqlstate: e.sqlstate().map(str::to_string),
+            message,
+        }
+    }
 }
 
 impl MigrationError {
@@ -169,6 +216,15 @@ impl MigrationError {
         Self::InvalidMigration(msg.into())
     }
 
+    /// The SQLSTATE code of the failed statement, if this error carries one.
+    pub fn sqlstate(&self) -> Option<&str> {
+        match self {
+            Self::Sql { sqlstate, .. } => sqlstate.as_deref(),
+            Self::StepFailed { source, .. } => source.sqlstate(),
+            _ => None,
+        }
+    }
+
     /// Check if this is a recoverable error.
     pub fn is_recoverable(&self) -> bool {
         matches!(
@@ -181,6 +237,26 @@ impl MigrationError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlstate_is_read_through_step_failed() {
+        let sql = MigrationError::Sql {
+            message: "lock timeout".to_string(),
+            sqlstate: Some("55P03".to_string()),
+        };
+        assert_eq!(sql.sqlstate(), Some("55P03"));
+        let step = MigrationError::StepFailed {
+            migration_id: "m1".to_string(),
+            step_index: 2,
+            step_name: "up.sql".to_string(),
+            source: Box::new(sql),
+        };
+        assert_eq!(step.sqlstate(), Some("55P03"));
+        let text = step.to_string();
+        assert!(text.contains("m1") && text.contains("up.sql"), "{text}");
+        assert!(text.contains("lock timeout"), "{text}");
+        assert_eq!(MigrationError::other("x").sqlstate(), None);
+    }
 
     #[test]
     fn test_error_display() {

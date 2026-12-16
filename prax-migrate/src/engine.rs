@@ -1,12 +1,14 @@
 //! Migration engine implementation.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::diff::{SchemaDiff, SchemaDiffer};
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::MigrationEvent;
 use crate::event_store::MigrationEventStore;
+use crate::executor::MigrationExecutor;
 use crate::file::{MigrationFile, MigrationFileManager};
 use crate::history::{MigrationHistoryRepository, MigrationRecord};
 use crate::resolution::{Resolution, ResolutionConfig};
@@ -260,6 +262,7 @@ pub struct MigrationEngine<H: MigrationHistoryRepository, S: MigrationEventStore
     file_manager: MigrationFileManager,
     sql_generator: PostgresSqlGenerator,
     resolutions: ResolutionConfig,
+    executor: Option<Arc<dyn MigrationExecutor>>,
 }
 
 impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S> {
@@ -273,6 +276,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
             file_manager,
             sql_generator: PostgresSqlGenerator,
             resolutions: ResolutionConfig::new(),
+            executor: None,
         }
     }
 
@@ -291,7 +295,17 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
             file_manager,
             sql_generator: PostgresSqlGenerator,
             resolutions,
+            executor: None,
         }
+    }
+
+    /// Run migration steps through `executor`.
+    ///
+    /// Without an executor, applying a migration fails with
+    /// [`MigrationError::ExecutionUnavailable`].
+    pub fn with_executor(mut self, executor: Arc<dyn MigrationExecutor>) -> Self {
+        self.executor = Some(executor);
+        self
     }
 
     /// Load resolutions from the configured file.
@@ -462,19 +476,30 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
         Ok(plan)
     }
 
-    /// Apply pending migrations.
+    /// Apply pending migrations, holding the history repository's lock.
     ///
-    /// **Execution is not wired into this engine.** Applying a pending
-    /// migration fails with [`MigrationError::ExecutionUnavailable`] before
-    /// anything is recorded: the engine never records success for work that
-    /// did not happen, so no applied-history is written for it. Baseline
-    /// resolutions are still recorded as applied without running (that is
-    /// their documented semantic), and dry-run mode only reports what would
-    /// happen.
+    /// Each pending migration runs through the executor set with
+    /// [`with_executor`](Self::with_executor). **Without an executor**,
+    /// applying a pending migration fails with
+    /// [`MigrationError::ExecutionUnavailable`] before anything is recorded:
+    /// the engine never records success for work that did not happen.
+    /// Baseline resolutions are still recorded as applied without running
+    /// (that is their documented semantic), and dry-run mode only reports
+    /// what would happen.
     ///
     /// The event-sourced path (`dev`) is intended to become the primary
     /// create-and-apply API once it is implemented; see [`Self::dev`].
     pub async fn migrate(&self) -> MigrateResult<MigrationResult> {
+        let _lock = self.history.acquire_lock().await?;
+        self.migrate_with_lock_held().await
+    }
+
+    /// [`migrate`](Self::migrate) for a caller that already holds the
+    /// migration lock by other means (e.g. a Postgres session advisory lock,
+    /// which a second acquisition from another session would deadlock on).
+    ///
+    /// The caller must hold that lock for the whole call.
+    pub async fn migrate_with_lock_held(&self) -> MigrateResult<MigrationResult> {
         let mut result = MigrationResult {
             applied_count: 0,
             duration_ms: 0,
@@ -485,9 +510,6 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
         };
 
         let start = Instant::now();
-
-        // Acquire lock
-        let _lock = self.history.acquire_lock().await?;
 
         // Get pending migrations
         let applied = self.history.get_applied().await?;
@@ -576,17 +598,36 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
         Ok(result)
     }
 
-    /// Apply a single migration.
+    /// Apply a single migration through the executor.
     ///
-    /// No SQL executor is wired into this engine, so this always fails with
+    /// Steps already recorded as applied (a previous run failed part-way)
+    /// are skipped. Before anything runs, every such step's recorded
+    /// checksum must match the step's current content: only steps that have
+    /// not been applied may change, so an edited applied step is refused
+    /// with [`MigrationError::InvalidMigration`].
+    ///
+    /// Without an executor this fails with
     /// [`MigrationError::ExecutionUnavailable`] instead of returning `Ok`
-    /// for work that did not happen. This keeps the record-applied path in
-    /// `migrate` unreachable until a real executor lands.
+    /// for work that did not happen.
     async fn apply_migration(&self, migration: &MigrationFile) -> MigrateResult<()> {
-        Err(MigrationError::execution_unavailable(format!(
-            "cannot apply migration '{}': no SQL executor is configured on this engine",
-            migration.id
-        )))
+        let Some(executor) = &self.executor else {
+            return Err(MigrationError::execution_unavailable(format!(
+                "cannot apply migration '{}': no SQL executor is configured on this engine",
+                migration.id
+            )));
+        };
+
+        let events = self.event_store.get_events(&migration.id).await?;
+        let completed = MigrationState::from_events(events).completed_step_checksums(&migration.id);
+        check_completed_steps(migration, &completed)?;
+
+        for (index, step) in migration.steps.iter().enumerate() {
+            if completed.iter().any(|(done, _)| *done == index) {
+                continue;
+            }
+            executor.apply_step(migration, index, step).await?;
+        }
+        Ok(())
     }
 
     /// Rollback the last migration.
@@ -786,6 +827,38 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
     pub async fn get_migration_history(&self) -> MigrateResult<Vec<MigrationEvent>> {
         self.event_store.get_all_events().await
     }
+}
+
+/// Refuse to resume `migration` when a step recorded as applied no longer
+/// exists or its content changed since it ran.
+fn check_completed_steps(
+    migration: &MigrationFile,
+    completed: &[(usize, String)],
+) -> MigrateResult<()> {
+    for (index, recorded) in completed {
+        let Some(step) = migration.steps.get(*index) else {
+            return Err(MigrationError::InvalidMigration(format!(
+                "migration '{}' is partially applied, but its applied step {} no longer exists; \
+                 only steps that have not been applied may change",
+                migration.id, index
+            )));
+        };
+        let current = step.checksum();
+        if current != *recorded {
+            return Err(MigrationError::InvalidMigration(format!(
+                "migration '{}' is partially applied, but its applied step {} ('{}') has changed \
+                 (recorded checksum {}, current {}); only steps that have not been applied may \
+                 change. Restore the step, or revert it by hand and resolve the migration as \
+                 rolled back",
+                migration.id,
+                index,
+                step.name(),
+                recorded,
+                current
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Migration status information.
@@ -1460,6 +1533,217 @@ mod tests {
             matches!(err, MigrationError::NotImplemented(_)),
             "expected NotImplemented, got: {err:?}"
         );
+    }
+
+    /// Executor that records `(migration_id, step_index)` for each applied
+    /// step and fails the step whose index equals `fail_at`.
+    #[derive(Default)]
+    struct RecordingExecutor {
+        calls: std::sync::Mutex<Vec<(String, usize)>>,
+        fail_at: Option<usize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::executor::MigrationExecutor for RecordingExecutor {
+        async fn apply_step(
+            &self,
+            migration: &MigrationFile,
+            index: usize,
+            _step: &crate::step::MigrationStep,
+        ) -> MigrateResult<i64> {
+            if self.fail_at == Some(index) {
+                return Err(MigrationError::other("boom"));
+            }
+            self.calls
+                .lock()
+                .unwrap()
+                .push((migration.id.clone(), index));
+            Ok(0)
+        }
+    }
+
+    async fn write_manifest_migration(dir: &std::path::Path, dir_name: &str, steps: &[&str]) {
+        let migration_dir = dir.join(dir_name);
+        tokio::fs::create_dir_all(&migration_dir).await.unwrap();
+        let mut manifest = String::new();
+        for (i, sql) in steps.iter().enumerate() {
+            let name = format!("{i:02}.sql");
+            tokio::fs::write(migration_dir.join(&name), sql)
+                .await
+                .unwrap();
+            manifest.push_str(&format!("[[steps]]\nsql = \"{name}\"\n\n"));
+        }
+        tokio::fs::write(migration_dir.join("migration.toml"), manifest)
+            .await
+            .unwrap();
+    }
+
+    fn step_applied(index: usize, checksum: String) -> EventData {
+        EventData::StepApplied {
+            step_index: index,
+            step_name: format!("{index:02}.sql"),
+            checksum,
+            duration_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_migrate_with_executor_applies_every_step_and_records() {
+        let temp = tempfile::tempdir().unwrap();
+        write_manifest_migration(temp.path(), "20240101000000_a", &["S0;", "S1;"]).await;
+        write_migration(temp.path(), "20240102000000_b", "S;", "").await;
+
+        let history = StubHistory::default();
+        let applied_calls = history.record_applied_calls.clone();
+        let executor = Arc::new(RecordingExecutor::default());
+        let config = MigrationConfig::new().migrations_dir(temp.path());
+        let engine = MigrationEngine::new(config, history, InMemoryEventStore::new())
+            .with_executor(executor.clone());
+
+        let result = engine.migrate().await.unwrap();
+        assert_eq!(result.applied_count, 2);
+        assert_eq!(
+            *executor.calls.lock().unwrap(),
+            vec![
+                ("20240101000000".to_string(), 0),
+                ("20240101000000".to_string(), 1),
+                ("20240102000000".to_string(), 0),
+            ]
+        );
+        assert_eq!(applied_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_failed_step_records_nothing_applied() {
+        let temp = tempfile::tempdir().unwrap();
+        write_manifest_migration(temp.path(), "20240101000000_a", &["S0;", "S1;"]).await;
+
+        let history = StubHistory::default();
+        let applied_calls = history.record_applied_calls.clone();
+        let executor = Arc::new(RecordingExecutor {
+            fail_at: Some(1),
+            ..Default::default()
+        });
+        let config = MigrationConfig::new().migrations_dir(temp.path());
+        let engine = MigrationEngine::new(config, history, InMemoryEventStore::new())
+            .with_executor(executor.clone());
+
+        engine.migrate().await.unwrap_err();
+        assert_eq!(applied_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_resume_skips_completed_steps() {
+        let temp = tempfile::tempdir().unwrap();
+        write_manifest_migration(temp.path(), "20240101000000_a", &["S0;", "S1;", "S2;"]).await;
+
+        let event_store = InMemoryEventStore::new();
+        event_store
+            .append_event(
+                "20240101000000",
+                EventType::StepApplied,
+                step_applied(0, crate::file::compute_checksum("S0;")),
+            )
+            .await
+            .unwrap();
+
+        let executor = Arc::new(RecordingExecutor::default());
+        let config = MigrationConfig::new().migrations_dir(temp.path());
+        let engine = MigrationEngine::new(config, StubHistory::default(), event_store)
+            .with_executor(executor.clone());
+
+        let result = engine.migrate().await.unwrap();
+        assert_eq!(result.applied_count, 1);
+        assert_eq!(
+            *executor.calls.lock().unwrap(),
+            vec![
+                ("20240101000000".to_string(), 1),
+                ("20240101000000".to_string(), 2),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_resume_refuses_when_completed_step_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        write_manifest_migration(temp.path(), "20240101000000_a", &["S0 changed;", "S1;"]).await;
+
+        let event_store = InMemoryEventStore::new();
+        event_store
+            .append_event(
+                "20240101000000",
+                EventType::StepApplied,
+                step_applied(0, crate::file::compute_checksum("S0;")),
+            )
+            .await
+            .unwrap();
+
+        let history = StubHistory::default();
+        let applied_calls = history.record_applied_calls.clone();
+        let executor = Arc::new(RecordingExecutor::default());
+        let config = MigrationConfig::new().migrations_dir(temp.path());
+        let engine =
+            MigrationEngine::new(config, history, event_store).with_executor(executor.clone());
+
+        let err = engine.migrate().await.unwrap_err();
+        match &err {
+            MigrationError::InvalidMigration(msg) => {
+                assert!(msg.contains("20240101000000"), "{msg}");
+                assert!(msg.contains("00.sql"), "{msg}");
+            }
+            other => panic!("expected InvalidMigration, got {other:?}"),
+        }
+        assert!(executor.calls.lock().unwrap().is_empty());
+        assert_eq!(applied_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn test_migrate_with_lock_held_does_not_acquire_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        write_migration(temp.path(), "20240101000000_a", "S;", "").await;
+
+        /// History whose lock always fails.
+        struct NoLockHistory(StubHistory);
+
+        #[async_trait::async_trait]
+        impl MigrationHistoryRepository for NoLockHistory {
+            async fn initialize(&self) -> MigrateResult<()> {
+                self.0.initialize().await
+            }
+            async fn get_applied(&self) -> MigrateResult<Vec<MigrationRecord>> {
+                self.0.get_applied().await
+            }
+            async fn is_applied(&self, id: &str) -> MigrateResult<bool> {
+                self.0.is_applied(id).await
+            }
+            async fn record_applied(&self, id: &str, c: &str, d: i64) -> MigrateResult<()> {
+                self.0.record_applied(id, c, d).await
+            }
+            async fn record_rollback(&self, id: &str) -> MigrateResult<()> {
+                self.0.record_rollback(id).await
+            }
+            async fn get_last_applied(&self) -> MigrateResult<Option<MigrationRecord>> {
+                self.0.get_last_applied().await
+            }
+            async fn acquire_lock(&self) -> MigrateResult<MigrationLock> {
+                Err(MigrationError::lock_failed("no lock here"))
+            }
+        }
+
+        let config = MigrationConfig::new().migrations_dir(temp.path());
+        let engine = MigrationEngine::new(
+            config,
+            NoLockHistory(StubHistory::default()),
+            InMemoryEventStore::new(),
+        )
+        .with_executor(Arc::new(RecordingExecutor::default()));
+
+        assert!(matches!(
+            engine.migrate().await.unwrap_err(),
+            MigrationError::LockFailed(_)
+        ));
+        let result = engine.migrate_with_lock_held().await.unwrap();
+        assert_eq!(result.applied_count, 1);
     }
 
     #[test]

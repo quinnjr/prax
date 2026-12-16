@@ -91,11 +91,21 @@ impl MigrationState {
                         if let Some(checksum) = new_checksum {
                             status.checksum = checksum;
                         }
-                        // Baselining or adopting a migration marks it applied
-                        // without running it.
-                        if resolution_type == "baseline" || resolution_type == "adopted" {
-                            status.is_applied = true;
-                            completed_steps.remove(&event.migration_id);
+                        // Baselining, adopting or resolving a migration as
+                        // applied marks it applied without running it.
+                        // Resolving it as rolled back marks it unapplied and
+                        // forgets its applied steps, so the next deploy
+                        // starts again from step 0.
+                        match resolution_type.as_str() {
+                            "baseline" | "adopted" | "applied" => {
+                                status.is_applied = true;
+                                completed_steps.remove(&event.migration_id);
+                            }
+                            "rolled_back" => {
+                                status.is_applied = false;
+                                completed_steps.remove(&event.migration_id);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -354,6 +364,32 @@ mod tests {
 
         let state = MigrationState::from_events(vec![resolved_event(1, "m3", "checksum_accepted")]);
         assert!(!state.is_applied("m3"));
+    }
+
+    #[test]
+    fn applied_resolution_counts_as_applied() {
+        let state = MigrationState::from_events(vec![
+            step_event(1, "m1", 0),
+            resolved_event(2, "m1", "applied"),
+        ]);
+        assert!(state.is_applied("m1"));
+        assert!(state.completed_steps("m1").is_empty());
+    }
+
+    #[test]
+    fn rolled_back_resolution_clears_steps_and_applied() {
+        let state = MigrationState::from_events(vec![
+            step_event(1, "m1", 0),
+            resolved_event(2, "m1", "rolled_back"),
+        ]);
+        assert!(!state.is_applied("m1"));
+        assert!(state.completed_steps("m1").is_empty());
+
+        let state = MigrationState::from_events(vec![
+            create_apply_event(1, "m2"),
+            resolved_event(2, "m2", "rolled_back"),
+        ]);
+        assert!(!state.is_applied("m2"));
     }
 
     fn create_apply_event(event_id: i64, migration_id: &str) -> MigrationEvent {
