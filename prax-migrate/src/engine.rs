@@ -7,7 +7,7 @@ use crate::diff::{SchemaDiff, SchemaDiffer};
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::MigrationEvent;
 use crate::event_store::MigrationEventStore;
-use crate::file::{MigrationFile, MigrationFileManager};
+use crate::file::{MigrationFile, MigrationFileManager, checksums_match};
 use crate::history::{MigrationHistoryRepository, MigrationRecord};
 use crate::resolution::{Resolution, ResolutionConfig};
 use crate::sql::{MigrationSql, PostgresSqlGenerator};
@@ -394,7 +394,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
                 plan.pending.push(file);
             } else if let Some(record_checksum) = applied_checksums.get(effective_id.as_str()) {
                 // Check for checksum mismatch
-                if record_checksum != &file.checksum {
+                if !checksums_match(record_checksum, &file.up_sql) {
                     // An unexpired ForceApply resolution treats the modified
                     // migration as PENDING again: it lands in `plan.pending`
                     // so `migrate()` attempts to apply it (which currently
@@ -504,7 +504,8 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
 
             if applied_ids.contains(effective_id.as_str()) {
                 let record = applied.iter().find(|r| r.id == effective_id);
-                let checksum_changed = record.is_some_and(|r| r.checksum != file.checksum);
+                let checksum_changed =
+                    record.is_some_and(|r| !checksums_match(&r.checksum, &file.up_sql));
 
                 // An unexpired ForceApply resolution on a modified migration
                 // treats it as PENDING again: skip the checksum gate and fall
@@ -512,7 +513,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
                 if !(checksum_changed && self.resolutions.is_force_applied(&file.id)) {
                     // Check for unresolved checksum mismatch
                     if let Some(record) = record
-                        && record.checksum != file.checksum
+                        && !checksums_match(&record.checksum, &file.up_sql)
                         && !self.resolutions.accepts_checksum(
                             &file.id,
                             &record.checksum,

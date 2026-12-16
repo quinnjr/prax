@@ -54,14 +54,30 @@ impl MigrationFile {
     }
 }
 
-/// Compute a checksum for migration content.
-fn compute_checksum(content: &str) -> String {
+/// Compute a stable checksum for migration content: lowercase hex SHA-256.
+pub fn compute_checksum(content: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    hex::encode(Sha256::digest(content.as_bytes()))
+}
+
+/// The legacy `DefaultHasher` checksum (16 hex characters).
+///
+/// Its output is not stable across Rust releases; it is kept only so
+/// migrations recorded before SHA-256 checksums still compare equal.
+pub fn legacy_checksum(content: &str) -> String {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
 
     let mut hasher = DefaultHasher::new();
     content.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
+}
+
+/// Whether a stored checksum matches `content`, in either the current
+/// SHA-256 form or the legacy form.
+pub fn checksums_match(stored: &str, content: &str) -> bool {
+    stored == compute_checksum(content) || stored == legacy_checksum(content)
 }
 
 /// Migration file reader/writer.
@@ -257,6 +273,33 @@ mod tests {
     fn test_parse_migration_name_invalid() {
         assert!(parse_migration_name("invalid").is_err());
         assert!(parse_migration_name("abc_test").is_err());
+    }
+
+    #[test]
+    fn checksum_is_sha256_hex() {
+        use sha2::{Digest, Sha256};
+        let expected = hex::encode(Sha256::digest(b"SELECT 1;"));
+        let got = compute_checksum("SELECT 1;");
+        assert_eq!(got, expected);
+        assert_eq!(got.len(), 64);
+    }
+
+    #[test]
+    fn checksum_is_stable() {
+        assert_eq!(
+            compute_checksum(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn legacy_checksum_still_matches() {
+        assert!(checksums_match(&legacy_checksum("x"), "x"));
+    }
+
+    #[test]
+    fn different_content_mismatches() {
+        assert!(!checksums_match(&compute_checksum("a"), "b"));
     }
 
     #[test]
