@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::file::compute_checksum;
+
 /// One step of a migration, executed in order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MigrationStep {
@@ -70,6 +72,22 @@ impl MigrationStep {
             | Self::DropLegacy { transactional, .. } => *transactional,
         }
     }
+
+    /// Checksum of this individual step's content, used to detect changes to
+    /// already-applied steps when resuming a partially applied migration.
+    ///
+    /// SQL steps hash their SQL text; Rust steps hash their registered name;
+    /// drop-legacy steps hash the rendered `DROP` statements.
+    pub fn checksum(&self) -> String {
+        match self {
+            Self::Sql { sql, .. } => compute_checksum(sql),
+            Self::Rust { name, .. } => compute_checksum(name),
+            Self::DropLegacy { objects, .. } => {
+                let rendered: Vec<String> = objects.iter().map(LegacyObject::drop_sql).collect();
+                compute_checksum(&rendered.join(";\n"))
+            }
+        }
+    }
 }
 
 /// Quote an identifier, doubling any embedded `"`.
@@ -103,5 +121,49 @@ impl LegacyObject {
                 args
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::file::compute_checksum;
+
+    #[test]
+    fn sql_step_checksum_is_checksum_of_sql() {
+        let step = MigrationStep::Sql {
+            name: "01.sql".into(),
+            sql: "SELECT 1;".into(),
+            transactional: true,
+        };
+        assert_eq!(step.checksum(), compute_checksum("SELECT 1;"));
+    }
+
+    #[test]
+    fn rust_step_checksum_depends_on_name() {
+        let a = MigrationStep::Rust {
+            name: "a".into(),
+            transactional: true,
+        };
+        let b = MigrationStep::Rust {
+            name: "b".into(),
+            transactional: true,
+        };
+        assert_eq!(a.checksum(), a.clone().checksum());
+        assert_ne!(a.checksum(), b.checksum());
+    }
+
+    #[test]
+    fn drop_legacy_step_checksum_depends_on_rendered_sql() {
+        let trigger = |name: &str| MigrationStep::DropLegacy {
+            objects: vec![LegacyObject::Trigger {
+                name: name.into(),
+                table: "t".into(),
+                schema: None,
+            }],
+            transactional: true,
+        };
+        assert_eq!(trigger("x").checksum(), trigger("x").checksum());
+        assert_ne!(trigger("x").checksum(), trigger("y").checksum());
     }
 }

@@ -120,6 +120,10 @@ CREATE TABLE IF NOT EXISTS "_prax_migrations" (
     CONSTRAINT valid_event_type CHECK (event_type IN ('applied', 'rolled_back', 'failed', 'resolved'))
 );
 
+ALTER TABLE "_prax_migrations"
+    DROP CONSTRAINT IF EXISTS valid_event_type,
+    ADD CONSTRAINT valid_event_type CHECK (event_type IN ('applied', 'rolled_back', 'failed', 'resolved', 'step_applied'));
+
 CREATE INDEX IF NOT EXISTS "_prax_migrations_migration_id_created_at_idx"
     ON "_prax_migrations" (migration_id, created_at DESC);
 
@@ -133,6 +137,15 @@ CREATE INDEX IF NOT EXISTS "_prax_migrations_created_at_idx"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_log_init_sql_allows_step_applied() {
+        assert!(POSTGRES_EVENT_LOG_INIT_SQL.contains("DROP CONSTRAINT IF EXISTS valid_event_type"));
+        assert!(
+            POSTGRES_EVENT_LOG_INIT_SQL
+                .contains("'applied', 'rolled_back', 'failed', 'resolved', 'step_applied'")
+        );
+    }
 
     #[test]
     fn test_migration_record() {

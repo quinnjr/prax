@@ -44,12 +44,16 @@ impl MigrationStatus {
 #[derive(Debug, Clone)]
 pub struct MigrationState {
     applied_migrations: HashMap<String, MigrationStatus>,
+    /// Per migration: `(step_index, step_checksum)` for steps applied since the
+    /// last rollback, while the migration is not yet applied.
+    completed_steps: HashMap<String, Vec<(usize, String)>>,
 }
 
 impl MigrationState {
     /// Build state by replaying all events.
     pub fn from_events(events: Vec<MigrationEvent>) -> Self {
         let mut state = HashMap::new();
+        let mut completed_steps: HashMap<String, Vec<(usize, String)>> = HashMap::new();
 
         for event in events {
             let status = state
@@ -61,6 +65,7 @@ impl MigrationState {
                     status.is_applied = true;
                     status.last_applied_at = Some(event.created_at);
                     status.apply_count += 1;
+                    completed_steps.remove(&event.migration_id);
 
                     if let EventData::Applied { checksum, .. } = event.event_data {
                         status.checksum = checksum;
@@ -70,6 +75,7 @@ impl MigrationState {
                     status.is_applied = false;
                     status.last_rolled_back_at = Some(event.created_at);
                     status.rollback_count += 1;
+                    completed_steps.remove(&event.migration_id);
                 }
                 EventType::Failed => {
                     // Failed attempts don't change applied state
@@ -77,11 +83,34 @@ impl MigrationState {
                 EventType::Resolved => {
                     // Resolution events update metadata but not state
                     if let EventData::Resolved {
-                        new_checksum: Some(checksum),
+                        resolution_type,
+                        new_checksum,
                         ..
                     } = event.event_data
                     {
-                        status.checksum = checksum;
+                        if let Some(checksum) = new_checksum {
+                            status.checksum = checksum;
+                        }
+                        // Baselining or adopting a migration marks it applied
+                        // without running it.
+                        if resolution_type == "baseline" || resolution_type == "adopted" {
+                            status.is_applied = true;
+                            completed_steps.remove(&event.migration_id);
+                        }
+                    }
+                }
+                EventType::StepApplied => {
+                    if let EventData::StepApplied {
+                        step_index,
+                        checksum,
+                        ..
+                    } = event.event_data
+                    {
+                        let steps = completed_steps
+                            .entry(event.migration_id.clone())
+                            .or_default();
+                        steps.retain(|(index, _)| *index != step_index);
+                        steps.push((step_index, checksum));
                     }
                 }
             }
@@ -89,6 +118,7 @@ impl MigrationState {
 
         Self {
             applied_migrations: state,
+            completed_steps,
         }
     }
 
@@ -98,6 +128,31 @@ impl MigrationState {
             .get(migration_id)
             .map(|s| s.is_applied)
             .unwrap_or(false)
+    }
+
+    /// Indices of steps applied since the migration's last rollback, in
+    /// ascending order. Empty once the migration is applied (resume never
+    /// applies to an applied migration).
+    pub fn completed_steps(&self, migration_id: &str) -> Vec<usize> {
+        self.completed_step_checksums(migration_id)
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Like [`completed_steps`](Self::completed_steps), but with the checksum
+    /// recorded for each step, so a resume can detect changed step content.
+    pub fn completed_step_checksums(&self, migration_id: &str) -> Vec<(usize, String)> {
+        if self.is_applied(migration_id) {
+            return Vec::new();
+        }
+        let mut steps = self
+            .completed_steps
+            .get(migration_id)
+            .cloned()
+            .unwrap_or_default();
+        steps.sort_by_key(|(index, _)| *index);
+        steps
     }
 
     /// Get status for a migration.
@@ -217,6 +272,88 @@ mod tests {
         let status = state.get_status("20260425120000").unwrap();
         assert_eq!(status.apply_count, 2);
         assert_eq!(status.rollback_count, 1);
+    }
+
+    fn step_event(event_id: i64, migration_id: &str, index: usize) -> MigrationEvent {
+        MigrationEvent {
+            event_id,
+            migration_id: migration_id.to_string(),
+            event_type: EventType::StepApplied,
+            event_data: EventData::StepApplied {
+                step_index: index,
+                step_name: format!("step-{index}"),
+                checksum: format!("sum-{index}"),
+                duration_ms: 1,
+            },
+            created_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    fn resolved_event(event_id: i64, migration_id: &str, resolution_type: &str) -> MigrationEvent {
+        MigrationEvent {
+            event_id,
+            migration_id: migration_id.to_string(),
+            event_type: EventType::Resolved,
+            event_data: EventData::Resolved {
+                resolution_type: resolution_type.to_string(),
+                old_checksum: None,
+                new_checksum: None,
+                reason: "test".to_string(),
+                resolved_by: None,
+            },
+            created_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    #[test]
+    fn completed_steps_tracks_partial_progress() {
+        let state =
+            MigrationState::from_events(vec![step_event(1, "m1", 0), step_event(2, "m1", 1)]);
+
+        assert_eq!(state.completed_steps("m1"), vec![0, 1]);
+        assert_eq!(
+            state.completed_step_checksums("m1"),
+            vec![(0, "sum-0".to_string()), (1, "sum-1".to_string())]
+        );
+        assert!(!state.is_applied("m1"));
+        assert!(state.completed_steps("unknown").is_empty());
+    }
+
+    #[test]
+    fn applied_clears_completed_steps() {
+        let state =
+            MigrationState::from_events(vec![step_event(1, "m1", 0), create_apply_event(2, "m1")]);
+
+        assert!(state.is_applied("m1"));
+        assert!(state.completed_steps("m1").is_empty());
+    }
+
+    #[test]
+    fn rollback_resets_completed_steps() {
+        let state = MigrationState::from_events(vec![
+            step_event(1, "m1", 0),
+            step_event(2, "m1", 1),
+            create_rollback_event(3, "m1", 0),
+            step_event(4, "m1", 0),
+        ]);
+
+        assert_eq!(state.completed_steps("m1"), vec![0]);
+        assert_eq!(
+            state.completed_step_checksums("m1"),
+            vec![(0, "sum-0".to_string())]
+        );
+    }
+
+    #[test]
+    fn baseline_resolution_counts_as_applied() {
+        let state = MigrationState::from_events(vec![resolved_event(1, "m1", "baseline")]);
+        assert!(state.is_applied("m1"));
+
+        let state = MigrationState::from_events(vec![resolved_event(1, "m2", "adopted")]);
+        assert!(state.is_applied("m2"));
+
+        let state = MigrationState::from_events(vec![resolved_event(1, "m3", "checksum_accepted")]);
+        assert!(!state.is_applied("m3"));
     }
 
     fn create_apply_event(event_id: i64, migration_id: &str) -> MigrationEvent {

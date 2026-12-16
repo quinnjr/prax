@@ -17,6 +17,8 @@ pub enum EventType {
     Failed,
     /// Migration conflict was resolved.
     Resolved,
+    /// One step of a multi-step migration was applied.
+    StepApplied,
 }
 
 impl EventType {
@@ -27,6 +29,7 @@ impl EventType {
             EventType::RolledBack => "rolled_back",
             EventType::Failed => "failed",
             EventType::Resolved => "resolved",
+            EventType::StepApplied => "step_applied",
         }
     }
 
@@ -38,6 +41,7 @@ impl EventType {
             "rolled_back" => Ok(EventType::RolledBack),
             "failed" => Ok(EventType::Failed),
             "resolved" => Ok(EventType::Resolved),
+            "step_applied" => Ok(EventType::StepApplied),
             _ => Err(MigrationError::InvalidMigration(format!(
                 "Unknown event type: {}",
                 s
@@ -87,6 +91,17 @@ pub enum EventData {
         reason: String,
         resolved_by: Option<String>,
     },
+    /// One step of a multi-step migration applied.
+    StepApplied {
+        /// Zero-based index of the step within the migration.
+        step_index: usize,
+        /// Name of the step.
+        step_name: String,
+        /// Checksum of this step's content.
+        checksum: String,
+        /// How long the step took.
+        duration_ms: i64,
+    },
 }
 
 /// A migration event in the event log.
@@ -125,6 +140,32 @@ mod tests {
         assert_eq!(EventType::RolledBack.as_str(), "rolled_back");
         assert_eq!(EventType::Failed.as_str(), "failed");
         assert_eq!(EventType::Resolved.as_str(), "resolved");
+    }
+
+    #[test]
+    fn step_applied_roundtrips_as_str() {
+        assert_eq!(EventType::StepApplied.as_str(), "step_applied");
+        assert_eq!(
+            EventType::from_str("step_applied").unwrap(),
+            EventType::StepApplied
+        );
+        assert_eq!(format!("{}", EventType::StepApplied), "step_applied");
+    }
+
+    #[test]
+    fn step_applied_event_data_serialization() {
+        let data = EventData::StepApplied {
+            step_index: 2,
+            step_name: "backfill".to_string(),
+            checksum: "abc".to_string(),
+            duration_ms: 7,
+        };
+        let json = serde_json::to_value(&data).unwrap();
+        assert_eq!(json["type"], "step_applied");
+        assert_eq!(json["step_index"], 2);
+        assert_eq!(json["step_name"], "backfill");
+        let back: EventData = serde_json::from_value(json).unwrap();
+        assert!(matches!(back, EventData::StepApplied { step_index: 2, .. }));
     }
 
     #[test]
