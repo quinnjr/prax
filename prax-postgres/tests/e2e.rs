@@ -808,13 +808,13 @@ async fn sql_state_exposed() {
         .execute_raw(&format!("INSERT INTO {table} VALUES (1)"), Vec::new())
         .await
         .expect_err("unique violation");
-    assert_eq!(err.sql_state(), Some("23505"), "{err:?}");
+    assert_eq!(err.sqlstate(), Some("23505"), "{err:?}");
 
     let err = engine
         .batch_execute(&format!("INSERT INTO {table} VALUES (1)"))
         .await
         .expect_err("unique violation");
-    assert_eq!(err.sql_state(), Some("23505"), "{err:?}");
+    assert_eq!(err.sqlstate(), Some("23505"), "{err:?}");
 
     // From inside a transaction closure, and propagated out of it.
     let t = table.clone();
@@ -825,7 +825,7 @@ async fn sql_state_exposed() {
         })
         .await
         .expect_err("unique violation in tx");
-    assert_eq!(err.sql_state(), Some("23505"), "{err:?}");
+    assert_eq!(err.sqlstate(), Some("23505"), "{err:?}");
 
     // From COMMIT: a deferred constraint fails only at commit.
     engine
@@ -845,7 +845,7 @@ async fn sql_state_exposed() {
         })
         .await
         .expect_err("deferred unique fails at COMMIT");
-    assert_eq!(err.sql_state(), Some("23505"), "{err:?}");
+    assert_eq!(err.sqlstate(), Some("23505"), "{err:?}");
 
     drop_table(&pool, &table).await;
     drop_table(&pool, &format!("{table}_d")).await;

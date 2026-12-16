@@ -100,7 +100,7 @@ impl PgEngine {
     /// On the transaction-bound engine that `transaction` hands its closure
     /// it runs on the pinned transaction connection, so it is part of that
     /// transaction. Otherwise it runs on a pooled connection. Errors carry
-    /// the server's SQLSTATE ([`QueryError::sql_state`]).
+    /// the server's SQLSTATE ([`QueryError::sqlstate`]).
     ///
     /// No parameters are bound: the caller is responsible for the SQL text.
     pub async fn batch_execute(&self, sql: &str) -> QueryResult<()> {
