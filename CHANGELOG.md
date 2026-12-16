@@ -38,9 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   must be a `postgres://` URL (key=value strings are refused), and
   `auto_cleanup` now really drops a still-`Ready` shadow when its
   `ShadowDatabase` is dropped.
-- **migrate**: `ChecksumMismatch`'s message reads "recorded ..., file now
-  ..." and points to `prax migrate resolve --checksum` /
-  `PgMigrator::accept_checksum`; when the recorded checksum is in the legacy
+- **migrate**: `ChecksumMismatch`'s message (and the plan's warning) reads
+  "recorded ..., file now ..." and names both remedies: an `AcceptChecksum`
+  entry in `resolutions.toml`, or on PostgreSQL `prax migrate resolve
+  --checksum` / `PgMigrator::accept_checksum`; when the recorded checksum is in the legacy
   form, `actual` also shows the file's legacy form.
 - **migrate**: two migration directories with the same id, and an empty
   `drop_legacy = []` step, are now errors.

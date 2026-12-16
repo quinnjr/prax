@@ -449,9 +449,9 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
                             plan.warnings.push(format!(
                                 "Migration '{}' has been modified since it was applied \
                                  (recorded checksum {}, file now {}). If the change is \
-                                 intended, accept it with `prax migrate resolve --checksum {}` \
-                                 (or `PgMigrator::accept_checksum`), or an `AcceptChecksum` \
-                                 entry in resolutions.toml",
+                                 intended, accept it with an `AcceptChecksum` entry for it to \
+                                 resolutions.toml or, on PostgreSQL, `prax migrate resolve \
+                                 --checksum {}` (`PgMigrator::accept_checksum`)",
                                 file.id, record_checksum, file.checksum, file.id
                             ));
                         }
@@ -1329,6 +1329,23 @@ mod tests {
         assert_eq!(plan.unresolved_checksums.len(), 1);
         assert_eq!(plan.unresolved_checksums[0].migration_id, "20240101000000");
         assert!(plan.has_blocking_issues());
+        // Both remedies, the PostgreSQL-only one marked as such.
+        let warning = plan
+            .warnings
+            .iter()
+            .find(|w| w.contains("modified since it was applied"))
+            .expect("a checksum warning");
+        assert!(
+            warning.contains("an `AcceptChecksum` entry for it to resolutions.toml"),
+            "{warning}"
+        );
+        assert!(
+            warning.contains(
+                "on PostgreSQL, `prax migrate resolve --checksum 20240101000000` \
+                 (`PgMigrator::accept_checksum`)"
+            ),
+            "{warning}"
+        );
     }
 
     #[tokio::test]

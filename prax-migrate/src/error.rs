@@ -41,8 +41,9 @@ pub enum MigrationError {
     /// An applied migration's file changed since it was applied.
     #[error(
         "Checksum mismatch for migration '{id}': recorded {expected}, file now {actual}. \
-         If the change is intended, accept it with `prax migrate resolve --checksum {id}` \
-         (or `PgMigrator::accept_checksum`)"
+         If the change is intended, accept it with an `AcceptChecksum` entry for it to \
+         resolutions.toml or, on PostgreSQL, `prax migrate resolve --checksum {id}` \
+         (`PgMigrator::accept_checksum`)"
     )]
     ChecksumMismatch {
         /// Migration ID.
@@ -312,9 +313,16 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("recorded abc"), "{msg}");
         assert!(msg.contains("file now xyz"), "{msg}");
+        // Both remedies, the PostgreSQL-only one marked as such.
         assert!(
-            msg.contains("prax migrate resolve --checksum test")
-                && msg.contains("PgMigrator::accept_checksum"),
+            msg.contains("an `AcceptChecksum` entry for it to resolutions.toml"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(
+                "on PostgreSQL, `prax migrate resolve --checksum test` \
+                 (`PgMigrator::accept_checksum`)"
+            ),
             "{msg}"
         );
     }

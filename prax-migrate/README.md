@@ -133,7 +133,9 @@ directory's.
 When an applied migration's file changes, deploy fails with
 `ChecksumMismatch`. If the change is intended, accept it with
 `PgMigrator::accept_checksum(id, reason)` (CLI: `prax migrate resolve <id>
---checksum`); baselined and adopted migrations stay protected from rollback.
+--checksum`), or with an `AcceptChecksum` entry in `resolutions.toml`, which
+works with every engine; baselined and adopted migrations stay protected
+from rollback.
 
 ### Migration directories and `migration.toml`
 
