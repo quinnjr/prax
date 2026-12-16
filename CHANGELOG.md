@@ -85,6 +85,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MigrationHistoryRepository::record_baseline` (defaulted), so they are
   never rolled back. `MigrationEngine::status` honours skip and rename
   resolutions.
+- **migrate**: a migration renamed by a `Rename` resolution is now applied
+  and baselined under the id the resolution records, so the next deploy no
+  longer runs it again. `PgMigrator::accept_checksum`, `resolve` and the
+  rollbacks accept its directory's id or its recorded id; an id the
+  resolutions map to more than one file is refused (use an
+  `AcceptChecksum` entry in `resolutions.toml`).
 - **migrate**: `PgMigrator::reset` / `reset_schema` drop and recreate the
   event log's schema (`PgMigratorBuilder::schema`) on a TLS-aware session
   under the advisory lock. Migration SQL itself runs under the

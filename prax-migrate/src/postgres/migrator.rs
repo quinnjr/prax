@@ -487,10 +487,13 @@ impl PgMigrator {
             } else if applied.contains_key(self.effective_id(&file)) {
                 continue;
             } else if self.resolutions().is_baseline(&file.id) {
-                warnings.push(format!("[DRY RUN] Would baseline: {}", file.id));
+                // Reported under the recorded id, as deploy does.
+                let id = self.effective_id(&file);
+                warnings.push(format!("[DRY RUN] Would baseline: {id}"));
             } else {
-                warnings.push(format!("[DRY RUN] Would apply: {}", file.id));
-                ids.push(file.id);
+                let id = self.effective_id(&file).to_string();
+                warnings.push(format!("[DRY RUN] Would apply: {id}"));
+                ids.push(id);
             }
         }
         Ok(MigrationResult {
@@ -627,10 +630,12 @@ impl PgMigrator {
     ///   run, so the next deploy runs it from its first step. It must be
     ///   applied or partially applied.
     ///
-    /// Refused on a dry-run migrator.
+    /// `id` is a migration id or directory name; for a migration renamed by
+    /// a `Rename` resolution, its file's id or its recorded id. Refused on a
+    /// dry-run migrator.
     pub async fn resolve(&self, id: &str, as_applied: bool, reason: &str) -> MigrateResult<()> {
         self.refuse_in_dry_run("resolve")?;
-        let id = normalize_migration_id(id);
+        let id = self.recorded_id(&normalize_migration_id(id)).await?;
         let id = id.as_str();
         let _lock = self.lock().await?;
         self.prepare_locked_without_adoption(true).await?;
@@ -683,9 +688,16 @@ impl PgMigrator {
     /// already matches. A baselined or adopted migration stays protected
     /// from rollback. Runs under the advisory lock. Refused on a dry-run
     /// migrator.
+    ///
+    /// For a migration renamed by a `Rename` resolution, `id` may be its
+    /// file's id or its recorded id: the file is found by its current name
+    /// and the event is recorded under the id the event log uses. When the
+    /// resolutions map `id` to more than one file this is refused; add an
+    /// `AcceptChecksum` entry to `resolutions.toml`, keyed by the file's id,
+    /// instead.
     pub async fn accept_checksum(&self, id: &str, reason: &str) -> MigrateResult<()> {
         self.refuse_in_dry_run("accept_checksum")?;
-        let id = normalize_migration_id(id);
+        let id = self.recorded_id(&normalize_migration_id(id)).await?;
         let id = id.as_str();
         let _lock = self.lock().await?;
         self.prepare_locked_without_adoption(true).await?;
@@ -723,13 +735,46 @@ impl PgMigrator {
             .map(|_| ())
     }
 
+    /// The migration file for `id`, with its `id` set to the id the event
+    /// log records it under. `id` is the file's own id or, for a migration
+    /// renamed by a `Rename` resolution, either that or the recorded id.
+    ///
+    /// Refused when the `Rename` resolutions map `id` to more than one
+    /// file: the operator then names the file in `resolutions.toml`.
     async fn find_file(&self, id: &str) -> MigrateResult<MigrationFile> {
-        self.files
-            .list_migrations()
-            .await?
-            .into_iter()
-            .find(|f| f.id == id)
-            .ok_or_else(|| MigrationError::MigrationFileNotFound(id.to_string()))
+        let mut found = Vec::new();
+        for file in self.files.list_migrations().await? {
+            let recorded = self.effective_id(&file).to_string();
+            if file.id == id || recorded == id {
+                found.push((file, recorded));
+            }
+        }
+        if found.len() > 1 {
+            let files: Vec<String> = found.iter().map(|(f, _)| f.id.clone()).collect();
+            return Err(MigrationError::InvalidMigration(format!(
+                "migration id '{id}' is ambiguous: with the Rename resolutions in \
+                 resolutions.toml it names more than one migration file ({}). Record the \
+                 decision in resolutions.toml instead, keyed by the file's id (for a changed \
+                 checksum, an `AcceptChecksum` entry)",
+                files.join(", ")
+            )));
+        }
+        let Some((mut file, recorded)) = found.pop() else {
+            return Err(MigrationError::MigrationFileNotFound(id.to_string()));
+        };
+        file.id = recorded;
+        Ok(file)
+    }
+
+    /// The id the event log records migration `id` under: the recorded id
+    /// of its file (see [`find_file`](Self::find_file)), or `id` itself
+    /// when no file matches.
+    async fn recorded_id(&self, id: &str) -> MigrateResult<String> {
+        match self.find_file(id).await {
+            Ok(file) => Ok(file.id),
+            Err(MigrationError::MigrationFileNotFound(_)) => Ok(id.to_string()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Roll back the most recently applied migration by running its

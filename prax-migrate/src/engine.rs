@@ -537,8 +537,12 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
         let files = self.file_manager.list_migrations().await?;
 
         /// What the run does with a migration, decided before anything runs.
+        ///
+        /// A migration renamed by a `Rename` resolution carries the id the
+        /// history records it under (`effective_id`), so its events land
+        /// where the next run looks for them.
         enum Planned {
-            Baseline(MigrationFile),
+            Baseline(MigrationFile, String),
             Apply(MigrationFile),
         }
         let mut planned = Vec::new();
@@ -582,23 +586,39 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
             }
 
             // Check if this is a baseline migration
-            if self.resolutions.is_baseline(&file.id) {
-                planned.push(Planned::Baseline(file));
+            let is_baseline = self.resolutions.is_baseline(&file.id);
+            let reason = self
+                .resolutions
+                .get(&file.id)
+                .map(|r| r.reason.clone())
+                .unwrap_or_else(|| "baseline resolution".to_string());
+            let mut file = file;
+            file.id = effective_id;
+            if is_baseline {
+                planned.push(Planned::Baseline(file, reason));
             } else {
                 planned.push(Planned::Apply(file));
             }
+        }
+
+        /// What happens to a planned migration: a baseline is recorded
+        /// (with its reason) without running; the others are applied,
+        /// skipping their already-completed steps.
+        enum Run {
+            Baseline(String),
+            Apply(Vec<(usize, String)>),
         }
 
         // Resume check for every migration to apply, before applying any.
         let mut work = Vec::with_capacity(planned.len());
         for item in planned {
             match item {
-                Planned::Baseline(file) => {
-                    work.push((file, None));
+                Planned::Baseline(file, reason) => {
+                    work.push((file, Run::Baseline(reason)));
                 }
                 Planned::Apply(file) => {
                     let completed = self.checked_completed_steps(&file).await?;
-                    work.push((file, Some(completed)));
+                    work.push((file, Run::Apply(completed)));
                 }
             }
         }
@@ -607,24 +627,22 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
             if !self.config.dry_run {
                 lock_alive()?;
             }
-            let Some(completed) = apply else {
-                if self.config.dry_run {
-                    result
-                        .warnings
-                        .push(format!("[DRY RUN] Would baseline: {}", file.id));
-                } else {
-                    // Record as applied without running
-                    let reason = self
-                        .resolutions
-                        .get(&file.id)
-                        .map(|r| r.reason.clone())
-                        .unwrap_or_else(|| "baseline resolution".to_string());
-                    self.history
-                        .record_baseline(&file.id, &file.checksum, &reason)
-                        .await?;
-                    result.baselined_migrations.push(file.id.clone());
+            let completed = match apply {
+                Run::Apply(completed) => completed,
+                Run::Baseline(reason) => {
+                    if self.config.dry_run {
+                        result
+                            .warnings
+                            .push(format!("[DRY RUN] Would baseline: {}", file.id));
+                    } else {
+                        // Record as applied without running
+                        self.history
+                            .record_baseline(&file.id, &file.checksum, &reason)
+                            .await?;
+                        result.baselined_migrations.push(file.id.clone());
+                    }
+                    continue;
                 }
-                continue;
             };
 
             if self.config.dry_run {

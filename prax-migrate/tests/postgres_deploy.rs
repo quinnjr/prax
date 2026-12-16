@@ -1374,3 +1374,103 @@ async fn reset_preflight_fails_before_dropping_the_schema() {
     assert!(env.table_exists("_prax_migrations").await);
     env.teardown().await;
 }
+
+/// A migration renamed by a `Rename` resolution (its directory carries the
+/// file id, the event log the recorded id) is recorded under the recorded
+/// id, so a second deploy does not run it again; accept_checksum and
+/// rollback take either id and write events under the recorded one.
+#[tokio::test(flavor = "multi_thread")]
+async fn renamed_migration_follows_the_rename_mapping() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    let file_id = "20230101000000";
+    let recorded_id = "20240101000000";
+    let up = format!("CREATE TABLE {} (id INT);", env.t("ren"));
+    write_manifest(
+        env.dir.path(),
+        "20230101000000_ren",
+        "[[steps]]\nsql = \"up.sql\"\n",
+        &[
+            ("up.sql", &up),
+            ("down.sql", &format!("DROP TABLE {};", env.t("ren"))),
+        ],
+    );
+    save_resolutions(
+        env.dir.path(),
+        vec![prax_migrate::Resolution::rename(
+            recorded_id,
+            file_id,
+            "renumbered",
+        )],
+    );
+    let migrator = env.migrator().build().await.unwrap();
+    migrator.deploy().await.unwrap();
+    assert_eq!(migrator.deploy().await.unwrap().applied_count, 0);
+    let events = migrator.history().await.unwrap();
+    assert!(
+        events.iter().all(|e| e.migration_id == recorded_id),
+        "{events:?}"
+    );
+
+    // A changed file: accepted by either id, recorded under the recorded id.
+    for (n, id) in [file_id, recorded_id].into_iter().enumerate() {
+        std::fs::write(
+            env.dir.path().join("20230101000000_ren/up.sql"),
+            format!("{up} -- edit {n}"),
+        )
+        .unwrap();
+        let err = migrator.deploy().await.unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ChecksumMismatch { .. }),
+            "{err:?}"
+        );
+        migrator.accept_checksum(id, "edited").await.unwrap();
+        assert_eq!(migrator.deploy().await.unwrap().applied_count, 0);
+    }
+    let events = migrator.history().await.unwrap();
+    let resolved = of_type(&events, EventType::Resolved);
+    assert_eq!(resolved.len(), 2);
+    assert!(resolved.iter().all(|e| e.migration_id == recorded_id));
+
+    assert_eq!(
+        migrator.rollback_last().await.unwrap().as_deref(),
+        Some(recorded_id)
+    );
+    assert!(!env.table_exists("ren").await);
+    env.teardown().await;
+}
+
+/// When the Rename resolutions map an id to more than one migration file,
+/// accept_checksum refuses and points at resolutions.toml.
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_checksum_refuses_an_ambiguous_renamed_id() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_simple(env.dir.path(), "20240101000000_kept", "SELECT 1;");
+    let migrator = env.migrator().build().await.unwrap();
+    migrator.deploy().await.unwrap();
+
+    write_simple(env.dir.path(), "20230101000000_old", "SELECT 2;");
+    save_resolutions(
+        env.dir.path(),
+        vec![prax_migrate::Resolution::rename(
+            "20240101000000",
+            "20230101000000",
+            "x",
+        )],
+    );
+    let migrator = env.migrator().build().await.unwrap();
+    let err = migrator
+        .accept_checksum("20240101000000", "x")
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("ambiguous"), "{msg}");
+    assert!(msg.contains("AcceptChecksum"), "{msg}");
+    assert!(msg.contains("resolutions.toml"), "{msg}");
+    env.teardown().await;
+}
