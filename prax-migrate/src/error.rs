@@ -114,7 +114,7 @@ pub enum MigrationError {
     },
 
     /// A migration step failed (after any lock-timeout retries).
-    #[error("Migration '{migration_id}' step {step_index} ('{step_name}') failed: {source}")]
+    #[error("Migration '{migration_id}' step {step_index} ('{step_name}') failed: {cause}")]
     StepFailed {
         /// Migration ID.
         migration_id: String,
@@ -122,8 +122,10 @@ pub enum MigrationError {
         step_index: usize,
         /// Step name.
         step_name: String,
-        /// The underlying error.
-        source: Box<MigrationError>,
+        /// The underlying error. Its text is part of this error's message,
+        /// like every other variant here, so it is deliberately not exposed
+        /// as `Error::source` (error-chain reports would print it twice).
+        cause: Box<MigrationError>,
     },
 
     /// General migration error.
@@ -220,7 +222,7 @@ impl MigrationError {
     pub fn sqlstate(&self) -> Option<&str> {
         match self {
             Self::Sql { sqlstate, .. } => sqlstate.as_deref(),
-            Self::StepFailed { source, .. } => source.sqlstate(),
+            Self::StepFailed { cause, .. } => cause.sqlstate(),
             _ => None,
         }
     }
@@ -249,12 +251,13 @@ mod tests {
             migration_id: "m1".to_string(),
             step_index: 2,
             step_name: "up.sql".to_string(),
-            source: Box::new(sql),
+            cause: Box::new(sql),
         };
         assert_eq!(step.sqlstate(), Some("55P03"));
         let text = step.to_string();
         assert!(text.contains("m1") && text.contains("up.sql"), "{text}");
         assert!(text.contains("lock timeout"), "{text}");
+        assert!(std::error::Error::source(&step).is_none());
         assert_eq!(MigrationError::other("x").sqlstate(), None);
     }
 

@@ -275,3 +275,19 @@ async fn initialize_without_database_create_privilege() {
     result.expect("initialize succeeds without database CREATE");
     cleanup.expect("cleanup");
 }
+
+#[tokio::test]
+async fn append_in_keeps_sqlstate() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let fx = Fixture::new(&url).await;
+    // The event log was never initialized: 42P01 undefined_table.
+    let err = fx
+        .store
+        .append_in(fx.store.engine(), "m1", EventType::Applied, applied("c"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.sqlstate(), Some("42P01"), "{err:?}");
+    fx.teardown().await;
+}

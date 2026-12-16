@@ -18,9 +18,16 @@ pub async fn pg_advisory_lock(
         .map_err(|e| MigrationError::lock_failed(format!("connect for advisory lock: {e}")))?;
     // The session inherits `statement_timeout` / `lock_timeout` from the
     // config's options and from role/database defaults; either would abort the
-    // blocking lock wait. Waiting is the point here, so clear both.
+    // blocking lock wait. Waiting is the point here, so clear both. The
+    // session then sits idle for the whole deploy, so also clear
+    // `idle_session_timeout` (PostgreSQL 14+; skipped on older servers, which
+    // lack the setting), or the server could end it and release the lock.
     client
-        .batch_execute("SET statement_timeout = 0; SET lock_timeout = 0")
+        .batch_execute(
+            "SET statement_timeout = 0; SET lock_timeout = 0; \
+             SELECT set_config('idle_session_timeout', '0', false) \
+             WHERE current_setting('server_version_num')::int >= 140000",
+        )
         .await
         .map_err(|e| MigrationError::lock_failed(format!("reset timeouts: {e}")))?;
     client

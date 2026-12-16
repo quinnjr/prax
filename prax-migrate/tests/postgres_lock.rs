@@ -90,3 +90,34 @@ async fn lock_wait_ignores_configured_statement_timeout() {
         .expect("join")
         .expect("lock B");
 }
+
+#[tokio::test]
+async fn idle_lock_session_survives_idle_session_timeout() {
+    let Some(base) = e2e_config() else {
+        return;
+    };
+    let mut cfg = base;
+    cfg.options
+        .push(("idle_session_timeout".to_string(), "200ms".to_string()));
+    let key = random_key();
+    let a = pg_advisory_lock(&cfg, key).await.expect("lock A");
+
+    // Longer than idle_session_timeout: the server would end A's session.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let cfg_b = cfg.clone();
+    let mut b = tokio::spawn(async move { pg_advisory_lock(&cfg_b, key).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut b)
+            .await
+            .is_err(),
+        "A's idle lock session must survive idle_session_timeout"
+    );
+
+    drop(a);
+    tokio::time::timeout(Duration::from_secs(2), b)
+        .await
+        .expect("B acquires within 2s")
+        .expect("join")
+        .expect("lock B");
+}

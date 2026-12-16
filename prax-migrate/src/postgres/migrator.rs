@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use prax_postgres::{PgConfig, PgEngine, PgPoolBuilder};
+use prax_postgres::{PgConfig, PgEngine, PgPoolBuilder, PgRecycling};
 
 use crate::engine::{MigrationConfig, MigrationEngine, MigrationResult, MigrationStatus};
 use crate::error::{MigrateResult, MigrationError};
@@ -93,6 +93,12 @@ impl PgMigratorBuilder {
 
     /// Report what [`PgMigrator::deploy`] would apply without changing the
     /// database (not even creating the event log).
+    ///
+    /// A dry run still waits on the advisory lock, so it blocks behind a
+    /// running deploy and sees its finished result. It reads the event log
+    /// as it is, without `initialize` (no schema creation or table upgrade);
+    /// when there is no event log, every migration is reported as pending.
+    /// The checksum and resume checks run as in a real deploy.
     pub fn dry_run(mut self, dry: bool) -> Self {
         self.dry_run = dry;
         self
@@ -105,8 +111,14 @@ impl PgMigratorBuilder {
         })?;
         let config = PgConfig::from_url(url)
             .map_err(|e| MigrationError::Database(format!("invalid database url: {e}")))?;
+        // Steps may change session state (`SET search_path`, `set_config(...,
+        // false)`) that outlives their transaction. `Clean` resets it before
+        // a connection is reused, so no step sees another step's settings.
+        // The advisory lock lives on its own session, so the reset cannot
+        // release it.
         let pool = PgPoolBuilder::new()
             .config(config.clone())
+            .recycling(PgRecycling::Clean)
             .build()
             .await
             .map_err(|e| MigrationError::Database(format!("connect: {e}")))?;
@@ -168,6 +180,10 @@ impl PgMigrator {
     async fn prepare_locked(&self) -> MigrateResult<()> {
         // Adoption of a legacy tracking table, when configured, belongs
         // here: under the lock and before the event log is created.
+        // Task 8: adoption must also hook the read-only paths that skip this
+        // method, i.e. the dry-run branch of `deploy` (`dry_run_locked`) and
+        // `status()`, so they report an adoptable legacy table instead of
+        // treating the database as fresh.
         MigrationHistoryRepository::initialize(&self.store).await
     }
 

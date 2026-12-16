@@ -153,7 +153,9 @@ impl PgMigrationStore {
                 ],
             )
             .await
-            .map_err(db_err)?;
+            // `From` keeps the SQLSTATE, so a lock timeout here (inside a step's
+            // transaction) is retried like one in the step itself.
+            .map_err(MigrationError::from)?;
         Ok(row.0)
     }
 

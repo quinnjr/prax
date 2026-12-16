@@ -711,6 +711,42 @@ async fn rollback_last_runs_down_sql() {
 }
 
 #[tokio::test]
+async fn session_settings_do_not_leak_between_steps() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    // An unqualified table that resolves only under the default search_path.
+    let table = format!("prax_sp_{}", uuid::Uuid::new_v4().simple());
+    env.exec(&format!("CREATE TABLE public.{table} (n INT)"))
+        .await;
+    // A plain SET outlives its transaction on the pooled connection.
+    write_simple(
+        env.dir.path(),
+        "20240101000000_set",
+        "SET search_path = 'nowhere';",
+    );
+    for n in 1..=8 {
+        write_simple(
+            env.dir.path(),
+            &format!("2024010200000{n}_insert"),
+            &format!("INSERT INTO {table} (n) SELECT {n} FROM pg_sleep(0.01);"),
+        );
+    }
+
+    let migrator = env.migrator().build().await.unwrap();
+    let result = migrator.deploy().await;
+    let rows = env
+        .count(&format!("SELECT count(*)::bigint AS n FROM public.{table}"))
+        .await;
+    env.exec(&format!("DROP TABLE public.{table}")).await;
+    assert_eq!(result.unwrap().applied_count, 9);
+    assert_eq!(rows, 8);
+
+    env.teardown().await;
+}
+
+#[tokio::test]
 async fn build_requires_url() {
     let err = PgMigrator::builder().build().await.err().unwrap();
     assert!(err.to_string().contains("url"), "{err}");

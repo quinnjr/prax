@@ -347,11 +347,11 @@ impl MigrationExecutor for PgExecutor {
             MigrationStep::Sql { sql, .. } => Some(preview(sql)),
             MigrationStep::Rust { .. } | MigrationStep::DropLegacy { .. } => None,
         };
-        let wrap = |source: MigrationError| MigrationError::StepFailed {
+        let wrap = |cause: MigrationError| MigrationError::StepFailed {
             migration_id: migration.id.clone(),
             step_index: index,
             step_name: step.name().to_string(),
-            source: Box::new(source),
+            cause: Box::new(cause),
         };
         self.with_retry(&migration.id, sql_preview, || async {
             let outcome = if step.transactional() {
