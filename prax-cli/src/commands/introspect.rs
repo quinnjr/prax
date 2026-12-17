@@ -727,10 +727,64 @@ pub mod postgres {
             with_timescale: bool,
         ) -> CliResult<(DatabaseSchema, PostgresCatalog)> {
             let mut client = self.connect().await?;
-            let db_schema = Self::introspect_schema(&client, options).await?;
+            // Reading a column default or an index predicate
+            // (`pg_get_expr`) locks its table: wait at most
+            // `INTROSPECT_LOCK_TIMEOUT_MS` behind another session's lock.
+            client
+                .batch_execute(&format!(
+                    "SET lock_timeout = {}",
+                    super::INTROSPECT_LOCK_TIMEOUT_MS
+                ))
+                .await
+                .map_err(|e| CliError::Database(format!("Failed to set lock_timeout: {e}")))?;
             let schema = options.schema.as_deref().unwrap_or("public");
-            let catalog = Self::read_catalog_with(&mut client, schema, with_timescale).await?;
-            Ok((db_schema, catalog))
+            let read = async {
+                let db_schema = Self::introspect_schema(&client, options).await?;
+                let catalog = Self::read_catalog_with(&mut client, schema, with_timescale).await?;
+                Ok::<_, CliError>((db_schema, catalog))
+            }
+            .await;
+            match read {
+                Ok(read) => Ok(read),
+                Err(e) => Err(Self::locked_tables_error(&client, schema)
+                    .await
+                    .unwrap_or(e)),
+            }
+        }
+
+        /// After a failed read: the error naming the tables of `schema`
+        /// another session holds an `ACCESS EXCLUSIVE` lock on, when any
+        /// (the read gave up after `INTROSPECT_LOCK_TIMEOUT_MS`).
+        async fn locked_tables_error(client: &Client, schema: &str) -> Option<CliError> {
+            let rows = client
+                .query(
+                    "SELECT DISTINCT format('%I.%I', n.nspname, c.relname) \
+                     FROM pg_locks l \
+                     JOIN pg_class c ON c.oid = l.relation \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE l.mode = 'AccessExclusiveLock' AND l.granted \
+                       AND l.pid <> pg_backend_pid() AND n.nspname = $1 \
+                     ORDER BY 1",
+                    &[&schema],
+                )
+                .await
+                .ok()?;
+            let tables: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
+            if tables.is_empty() {
+                return None;
+            }
+            let subject = if tables.len() == 1 {
+                format!("table {} is", tables[0])
+            } else {
+                format!("tables {} are", tables.join(", "))
+            };
+            Some(CliError::Database(format!(
+                "could not read the database: {subject} locked by another session (ACCESS \
+                 EXCLUSIVE), and reading gave up after waiting {} ms for the lock \
+                 (lock_timeout). Nothing was written; run the command again once the lock is \
+                 released.",
+                super::INTROSPECT_LOCK_TIMEOUT_MS
+            )))
         }
 
         /// [`Self::read_catalog`] over an open connection.
@@ -1201,6 +1255,17 @@ pub mod postgres {
     feature = "mssql"
 ))]
 pub(crate) const INTROSPECT_CONNECT_TIMEOUT_SECS: u64 = 5;
+
+/// The `lock_timeout` of the PostgreSQL session `migrate dev` and `migrate
+/// diff` read the database over, in milliseconds. Reading a column default
+/// or an index predicate locks its table, so without it the read would wait
+/// for as long as another session holds an `ACCESS EXCLUSIVE` lock on one
+/// (a long migration, `VACUUM FULL`); past it the command fails, naming the
+/// locked tables, having written nothing. Like the canonicaliser's
+/// (`prax_migrate::canonical::CANONICAL_LOCK_TIMEOUT_MS`), it is a fixed,
+/// documented value.
+#[cfg(feature = "postgres")]
+pub(crate) const INTROSPECT_LOCK_TIMEOUT_MS: u64 = 10_000;
 
 /// A source of introspection rows returned as JSON objects, keyed by column
 /// name. Implemented for the raw engines of the JSON-capable backends so the

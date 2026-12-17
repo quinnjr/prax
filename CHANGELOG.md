@@ -519,6 +519,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@unique`, which the differ did not see as an index); adding or removing
   `@unique` on an existing column now creates or drops the UNIQUE
   constraint (it was ignored).
+- **cli**: `migrate dev` and `migrate diff` read the database with a
+  10 s `lock_timeout`: behind another session's `ACCESS EXCLUSIVE` lock on
+  a table they used to wait indefinitely; they now fail, naming the locked
+  table and saying nothing was written.
 - **cli**: `migrate dev` removes the migration directory it generated when
   that migration fails to apply (unless a step of it was applied), and
   shows its SQL with the error.

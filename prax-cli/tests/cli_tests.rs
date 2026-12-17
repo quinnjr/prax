@@ -4324,4 +4324,59 @@ model Thing {
             .stderr(missing());
         p.teardown().await;
     }
+
+    /// Reading the database waits at most its lock timeout behind another
+    /// session's `ACCESS EXCLUSIVE` lock on a table with defaults and a
+    /// partial index (which reading locks): `dev` fails, naming the table
+    /// and saying nothing was written, and writes no migration.
+    #[tokio::test]
+    async fn dev_fails_clearly_when_a_table_stays_locked() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |extra: &str| {
+            format!(
+                "model Doc {{\n    id     Int     @id @auto\n    title  String  @default(\"x\")\n    \
+                 active Boolean @default(true)\n{extra}\n    \
+                 @@index([title], where: \"active = true\", map: \"doc_active_title\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let before = p.migration_dirs();
+        p.schema_file(&schema("    body   String?"));
+
+        let locker = p.client().await;
+        locker
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE \"{}\".\"Doc\" IN ACCESS EXCLUSIVE MODE",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let output = p
+            .prax(&["migrate", "dev", "--name", "body", "--skip-seed"])
+            .timeout(std::time::Duration::from_secs(90))
+            .output()
+            .unwrap();
+        let elapsed = started.elapsed();
+        // Release the lock before asserting: the teardown must not wait on
+        // it.
+        locker.batch_execute("ROLLBACK").await.unwrap();
+        drop(locker);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            stderr.contains(&format!(
+                "table {}.\"Doc\" is locked by another session",
+                p.schema
+            )) && stderr.contains("Nothing was written"),
+            "{stderr}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
+        assert_eq!(p.migration_dirs(), before, "no migration directory");
+        p.teardown().await;
+    }
 }
