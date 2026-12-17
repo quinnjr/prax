@@ -20,7 +20,9 @@
 //!   ... END`) and, in a `CREATE [OR REPLACE] FUNCTION / PROCEDURE /
 //!   TRIGGER / EVENT` statement, other dialects' routine bodies, whose inner
 //!   `;` do not end the statement. Any other `BEGIN` that is not the first
-//!   word of its statement is an identifier (`ADD COLUMN begin date`),
+//!   word of its statement is an identifier (`ADD COLUMN begin date`), as
+//!   is one in a routine's signature (`f(begin date)`, `RETURNS TABLE
+//!   (begin date)`, `UPDATE OF x, begin`),
 //! - `CASE ... END` expressions.
 //!
 //! `AS end`, `t.end` and `t.begin` are names, never block keywords.
@@ -37,6 +39,9 @@ pub(crate) fn transaction_control_statement(sql: &str) -> Option<&'static str> {
     // The current top-level statement defines a routine (function,
     // procedure, trigger, event), whose body a bare `BEGIN` may open.
     let mut in_routine = false;
+    // Parentheses open in the current statement outside blocks: a routine's
+    // parameter list or `RETURNS TABLE (...)`, never its body.
+    let mut parens = 0usize;
     let mut i = 0;
     while i < tokens.len() {
         let token = &tokens[i];
@@ -47,10 +52,25 @@ pub(crate) fn transaction_control_statement(sql: &str) -> Option<&'static str> {
                 if depth == 0 {
                     at_start = true;
                     in_routine = false;
+                    parens = 0;
                 }
                 continue;
             }
-            Token::Dot | Token::Other => {
+            Token::LParen => {
+                at_start = false;
+                if depth == 0 {
+                    parens += 1;
+                }
+                continue;
+            }
+            Token::RParen => {
+                at_start = false;
+                if depth == 0 {
+                    parens = parens.saturating_sub(1);
+                }
+                continue;
+            }
+            Token::Dot | Token::Comma | Token::Other => {
                 at_start = false;
                 continue;
             }
@@ -100,11 +120,17 @@ pub(crate) fn transaction_control_statement(sql: &str) -> Option<&'static str> {
         match word {
             // A `BEGIN` that does not start its statement opens a body when
             // it is `BEGIN ATOMIC` (SQL-standard function bodies), when it
-            // is in a routine definition (another dialect's procedure,
-            // trigger or event body), or when it is nested in a body.
-            // Anywhere else (`ADD COLUMN begin date`) it is an identifier.
+            // is nested in a body, or when it is in a routine definition
+            // (another dialect's procedure, trigger or event body) outside
+            // the signature: not in parentheses (`f(begin date)`, `RETURNS
+            // TABLE (begin date)`) and not in a column list (`UPDATE OF x,
+            // begin`). Anywhere else (`ADD COLUMN begin date`) it is an
+            // identifier.
             "BEGIN" => {
-                if depth > 0 || in_routine || next_word_is(&tokens, i, "ATOMIC") {
+                let in_column_list = matches!(prev, Some(Token::Comma))
+                    || matches!(prev, Some(Token::Word(w)) if w == "OF");
+                let opens_body = in_routine && parens == 0 && !in_column_list;
+                if depth > 0 || opens_body || next_word_is(&tokens, i, "ATOMIC") {
                     depth += 1;
                 }
             }
@@ -165,7 +191,7 @@ fn defines_routine(rest: &[Token]) -> bool {
             Token::Semicolon => {
                 return false;
             }
-            Token::Dot | Token::Other => {
+            Token::Dot | Token::Comma | Token::LParen | Token::RParen | Token::Other => {
                 if !in_definer {
                     return false;
                 }
@@ -182,6 +208,12 @@ enum Token {
     Semicolon,
     /// `.`, so `t.begin` / `t.end` are known to be column names.
     Dot,
+    /// `,`, so a `begin` in a column list is known to be a name.
+    Comma,
+    /// `(` and `)`, so a `begin` in a routine's signature is known to be a
+    /// name.
+    LParen,
+    RParen,
     /// Anything else: punctuation, numbers, strings, quoted identifiers,
     /// dollar-quoted bodies.
     Other,
@@ -215,6 +247,15 @@ fn tokenize(sql: &str) -> Vec<Token> {
             i += 1;
         } else if b == b'.' {
             tokens.push(Token::Dot);
+            i += 1;
+        } else if b == b',' {
+            tokens.push(Token::Comma);
+            i += 1;
+        } else if b == b'(' {
+            tokens.push(Token::LParen);
+            i += 1;
+        } else if b == b')' {
+            tokens.push(Token::RParen);
             i += 1;
         } else if b == b'\'' {
             i = skip_quoted(bytes, i, b'\'', false);
@@ -485,6 +526,57 @@ mod tests {
         );
         assert_eq!(
             tc("CREATE CONSTRAINT TRIGGER trg AFTER INSERT ON t BEGIN SELECT 1; END; SELECT 2;"),
+            None
+        );
+    }
+
+    /// `begin` as a routine's parameter or return column, or in a
+    /// trigger's `UPDATE OF` column list, is a name: it does not open a
+    /// body, so a later top-level `COMMIT` is still found.
+    #[test]
+    fn begin_in_a_routine_signature_is_a_name() {
+        assert_eq!(
+            tc(
+                "CREATE FUNCTION f(begin date) RETURNS date LANGUAGE sql AS $$ SELECT begin $$;\n\
+                COMMIT;"
+            ),
+            Some("COMMIT")
+        );
+        assert_eq!(
+            tc(
+                "CREATE OR REPLACE FUNCTION f(x int, begin date) RETURNS TABLE (begin date) \
+                AS 'SELECT $2' LANGUAGE sql; COMMIT;"
+            ),
+            Some("COMMIT")
+        );
+        assert_eq!(
+            tc("CREATE PROCEDURE p(IN begin int) LANGUAGE sql AS $$ SELECT 1 $$; ROLLBACK;"),
+            Some("ROLLBACK")
+        );
+        assert_eq!(
+            tc(
+                "CREATE TRIGGER trg BEFORE UPDATE OF begin ON t FOR EACH ROW \
+                EXECUTE FUNCTION touch(); COMMIT;"
+            ),
+            Some("COMMIT")
+        );
+        assert_eq!(
+            tc(
+                "CREATE TRIGGER trg BEFORE UPDATE OF x, begin ON t FOR EACH ROW \
+                EXECUTE FUNCTION touch(); COMMIT;"
+            ),
+            Some("COMMIT")
+        );
+        // A body after the signature still opens a block.
+        assert_eq!(
+            tc("CREATE PROCEDURE p(begin int) BEGIN SELECT 1; END; SELECT 2;"),
+            None
+        );
+        assert_eq!(
+            tc(
+                "CREATE TRIGGER trg AFTER UPDATE OF begin ON t FOR EACH ROW BEGIN \
+                UPDATE u SET n = n + 1; END; SELECT 2;"
+            ),
             None
         );
     }

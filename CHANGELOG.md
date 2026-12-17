@@ -146,7 +146,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   event. Strings, quoted identifiers, comments, dollar-quoted bodies,
   `BEGIN ATOMIC ... END` bodies and routine bodies (`CREATE FUNCTION /
   PROCEDURE / TRIGGER ... BEGIN ... END`) are not scanned; a `BEGIN`
-  elsewhere in a statement is an identifier (`ADD COLUMN begin date`).
+  elsewhere in a statement is an identifier (`ADD COLUMN begin date`), as
+  is one in a routine's signature (`CREATE FUNCTION f(begin date)`,
+  `RETURNS TABLE (begin date)`, `UPDATE OF x, begin`), so a later
+  top-level `COMMIT` is still found.
 - **migrate**: `ResolutionConfig::add` returns `MigrateResult<()>` and
   never replaces an entry silently: adding an identical resolution (same
   action and same `expires_at`; `reason` and `created_by` are not compared)
