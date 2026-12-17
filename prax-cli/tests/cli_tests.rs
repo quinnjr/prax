@@ -1465,9 +1465,8 @@ mod migrate_e2e {
         .stderr(predicate::str::contains("prax migrate deploy"));
         assert_eq!(p.migration_dirs().len(), 1);
 
-        // B: applies A first (and says so), then generates only Beta.
-        // Same-second directory names would collide on the id.
-        std::thread::sleep(std::time::Duration::from_millis(1100));
+        // B: applies A first (and says so), then generates only Beta. No
+        // sleep: a same-second run takes the next free id.
         let a_id = dirs[0].file_name().unwrap().to_string_lossy()[..14].to_string();
         p.prax(&["migrate", "dev", "--name", "b", "--skip-seed"])
             .assert()

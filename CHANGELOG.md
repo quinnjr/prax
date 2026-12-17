@@ -146,7 +146,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `_prax_migrations_legacy`; `IntrospectionConfig::exclude_table` adds one
   exclusion.
 - **cli**: `prax migrate` writes `up.sql` and `down.sql` instead of
-  `migration.sql`. `migration.sql` is still read, as an alias for `up.sql`.
+  `migration.sql`. A new migration never reuses an existing directory's id
+  (a second migration within one second takes the next free second) and
+  never overwrites an existing directory. `migration.sql` is still read, as an alias for `up.sql`.
 - **cli**: on PostgreSQL, `migrate deploy`, `resolve`, `history`,
   `rollback`, `reset`, `status` and `dev` now run against the database
   instead of printing a stub. Other providers get an "unsupported" error.

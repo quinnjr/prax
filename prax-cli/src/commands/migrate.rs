@@ -928,14 +928,55 @@ fn create_migration(
     sql: &str,
     down_sql: Option<&str>,
 ) -> CliResult<PathBuf> {
-    // Create migration directory
-    let timestamp = time::OffsetDateTime::now_utc()
-        .format(MIGRATION_ID_FORMAT)
-        .unwrap_or_default();
-    let migration_name = format!("{}_{}", timestamp, name);
-    let migration_path = migrations_dir.join(&migration_name);
+    create_migration_at(
+        migrations_dir,
+        name,
+        sql,
+        down_sql,
+        time::OffsetDateTime::now_utc(),
+    )
+}
 
-    std::fs::create_dir_all(&migration_path)?;
+/// Write migration `name` as `<timestamp>_<name>/up.sql` (and `down.sql`),
+/// the timestamp being `now`, or the first later second no existing
+/// directory's id uses, so two runs in one second never share an id. An
+/// existing directory is never overwritten.
+fn create_migration_at(
+    migrations_dir: &Path,
+    name: &str,
+    sql: &str,
+    down_sql: Option<&str>,
+    now: time::OffsetDateTime,
+) -> CliResult<PathBuf> {
+    std::fs::create_dir_all(migrations_dir)?;
+    let mut taken = std::collections::HashSet::new();
+    for entry in std::fs::read_dir(migrations_dir)? {
+        let entry = entry?;
+        if entry.path().is_dir() {
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            taken.insert(prax_migrate::normalize_migration_id(&dir_name));
+        }
+    }
+    let mut at = now;
+    let mut id = format_migration_id(at)?;
+    while taken.contains(&id) {
+        at += time::Duration::SECOND;
+        id = format_migration_id(at)?;
+    }
+    let migration_path = migrations_dir.join(format!("{id}_{name}"));
+
+    // `create_dir` (not `_all`) fails on an existing directory, so a
+    // concurrent run cannot be overwritten either.
+    std::fs::create_dir(&migration_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            CliError::Migration(format!(
+                "migration directory {} already exists; refusing to overwrite it",
+                migration_path.display()
+            ))
+        } else {
+            CliError::Io(e)
+        }
+    })?;
 
     // The prax-migrate runtime format: `up.sql`, plus `down.sql` when a down
     // migration exists.
@@ -945,6 +986,12 @@ fn create_migration(
     }
 
     Ok(migration_path)
+}
+
+/// `at` as a migration id (`YYYYMMDDHHMMSS`).
+fn format_migration_id(at: time::OffsetDateTime) -> CliResult<String> {
+    at.format(MIGRATION_ID_FORMAT)
+        .map_err(|e| CliError::Migration(format!("cannot format the migration timestamp: {e}")))
 }
 
 /// Resolve the current database structure as a diff *source* schema.
@@ -2247,6 +2294,30 @@ mod tests {
     }
 
     // -- deploy / reset / resolve ---------------------------------------------
+
+    /// Same-second runs never collide: a second migration (same name or
+    /// not) gets the next free second as its id, and an existing directory
+    /// is never overwritten.
+    #[test]
+    fn create_migration_never_reuses_an_id_or_overwrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = time::macros::datetime!(2026-01-02 03:04:05 UTC);
+        let first = create_migration_at(dir.path(), "init", "SELECT 1;", None, now).unwrap();
+        let same = create_migration_at(dir.path(), "init", "SELECT 2;", None, now).unwrap();
+        let other = create_migration_at(dir.path(), "other", "SELECT 3;", None, now).unwrap();
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name(&first), "20260102030405_init");
+        assert_eq!(name(&same), "20260102030406_init");
+        assert_eq!(name(&other), "20260102030407_other");
+        assert_eq!(
+            std::fs::read_to_string(first.join("up.sql")).unwrap(),
+            "SELECT 1;"
+        );
+        // An id taken by a directory of any name is skipped too.
+        std::fs::create_dir(dir.path().join("20260102030408_manual")).unwrap();
+        let next = create_migration_at(dir.path(), "x", "SELECT 4;", None, now).unwrap();
+        assert_eq!(name(&next), "20260102030409_x");
+    }
 
     #[test]
     fn create_migration_writes_up_and_down_sql() {
