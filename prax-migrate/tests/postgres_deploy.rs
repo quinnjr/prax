@@ -1325,6 +1325,35 @@ async fn deploy_stops_when_the_lock_session_dies() {
     env.teardown().await;
 }
 
+/// A non-transactional step whose session the server ends while it runs
+/// fails with `ConnectionLostInStep`, naming the step, which is not
+/// recoverable: the step may have partly run and was not recorded.
+#[tokio::test]
+async fn a_connection_lost_in_a_non_transactional_step_is_not_recoverable() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_manifest(
+        env.dir.path(),
+        "20240101000000_lost",
+        "[[steps]]\nsql = \"01.sql\"\ntransactional = false\n",
+        &[("01.sql", "SELECT pg_terminate_backend(pg_backend_pid());")],
+    );
+    let migrator = env.migrator().build().await.unwrap();
+    let err = migrator.deploy().await.unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            MigrationError::ConnectionLostInStep { step_index: 0, migration_id, .. }
+                if migration_id == "20240101000000"
+        ),
+        "{err:?}"
+    );
+    assert!(!err.is_recoverable(), "{err:?}");
+    env.teardown().await;
+}
+
 /// reset drops and recreates the event log's schema and redeploys, under
 /// the advisory lock.
 #[tokio::test]

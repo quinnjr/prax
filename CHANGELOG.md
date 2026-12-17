@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and legacy `AcceptChecksum` resolutions are still honoured.
 - **migrate**: `MigrationError` is not `#[non_exhaustive]`, and gains the
   variants `Sql`, `StepFailed`, `RustStepNeedsApplication`,
-  `ConnectionFailed`, `ConnectionRefused` and `ConnectionLost`. One rule
+  `ConnectionFailed`, `ConnectionRefused`, `ConnectionLost` and
+  `ConnectionLostInStep`. One rule
   classifies connection errors on every path (a pool checkout for a store
   query, the advisory-lock session, the reset session), with the same
   message on each: a new connection the server answered and refused with a
@@ -33,7 +34,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   for `ConnectionFailed`, `ConnectionLost` and any error carrying a
   transient SQLSTATE (class `08`, `53300`, `57P01`, `57P02`, `57P03`; see
   the new `is_transient_sqlstate`); step retries still cover only `55P03`
-  and `40P01`. Exhaustive matches must handle the new variants.
+  and `40P01`. A connection lost while a non-transactional step was running
+  is `ConnectionLostInStep { message, migration_id, step_index, step_name }`
+  instead, which is not recoverable: the step may have partly run and was
+  not recorded, so its effects must be checked before a retry. Exhaustive
+  matches must handle the new variants.
 - **migrate**: `MigrationStatus` gains `modified: Vec<ModifiedMigration>`
   (applied migrations whose file changed without an accepted checksum
   change), `missing: Vec<String>` (applied migrations with no directory on
@@ -457,6 +462,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   migration; `--reason` is recorded for every kind of resolution.
   `prax migrate reset` holds the advisory lock and its warning names the
   event log's schema it drops.
+
+### Fixed
+
+- **migrate**: `migrate dev` no longer drops or re-adds columns whose type
+  prax cannot map (`interval`, `point`, ...): they stay as they are, a
+  field declaring the same native type (`String @db.Interval`) compares
+  equal, and a field declaring another type gets a warning instead of DDL.
+- **migrate**: every PostgreSQL type the docs list (`@db.Uuid`, `@db.Json`,
+  `@db.JsonB`, `@db.Time`/`@db.Timetz`, `@db.Inet`, `@db.Cidr`,
+  `@db.MacAddr`, `@db.MacAddr8`, `@db.Xml`, `@db.Money`, `@db.TsVector`,
+  `@db.Citext`, `@db.Bit`, ...) and scalar lists (`String[]`, `Int[]`, enum
+  lists, with `@default([...])`) are generated natively and read back the
+  same, so a second `migrate dev` is a no-op. `@db.Json` is `JSON` (not
+  `JSONB`), and json/jsonb and time/timetz no longer compare equal. A type
+  prax cannot create (a MySQL-only `@db.TinyText` on PostgreSQL, an unknown
+  `@db` type, `Unsupported("...")`, `@db.Citext` without the `citext`
+  extension) is an error naming `model.field` and the type, and no
+  migration is written.
+- **migrate**: removing a `@default` is a change: PostgreSQL and DuckDB
+  `DROP DEFAULT` (the down sets the old default again), MySQL `ALTER COLUMN
+  ... DROP DEFAULT`, SQL Server drops the column's default constraint
+  (also before replacing a default), and SQLite warns that it cannot alter
+  a column. Relaxing `NOT NULL` is reversible (`SET NOT NULL`).
+- **migrate**: `@default(cuid())`, `cuid2()`, `ulid()` and `nanoid()` emit no
+  SQL default (the client generates them); `dbgenerated("x")` emits `x`
+  verbatim; `uuid()` is `gen_random_uuid()` on PostgreSQL and DuckDB,
+  `(UUID())` on MySQL, `NEWID()` on SQL Server and a random hex string on
+  SQLite. PostgreSQL defaults that are expressions (`'a'::text ||
+  'b'::text`, `nextval(...)`, `lower('X'::text)`) are read back whole as
+  `dbgenerated(...)`; a `::` is a cast only when a type name is all that
+  follows it.
 
 ## [0.15.0] - 2026-12-12
 

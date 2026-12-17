@@ -56,6 +56,29 @@ pub enum MigrationError {
     )]
     ConnectionLost(String),
 
+    /// The connection was lost while non-transactional step `step_index`
+    /// (`step_name`) of `migration_id` was running. Nothing rolled the step
+    /// back and its event was not recorded, so it may have partly run:
+    /// not [recoverable](Self::is_recoverable) by retrying until its
+    /// effects are checked.
+    #[error(
+        "Lost the connection to the database while non-transactional step {step_index} \
+         ('{step_name}') of migration '{migration_id}' was running: {message}. The step was \
+         not recorded and may have partly run (for example leaving an INVALID index from \
+         CREATE INDEX CONCURRENTLY): check its effects, and undo them if needed, before \
+         deploying again"
+    )]
+    ConnectionLostInStep {
+        /// The connection error.
+        message: String,
+        /// The migration whose step was running.
+        migration_id: String,
+        /// The step's index in the migration.
+        step_index: usize,
+        /// The step's name.
+        step_name: String,
+    },
+
     /// Schema parsing error.
     #[error("Schema error: {0}")]
     Schema(String),
@@ -291,10 +314,19 @@ impl MigrationError {
         }
     }
 
-    /// Check if this is a recoverable error: retrying later can succeed (a
-    /// lock that was busy, a database that could not be reached or whose
-    /// connection was lost, or a server that refused or ended the session
-    /// for a transient reason; see [`is_transient_sqlstate`]).
+    /// Whether retrying the same operation later, unchanged, can succeed
+    /// without anyone checking the database first: a lock that was busy, a
+    /// database that could not be reached, a connection lost between or
+    /// inside transactional steps (each commits with its event, so a retry
+    /// resumes from the last one recorded), or a server that refused or
+    /// ended the session for a transient reason (see
+    /// [`is_transient_sqlstate`]).
+    ///
+    /// False for a connection lost while a non-transactional step was
+    /// running ([`ConnectionLostInStep`](Self::ConnectionLostInStep)): the
+    /// step may have partly run, and its effects must be checked before a
+    /// retry runs it again. False as well for every other error, which a
+    /// retry would repeat.
     ///
     /// This is advice for the caller; the migrator's own step retries cover
     /// lock timeouts (`55P03`) and deadlocks (`40P01`) only.

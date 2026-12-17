@@ -362,7 +362,7 @@ impl MigrationExecutor for PgExecutor {
         self.with_retries(0, &migration.id, sql_preview, || async {
             self.attempt_non_transactional(migration, index, step)
                 .await
-                .map_err(|e| wrap(non_transactional_failure(e)))
+                .map_err(|e| non_transactional_failure(e, &migration.id, index, step.name()))
         })
         .await
     }
@@ -375,15 +375,48 @@ const NON_TRANSACTIONAL_HINT: &str = "(non-transactional step: not retried, and 
     FROM pg_index WHERE NOT indisvalid` (pg_index.indisvalid) and drop it before \
     deploying again)";
 
-/// `err` from a non-transactional step, with [`NON_TRANSACTIONAL_HINT`]
-/// added to a SQL error's message (its SQLSTATE kept).
-fn non_transactional_failure(err: MigrationError) -> MigrationError {
-    match err {
+/// The error of non-transactional step `step_index` (`step_name`) of
+/// `migration_id`: a lost connection (unreachable, or a session the server
+/// ended) is [`MigrationError::ConnectionLostInStep`], which is not
+/// recoverable since the step may have partly run; anything else is
+/// [`MigrationError::StepFailed`], a SQL error's message carrying
+/// [`NON_TRANSACTIONAL_HINT`] (its SQLSTATE kept).
+fn non_transactional_failure(
+    err: MigrationError,
+    migration_id: &str,
+    step_index: usize,
+    step_name: &str,
+) -> MigrationError {
+    let lost = matches!(
+        err,
+        MigrationError::ConnectionLost(_) | MigrationError::ConnectionFailed(_)
+    ) || err
+        .sqlstate()
+        .is_some_and(crate::error::is_session_ended_sqlstate);
+    if lost {
+        let message = match err {
+            MigrationError::ConnectionLost(m) | MigrationError::ConnectionFailed(m) => m,
+            other => other.to_string(),
+        };
+        return MigrationError::ConnectionLostInStep {
+            message,
+            migration_id: migration_id.to_string(),
+            step_index,
+            step_name: step_name.to_string(),
+        };
+    }
+    let cause = match err {
         MigrationError::Sql { message, sqlstate } => MigrationError::Sql {
             message: format!("{message} {NON_TRANSACTIONAL_HINT}"),
             sqlstate,
         },
         other => other,
+    };
+    MigrationError::StepFailed {
+        migration_id: migration_id.to_string(),
+        step_index,
+        step_name: step_name.to_string(),
+        cause: Box::new(cause),
     }
 }
 
@@ -417,5 +450,55 @@ where
         (Err(_), Some(err)) => Err(err),
         // BEGIN, COMMIT or connection checkout failed.
         (Err(err), None) => Err(err.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Losing the connection while a non-transactional step runs is not
+    /// recoverable by retrying: the step may have partly run. The error
+    /// names the step; a transactional step's lost connection stays
+    /// recoverable.
+    #[test]
+    fn a_connection_lost_in_a_non_transactional_step_is_not_recoverable() {
+        let lost = [
+            MigrationError::ConnectionLost("reset".into()),
+            MigrationError::ConnectionFailed("reset".into()),
+            MigrationError::Sql {
+                message: "terminating connection".into(),
+                sqlstate: Some("57P01".into()),
+            },
+        ];
+        for err in lost {
+            let err = non_transactional_failure(err, "20260101000000", 2, "index");
+            assert!(
+                matches!(
+                    &err,
+                    MigrationError::ConnectionLostInStep { step_index: 2, .. }
+                ),
+                "{err:?}"
+            );
+            assert!(!err.is_recoverable(), "{err:?}");
+            let msg = err.to_string();
+            assert!(msg.contains("20260101000000"), "{msg}");
+            assert!(msg.contains("'index'"), "{msg}");
+            assert!(msg.contains("partly run"), "{msg}");
+        }
+        let other = non_transactional_failure(
+            MigrationError::Sql {
+                message: "boom".into(),
+                sqlstate: Some("42P01".into()),
+            },
+            "20260101000000",
+            2,
+            "index",
+        );
+        assert!(
+            matches!(other, MigrationError::StepFailed { .. }),
+            "{other:?}"
+        );
+        assert!(MigrationError::ConnectionLost("x".into()).is_recoverable());
     }
 }
