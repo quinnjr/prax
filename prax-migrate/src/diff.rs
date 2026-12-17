@@ -1469,9 +1469,11 @@ fn field_default_sql(field: &Field) -> Option<String> {
     use prax_schema::ast::{AttributeValue, ScalarType};
     let value = field.get_attribute("default")?.first_arg()?;
     match value {
-        AttributeValue::FieldRefList(refs) if field.is_list() => render_default_sql_ansi(
-            &AttributeValue::Array(refs.iter().cloned().map(AttributeValue::Ident).collect()),
-        ),
+        // `[A, B]` / `[true, false]` (bare words) parse as a field reference
+        // list: read them as values.
+        AttributeValue::FieldRefList(_) if field.is_list() => {
+            render_default_sql_ansi(&AttributeValue::Array(value.list_items()?))
+        }
         AttributeValue::Array(_)
             if !field.is_list()
                 && matches!(field.field_type, FieldType::Scalar(ScalarType::Json)) =>
@@ -3910,6 +3912,32 @@ datasource db {
                 .into_iter()
                 .flat_map(|a| a.alter_fields)
                 .collect()
+        }
+
+        /// `[true, false]` parses as bare words; it is a Boolean list,
+        /// rendered as PostgreSQL prints it (`'{t,f}'`), so it matches the
+        /// database's default.
+        #[test]
+        fn boolean_list_defaults_render_as_postgres_prints_them() {
+            assert_eq!(
+                created_default("Boolean[] @default([true, false])")
+                    .0
+                    .as_deref(),
+                Some("'{t,f}'")
+            );
+            // Introspection reads `'{t,f}'::boolean[]` as the string `{t,f}`
+            // (not a valid schema default, so the source is not validated).
+            let source = prax_schema::parse_schema(
+                "model T {\n id Int @id\n x Boolean[] @default(\"{t,f}\")\n}\n",
+            )
+            .unwrap();
+            let diff = SchemaDiffer::new(schema(
+                "model T {\n id Int @id\n x Boolean[] @default([true, false])\n}\n",
+            ))
+            .with_source(source)
+            .diff()
+            .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
         }
 
         #[test]

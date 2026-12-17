@@ -389,22 +389,12 @@ impl Validator {
         // A list's default is a list of its element type: check each element
         // as a default of the element.
         if field.is_list() {
-            // `[A, B]` (bare identifiers, e.g. enum variants) parses as a
-            // field reference list.
-            let idents;
-            let value = match value {
-                AttributeValue::FieldRefList(refs) => {
-                    idents = AttributeValue::Array(
-                        refs.iter().cloned().map(AttributeValue::Ident).collect(),
-                    );
-                    &idents
-                }
-                other => other,
-            };
-            if let AttributeValue::Array(items) = value {
+            // `[A, B]` and `[true, false]` (bare words) parse as a field
+            // reference list; `list_items` reads them as values.
+            if let Some(items) = value.list_items() {
                 let mut element = field.clone();
                 element.modifier = TypeModifier::Required;
-                for item in items {
+                for item in &items {
                     self.validate_default_value(item, &element, model_name, schema);
                 }
                 return;
@@ -447,6 +437,19 @@ impl Validator {
 
             // Boolean fields should have boolean defaults
             (FieldType::Scalar(ScalarType::Boolean), AttributeValue::Boolean(_)) => {}
+
+            // Date/time, UUID and bytes literals are written as strings
+            // (`"2024-01-01T00:00:00Z"`, `"00000000-..."`, `""`).
+            (
+                FieldType::Scalar(
+                    ScalarType::DateTime
+                    | ScalarType::Date
+                    | ScalarType::Time
+                    | ScalarType::Uuid
+                    | ScalarType::Bytes,
+                ),
+                AttributeValue::String(_),
+            ) => {}
 
             // Enum fields should have ident defaults matching a variant
             (FieldType::Enum(enum_name), AttributeValue::Ident(variant)) => {
@@ -1167,6 +1170,48 @@ mod tests {
             "tags String[] @default(\"a\")",
             "tags String @default([])",
             "roles Role[] @default([Nope])",
+        ] {
+            let src =
+                format!("enum Role {{\n User\n}}\nmodel Post {{\n id Int @id @auto\n {bad}\n}}\n");
+            assert!(validate_schema(&src).is_err(), "{bad}");
+        }
+    }
+
+    /// Every list element type takes a list default of its own literals:
+    /// `[true, false]` (which parses as bare identifiers) is a Boolean list.
+    #[test]
+    fn test_validate_list_defaults_of_every_element_type() {
+        validate_schema(
+            r#"
+            enum Role {
+                User
+                Admin
+            }
+
+            model Post {
+                id     Int        @id @auto
+                flags  Boolean[]  @default([true, false])
+                flag1  Boolean[]  @default([false])
+                big    BigInt[]   @default([1, 2])
+                dec    Decimal[]  @default([1.5, 2])
+                times  DateTime[] @default(["2024-01-01T00:00:00Z"])
+                docs   Json[]     @default(["{}", "[]"])
+                blobs  Bytes[]    @default([""])
+                ids    Uuid[]     @default(["00000000-0000-0000-0000-000000000000"])
+                floats Float[]    @default([1, 2.5])
+                roles  Role[]     @default([User, Admin])
+                empty  Boolean[]  @default([])
+            }
+        "#,
+        )
+        .unwrap();
+        for bad in [
+            "flags Boolean[] @default([1])",
+            "flags Boolean[] @default([\"true\"])",
+            "flags Boolean[] @default([yes])",
+            "big BigInt[] @default([1.5])",
+            "times DateTime[] @default([1])",
+            "roles Role[] @default([true])",
         ] {
             let src =
                 format!("enum Role {{\n User\n}}\nmodel Post {{\n id Int @id @auto\n {bad}\n}}\n");

@@ -70,6 +70,28 @@ impl AttributeValue {
         }
     }
 
+    /// The items of a list literal used as a value (a list field's
+    /// `@default([...])`), or `None` when this is not a list.
+    ///
+    /// A list of bare words (`[A, B]`, `[true, false]`) parses as a field
+    /// reference list; its items are returned as identifiers, except `true`
+    /// and `false`, which are booleans.
+    pub fn list_items(&self) -> Option<Vec<AttributeValue>> {
+        match self {
+            Self::Array(items) => Some(items.clone()),
+            Self::FieldRefList(refs) => Some(
+                refs.iter()
+                    .map(|r| match r.as_str() {
+                        "true" => Self::Boolean(true),
+                        "false" => Self::Boolean(false),
+                        _ => Self::Ident(r.clone()),
+                    })
+                    .collect(),
+            ),
+            _ => None,
+        }
+    }
+
     /// Try to get the value as a plain list of field names.
     ///
     /// - `FieldRefList` yields all of its names.
