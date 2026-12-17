@@ -61,17 +61,33 @@ pub struct ShadowConfig {
     pub prefix: String,
     /// Drop a shadow database that is still `Ready` when its
     /// [`ShadowDatabase`] is dropped (default `true`). The drop runs on a
-    /// separate thread with its own runtime, and `Drop` waits for it; if it
-    /// fails, a warning naming the leaked database is logged (with the
-    /// `tracing` feature). Call [`ShadowDatabase::drop`] to handle errors
-    /// yourself.
+    /// separate thread with its own runtime, and `Drop` waits for it for at
+    /// most 10 seconds (connect plus `DROP DATABASE`), independent of
+    /// [`timeout_seconds`](Self::timeout_seconds); if it fails or times
+    /// out, a warning naming the leaked database is logged (with the
+    /// `tracing` feature) and the database is left behind. Call
+    /// [`ShadowDatabase::drop`] to handle errors yourself.
     pub auto_cleanup: bool,
-    /// Connect and statement timeout, in seconds, for the connections
-    /// `ShadowDatabase` and `ShadowDatabaseManager` open (admin and
-    /// migration connections). A migrator from
+    /// Connect timeout, in seconds, for the connections `ShadowDatabase` and
+    /// `ShadowDatabaseManager` open (admin and migration connections); `0`
+    /// leaves the driver's default. A migrator from
     /// [`ShadowDatabase::migrator_builder`] uses its own settings instead.
     pub timeout_seconds: u64,
+    /// Statement timeout, in seconds, on those connections. `None` (the
+    /// default) sets none, like `PgMigrator::deploy`, so a shadow run
+    /// behaves as deploy will; opt in with
+    /// [`with_statement_timeout`](Self::with_statement_timeout).
+    pub statement_timeout_seconds: Option<u64>,
 }
+
+/// How long [`ShadowDatabase`]'s `Drop` waits for its auto-cleanup
+/// (connect plus `DROP DATABASE`): 10 seconds, independent of
+/// [`ShadowConfig::timeout_seconds`] (1 second in this crate's unit tests).
+const DROP_CLEANUP_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(1)
+} else {
+    std::time::Duration::from_secs(10)
+};
 
 impl Default for ShadowConfig {
     fn default() -> Self {
@@ -80,6 +96,7 @@ impl Default for ShadowConfig {
             prefix: "_prax_shadow_".to_string(),
             auto_cleanup: true,
             timeout_seconds: 300, // 5 minutes
+            statement_timeout_seconds: None,
         }
     }
 }
@@ -105,9 +122,17 @@ impl ShadowConfig {
         self
     }
 
-    /// Set operation timeout.
+    /// Set the connect timeout ([`timeout_seconds`](Self::timeout_seconds)).
     pub fn with_timeout(mut self, seconds: u64) -> Self {
         self.timeout_seconds = seconds;
+        self
+    }
+
+    /// Set a statement timeout on shadow connections
+    /// ([`statement_timeout_seconds`](Self::statement_timeout_seconds));
+    /// off by default.
+    pub fn with_statement_timeout(mut self, seconds: u64) -> Self {
+        self.statement_timeout_seconds = Some(seconds);
         self
     }
 
@@ -464,8 +489,9 @@ impl Drop for ShadowDatabase {
     /// With [`ShadowConfig::auto_cleanup`], drop a database that is still
     /// `Ready`. The `DROP DATABASE` runs on a new thread with its own
     /// runtime (so this works inside or outside a Tokio runtime, and cannot
-    /// deadlock one), and this waits for it, bounded by the connect and
-    /// statement timeout. On failure a warning names the leaked database.
+    /// deadlock one), and this waits for it, for at most 10 seconds
+    /// (connect plus drop) whatever `timeout_seconds` is. On failure or
+    /// timeout a warning names the leaked database.
     fn drop(&mut self) {
         if !self.config.auto_cleanup || self.state() != ShadowState::Ready {
             return;
@@ -480,7 +506,7 @@ impl Drop for ShadowDatabase {
                     .enable_all()
                     .build()
                     .map_err(MigrationError::Io)?;
-                runtime.block_on(async move {
+                let cleanup = async move {
                     pg::validate_name(&name)?;
                     config.validate_base_url()?;
                     let admin = pg::admin_client(&config).await?;
@@ -488,6 +514,18 @@ impl Drop for ShadowDatabase {
                         .batch_execute(&sql)
                         .await
                         .map_err(|e| pg::db_error(&format!("drop shadow database '{name}'"), &e))
+                };
+                // Bounded on its own, not by `timeout_seconds`: Drop must
+                // not hang on an unresponsive server.
+                let outcome = runtime
+                    .block_on(async { tokio::time::timeout(DROP_CLEANUP_TIMEOUT, cleanup).await });
+                // Do not wait on a stuck blocking task (e.g. DNS) either.
+                runtime.shutdown_timeout(std::time::Duration::from_millis(100));
+                outcome.unwrap_or_else(|_| {
+                    Err(MigrationError::ShadowDatabaseError(format!(
+                        "auto-cleanup timed out after {}s",
+                        DROP_CLEANUP_TIMEOUT.as_secs()
+                    )))
                 })
             })
             .join();
@@ -576,7 +614,8 @@ mod pg {
         MigrationError::ShadowDatabaseError(message)
     }
 
-    /// Connect to `url`, with `shadow`'s connect and statement timeout.
+    /// Connect to `url`, with `shadow`'s connect timeout and its statement
+    /// timeout, if one is set.
     pub(super) async fn connect_url(
         url: &str,
         shadow: &ShadowConfig,
@@ -585,10 +624,13 @@ mod pg {
             MigrationError::ShadowDatabaseError(format!("invalid database url: {e}"))
         })?;
         if shadow.timeout_seconds > 0 {
-            let timeout = Duration::from_secs(shadow.timeout_seconds);
-            config.connect_timeout = timeout;
-            config.statement_timeout = Some(timeout);
+            config.connect_timeout = Duration::from_secs(shadow.timeout_seconds);
         }
+        // No statement timeout unless asked for, as in `PgMigrator::deploy`.
+        config.statement_timeout = shadow
+            .statement_timeout_seconds
+            .filter(|seconds| *seconds > 0)
+            .map(Duration::from_secs);
         prax_postgres::connect_standalone(&config)
             .await
             .map_err(|e| db_error("connect", &e))
@@ -1083,6 +1125,43 @@ mod tests {
         assert_eq!(config.prefix, "_prax_shadow_");
         assert!(config.auto_cleanup);
         assert_eq!(config.timeout_seconds, 300);
+        assert_eq!(config.statement_timeout_seconds, None);
+    }
+
+    #[test]
+    fn test_shadow_config_statement_timeout() {
+        let config = ShadowConfig::new("postgresql://localhost").with_statement_timeout(30);
+        assert_eq!(config.statement_timeout_seconds, Some(30));
+        assert_eq!(config.timeout_seconds, 300);
+    }
+
+    /// Auto-cleanup on drop is bounded by its own short timeout, not
+    /// `timeout_seconds`: a server that never answers does not hold `Drop`.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn auto_cleanup_on_drop_is_bounded() {
+        // Accepts TCP connections (the kernel completes the handshake) but
+        // never answers the startup message.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let mut shadow = ShadowDatabase::new(ShadowConfig::new(format!(
+            "postgres://prax:prax@127.0.0.1:{port}/postgres"
+        )));
+        assert_eq!(shadow.config.timeout_seconds, 300);
+        shadow.state = ShadowState::Ready;
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(shadow);
+            let _ = done.send(());
+        });
+        let waited =
+            finished.recv_timeout(DROP_CLEANUP_TIMEOUT + std::time::Duration::from_secs(5));
+        assert!(
+            waited.is_ok(),
+            "Drop must give up after DROP_CLEANUP_TIMEOUT"
+        );
+        drop(silent);
     }
 
     #[test]

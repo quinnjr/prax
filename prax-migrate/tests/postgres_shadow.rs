@@ -378,16 +378,30 @@ async fn shadow_resets_session_state_between_steps() {
     shadow.drop().await.expect("drop");
 }
 
-/// `timeout_seconds` bounds every statement on shadow connections.
+/// Like deploy, shadow connections have no statement timeout by default
+/// (`timeout_seconds` is the connect timeout only);
+/// `with_statement_timeout` opts in.
 #[tokio::test]
 async fn shadow_enforces_statement_timeout() {
     let Some(url) = e2e_url() else {
         return;
     };
+    let mut unbounded = ShadowDatabase::new(
+        ShadowConfig::new(url.clone())
+            .with_prefix(unique_prefix())
+            .with_timeout(1),
+    );
+    unbounded.create().await.expect("create");
+    unbounded
+        .apply_migration(&migration("20260101000000", "SELECT pg_sleep(2);"))
+        .await
+        .expect("no statement timeout by default");
+    unbounded.drop().await.expect("drop");
+
     let mut shadow = ShadowDatabase::new(
         ShadowConfig::new(url)
             .with_prefix(unique_prefix())
-            .with_timeout(1),
+            .with_statement_timeout(1),
     );
     shadow.create().await.expect("create");
     let err = shadow

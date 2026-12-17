@@ -37,7 +37,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (FORCE)`, which needs PostgreSQL 13 or later. `ShadowConfig::base_url`
   must be a `postgres://` URL (key=value strings are refused), and
   `auto_cleanup` now really drops a still-`Ready` shadow when its
-  `ShadowDatabase` is dropped.
+  `ShadowDatabase` is dropped, waiting at most 10 seconds (then it logs a
+  warning naming the database left behind). `ShadowConfig` gains the public
+  field `statement_timeout_seconds`, so struct literals need it (or
+  `..Default::default()`).
 - **migrate**: `ChecksumMismatch`'s message (and the plan's warning) reads
   "recorded ..., file now ..." and names both remedies: an `AcceptChecksum`
   entry in `resolutions.toml`, or on PostgreSQL `prax migrate resolve
@@ -122,9 +125,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory name; working Postgres shadow databases (`ShadowDatabase`,
   `ShadowDatabaseManager`) that run steps the way deploy does (transactional
   steps in a transaction with `SET LOCAL lock_timeout`, non-transactional
-  ones as a plain batch, `RESET ALL` between steps), enforce
-  `timeout_seconds` as connect and statement timeout, and mark the shadows
-  `cleanup_all` drops as `Dropped`. `ShadowConfig::validate_base_url`.
+  ones as a plain batch, `RESET ALL` between steps), use `timeout_seconds`
+  as the connect timeout, set no statement timeout unless
+  `ShadowConfig::with_statement_timeout` (`statement_timeout_seconds`) asks
+  for one, as deploy does, and mark the shadows `cleanup_all` drops as
+  `Dropped`. `ShadowConfig::validate_base_url`.
 - **postgres**: `PgEngine::batch_execute`, `connect_standalone`, and
   SQLSTATE on `QueryError` via `QueryError::sqlstate()`.
   `connect_standalone` logs a driver error that ends the connection.
