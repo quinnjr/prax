@@ -586,16 +586,14 @@ impl SchemaBuilder {
                 };
                 // The index of a UNIQUE constraint the field's `@unique`
                 // already stands for (`backs_constraint`): name it.
-                if let Some(field) = model.fields.get_mut(field_names[0].as_str()) {
-                    if backs_constraint || !field.has_attribute("unique") {
-                        field.attributes.retain(|a| !a.is("unique"));
-                        field.attributes.push(Attribute::new(
-                            Ident::new("unique", span),
-                            args,
-                            span,
-                        ));
-                        continue;
-                    }
+                if let Some(field) = model.fields.get_mut(field_names[0].as_str())
+                    && (backs_constraint || !field.has_attribute("unique"))
+                {
+                    field.attributes.retain(|a| !a.is("unique"));
+                    field
+                        .attributes
+                        .push(Attribute::new(Ident::new("unique", span), args, span));
+                    continue;
                 }
             }
 
