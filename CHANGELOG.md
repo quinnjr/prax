@@ -113,6 +113,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database, so the new migration no longer repeats their DDL. With
   `--create-only`, pending migrations are an error asking to apply them
   first (`prax migrate deploy`); nothing is generated.
+- **cli**: PostgreSQL introspection (`prax db pull`, `prax migrate dev`)
+  also accepts URLs that only `PgConfig` understands,
+  such as `?search_path=app`, so it connects with every URL the migration
+  runtime connects with.
 - **cli**: on PostgreSQL, `prax migrate dev` introspects `[migrate].schema`
   (default `public`) instead of always `public`, and leaves the adoption
   rename target (`[migrate.adopt].rename_to`) out of the comparison, so it

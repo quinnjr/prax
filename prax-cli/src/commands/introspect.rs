@@ -275,6 +275,20 @@ pub mod postgres {
     /// catalog (after connecting), so a stuck catalog query cannot hang the CLI.
     const CATALOG_READ_TIMEOUT_SECS: u64 = 60;
 
+    /// The driver config for `connection_string`, as tokio-postgres parses
+    /// it (libpq URLs and key=value strings). A URL tokio-postgres refuses
+    /// but `prax_postgres::PgConfig` accepts (prax's own parameters, such as
+    /// `?search_path=app`) is read the way the migration runtime and the
+    /// pool read it, so the CLI connects with every URL they connect with.
+    pub(super) fn connection_config(connection_string: &str) -> CliResult<tokio_postgres::Config> {
+        match connection_string.parse::<tokio_postgres::Config>() {
+            Ok(config) => Ok(config),
+            Err(e) => prax_postgres::PgConfig::from_url(connection_string)
+                .map(|c| c.to_pg_config())
+                .map_err(|_| CliError::Config(format!("Invalid connection string: {}", e))),
+        }
+    }
+
     /// PostgreSQL introspector.
     pub struct PostgresIntrospector {
         connection_string: String,
@@ -293,10 +307,7 @@ pub mod postgres {
             // workspace's shared rustls connector (chain + hostname verified
             // against the Mozilla root store). `prefer` still falls back to
             // plaintext when the server declines TLS.
-            let config = self
-                .connection_string
-                .parse::<tokio_postgres::Config>()
-                .map_err(|e| CliError::Config(format!("Invalid connection string: {}", e)))?;
+            let config = connection_config(&self.connection_string)?;
 
             let tls_disabled = matches!(
                 config.get_ssl_mode(),
@@ -321,7 +332,7 @@ pub mod postgres {
             let client = if tls_disabled {
                 let (client, connection) = tokio::time::timeout(
                     connect_timeout,
-                    tokio_postgres::connect(&self.connection_string, NoTls),
+                    config.connect(NoTls),
                 )
                 .await
                 .map_err(|_| {
@@ -337,10 +348,7 @@ pub mod postgres {
             } else {
                 let (client, connection) = tokio::time::timeout(
                     connect_timeout,
-                    tokio_postgres::connect(
-                        &self.connection_string,
-                        prax_postgres::tls::make_tls_connector(),
-                    ),
+                    config.connect(prax_postgres::tls::make_tls_connector()),
                 )
                 .await
                 .map_err(|_| {
@@ -982,6 +990,27 @@ pub mod postgres {
                 name == "localhost" || name == "127.0.0.1" || name == "::1"
             }
             tokio_postgres::config::Host::Unix(_) => true,
+        }
+    }
+
+    #[cfg(test)]
+    mod connection_tests {
+        use super::*;
+
+        #[test]
+        fn connection_config_accepts_libpq_and_prax_urls() {
+            let libpq = connection_config(
+                "postgres://u:p@localhost:5433/db?options=-csearch_path%3Dapp&sslmode=disable",
+            )
+            .unwrap();
+            assert_eq!(libpq.get_options(), Some("-csearch_path=app"));
+            assert_eq!(libpq.get_ports(), &[5433]);
+            // `search_path` is no libpq parameter; PgConfig makes it a GUC.
+            let prax = connection_config("postgres://u:p@localhost:5433/db?search_path=app").unwrap();
+            assert_eq!(prax.get_options(), Some("-c search_path=app"));
+            assert_eq!(prax.get_dbname(), Some("db"));
+            assert_eq!(prax.get_ports(), &[5433]);
+            assert!(connection_config("not a url ===").is_err());
         }
     }
 }
