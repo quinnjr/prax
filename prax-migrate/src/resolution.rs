@@ -179,7 +179,9 @@ impl ResolutionConfig {
     ///   [`MigrationError::ResolutionConflict`];
     /// - so is a resolution that names, by its directory id, a migration a
     ///   `Rename` already covers: a `Rename` whose `from_id` is another
-    ///   entry's key, or an entry keyed by an existing `Rename`'s `from_id`;
+    ///   entry's key, or an entry keyed by an existing `Rename`'s `from_id`
+    ///   (unless both are `Rename`s: a rename chain, `b` recorded as `a`
+    ///   and `a` recorded as `z`, renames two directories);
     /// - and so is a second `Rename` from a directory id another `Rename`
     ///   already maps.
     ///
@@ -229,11 +231,22 @@ impl ResolutionConfig {
                 other.migration_id, resolution.migration_id
             ));
         }
+        // A `Rename` keyed by X names the directory it renames (recorded as
+        // X), not directory X; so a `Rename` keyed by another `Rename`'s
+        // `from_id` is a rename chain (`b` recorded as `a`, `a` recorded as
+        // `z`) over two directories, not an overlap.
+        let is_rename = |r: &Resolution| matches!(r.action, ResolutionAction::Rename { .. });
         if let ResolutionAction::Rename { from_id } = &resolution.action
             && *from_id != resolution.migration_id
-            && self.resolutions.contains_key(from_id)
+            && self
+                .resolutions
+                .get(from_id)
+                .is_some_and(|keyed| !is_rename(keyed))
         {
             return Some(rename_overlap(&resolution.migration_id, from_id));
+        }
+        if is_rename(resolution) {
+            return None;
         }
         self.resolutions
             .values()
@@ -1383,6 +1396,46 @@ mod tests {
             "{err:?}"
         );
         assert!(err.to_string().contains("20230101000000"), "{err}");
+    }
+
+    /// A rename chain (`b` recorded as `a`, `a` recorded as `z`) renames
+    /// two directories: accepted in either order, and by the loader.
+    #[tokio::test]
+    async fn rename_chain_is_accepted() {
+        for reversed in [false, true] {
+            let mut renames = vec![
+                Resolution::rename("20230101000000", "20240101000000", "b as a"),
+                Resolution::rename("20220101000000", "20230101000000", "a as z"),
+            ];
+            if reversed {
+                renames.reverse();
+            }
+            let mut config = ResolutionConfig::new();
+            for r in renames {
+                config.add(r).unwrap();
+            }
+            assert_eq!(config.get_renamed("20240101000000"), Some("20230101000000"));
+            assert_eq!(config.get_renamed("20230101000000"), Some("20220101000000"));
+            config.check_consistency().unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("resolutions.toml");
+            config.save(&path).await.unwrap();
+            ResolutionConfig::load(&path).await.unwrap();
+        }
+        // A non-Rename keyed by a renamed directory's id still overlaps.
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20220101000000",
+                "20230101000000",
+                "a as z",
+            ))
+            .unwrap();
+        assert!(matches!(
+            config.add(Resolution::skip("20230101000000", "r")),
+            Err(MigrationError::ResolutionConflict(_))
+        ));
     }
 
     /// Two Renames from the same directory id (under different recorded

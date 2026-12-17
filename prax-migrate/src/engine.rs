@@ -978,18 +978,25 @@ pub(crate) fn recorded_id<'a>(
     resolutions.get_renamed(&file.id).unwrap_or(&file.id)
 }
 
-/// The migration files `id` names: those whose own id or recorded id (see
-/// [`recorded_id`]) is `id`. More than one means the `Rename` resolutions
-/// make `id` ambiguous ([`ambiguous_id_error`]).
+/// The migration files `id` names: those whose recorded id (see
+/// [`recorded_id`]) is `id`. A directory with its own `Rename` is known by
+/// its recorded id only, so a rename chain (`b` recorded as `a`, `a`
+/// recorded as `z`) is not ambiguous. When no file is recorded under `id`,
+/// a renamed directory's own id still names it. More than one match means
+/// the `Rename` resolutions make `id` ambiguous ([`ambiguous_id_error`]).
 pub(crate) fn files_for_id<'a>(
     files: &'a [MigrationFile],
     resolutions: &ResolutionConfig,
     id: &str,
 ) -> Vec<&'a MigrationFile> {
-    files
+    let recorded: Vec<&MigrationFile> = files
         .iter()
-        .filter(|f| f.id == id || recorded_id(resolutions, f) == id)
-        .collect()
+        .filter(|f| recorded_id(resolutions, f) == id)
+        .collect();
+    if !recorded.is_empty() {
+        return recorded;
+    }
+    files.iter().filter(|f| f.id == id).collect()
 }
 
 /// The error for an `id` that several migration files map to.
@@ -1617,6 +1624,57 @@ mod tests {
                 .unwrap_err(),
         );
         check(engine.status().await.unwrap_err());
+    }
+
+    /// A rename chain (`b` recorded as `a`, `a` recorded as `z`) is not
+    /// ambiguous: a directory with its own `Rename` is known by its
+    /// recorded id, so `a` names only directory `b`.
+    #[tokio::test]
+    async fn rename_chain_is_not_ambiguous() {
+        let temp = tempfile::tempdir().unwrap();
+        write_migration(temp.path(), "20240101000000_b", "SELECT 1;", "").await;
+        write_migration(temp.path(), "20230101000000_a", "SELECT 2;", "").await;
+        let mut resolutions = ResolutionConfig::new();
+        resolutions
+            .add(Resolution::rename(
+                "20230101000000",
+                "20240101000000",
+                "b as a",
+            ))
+            .unwrap();
+        resolutions
+            .add(Resolution::rename(
+                "20220101000000",
+                "20230101000000",
+                "a as z",
+            ))
+            .unwrap();
+        let files = crate::file::MigrationFileManager::new(temp.path())
+            .list_migrations()
+            .await
+            .unwrap();
+        check_rename_ambiguity(&files, &resolutions).unwrap();
+        let ids = |id: &str| -> Vec<String> {
+            files_for_id(&files, &resolutions, id)
+                .iter()
+                .map(|f| f.id.clone())
+                .collect()
+        };
+        assert_eq!(ids("20230101000000"), ["20240101000000"]);
+        assert_eq!(ids("20220101000000"), ["20230101000000"]);
+        // A renamed directory's own id still finds it when nothing is
+        // recorded under that id.
+        assert_eq!(ids("20240101000000"), ["20240101000000"]);
+        assert!(ids("20210101000000").is_empty());
+
+        let engine = MigrationEngine::with_resolutions(
+            MigrationConfig::new().migrations_dir(temp.path()),
+            StubHistory::default(),
+            InMemoryEventStore::new(),
+            resolutions,
+        );
+        let status = engine.status().await.unwrap();
+        assert_eq!(status.total_pending, 2, "{status:?}");
     }
 
     #[tokio::test]

@@ -77,24 +77,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `PgMigrator::deploy` (dry run included) and `status`, refuse a
   `Rename` resolution whose recorded id is another migration directory's
   own id (the same ambiguity check id lookups such as `accept_checksum`
-  already ran), instead of applying both directories under one id.
+  already ran), instead of applying both directories under one id. A
+  directory with its own `Rename` is known by its recorded id only, so a
+  rename chain (`b` recorded as `a`, `a` recorded as `z`) is not
+  ambiguous.
 - **migrate**: a `<timestamp>_<name>` migration directory with none of
   `up.sql`, `migration.sql` or `migration.toml` is an `InvalidMigration`
   error naming the directory instead of being skipped (directories without
   a timestamp name are still ignored).
 - **migrate**: a transactional SQL step (`up.sql`, or a manifest step
   without `transactional = false`) that contains a top-level `BEGIN`,
-  `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `ABORT` or `END` statement is
-  refused when the migration is loaded, with an error suggesting
-  `transactional = false`. Strings, quoted identifiers, comments,
-  dollar-quoted bodies and `BEGIN ATOMIC ... END` bodies are not scanned.
+  `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `ABORT`, `END` or `PREPARE
+  TRANSACTION` statement is refused when the migration is loaded, with an
+  error suggesting `transactional = false`; so is such a statement in
+  `down.sql`, which rollback runs in one transaction with its `RolledBack`
+  event. Strings, quoted identifiers, comments, dollar-quoted bodies,
+  `BEGIN ATOMIC ... END` bodies and routine bodies (`CREATE FUNCTION /
+  PROCEDURE / TRIGGER ... BEGIN ... END`) are not scanned; a `BEGIN`
+  elsewhere in a statement is an identifier (`ADD COLUMN begin date`).
 - **migrate**: `ResolutionConfig::add` returns `MigrateResult<()>` and
   never replaces an entry silently: adding an identical resolution (same
   action and same `expires_at`; `reason` and `created_by` are not compared)
   is a no-op, and any other resolution for a migration that already has one
   is a `ResolutionConflict`, as is a resolution keyed by the directory id a
-  `Rename` maps (or a `Rename` whose `from_id` is another entry's key), or
-  a second `Rename` from a directory id another `Rename` maps.
+  `Rename` maps (or a `Rename` whose `from_id` is another entry's key;
+  two `Rename`s forming a chain are fine), or a second `Rename` from a
+  directory id another `Rename` maps.
   `ResolutionConfig::load` refuses an entry whose `migration_id` differs
   from its key, and the same conflicts. `ResolutionConfig::merge` returns
   `MigrateResult<()>` and adds through the same checks, all or nothing
