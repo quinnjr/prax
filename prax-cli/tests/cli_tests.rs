@@ -727,7 +727,7 @@ fn dev_with_an_unreachable_database_and_existing_migrations_writes_nothing() {
             .failure()
             .stderr(predicate::str::contains("Database unreachable"))
             .stderr(predicate::str::contains("nothing was written"));
-        assert_eq!(dev_migration_dirs(&dir), [existing.clone()]);
+        assert_eq!(dev_migration_dirs(&dir), std::slice::from_ref(&existing));
     }
 }
 
