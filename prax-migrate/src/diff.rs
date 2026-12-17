@@ -492,6 +492,16 @@ pub struct EnumAlterDiff {
     pub remove_values: Vec<String>,
 }
 
+/// pgvector's HNSW `m` when an index does not set it (`HNSW_DEFAULT_M`;
+/// these defaults are read back from the index metapages of pgvector 1.0).
+pub const PGVECTOR_HNSW_DEFAULT_M: u32 = 16;
+/// pgvector's HNSW `ef_construction` when an index does not set it
+/// (`HNSW_DEFAULT_EF_CONSTRUCTION`).
+pub const PGVECTOR_HNSW_DEFAULT_EF_CONSTRUCTION: u32 = 64;
+/// pgvector's IVFFlat `lists` when an index does not set it
+/// (`IVFFLAT_DEFAULT_LISTS`).
+pub const PGVECTOR_IVFFLAT_DEFAULT_LISTS: u32 = 100;
+
 /// Index diff.
 #[derive(Debug, Clone)]
 pub struct IndexDiff {
@@ -629,6 +639,32 @@ impl IndexDiff {
     pub fn with_ivfflat_lists(mut self, lists: u32) -> Self {
         self.ivfflat_lists = Some(lists);
         self
+    }
+
+    /// The HNSW `m` the index is built with: `m:`, else pgvector's default
+    /// ([`PGVECTOR_HNSW_DEFAULT_M`]); `None` unless an HNSW index.
+    pub fn effective_hnsw_m(&self) -> Option<u32> {
+        (self.index_type == Some(IndexType::Hnsw))
+            .then(|| self.hnsw_m.unwrap_or(PGVECTOR_HNSW_DEFAULT_M))
+    }
+
+    /// The HNSW `ef_construction` the index is built with:
+    /// `ef_construction:`, else pgvector's default
+    /// ([`PGVECTOR_HNSW_DEFAULT_EF_CONSTRUCTION`]); `None` unless an HNSW
+    /// index.
+    pub fn effective_hnsw_ef_construction(&self) -> Option<u32> {
+        (self.index_type == Some(IndexType::Hnsw)).then(|| {
+            self.hnsw_ef_construction
+                .unwrap_or(PGVECTOR_HNSW_DEFAULT_EF_CONSTRUCTION)
+        })
+    }
+
+    /// The IVFFlat `lists` the index is built with: `lists:`, else
+    /// pgvector's default ([`PGVECTOR_IVFFLAT_DEFAULT_LISTS`]); `None`
+    /// unless an IVFFlat index.
+    pub fn effective_ivfflat_lists(&self) -> Option<u32> {
+        (self.index_type == Some(IndexType::IvfFlat))
+            .then(|| self.ivfflat_lists.unwrap_or(PGVECTOR_IVFFLAT_DEFAULT_LISTS))
     }
 
     /// Check if this is a vector index.
@@ -1483,7 +1519,8 @@ fn unmanaged_index_column(model: &Model, index: &IndexDiff) -> Option<(String, S
 /// as declared: same method (none is B-tree), operator class (an explicit
 /// one matches the database's default one it names), predicate (compared in
 /// PostgreSQL's form when it was read, see [`crate::canonical`]),
-/// `NULLS NOT DISTINCT` and storage parameters.
+/// `NULLS NOT DISTINCT` and storage parameters (a pgvector parameter left
+/// out is pgvector's default, so `m: 16` matches none).
 fn index_matches(source: &IndexDiff, target: &IndexDiff, canonical: &CanonicalForms) -> bool {
     let method = |i: &IndexDiff| i.index_type.unwrap_or(IndexType::BTree);
     let opclass = match target.effective_opclass() {
@@ -1510,9 +1547,9 @@ fn index_matches(source: &IndexDiff, target: &IndexDiff, canonical: &CanonicalFo
         && opclass
         && predicate
         && source.nulls_not_distinct == target.nulls_not_distinct
-        && source.hnsw_m == target.hnsw_m
-        && source.hnsw_ef_construction == target.hnsw_ef_construction
-        && source.ivfflat_lists == target.ivfflat_lists
+        && source.effective_hnsw_m() == target.effective_hnsw_m()
+        && source.effective_hnsw_ef_construction() == target.effective_hnsw_ef_construction()
+        && source.effective_ivfflat_lists() == target.effective_ivfflat_lists()
 }
 
 /// The UNIQUE constraint of each field-level `@unique` of `model` (not
@@ -4322,6 +4359,43 @@ mod tests {
                 emb("ip_idx", VectorOps::InnerProduct),
             ];
             assert_eq!(pair(&source, &target), (none(), none(), vec![]));
+        }
+
+        /// A pgvector parameter left out is pgvector's default: an index
+        /// created with `m = 16`, `ef_construction = 64` or `lists = 100`
+        /// matches one declared without them, and not one declaring
+        /// another value.
+        #[test]
+        fn pgvector_parameters_default_to_pgvectors_defaults() {
+            let hnsw = |name: &str| {
+                IndexDiff::new(name, "t", vec!["embedding".into()])
+                    .with_type(IndexType::Hnsw)
+                    .with_vector_ops(VectorOps::Cosine)
+            };
+            let ivf = |name: &str| {
+                IndexDiff::new(name, "t", vec!["embedding".into()])
+                    .with_type(IndexType::IvfFlat)
+                    .with_vector_ops(VectorOps::L2)
+            };
+            let explicit_defaults = [
+                hnsw("h").with_hnsw_m(16).with_hnsw_ef_construction(64),
+                ivf("i").with_ivfflat_lists(100),
+            ];
+            assert_eq!(
+                pair(&explicit_defaults, &[hnsw("h"), ivf("i")]),
+                (none(), none(), vec![])
+            );
+            assert_eq!(
+                pair(&[hnsw("h"), ivf("i")], &explicit_defaults),
+                (none(), none(), vec![])
+            );
+            let changed = pair(
+                &explicit_defaults,
+                &[hnsw("h").with_hnsw_m(32), ivf("i").with_ivfflat_lists(50)],
+            );
+            assert_eq!(changed.2.len(), 2, "{changed:?}");
+            let changed = pair(&[hnsw("h")], &[hnsw("h").with_hnsw_ef_construction(128)]);
+            assert_eq!(changed.2.len(), 1, "{changed:?}");
         }
 
         fn alter(source: &str, target: &str) -> Option<ModelAlterDiff> {

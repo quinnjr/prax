@@ -3917,4 +3917,47 @@ model Doc {{
         dev_no_op(&p);
         p.teardown().await;
     }
+
+    /// A pgvector index created with pgvector's default parameters spelled
+    /// out (`m = 16`, `ef_construction = 64`, `lists = 100`) matches a
+    /// schema leaving them out, and a different value recreates it.
+    #[tokio::test]
+    async fn pgvector_default_parameters_need_no_rebuild() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path_and_public(&url);
+        let schema = |hnsw: &str, ivf: &str| {
+            format!(
+                "datasource db {{\n    provider   = \"postgresql\"\n    extensions = [vector]\n}}\n\n\
+                 model Item {{\n    id  Int    @id @auto\n    emb Vector @dim(3)\n\n    \
+                 @@index([emb], type: Hnsw, ops: Cosine{hnsw})\n    \
+                 @@index([emb], type: IvfFlat, ops: L2{ivf}, map: \"item_emb_ivf\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema(", m: 16, ef_construction: 64", ", lists: 100"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let created = index_defs(&p).await;
+        assert!(
+            created["idx_Item_emb"].contains("m='16'")
+                && created["idx_Item_emb"].contains("ef_construction='64'"),
+            "{created:#?}"
+        );
+        assert!(
+            created["item_emb_ivf"].contains("lists='100'"),
+            "{created:#?}"
+        );
+        p.schema_file(&schema("", ""));
+        dev_no_op(&p);
+        p.schema_file(&schema(", m: 24", ""));
+        p.prax(&["migrate", "dev", "--name", "m", "--skip-seed"])
+            .assert()
+            .success();
+        assert!(
+            index_defs(&p).await["idx_Item_emb"].contains("m='24'"),
+            "the HNSW index is rebuilt"
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
 }
