@@ -1237,57 +1237,68 @@ impl ProcedureSqlGenerator {
     }
 
     /// Generate full migration SQL for a procedure diff.
+    ///
+    /// `down` undoes `up` in reverse order (triggers before the functions
+    /// they call). Dropped procedures and triggers cannot be recreated (only
+    /// their names are known), so their `down` entry is a comment.
     pub fn generate_migration(&self, diff: &ProcedureDiff) -> MigrationSql {
         let mut up = Vec::new();
-        let mut down = Vec::new();
+        // One group of down statements per up change, reversed as a whole
+        // at the end; each group's own statements stay in order.
+        let mut down: Vec<Vec<String>> = Vec::new();
 
         // Create procedures
         for proc in &diff.create {
             up.push(self.create_procedure(proc));
-            down.push(self.drop_procedure(proc));
+            down.push(vec![self.drop_procedure(proc)]);
         }
 
         // Drop procedures
         for name in &diff.drop {
-            // For down, we'd need the original definition
             up.push(format!("DROP FUNCTION IF EXISTS {};", name));
-            // down would need to recreate, but we don't have the original
-            down.push(format!("-- Recreate {} (original definition needed)", name));
+            // Recreating it would need the original definition.
+            down.push(vec![format!(
+                "-- Recreate {} (original definition needed)",
+                name
+            )]);
         }
 
         // Alter procedures
         for alter in &diff.alter {
             up.push(self.alter_procedure(alter));
             // Down would restore the old version
-            down.push(self.create_procedure(&alter.old));
+            down.push(vec![self.create_procedure(&alter.old)]);
         }
 
         // Create triggers
         for trigger in &diff.create_triggers {
             up.push(self.create_trigger(trigger));
-            down.push(self.drop_trigger(trigger));
+            down.push(vec![self.drop_trigger(trigger)]);
         }
 
         // Drop triggers
         for name in &diff.drop_triggers {
             up.push(format!("DROP TRIGGER IF EXISTS {};", name));
-            down.push(format!(
+            down.push(vec![format!(
                 "-- Recreate trigger {} (original definition needed)",
                 name
-            ));
+            )]);
         }
 
         // Alter triggers
         for alter in &diff.alter_triggers {
             up.push(self.drop_trigger(&alter.old));
             up.push(self.create_trigger(&alter.new));
-            down.push(self.drop_trigger(&alter.new));
-            down.push(self.create_trigger(&alter.old));
+            down.push(vec![
+                self.drop_trigger(&alter.new),
+                self.create_trigger(&alter.old),
+            ]);
         }
 
+        down.reverse();
         MigrationSql {
             up: up.join("\n\n"),
-            down: down.join("\n\n"),
+            down: down.concat().join("\n\n"),
         }
     }
 }
@@ -2378,6 +2389,26 @@ mod tests {
         assert!(sql.contains("CREATE OR REPLACE TRIGGER"));
         assert!(sql.contains("BEFORE UPDATE"));
         assert!(sql.contains("FOR EACH ROW"));
+    }
+
+    #[test]
+    fn migration_down_drops_triggers_before_the_functions_they_call() {
+        let generator = ProcedureSqlGenerator::new(DatabaseType::PostgreSQL);
+        let diff = ProcedureDiff {
+            create: vec![ProcedureDefinition::function("set_updated_at").body("BEGIN END;")],
+            create_triggers: vec![
+                TriggerDefinition::new("update_timestamp", "users")
+                    .before()
+                    .on(vec![TriggerEvent::Update])
+                    .for_each_row()
+                    .execute("set_updated_at"),
+            ],
+            ..Default::default()
+        };
+        let sql = generator.generate_migration(&diff);
+        let trigger = sql.down.find("DROP TRIGGER").expect("trigger drop");
+        let function = sql.down.find("DROP FUNCTION").expect("function drop");
+        assert!(trigger < function, "{}", sql.down);
     }
 
     #[test]

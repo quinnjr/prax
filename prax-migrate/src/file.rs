@@ -762,6 +762,7 @@ mod tests {
                 up: "x".to_string(),
                 down: String::new(),
                 warnings: Vec::new(),
+                irreversible: Vec::new(),
             },
         );
         assert!(file.checksum_matches(&legacy_checksum("x")));
@@ -777,6 +778,7 @@ mod tests {
                 up: "b".to_string(),
                 down: String::new(),
                 warnings: Vec::new(),
+                irreversible: Vec::new(),
             },
         );
         assert!(!file.checksum_matches(&compute_checksum("a")));
@@ -798,6 +800,7 @@ mod tests {
             up: "CREATE TABLE users();".to_string(),
             down: "DROP TABLE users;".to_string(),
             warnings: Vec::new(),
+            irreversible: Vec::new(),
         };
 
         let migration = MigrationFile::new("20231215120000", "create_users", sql);
@@ -853,6 +856,7 @@ mod tests {
                 up: "SELECT 1;".to_string(),
                 down: String::new(),
                 warnings: Vec::new(),
+                irreversible: Vec::new(),
             },
         );
         let back: MigrationFile =

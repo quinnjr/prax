@@ -230,7 +230,8 @@ The `prax` CLI (`prax-orm-cli`) drives the PostgreSQL runtime through
 
 ```bash
 # Development: apply pending migrations, diff the schema against the
-# database, write a new migration (up.sql + down.sql) and apply it
+# database, write a new migration (up.sql, plus down.sql when every
+# statement can be undone) and apply it
 prax migrate dev --name add_posts_table
 prax migrate dev --name add_posts_table --create-only   # write, don't apply
 

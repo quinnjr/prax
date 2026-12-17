@@ -93,14 +93,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory with its own `Rename` is known by its recorded id only, so a
   rename chain (`b` recorded as `a`, `a` recorded as `z`) is not
   ambiguous.
-- **migrate**: generated `down.sql` undoes `up.sql` in reverse order for
-  every dialect: procedures, views and indexes first, then tables
-  (dependents first), then enum types, then extensions. PostgreSQL used to
-  drop an enum type before the tables using it, so rolling back the first
-  migration of a `prax init` project failed ("cannot drop type ... because
-  other objects depend on it"); MySQL and SQL Server dropped indexes after
-  their tables, and DuckDB dropped referenced tables before their
-  dependents.
+- **migrate**: a generated down migration is the exact inverse of its up
+  migration, statement by statement in reverse order, for every dialect:
+  an added column is dropped, an index or foreign key added to an existing
+  table is dropped, a tightened `NOT NULL` is relaxed, a changed default is
+  restored, and new tables, enum types, views, indexes, procedures and
+  extensions are dropped after everything that depends on them. It used to
+  undo only creations: rolling back left added columns, indexes and foreign
+  keys behind (the next deploy then failed, e.g. `42701` duplicate
+  column), failed to drop a new enum type still used by an added column,
+  or dropped a table `CASCADE` together with a foreign key from an older
+  table. Down migrations no longer use `CASCADE` (PostgreSQL `DROP TABLE`,
+  `DROP VIEW`, `DROP EXTENSION`): a dependency left behind fails the
+  rollback, in its transaction, instead of being dropped silently. When any
+  up statement has no safe inverse (a dropped table, column, enum type,
+  index, view, extension, foreign key, procedure or trigger, an added enum
+  value, a column type change, relaxing `NOT NULL`, a recreated view; on
+  MySQL and SQL Server every column alter, on SQLite an added `UNIQUE`
+  column, on SQL Server an added column with a default, on DuckDB an added
+  foreign key), there is no down migration at all and
+  `MigrationSql::irreversible` (a new public field) names those
+  statements. `MigrationSql` derives `Default`; struct literals need the
+  new field (or `..Default::default()`). `ProcedureSqlGenerator`'s down
+  migration now runs in reverse order too (triggers before the functions
+  they call).
+- **cli**: `prax migrate dev` writes no `down.sql` for a migration with an
+  irreversible statement; it warns "No down.sql written", naming each such
+  statement (also listed as `-- IRREVERSIBLE (no down.sql):` comments at
+  the top of `up.sql`), and `prax migrate rollback` refuses the migration.
 - **cli**: `prax migrate status` lists applied and pending migrations
   together, sorted by id (they used to come out in hash order), and marks
   an applied migration whose file changed since it was applied ("✗

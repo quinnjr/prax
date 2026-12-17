@@ -10,7 +10,14 @@ prax migrate dev --name add_user_roles --create-only
 
 # This writes:
 #   prax/migrations/<timestamp>_add_user_roles/up.sql
-#   prax/migrations/<timestamp>_add_user_roles/down.sql   (when a down exists)
+#   prax/migrations/<timestamp>_add_user_roles/down.sql
+#
+# down.sql undoes up.sql statement by statement, in reverse order (an added
+# column is dropped, an added index or foreign key is dropped, new tables and
+# enum types are dropped last, never with CASCADE). When any statement cannot
+# be undone (a dropped table or column, a column type change, an added enum
+# value, ...) no down.sql is written: dev warns "No down.sql written" and
+# names those statements, and rollback refuses the migration.
 
 # Regenerate the Prax client (never done automatically)
 prax generate`;

@@ -1920,6 +1920,144 @@ mod migrate_e2e {
         p.teardown().await;
     }
 
+    /// The tables in the project schema, sorted.
+    async fn tables_in(p: &Project) -> Vec<String> {
+        p.client()
+            .await
+            .query(
+                "SELECT table_name::text FROM information_schema.tables \
+                 WHERE table_schema = $1 ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    }
+
+    /// The enum, domain and composite types in the project schema.
+    async fn user_types_in(p: &Project) -> i64 {
+        p.client()
+            .await
+            .query_one(
+                "SELECT count(*) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+                 WHERE n.nspname = $1 AND t.typtype IN ('e', 'd', 'c') \
+                 AND NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.reltype = t.oid)",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    /// A second `migrate dev` on a `prax init` project (a new enum and a
+    /// column using it, a new model the existing `posts` table references,
+    /// and a renamed field) writes a down.sql that fully undoes it: two
+    /// rollbacks empty the schema, and deploy then reapplies both.
+    #[tokio::test]
+    async fn dev_alterations_roll_back_completely_and_redeploy() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let base = init_example_schema();
+        p.schema_file(&base);
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+
+        let changed = base
+            .replace(
+                "    tags      Tag[]\n",
+                "    tags      Tag[]\n    priority  Priority?\n    \
+                 category  Category?  @relation(fields: [categoryId], references: [id])\n    \
+                 categoryId Int?      @map(\"category_id\")\n",
+            )
+            // Swap a field: `bio` becomes `about` (the old column stays; its
+            // drop needs --allow-destructive).
+            .replace("    bio    String?\n", "    about  String?\n")
+            + "\nenum Priority {\n    LOW\n    HIGH\n}\n\n\
+               model Category {\n    id    Int    @id @auto\n    name  String\n    \
+               posts Post[]\n\n    @@map(\"categories\")\n}\n";
+        assert_ne!(changed, base);
+        p.schema_file(&changed);
+        p.prax(&["migrate", "dev", "--name", "alter", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No down.sql written").not());
+        let dirs = p.migration_dirs();
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        let down = fs::read_to_string(dirs[1].join("down.sql")).expect("down.sql written");
+        assert!(
+            down.contains("DROP COLUMN IF EXISTS \"priority\""),
+            "{down}"
+        );
+        assert!(down.contains("DROP TYPE IF EXISTS \"Priority\""), "{down}");
+        assert!(
+            down.contains("DROP TABLE IF EXISTS \"categories\""),
+            "{down}"
+        );
+        assert!(!down.contains("CASCADE"), "{down}");
+        assert!(p.table_exists("categories").await);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert!(!p.table_exists("categories").await);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(tables_in(&p).await, ["_prax_migrations"]);
+        assert_eq!(user_types_in(&p).await, 0);
+
+        p.prax(&["migrate", "deploy"]).assert().success();
+        assert!(p.table_exists("categories").await);
+        assert!(p.table_exists("posts").await);
+        let c = p.client().await;
+        let priority: i64 = c
+            .query_one(
+                "SELECT count(*) FROM information_schema.columns \
+                 WHERE table_schema = $1 AND table_name = 'posts' AND column_name = 'priority'",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(priority, 1);
+        p.teardown().await;
+    }
+
+    /// A destructive `migrate dev` (a dropped column) writes no down.sql,
+    /// says which statement cannot be undone, and rollback refuses it.
+    #[tokio::test]
+    async fn destructive_dev_writes_no_down_and_names_the_irreversible_statement() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let base = init_example_schema();
+        p.schema_file(&base);
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file(&base.replace("    bio    String?\n", ""));
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "drop_bio",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No down.sql written"))
+        .stdout(predicate::str::contains("DROP COLUMN IF EXISTS \"bio\""));
+        let dirs = p.migration_dirs();
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        assert!(!dirs[1].join("down.sql").exists());
+        let up = fs::read_to_string(dirs[1].join("up.sql")).unwrap();
+        assert!(up.contains("-- IRREVERSIBLE (no down.sql): "), "{up}");
+        p.prax(&["migrate", "rollback"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("down"));
+        p.teardown().await;
+    }
+
     /// An invalid migration (a transactional step with `COMMIT`) stops
     /// `dev` against a reachable database before anything is written.
     #[tokio::test]

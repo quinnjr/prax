@@ -58,6 +58,7 @@ fn migration(id: &str, up: &str) -> MigrationFile {
             up: up.to_owned(),
             down: String::new(),
             warnings: Vec::new(),
+            irreversible: Vec::new(),
         },
     )
 }

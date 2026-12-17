@@ -1346,6 +1346,7 @@ mod tests {
                 up: "SELECT 1".to_string(),
                 down: String::new(),
                 warnings: Vec::new(),
+                irreversible: Vec::new(),
             },
         );
         let err = shadow.apply_migration(&migration).await.unwrap_err();

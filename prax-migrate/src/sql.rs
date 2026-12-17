@@ -8,6 +8,131 @@ use crate::diff::{
 use crate::procedure::{DatabaseType as ProcedureDbType, ProcedureSqlGenerator};
 use crate::timescale::sql as timescale_sql;
 
+/// The `down` side of a generated migration: the inverse of each `up`
+/// statement, or the `up` statements that have no safe inverse.
+///
+/// Inverses are recorded in `up` order and emitted reversed, so rollback
+/// undoes the migration in exactly the reverse order it was applied. When
+/// any `up` statement is irreversible the migration gets no `down` at all:
+/// a partial `down` would "succeed" while leaving part of the migration in
+/// place.
+#[derive(Debug, Default)]
+struct DownPlan {
+    inverses: Vec<String>,
+    irreversible: Vec<String>,
+}
+
+impl DownPlan {
+    /// Record the inverse of the `up` statement just emitted.
+    fn undo(&mut self, inverse: impl Into<String>) {
+        self.inverses.push(inverse.into());
+    }
+
+    /// Record an `up` statement that has no safe inverse.
+    fn irreversible(&mut self, up: &str) {
+        self.irreversible.push(statement_summary(up));
+    }
+
+    /// Record a paired `up` statement: `Some` inverse, or `None` when the
+    /// statement cannot be undone.
+    fn record(&mut self, step: &Paired) {
+        match &step.down {
+            Some(inverse) => self.undo(inverse.clone()),
+            None => self.irreversible(&step.up),
+        }
+    }
+
+    /// The `down` SQL (empty when anything is irreversible) and the
+    /// irreversible statements.
+    fn finish(self, separator: &str) -> (String, Vec<String>) {
+        if !self.irreversible.is_empty() {
+            return (String::new(), self.irreversible);
+        }
+        let mut inverses = self.inverses;
+        inverses.reverse();
+        (inverses.join(separator), Vec::new())
+    }
+}
+
+/// A generated `up` statement and its inverse (`None`: no safe inverse).
+#[derive(Debug, Clone)]
+struct Paired {
+    up: String,
+    down: Option<String>,
+}
+
+impl Paired {
+    fn reversible(up: String, down: String) -> Self {
+        Self {
+            up,
+            down: Some(down),
+        }
+    }
+
+    fn irreversible(up: String) -> Self {
+        Self { up, down: None }
+    }
+}
+
+/// A one-line summary of a statement for the irreversible list: its first
+/// line, trimmed.
+fn statement_summary(sql: &str) -> String {
+    let first = sql.trim().lines().next().unwrap_or_default().trim();
+    if sql.trim().lines().nth(1).is_some() {
+        format!("{first} …")
+    } else {
+        first.to_string()
+    }
+}
+
+/// The procedure and trigger changes with no safe inverse: drops (the old
+/// definition is gone) and alters (the old definition cannot be restored
+/// uniformly across dialects). Creates are undone by dropping them.
+fn record_procedures(
+    proc_diff: &crate::procedure::ProcedureDiff,
+    proc_up: &str,
+    proc_down: &str,
+    down: &mut DownPlan,
+) {
+    let irreversible: Vec<String> = proc_diff
+        .drop
+        .iter()
+        .map(|name| format!("DROP FUNCTION/PROCEDURE {name}"))
+        .chain(
+            proc_diff
+                .alter
+                .iter()
+                .map(|a| format!("ALTER FUNCTION/PROCEDURE {}", a.new.qualified_name())),
+        )
+        .chain(
+            proc_diff
+                .drop_triggers
+                .iter()
+                .map(|name| format!("DROP TRIGGER {name}")),
+        )
+        .chain(
+            proc_diff
+                .alter_triggers
+                .iter()
+                .map(|a| format!("ALTER TRIGGER {}", a.new.name)),
+        )
+        .collect();
+    if !irreversible.is_empty() {
+        for stmt in &irreversible {
+            down.irreversible(stmt);
+        }
+        return;
+    }
+    if !proc_up.is_empty() && !proc_down.is_empty() {
+        down.undo(proc_down.to_string());
+    }
+}
+
+/// Whether a TimescaleDB `down` line marks its change irreversible.
+fn is_irreversible_marker(line: &str) -> bool {
+    line.starts_with("-- irreversible:")
+}
+
 /// SQL generator for PostgreSQL.
 pub struct PostgresSqlGenerator;
 
@@ -15,9 +140,13 @@ impl SupportsGeneratedColumns for PostgresSqlGenerator {}
 
 impl PostgresSqlGenerator {
     /// Generate SQL for a schema diff.
+    ///
+    /// `down` undoes every statement of `up` in exact reverse order, or is
+    /// empty when any `up` statement has no safe inverse; those statements
+    /// are listed in [`MigrationSql::irreversible`].
     pub fn generate(&self, diff: &SchemaDiff) -> MigrationSql {
         let mut up = Vec::new();
-        let mut down = Vec::new();
+        let mut down = DownPlan::default();
         let mut warnings = Vec::new();
 
         // TimescaleDB pre-phase: policy removal and columnstore teardown run
@@ -28,31 +157,37 @@ impl PostgresSqlGenerator {
         // Create extensions first (they provide types used by tables)
         for ext in &diff.create_extensions {
             up.push(self.create_extension(ext));
-            down.push(self.drop_extension(&ext.name));
+            // No CASCADE: whatever still uses the extension's types makes the
+            // rollback fail loudly instead of being dropped silently.
+            down.undo(format!("DROP EXTENSION IF EXISTS \"{}\";", ext.name));
         }
 
-        // Drop extensions (in reverse order)
+        // Drop extensions: their schema and version are not known here.
         for name in &diff.drop_extensions {
-            up.push(self.drop_extension(name));
-            // Can't easily recreate dropped extensions without knowing schema/version
+            let stmt = self.drop_extension(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Create enums (they might be used in tables)
         for enum_diff in &diff.create_enums {
             up.push(self.create_enum(enum_diff));
-            down.push(self.drop_enum(&enum_diff.name));
+            down.undo(self.drop_enum(&enum_diff.name));
         }
 
-        // Drop enums (in reverse order)
+        // Drop enums: their values are gone.
         for name in &diff.drop_enums {
-            up.push(self.drop_enum(name));
-            // Can't easily recreate dropped enums without knowing values
+            let stmt = self.drop_enum(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
-        // Alter enums
+        // Alter enums: PostgreSQL cannot remove an added enum value.
         for alter in &diff.alter_enums {
-            up.extend(self.alter_enum(alter));
-            // Reversing enum alterations is complex
+            for stmt in self.alter_enum(alter) {
+                down.irreversible(&stmt);
+                up.push(stmt);
+            }
         }
 
         // Warn about @virtual generated columns: Postgres has no native virtual
@@ -85,24 +220,24 @@ impl PostgresSqlGenerator {
         }
 
         // Create models in FK-dependency order (referenced tables first).
-        let ordered_creates = diff.ordered_create_models();
-        for model in &ordered_creates {
+        // Their inverses drop without CASCADE: `down` runs in exact reverse
+        // order, so everything this migration made that depends on a table
+        // is already gone when it drops, and anything else still depending
+        // on it fails the rollback loudly instead of being dropped with it.
+        for model in diff.ordered_create_models() {
             up.push(self.create_table(model));
-        }
-        // `down` is built in `up` order and reversed at the end, so dependent
-        // tables drop first.
-        for model in &ordered_creates {
-            down.push(self.drop_table(&model.table_name));
+            down.undo(format!("DROP TABLE IF EXISTS \"{}\";", model.table_name));
         }
 
-        // Drop models
+        // Drop models: their rows are gone.
         for name in &diff.drop_models {
-            up.push(self.drop_table(name));
+            let stmt = self.drop_table(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
             warnings.push(format!(
                 "Dropping table '{}' - all data will be lost and cannot be recovered",
                 name
             ));
-            // Can't easily recreate dropped tables
         }
 
         // Alter models
@@ -127,38 +262,44 @@ impl PostgresSqlGenerator {
                 }
             }
 
-            up.extend(self.alter_table(alter));
-            // Reverse alterations could be generated but complex
+            for step in self.alter_table_steps(alter) {
+                down.record(&step);
+                up.push(step.up);
+            }
         }
 
         // Create indexes
         for index in &diff.create_indexes {
             up.push(self.create_index(index));
-            down.push(self.drop_index(&index.name, &index.table_name));
+            down.undo(self.drop_index(&index.name, &index.table_name));
         }
 
         // Drop indexes
         for index in &diff.drop_indexes {
-            up.push(self.drop_index(&index.name, &index.table_name));
+            let stmt = self.drop_index(&index.name, &index.table_name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Create views (after tables they depend on)
         for view in &diff.create_views {
             up.push(self.create_view(view));
-            down.push(self.drop_view(&view.view_name, view.is_materialized));
+            down.undo(self.drop_view_restrict(&view.view_name, view.is_materialized));
         }
 
-        // Drop views
+        // Drop views: their definitions are gone.
         for name in &diff.drop_views {
             // We don't know if it was materialized, so try both
-            up.push(self.drop_view(name, false));
+            let stmt = self.drop_view(name, false);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
-        // Alter views (drop and recreate)
+        // Alter views (drop and recreate): the old definition is gone.
         for view in &diff.alter_views {
-            // Drop the old view first
-            up.push(self.drop_view(&view.view_name, view.is_materialized));
-            // Then create the new one
+            let drop = self.drop_view(&view.view_name, view.is_materialized);
+            down.irreversible(&drop);
+            up.push(drop);
             up.push(self.create_view(view));
         }
 
@@ -166,26 +307,34 @@ impl PostgresSqlGenerator {
         if let Some(proc_diff) = &diff.procedures {
             let generator = ProcedureSqlGenerator::new(ProcedureDbType::PostgreSQL);
             let proc_sql = generator.generate_migration(proc_diff);
+            record_procedures(proc_diff, &proc_sql.up, &proc_sql.down, &mut down);
             if !proc_sql.up.is_empty() {
                 up.push(proc_sql.up);
             }
-            if !proc_sql.down.is_empty() {
-                down.push(proc_sql.down);
-            }
         }
 
-        // `down` was built in `up` order: reverse it so rollback drops
-        // dependants (procedures, views, indexes, dependent tables) before
-        // what they depend on (tables, enum types, extensions).
-        down.reverse();
         // TimescaleDB: pre-phase statements lead `up`, post-phase statements
-        // trail it; `down` mirrors that.
+        // trail it; `down` mirrors that. A phase that marks a change
+        // irreversible makes the whole migration irreversible.
+        for marker in ts_pre.down.iter().chain(&ts_post.down) {
+            if is_irreversible_marker(marker) {
+                down.irreversible(marker);
+            }
+        }
+        let (generic_down, irreversible) = down.finish("\n\n");
         let mut full_up = ts_pre.up;
         full_up.extend(up);
         full_up.extend(ts_post.up);
-        let mut full_down = ts_post.down;
-        full_down.extend(down);
-        full_down.extend(ts_pre.down);
+        let full_down = if irreversible.is_empty() {
+            let mut full_down = ts_post.down;
+            if !generic_down.is_empty() {
+                full_down.push(generic_down);
+            }
+            full_down.extend(ts_pre.down);
+            full_down.join("\n\n")
+        } else {
+            String::new()
+        };
         // Each change note becomes one warning, in change order.
         warnings.extend(diff.timescale.changes.iter().filter_map(|c| c.note.clone()));
         warnings.extend(ts_pre.warnings);
@@ -194,8 +343,9 @@ impl PostgresSqlGenerator {
 
         MigrationSql {
             up: full_up.join("\n\n"),
-            down: full_down.join("\n\n"),
+            down: full_down,
             warnings,
+            irreversible,
         }
     }
 
@@ -391,55 +541,84 @@ impl PostgresSqlGenerator {
     }
 
     /// Generate ALTER TABLE statements.
+    #[cfg(test)]
     fn alter_table(&self, alter: &ModelAlterDiff) -> Vec<String> {
+        self.alter_table_steps(alter)
+            .into_iter()
+            .map(|s| s.up)
+            .collect()
+    }
+
+    /// Generate ALTER TABLE statements, each with its inverse.
+    fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
         let mut stmts = Vec::new();
 
-        // Add columns
+        // Add columns: undone by dropping them (which drops their inline
+        // UNIQUE constraint and default with them).
         for field in &alter.add_fields {
-            stmts.push(format!(
-                "ALTER TABLE \"{}\" ADD COLUMN {};",
-                alter.table_name,
-                self.column_definition(field)
+            stmts.push(Paired::reversible(
+                format!(
+                    "ALTER TABLE \"{}\" ADD COLUMN {};",
+                    table,
+                    self.column_definition(field)
+                ),
+                format!(
+                    "ALTER TABLE \"{}\" DROP COLUMN IF EXISTS \"{}\";",
+                    table, field.column_name
+                ),
             ));
         }
 
-        // Drop columns
+        // Drop columns: their data is gone.
         for name in &alter.drop_fields {
-            stmts.push(format!(
+            stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE \"{}\" DROP COLUMN IF EXISTS \"{}\";",
-                alter.table_name, name
-            ));
+                table, name
+            )));
         }
 
         // Alter columns
         for field in &alter.alter_fields {
-            stmts.extend(self.alter_column(&alter.table_name, field));
+            stmts.extend(self.alter_column_steps(table, field));
         }
 
         // Add indexes
         for index in &alter.add_indexes {
-            stmts.push(self.create_index(index));
-        }
-
-        // Drop indexes
-        for name in &alter.drop_indexes {
-            stmts.push(format!("DROP INDEX IF EXISTS \"{}\";", name));
-        }
-
-        // Drop foreign keys
-        for name in &alter.drop_foreign_keys {
-            stmts.push(format!(
-                "ALTER TABLE \"{}\" DROP CONSTRAINT IF EXISTS \"{}\";",
-                alter.table_name, name
+            stmts.push(Paired::reversible(
+                self.create_index(index),
+                self.drop_index(&index.name, table),
             ));
+        }
+
+        // Drop indexes: only the name is known.
+        for name in &alter.drop_indexes {
+            stmts.push(Paired::irreversible(format!(
+                "DROP INDEX IF EXISTS \"{}\";",
+                name
+            )));
+        }
+
+        // Drop foreign keys: only the name is known.
+        for name in &alter.drop_foreign_keys {
+            stmts.push(Paired::irreversible(format!(
+                "ALTER TABLE \"{}\" DROP CONSTRAINT IF EXISTS \"{}\";",
+                table, name
+            )));
         }
 
         // Add foreign keys
         for fk in &alter.add_foreign_keys {
-            stmts.push(format!(
-                "ALTER TABLE \"{}\" ADD {};",
-                alter.table_name,
-                self.foreign_key_constraint(fk)
+            stmts.push(Paired::reversible(
+                format!(
+                    "ALTER TABLE \"{}\" ADD {};",
+                    table,
+                    self.foreign_key_constraint(fk)
+                ),
+                format!(
+                    "ALTER TABLE \"{}\" DROP CONSTRAINT IF EXISTS \"{}\";",
+                    table, fk.constraint_name
+                ),
             ));
         }
 
@@ -447,34 +626,69 @@ impl PostgresSqlGenerator {
     }
 
     /// Generate ALTER COLUMN statements.
+    #[cfg(test)]
     fn alter_column(&self, table: &str, field: &FieldAlterDiff) -> Vec<String> {
+        self.alter_column_steps(table, field)
+            .into_iter()
+            .map(|s| s.up)
+            .collect()
+    }
+
+    /// Generate ALTER COLUMN statements, each with its inverse.
+    ///
+    /// A type change has no safe inverse (the cast back may lose or reject
+    /// data), and neither does relaxing NOT NULL: its inverse would tighten
+    /// the column again, failing on any NULL written since. Tightening is
+    /// undone by `DROP NOT NULL`; a default change by restoring the old
+    /// default (or dropping it when there was none).
+    fn alter_column_steps(&self, table: &str, field: &FieldAlterDiff) -> Vec<Paired> {
+        let column = &field.column_name;
         let mut stmts = Vec::new();
 
         if let Some(new_type) = &field.new_type {
-            stmts.push(format!(
+            stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" TYPE {} USING \"{}\"::{};",
-                table, field.column_name, new_type, field.column_name, new_type
-            ));
+                table, column, new_type, column, new_type
+            )));
         }
 
         if let Some(new_nullable) = field.new_nullable {
             if new_nullable {
-                stmts.push(format!(
+                stmts.push(Paired::irreversible(format!(
                     "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP NOT NULL;",
-                    table, field.column_name
-                ));
+                    table, column
+                )));
             } else {
-                stmts.push(format!(
-                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET NOT NULL;",
-                    table, field.column_name
+                stmts.push(Paired::reversible(
+                    format!(
+                        "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET NOT NULL;",
+                        table, column
+                    ),
+                    format!(
+                        "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP NOT NULL;",
+                        table, column
+                    ),
                 ));
             }
         }
 
         if let Some(new_default) = &field.new_default {
-            stmts.push(format!(
-                "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET DEFAULT {};",
-                table, field.column_name, new_default
+            let inverse = match &field.old_default {
+                Some(old) => format!(
+                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET DEFAULT {};",
+                    table, column, old
+                ),
+                None => format!(
+                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP DEFAULT;",
+                    table, column
+                ),
+            };
+            stmts.push(Paired::reversible(
+                format!(
+                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET DEFAULT {};",
+                    table, column, new_default
+                ),
+                inverse,
             ));
         }
 
@@ -594,6 +808,16 @@ impl PostgresSqlGenerator {
         }
     }
 
+    /// DROP VIEW without CASCADE, for `down`: a dependant left behind fails
+    /// the rollback instead of being dropped with the view.
+    fn drop_view_restrict(&self, name: &str, is_materialized: bool) -> String {
+        if is_materialized {
+            format!("DROP MATERIALIZED VIEW IF EXISTS \"{}\";", name)
+        } else {
+            format!("DROP VIEW IF EXISTS \"{}\";", name)
+        }
+    }
+
     /// Generate REFRESH MATERIALIZED VIEW statement.
     #[allow(dead_code)]
     fn refresh_materialized_view(&self, name: &str, concurrently: bool) -> String {
@@ -606,14 +830,20 @@ impl PostgresSqlGenerator {
 }
 
 /// Generated SQL for a migration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MigrationSql {
     /// SQL to apply the migration.
     pub up: String,
-    /// SQL to rollback the migration.
+    /// SQL to rollback the migration: the inverse of every `up` statement in
+    /// reverse order, or empty when [`irreversible`](Self::irreversible) is
+    /// not.
     pub down: String,
     /// Warnings about data loss or irreversible operations.
     pub warnings: Vec<String>,
+    /// The `up` statements (one line each) that have no safe inverse. When
+    /// any is listed, `down` is empty: a partial down migration would
+    /// "succeed" while leaving part of the migration in place.
+    pub irreversible: Vec<String>,
 }
 
 impl MigrationSql {
@@ -630,28 +860,31 @@ impl SupportsGeneratedColumns for MySqlGenerator {}
 
 impl MySqlGenerator {
     /// Generate SQL for a schema diff.
+    ///
+    /// `down` undoes every statement of `up` in exact reverse order, or is
+    /// empty when any `up` statement has no safe inverse (see
+    /// [`MigrationSql::irreversible`]). Column alters are irreversible here:
+    /// `MODIFY COLUMN` reissues the whole definition, which cannot be
+    /// restored reliably.
     pub fn generate(&self, diff: &SchemaDiff) -> MigrationSql {
         let mut up = Vec::new();
-        let mut down = Vec::new();
+        let mut down = DownPlan::default();
         let mut warnings = Vec::new();
 
         // Create enums (MySQL uses ENUM type in column definitions)
         // Enums in MySQL are defined per-column, not as separate types
 
         // Create models in FK-dependency order (referenced tables first).
-        let ordered_creates = diff.ordered_create_models();
-        for model in &ordered_creates {
+        for model in diff.ordered_create_models() {
             up.push(self.create_table(model));
-        }
-        // `down` is built in `up` order and reversed at the end, so dependent
-        // tables drop first.
-        for model in &ordered_creates {
-            down.push(self.drop_table(&model.table_name));
+            down.undo(self.drop_table(&model.table_name));
         }
 
         // Drop models
         for name in &diff.drop_models {
-            up.push(self.drop_table(name));
+            let stmt = self.drop_table(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
             warnings.push(format!(
                 "Dropping table '{}' - all data will be lost and cannot be recovered",
                 name
@@ -680,34 +913,43 @@ impl MySqlGenerator {
                 }
             }
 
-            up.extend(self.alter_table(alter));
+            for step in self.alter_table_steps(alter) {
+                down.record(&step);
+                up.push(step.up);
+            }
         }
 
         // Create indexes
         for index in &diff.create_indexes {
             up.push(self.create_index(index));
-            down.push(self.drop_index(&index.name, &index.table_name));
+            down.undo(self.drop_index(&index.name, &index.table_name));
         }
 
         // Drop indexes
         for index in &diff.drop_indexes {
-            up.push(self.drop_index(&index.name, &index.table_name));
+            let stmt = self.drop_index(&index.name, &index.table_name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Create views (after tables they depend on)
         for view in &diff.create_views {
             up.push(self.create_view(view));
-            down.push(self.drop_view(&view.view_name));
+            down.undo(self.drop_view(&view.view_name));
         }
 
         // Drop views
         for name in &diff.drop_views {
-            up.push(self.drop_view(name));
+            let stmt = self.drop_view(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Alter views (drop and recreate)
         for view in &diff.alter_views {
-            up.push(self.drop_view(&view.view_name));
+            let drop = self.drop_view(&view.view_name);
+            down.irreversible(&drop);
+            up.push(drop);
             up.push(self.create_view(view));
         }
 
@@ -715,22 +957,18 @@ impl MySqlGenerator {
         if let Some(proc_diff) = &diff.procedures {
             let generator = ProcedureSqlGenerator::new(ProcedureDbType::MySQL);
             let proc_sql = generator.generate_migration(proc_diff);
+            record_procedures(proc_diff, &proc_sql.up, &proc_sql.down, &mut down);
             if !proc_sql.up.is_empty() {
                 up.push(proc_sql.up);
             }
-            if !proc_sql.down.is_empty() {
-                down.push(proc_sql.down);
-            }
         }
 
-        // `down` was built in `up` order: reverse it so rollback drops
-        // dependants (procedures, views, indexes, dependent tables) before
-        // what they depend on (tables, enum types, extensions).
-        down.reverse();
+        let (down, irreversible) = down.finish("\n\n");
         MigrationSql {
             up: up.join("\n\n"),
-            down: down.join("\n\n"),
+            down,
             warnings,
+            irreversible,
         }
     }
 
@@ -846,38 +1084,51 @@ impl MySqlGenerator {
         format!("DROP TABLE IF EXISTS `{}`;", name)
     }
 
-    /// Generate ALTER TABLE statements.
-    fn alter_table(&self, alter: &ModelAlterDiff) -> Vec<String> {
+    /// Generate ALTER TABLE statements, each with its inverse. Column
+    /// alters have none: `MODIFY COLUMN` reissues the full definition, and
+    /// the old one (default included) is not fully known.
+    fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
         let mut stmts = Vec::new();
 
-        // Add columns
+        // Add columns (dropping one drops its indexes with it)
         for field in &alter.add_fields {
-            stmts.push(format!(
-                "ALTER TABLE `{}` ADD COLUMN {};",
-                alter.table_name,
-                self.column_definition(field)
+            stmts.push(Paired::reversible(
+                format!(
+                    "ALTER TABLE `{}` ADD COLUMN {};",
+                    table,
+                    self.column_definition(field)
+                ),
+                format!(
+                    "ALTER TABLE `{}` DROP COLUMN `{}`;",
+                    table, field.column_name
+                ),
             ));
         }
 
         // Drop columns
         for name in &alter.drop_fields {
-            stmts.push(format!(
+            stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE `{}` DROP COLUMN `{}`;",
-                alter.table_name, name
-            ));
+                table, name
+            )));
         }
 
         // Alter columns
         for field in &alter.alter_fields {
-            stmts.extend(self.alter_column(&alter.table_name, field));
+            stmts.extend(
+                self.alter_column(table, field)
+                    .into_iter()
+                    .map(Paired::irreversible),
+            );
         }
 
         // Drop foreign keys
         for name in &alter.drop_foreign_keys {
-            stmts.push(format!(
+            stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE `{}` DROP FOREIGN KEY `{}`;",
-                alter.table_name, name
-            ));
+                table, name
+            )));
         }
 
         // Add foreign keys
@@ -890,7 +1141,7 @@ impl MySqlGenerator {
                 .collect();
             let mut clause = format!(
                 "ALTER TABLE `{}` ADD CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                alter.table_name,
+                table,
                 fk.constraint_name,
                 cols.join(", "),
                 fk.referenced_table,
@@ -903,7 +1154,13 @@ impl MySqlGenerator {
                 clause.push_str(&format!(" ON UPDATE {}", action));
             }
             clause.push(';');
-            stmts.push(clause);
+            stmts.push(Paired::reversible(
+                clause,
+                format!(
+                    "ALTER TABLE `{}` DROP FOREIGN KEY `{}`;",
+                    table, fk.constraint_name
+                ),
+            ));
         }
 
         stmts
@@ -1009,29 +1266,33 @@ impl SupportsGeneratedColumns for SqliteGenerator {}
 
 impl SqliteGenerator {
     /// Generate SQL for a schema diff.
+    ///
+    /// `down` undoes every statement of `up` in exact reverse order, or is
+    /// empty when any `up` statement has no safe inverse (see
+    /// [`MigrationSql::irreversible`]).
     pub fn generate(&self, diff: &SchemaDiff) -> MigrationSql {
         let mut up = Vec::new();
-        let mut down = Vec::new();
+        let mut down = DownPlan::default();
         let mut warnings = Vec::new();
 
         // Create models in FK-dependency order (referenced tables first).
-        let ordered_creates = diff.ordered_create_models();
-        for model in &ordered_creates {
+        // `down` is reversed at the end, so each model's virtual tables drop
+        // before it, and dependent tables drop before the tables they
+        // reference.
+        for model in diff.ordered_create_models() {
             up.push(self.create_table(model));
+            down.undo(self.drop_table(&model.table_name));
             up.extend(self.create_vector_virtual_tables(model));
-        }
-
-        // `down` is built in `up` order and reversed at the end, so each
-        // model's virtual tables drop before it, and dependent tables drop
-        // before the tables they reference.
-        for model in &ordered_creates {
-            down.push(self.drop_table(&model.table_name));
-            down.extend(self.drop_vector_virtual_tables(model));
+            for drop in self.drop_vector_virtual_tables(model) {
+                down.undo(drop);
+            }
         }
 
         // Drop models
         for name in &diff.drop_models {
-            up.push(self.drop_table(name));
+            let stmt = self.drop_table(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
             warnings.push(format!(
                 "Dropping table '{}' - all data will be lost and cannot be recovered",
                 name
@@ -1070,34 +1331,43 @@ impl SqliteGenerator {
                 ));
             }
 
-            up.extend(self.alter_table(alter));
+            for step in self.alter_table_steps(alter) {
+                down.record(&step);
+                up.push(step.up);
+            }
         }
 
         // Create indexes
         for index in &diff.create_indexes {
             up.push(self.create_index(index));
-            down.push(self.drop_index(&index.name));
+            down.undo(self.drop_index(&index.name));
         }
 
         // Drop indexes
         for index in &diff.drop_indexes {
-            up.push(self.drop_index(&index.name));
+            let stmt = self.drop_index(&index.name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Create views (after tables they depend on)
         for view in &diff.create_views {
             up.push(self.create_view(view));
-            down.push(self.drop_view(&view.view_name));
+            down.undo(self.drop_view(&view.view_name));
         }
 
         // Drop views
         for name in &diff.drop_views {
-            up.push(self.drop_view(name));
+            let stmt = self.drop_view(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Alter views (drop and recreate)
         for view in &diff.alter_views {
-            up.push(self.drop_view(&view.view_name));
+            let drop = self.drop_view(&view.view_name);
+            down.irreversible(&drop);
+            up.push(drop);
             up.push(self.create_view(view));
         }
 
@@ -1105,22 +1375,18 @@ impl SqliteGenerator {
         if let Some(proc_diff) = &diff.procedures {
             let generator = ProcedureSqlGenerator::new(ProcedureDbType::SQLite);
             let proc_sql = generator.generate_migration(proc_diff);
+            record_procedures(proc_diff, &proc_sql.up, &proc_sql.down, &mut down);
             if !proc_sql.up.is_empty() {
                 up.push(proc_sql.up);
             }
-            if !proc_sql.down.is_empty() {
-                down.push(proc_sql.down);
-            }
         }
 
-        // `down` was built in `up` order: reverse it so rollback drops
-        // dependants (procedures, views, indexes, dependent tables) before
-        // what they depend on (tables, enum types, extensions).
-        down.reverse();
+        let (down, irreversible) = down.finish("\n\n");
         MigrationSql {
             up: up.join("\n\n"),
-            down: down.join("\n\n"),
+            down,
             warnings,
+            irreversible,
         }
     }
 
@@ -1274,24 +1540,39 @@ impl SqliteGenerator {
     ///   changes),
     /// - adding or dropping foreign keys (SQLite has no ADD/DROP CONSTRAINT;
     ///   generate() warns on FK additions).
-    fn alter_table(&self, alter: &ModelAlterDiff) -> Vec<String> {
+    ///
+    /// Each statement comes with its inverse. An added column is undone by `DROP COLUMN` (SQLite 3.35+), except a UNIQUE or
+    /// PRIMARY KEY column, which SQLite refuses to drop.
+    fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
         let mut stmts = Vec::new();
 
         // Add columns
         for field in &alter.add_fields {
-            stmts.push(format!(
+            let add = format!(
                 "ALTER TABLE \"{}\" ADD COLUMN {};",
-                alter.table_name,
+                table,
                 self.column_definition(field)
-            ));
+            );
+            if field.is_unique || field.is_primary_key {
+                stmts.push(Paired::irreversible(add));
+            } else {
+                stmts.push(Paired::reversible(
+                    add,
+                    format!(
+                        "ALTER TABLE \"{}\" DROP COLUMN \"{}\";",
+                        table, field.column_name
+                    ),
+                ));
+            }
         }
 
         // Drop columns (native since SQLite 3.35)
         for name in &alter.drop_fields {
-            stmts.push(format!(
+            stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE \"{}\" DROP COLUMN \"{}\";",
-                alter.table_name, name
-            ));
+                table, name
+            )));
         }
 
         stmts
@@ -1393,25 +1674,28 @@ impl SupportsGeneratedColumns for MssqlGenerator {}
 
 impl MssqlGenerator {
     /// Generate SQL for a schema diff.
+    ///
+    /// `down` undoes every statement of `up` in exact reverse order, or is
+    /// empty when any `up` statement has no safe inverse (see
+    /// [`MigrationSql::irreversible`]). Column alters are irreversible here:
+    /// `ALTER COLUMN` reissues the type, and old defaults live in
+    /// server-named constraints.
     pub fn generate(&self, diff: &SchemaDiff) -> MigrationSql {
         let mut up = Vec::new();
-        let mut down = Vec::new();
+        let mut down = DownPlan::default();
         let mut warnings = Vec::new();
 
         // Create models in FK-dependency order (referenced tables first).
-        let ordered_creates = diff.ordered_create_models();
-        for model in &ordered_creates {
+        for model in diff.ordered_create_models() {
             up.push(self.create_table(model));
-        }
-        // `down` is built in `up` order and reversed at the end, so dependent
-        // tables drop first.
-        for model in &ordered_creates {
-            down.push(self.drop_table(&model.table_name));
+            down.undo(self.drop_table(&model.table_name));
         }
 
         // Drop models
         for name in &diff.drop_models {
-            up.push(self.drop_table(name));
+            let stmt = self.drop_table(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
             warnings.push(format!(
                 "Dropping table '{}' - all data will be lost and cannot be recovered",
                 name
@@ -1440,34 +1724,43 @@ impl MssqlGenerator {
                 }
             }
 
-            up.extend(self.alter_table(alter));
+            for step in self.alter_table_steps(alter) {
+                down.record(&step);
+                up.push(step.up);
+            }
         }
 
         // Create indexes
         for index in &diff.create_indexes {
             up.push(self.create_index(index));
-            down.push(self.drop_index(&index.name, &index.table_name));
+            down.undo(self.drop_index(&index.name, &index.table_name));
         }
 
         // Drop indexes
         for index in &diff.drop_indexes {
-            up.push(self.drop_index(&index.name, &index.table_name));
+            let stmt = self.drop_index(&index.name, &index.table_name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Create views (after tables they depend on)
         for view in &diff.create_views {
             up.push(self.create_view(view));
-            down.push(self.drop_view(&view.view_name, view.is_materialized));
+            down.undo(self.drop_view(&view.view_name, view.is_materialized));
         }
 
         // Drop views
         for name in &diff.drop_views {
-            up.push(self.drop_view(name, false));
+            let stmt = self.drop_view(name, false);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Alter views (drop and recreate)
         for view in &diff.alter_views {
-            up.push(self.drop_view(&view.view_name, view.is_materialized));
+            let drop = self.drop_view(&view.view_name, view.is_materialized);
+            down.irreversible(&drop);
+            up.push(drop);
             up.push(self.create_view(view));
         }
 
@@ -1475,22 +1768,18 @@ impl MssqlGenerator {
         if let Some(proc_diff) = &diff.procedures {
             let generator = ProcedureSqlGenerator::new(ProcedureDbType::MSSQL);
             let proc_sql = generator.generate_migration(proc_diff);
+            record_procedures(proc_diff, &proc_sql.up, &proc_sql.down, &mut down);
             if !proc_sql.up.is_empty() {
                 up.push(proc_sql.up);
             }
-            if !proc_sql.down.is_empty() {
-                down.push(proc_sql.down);
-            }
         }
 
-        // `down` was built in `up` order: reverse it so rollback drops
-        // dependants (procedures, views, indexes, dependent tables) before
-        // what they depend on (tables, enum types, extensions).
-        down.reverse();
+        let (down, irreversible) = down.finish("\n\nGO\n\n");
         MigrationSql {
             up: up.join("\n\nGO\n\n"),
-            down: down.join("\n\nGO\n\n"),
+            down,
             warnings,
+            irreversible,
         }
     }
 
@@ -1618,38 +1907,59 @@ impl MssqlGenerator {
         format!("DROP TABLE IF EXISTS [{}];", name)
     }
 
-    /// Generate ALTER TABLE statements.
-    fn alter_table(&self, alter: &ModelAlterDiff) -> Vec<String> {
+    /// Generate ALTER TABLE statements, each with its inverse.
+    ///
+    /// An added column is undone by `DROP COLUMN` only when nothing
+    /// server-named hangs off it: T-SQL refuses to drop a column with a
+    /// DEFAULT or UNIQUE constraint, and those are unnamed here. Column
+    /// alters have no inverse (see [`Self::generate`]).
+    fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
         let mut stmts = Vec::new();
 
         // Add columns
         for field in &alter.add_fields {
-            stmts.push(format!(
+            let add = format!(
                 "ALTER TABLE [{}] ADD {};",
-                alter.table_name,
+                table,
                 self.column_definition(field)
-            ));
+            );
+            if field.default.is_some() || field.is_unique || field.is_primary_key {
+                stmts.push(Paired::irreversible(add));
+            } else {
+                stmts.push(Paired::reversible(
+                    add,
+                    format!(
+                        "ALTER TABLE [{}] DROP COLUMN [{}];",
+                        table, field.column_name
+                    ),
+                ));
+            }
         }
 
         // Drop columns
         for name in &alter.drop_fields {
-            stmts.push(format!(
+            stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE [{}] DROP COLUMN [{}];",
-                alter.table_name, name
-            ));
+                table, name
+            )));
         }
 
         // Alter columns
         for field in &alter.alter_fields {
-            stmts.extend(self.alter_column(&alter.table_name, field));
+            stmts.extend(
+                self.alter_column(table, field)
+                    .into_iter()
+                    .map(Paired::irreversible),
+            );
         }
 
         // Drop foreign keys
         for name in &alter.drop_foreign_keys {
-            stmts.push(format!(
+            stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE [{}] DROP CONSTRAINT [{}];",
-                alter.table_name, name
-            ));
+                table, name
+            )));
         }
 
         // Add foreign keys
@@ -1662,7 +1972,7 @@ impl MssqlGenerator {
                 .collect();
             let mut clause = format!(
                 "ALTER TABLE [{}] ADD CONSTRAINT [{}] FOREIGN KEY ({}) REFERENCES [{}] ({})",
-                alter.table_name,
+                table,
                 fk.constraint_name,
                 cols.join(", "),
                 fk.referenced_table,
@@ -1675,7 +1985,13 @@ impl MssqlGenerator {
                 clause.push_str(&format!(" ON UPDATE {}", action));
             }
             clause.push(';');
-            stmts.push(clause);
+            stmts.push(Paired::reversible(
+                clause,
+                format!(
+                    "ALTER TABLE [{}] DROP CONSTRAINT [{}];",
+                    table, fk.constraint_name
+                ),
+            ));
         }
 
         stmts
@@ -1799,15 +2115,19 @@ impl SupportsGeneratedColumns for DuckDbSqlGenerator {}
 
 impl DuckDbSqlGenerator {
     /// Generate SQL for a schema diff.
+    ///
+    /// `down` undoes every statement of `up` in exact reverse order, or is
+    /// empty when any `up` statement has no safe inverse (see
+    /// [`MigrationSql::irreversible`]).
     pub fn generate(&self, diff: &SchemaDiff) -> MigrationSql {
         let mut up = Vec::new();
-        let mut down = Vec::new();
+        let mut down = DownPlan::default();
         let mut warnings = Vec::new();
 
         // Install and load extensions first
         for ext in &diff.create_extensions {
             up.push(self.install_extension(&ext.name));
-            down.push(format!(
+            down.undo(format!(
                 "-- Extension {} cannot be uninstalled (DuckDB limitation)",
                 ext.name
             ));
@@ -1815,41 +2135,43 @@ impl DuckDbSqlGenerator {
 
         // Drop extensions (best-effort comment)
         for name in &diff.drop_extensions {
-            up.push(self.drop_extension(name));
+            let stmt = self.drop_extension(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Create enums (they might be used in tables)
         for enum_diff in &diff.create_enums {
             up.push(self.create_enum(enum_diff));
-            down.push(self.drop_enum(&enum_diff.name));
+            down.undo(self.drop_enum(&enum_diff.name));
         }
 
-        // Drop enums (in reverse order)
+        // Drop enums: their values are gone.
         for name in &diff.drop_enums {
-            up.push(self.drop_enum(name));
-            // Can't easily recreate dropped enums without knowing values
+            let stmt = self.drop_enum(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Alter enums
         for alter in &diff.alter_enums {
-            up.extend(self.alter_enum(alter));
-            // Reversing enum alterations is complex
+            for stmt in self.alter_enum(alter) {
+                down.irreversible(&stmt);
+                up.push(stmt);
+            }
         }
 
         // Create models in FK-dependency order (referenced tables first).
-        let ordered_creates = diff.ordered_create_models();
-        for model in &ordered_creates {
+        for model in diff.ordered_create_models() {
             up.push(self.create_table(model));
-        }
-        // `down` is built in `up` order and reversed at the end, so dependent
-        // tables drop first.
-        for model in &ordered_creates {
-            down.push(self.drop_table(&model.table_name));
+            down.undo(self.drop_table(&model.table_name));
         }
 
         // Drop models
         for name in &diff.drop_models {
-            up.push(self.drop_table(name));
+            let stmt = self.drop_table(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
             warnings.push(format!(
                 "Dropping table '{}' - all data will be lost and cannot be recovered",
                 name
@@ -1876,7 +2198,10 @@ impl DuckDbSqlGenerator {
                 }
             }
 
-            up.extend(self.alter_table(alter));
+            for step in self.alter_table_steps(alter) {
+                down.record(&step);
+                up.push(step.up);
+            }
         }
 
         // Warn about foreign keys being unenforced by default
@@ -1894,12 +2219,14 @@ impl DuckDbSqlGenerator {
         // Create indexes
         for index in &diff.create_indexes {
             up.push(self.create_index(index));
-            down.push(self.drop_index(&index.name));
+            down.undo(self.drop_index(&index.name));
         }
 
         // Drop indexes
         for index in &diff.drop_indexes {
-            up.push(self.drop_index(&index.name));
+            let stmt = self.drop_index(&index.name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Create views (after tables they depend on)
@@ -1911,29 +2238,32 @@ impl DuckDbSqlGenerator {
                 ));
             }
             up.push(self.create_view(view));
-            down.push(self.drop_view(&view.view_name));
+            down.undo(self.drop_view(&view.view_name));
         }
 
         // Drop views
         for name in &diff.drop_views {
-            up.push(self.drop_view(name));
+            let stmt = self.drop_view(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Alter views (drop and recreate)
         for view in &diff.alter_views {
-            up.push(self.drop_view(&view.view_name));
+            let drop = self.drop_view(&view.view_name);
+            down.irreversible(&drop);
+            up.push(drop);
             up.push(self.create_view(view));
         }
 
-        // Reverse the down statements so that teardown order is the inverse of
-        // creation order: views first, then tables, then enums, then extensions.
-        // This ensures referential dependencies are satisfied during rollback.
-        down.reverse();
-
+        // Teardown order is the inverse of creation order: views first, then
+        // tables, then enums, then extensions.
+        let (down, irreversible) = down.finish("\n\n");
         MigrationSql {
             up: up.join("\n\n"),
-            down: down.join("\n\n"),
+            down,
             warnings,
+            irreversible,
         }
     }
 
@@ -2081,56 +2411,77 @@ impl DuckDbSqlGenerator {
     }
 
     /// Generate ALTER TABLE statements for model changes.
+    #[cfg(test)]
     fn alter_table(&self, alter: &ModelAlterDiff) -> Vec<String> {
+        self.alter_table_steps(alter)
+            .into_iter()
+            .map(|s| s.up)
+            .collect()
+    }
+
+    /// Generate ALTER TABLE statements for model changes, each with its
+    /// inverse. An added foreign key has none: DuckDB cannot drop a
+    /// constraint from an existing table.
+    fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
         let mut stmts = Vec::new();
 
         // Add columns
         for field in &alter.add_fields {
-            stmts.push(format!(
-                "ALTER TABLE \"{}\" ADD COLUMN {};",
-                alter.table_name,
-                self.column_definition(field)
+            stmts.push(Paired::reversible(
+                format!(
+                    "ALTER TABLE \"{}\" ADD COLUMN {};",
+                    table,
+                    self.column_definition(field)
+                ),
+                format!(
+                    "ALTER TABLE \"{}\" DROP COLUMN \"{}\";",
+                    table, field.column_name
+                ),
             ));
         }
 
         // Drop columns
         for name in &alter.drop_fields {
-            stmts.push(format!(
+            stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE \"{}\" DROP COLUMN \"{}\";",
-                alter.table_name, name
-            ));
+                table, name
+            )));
         }
 
         // Alter columns
         for field in &alter.alter_fields {
-            stmts.extend(self.alter_column(&alter.table_name, field));
+            stmts.extend(self.alter_column_steps(table, field));
         }
 
         // Add indexes inline on the table
         for index in &alter.add_indexes {
-            stmts.push(self.create_index(index));
+            stmts.push(Paired::reversible(
+                self.create_index(index),
+                self.drop_index(&index.name),
+            ));
         }
 
         // Drop indexes
         for name in &alter.drop_indexes {
-            stmts.push(self.drop_index(name));
+            stmts.push(Paired::irreversible(self.drop_index(name)));
         }
 
         // Drop foreign keys
         for name in &alter.drop_foreign_keys {
-            stmts.push(format!(
+            stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE \"{}\" DROP CONSTRAINT \"{}\";",
-                alter.table_name, name
-            ));
+                table, name
+            )));
         }
 
         // Add foreign keys
         for fk in &alter.add_foreign_keys {
-            stmts.push(format!(
+            stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE \"{}\" ADD {};",
-                alter.table_name,
+                table,
                 self.foreign_key_constraint(fk)
-            ));
+            )));
         }
 
         stmts
@@ -2197,35 +2548,56 @@ impl DuckDbSqlGenerator {
         parts.join(" ")
     }
 
-    /// Generate ALTER COLUMN statements.
-    fn alter_column(&self, table: &str, field: &FieldAlterDiff) -> Vec<String> {
+    /// Generate ALTER COLUMN statements, each with its inverse; as for
+    /// PostgreSQL, a type change and relaxing NOT NULL have none.
+    fn alter_column_steps(&self, table: &str, field: &FieldAlterDiff) -> Vec<Paired> {
+        let column = &field.column_name;
         let mut stmts = Vec::new();
 
         if let Some(new_type) = &field.new_type {
-            stmts.push(format!(
+            stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" TYPE {};",
-                table, field.column_name, new_type
-            ));
+                table, column, new_type
+            )));
         }
 
         if let Some(new_nullable) = field.new_nullable {
             if new_nullable {
-                stmts.push(format!(
+                stmts.push(Paired::irreversible(format!(
                     "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP NOT NULL;",
-                    table, field.column_name
-                ));
+                    table, column
+                )));
             } else {
-                stmts.push(format!(
-                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET NOT NULL;",
-                    table, field.column_name
+                stmts.push(Paired::reversible(
+                    format!(
+                        "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET NOT NULL;",
+                        table, column
+                    ),
+                    format!(
+                        "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP NOT NULL;",
+                        table, column
+                    ),
                 ));
             }
         }
 
         if let Some(new_default) = &field.new_default {
-            stmts.push(format!(
-                "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET DEFAULT {};",
-                table, field.column_name, new_default
+            let inverse = match &field.old_default {
+                Some(old) => format!(
+                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET DEFAULT {};",
+                    table, column, old
+                ),
+                None => format!(
+                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP DEFAULT;",
+                    table, column
+                ),
+            };
+            stmts.push(Paired::reversible(
+                format!(
+                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET DEFAULT {};",
+                    table, column, new_default
+                ),
+                inverse,
             ));
         }
 
@@ -2335,6 +2707,16 @@ mod tests {
             let drop = sql.up.find("DROP COLUMN").unwrap();
             let add = sql.up.find("add_retention_policy").unwrap();
             assert!(rm < drop && drop < add, "{}", sql.up);
+            // The dropped column cannot be restored: no down at all.
+            assert!(sql.down.is_empty(), "{}", sql.down);
+            assert_eq!(sql.irreversible.len(), 1, "{:?}", sql.irreversible);
+            assert!(sql.irreversible[0].contains("DROP COLUMN"));
+
+            // Without the column drop the policy swap is undone in reverse.
+            let mut diff = retention_diff(None);
+            diff.alter_models.clear();
+            let sql = PostgresSqlGenerator.generate(&diff);
+            assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
             assert!(
                 sql.down.find("remove_retention_policy").unwrap()
                     < sql.down.find("add_retention_policy").unwrap()
@@ -3649,6 +4031,7 @@ mod tests {
             up: "CREATE TABLE users (id INT);".to_string(),
             down: "DROP TABLE users;".to_string(),
             warnings: vec!["Dropping table 'users' - all data will be lost".to_string()],
+            irreversible: Vec::new(),
         };
 
         assert_eq!(sql.warnings.len(), 1);
@@ -3792,6 +4175,7 @@ mod tests {
             up: "CREATE INDEX idx_email ON users(email);".to_string(),
             down: "DROP INDEX idx_email;".to_string(),
             warnings: Vec::new(),
+            irreversible: Vec::new(),
         };
 
         assert!(sql.warnings.is_empty());
@@ -5023,5 +5407,437 @@ mod duckdb_tests {
             sql.up
         );
         assert!(!sql.up.contains("REFERENCES \"User\""));
+    }
+}
+
+/// `down` is the exact inverse of `up`, or absent when `up` holds anything
+/// that cannot be undone.
+#[cfg(test)]
+mod down_inverse_tests {
+    use super::*;
+
+    fn field(name: &str, sql_type: &str) -> FieldDiff {
+        FieldDiff {
+            name: name.to_string(),
+            column_name: name.to_string(),
+            sql_type: sql_type.to_string(),
+            nullable: true,
+            default: None,
+            is_primary_key: false,
+            is_auto_increment: false,
+            is_unique: false,
+            vector: None,
+            enum_name: None,
+            generated: None,
+        }
+    }
+
+    fn alter(table: &str) -> ModelAlterDiff {
+        ModelAlterDiff {
+            name: table.to_string(),
+            table_name: table.to_string(),
+            add_fields: Vec::new(),
+            drop_fields: Vec::new(),
+            alter_fields: Vec::new(),
+            add_indexes: Vec::new(),
+            drop_indexes: Vec::new(),
+            add_foreign_keys: Vec::new(),
+            drop_foreign_keys: Vec::new(),
+        }
+    }
+
+    fn model(table: &str) -> ModelDiff {
+        let mut id = field("id", "INTEGER");
+        id.nullable = false;
+        id.is_primary_key = true;
+        ModelDiff {
+            name: table.to_string(),
+            table_name: table.to_string(),
+            fields: vec![id],
+            primary_key: vec!["id".to_string()],
+            indexes: Vec::new(),
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+        }
+    }
+
+    fn index(name: &str, table: &str, column: &str) -> IndexDiff {
+        IndexDiff::new(name, table, vec![column.to_string()])
+    }
+
+    fn fk(name: &str, column: &str, table: &str) -> ForeignKeyDiff {
+        ForeignKeyDiff {
+            constraint_name: name.to_string(),
+            columns: vec![column.to_string()],
+            referenced_table: table.to_string(),
+            referenced_columns: vec!["id".to_string()],
+            on_delete: None,
+            on_update: None,
+        }
+    }
+
+    /// The statements of `sql`, in order.
+    fn statements(sql: &str, separator: &str) -> Vec<String> {
+        sql.split(separator)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    /// A new `tags` table, and on the existing `users` table a new column, an
+    /// index on it and a foreign key from it to `tags`.
+    fn create_and_alter_mix() -> SchemaDiff {
+        let mut diff = SchemaDiff::default();
+        diff.create_models.push(model("tags"));
+        let mut users = alter("users");
+        users.add_fields.push(field("tag_id", "INTEGER"));
+        users
+            .add_indexes
+            .push(index("users_tag_id_idx", "users", "tag_id"));
+        users
+            .add_foreign_keys
+            .push(fk("users_tag_id_fkey", "tag_id", "tags"));
+        diff.alter_models.push(users);
+        diff
+    }
+
+    #[test]
+    fn postgres_down_inverts_a_create_and_alter_mix_in_reverse_order() {
+        let sql = PostgresSqlGenerator.generate(&create_and_alter_mix());
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        assert_eq!(
+            statements(&sql.down, "\n\n"),
+            vec![
+                "ALTER TABLE \"users\" DROP CONSTRAINT IF EXISTS \"users_tag_id_fkey\";",
+                "DROP INDEX IF EXISTS \"users_tag_id_idx\";",
+                "ALTER TABLE \"users\" DROP COLUMN IF EXISTS \"tag_id\";",
+                "DROP TABLE IF EXISTS \"tags\";",
+            ]
+        );
+    }
+
+    #[test]
+    fn postgres_down_drops_a_new_column_before_its_new_enum_type() {
+        let mut diff = SchemaDiff::default();
+        diff.create_enums.push(EnumDiff {
+            name: "Role".to_string(),
+            values: vec!["USER".to_string(), "ADMIN".to_string()],
+        });
+        let mut users = alter("users");
+        let mut role = field("role", "TEXT");
+        role.enum_name = Some("Role".to_string());
+        users.add_fields.push(role);
+        diff.alter_models.push(users);
+
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        assert_eq!(
+            statements(&sql.down, "\n\n"),
+            vec![
+                "ALTER TABLE \"users\" DROP COLUMN IF EXISTS \"role\";",
+                "DROP TYPE IF EXISTS \"Role\";",
+            ]
+        );
+    }
+
+    #[test]
+    fn postgres_down_drops_an_added_fk_before_the_new_table_it_references() {
+        let mut diff = SchemaDiff::default();
+        diff.create_models.push(model("authors"));
+        let mut posts = alter("posts");
+        posts
+            .add_foreign_keys
+            .push(fk("posts_author_fkey", "author_id", "authors"));
+        diff.alter_models.push(posts);
+
+        let sql = PostgresSqlGenerator.generate(&diff);
+        let down = statements(&sql.down, "\n\n");
+        assert_eq!(
+            down,
+            vec![
+                "ALTER TABLE \"posts\" DROP CONSTRAINT IF EXISTS \"posts_author_fkey\";",
+                "DROP TABLE IF EXISTS \"authors\";",
+            ]
+        );
+        // No CASCADE anywhere in down: a dependency the order missed fails
+        // the rollback instead of being dropped silently.
+        assert!(!sql.down.contains("CASCADE"), "{}", sql.down);
+    }
+
+    #[test]
+    fn postgres_down_restores_defaults_and_relaxes_a_tightened_column() {
+        let mut diff = SchemaDiff::default();
+        let mut users = alter("users");
+        users.alter_fields.push(FieldAlterDiff {
+            name: "score".to_string(),
+            column_name: "score".to_string(),
+            old_type: None,
+            new_type: None,
+            old_nullable: Some(true),
+            new_nullable: Some(false),
+            old_default: None,
+            new_default: Some("0".to_string()),
+        });
+        users.alter_fields.push(FieldAlterDiff {
+            name: "rank".to_string(),
+            column_name: "rank".to_string(),
+            old_type: None,
+            new_type: None,
+            old_nullable: Some(false),
+            new_nullable: None,
+            old_default: Some("1".to_string()),
+            new_default: Some("2".to_string()),
+        });
+        diff.alter_models.push(users);
+
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert_eq!(
+            statements(&sql.down, "\n\n"),
+            vec![
+                "ALTER TABLE \"users\" ALTER COLUMN \"rank\" SET DEFAULT 1;",
+                "ALTER TABLE \"users\" ALTER COLUMN \"score\" DROP DEFAULT;",
+                "ALTER TABLE \"users\" ALTER COLUMN \"score\" DROP NOT NULL;",
+            ]
+        );
+    }
+
+    /// One diff per `up` change that has no safe inverse, with the text its
+    /// irreversible entry must contain.
+    fn irreversible_diffs() -> Vec<(&'static str, SchemaDiff)> {
+        let mut cases = Vec::new();
+
+        let mut d = SchemaDiff::default();
+        let mut a = alter("users");
+        a.drop_fields.push("legacy".to_string());
+        d.alter_models.push(a);
+        cases.push(("DROP COLUMN", d));
+
+        let mut d = SchemaDiff::default();
+        d.drop_models.push("old_table".to_string());
+        cases.push(("DROP TABLE", d));
+
+        let mut d = SchemaDiff::default();
+        d.drop_enums.push("OldEnum".to_string());
+        cases.push(("DROP TYPE", d));
+
+        let mut d = SchemaDiff::default();
+        d.alter_enums.push(EnumAlterDiff {
+            name: "Role".to_string(),
+            add_values: vec!["GUEST".to_string()],
+            remove_values: Vec::new(),
+        });
+        cases.push(("ADD VALUE", d));
+
+        let mut d = SchemaDiff::default();
+        let mut a = alter("users");
+        a.alter_fields.push(FieldAlterDiff {
+            name: "age".to_string(),
+            column_name: "age".to_string(),
+            old_type: Some("INTEGER".to_string()),
+            new_type: Some("BIGINT".to_string()),
+            old_nullable: Some(true),
+            new_nullable: None,
+            old_default: None,
+            new_default: None,
+        });
+        d.alter_models.push(a);
+        cases.push(("TYPE BIGINT", d));
+
+        let mut d = SchemaDiff::default();
+        let mut a = alter("users");
+        a.alter_fields.push(FieldAlterDiff {
+            name: "age".to_string(),
+            column_name: "age".to_string(),
+            old_type: None,
+            new_type: None,
+            old_nullable: Some(false),
+            new_nullable: Some(true),
+            old_default: None,
+            new_default: None,
+        });
+        d.alter_models.push(a);
+        cases.push(("DROP NOT NULL", d));
+
+        let mut d = SchemaDiff::default();
+        let mut a = alter("users");
+        a.drop_indexes.push("users_age_idx".to_string());
+        d.alter_models.push(a);
+        cases.push(("DROP INDEX", d));
+
+        let mut d = SchemaDiff::default();
+        d.drop_indexes
+            .push(index("users_name_idx", "users", "name"));
+        cases.push(("DROP INDEX", d));
+
+        let mut d = SchemaDiff::default();
+        let mut a = alter("users");
+        a.drop_foreign_keys.push("users_org_fkey".to_string());
+        d.alter_models.push(a);
+        cases.push(("DROP CONSTRAINT", d));
+
+        let mut d = SchemaDiff::default();
+        d.drop_views.push("report".to_string());
+        cases.push(("DROP VIEW", d));
+
+        let mut d = SchemaDiff::default();
+        d.alter_views.push(ViewDiff {
+            name: "Report".to_string(),
+            view_name: "report".to_string(),
+            sql_query: "SELECT 1".to_string(),
+            is_materialized: false,
+            refresh_interval: None,
+            fields: Vec::new(),
+        });
+        cases.push(("DROP VIEW", d));
+
+        let mut d = SchemaDiff::default();
+        d.drop_extensions.push("pg_trgm".to_string());
+        cases.push(("DROP EXTENSION", d));
+
+        cases
+    }
+
+    #[test]
+    fn postgres_any_irreversible_statement_means_no_down() {
+        for (needle, mut diff) in irreversible_diffs() {
+            // Alongside a reversible change, which must not yield a partial
+            // down.
+            diff.create_models.push(model("fresh"));
+            let sql = PostgresSqlGenerator.generate(&diff);
+            assert!(
+                sql.down.is_empty(),
+                "{needle}: down should be empty, got {}",
+                sql.down
+            );
+            assert_eq!(
+                sql.irreversible.len(),
+                1,
+                "{needle}: {:?}",
+                sql.irreversible
+            );
+            assert!(
+                sql.irreversible[0].contains(needle),
+                "{needle}: {:?}",
+                sql.irreversible
+            );
+            assert!(!sql.up.is_empty());
+        }
+    }
+
+    #[test]
+    fn mysql_down_inverts_reversible_changes_and_refuses_irreversible_ones() {
+        let sql = MySqlGenerator.generate(&create_and_alter_mix());
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        // MySQL's alter emits no index for an existing table; the FK and the
+        // column are undone, then the new table.
+        assert_eq!(
+            statements(&sql.down, "\n\n"),
+            vec![
+                "ALTER TABLE `users` DROP FOREIGN KEY `users_tag_id_fkey`;",
+                "ALTER TABLE `users` DROP COLUMN `tag_id`;",
+                "DROP TABLE IF EXISTS `tags`;",
+            ]
+        );
+        for (needle, diff) in irreversible_diffs() {
+            let sql = MySqlGenerator.generate(&diff);
+            if sql.up.is_empty() {
+                continue; // MySQL has no statement for this change.
+            }
+            assert!(sql.down.is_empty(), "{needle}: {}", sql.down);
+            assert!(!sql.irreversible.is_empty(), "{needle}");
+        }
+    }
+
+    #[test]
+    fn sqlite_down_inverts_added_columns_and_refuses_irreversible_ones() {
+        let sql = SqliteGenerator.generate(&create_and_alter_mix());
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        assert_eq!(
+            statements(&sql.down, "\n\n"),
+            vec![
+                "ALTER TABLE \"users\" DROP COLUMN \"tag_id\";",
+                "DROP TABLE IF EXISTS \"tags\";",
+            ]
+        );
+        // SQLite cannot drop a UNIQUE column.
+        let mut diff = SchemaDiff::default();
+        let mut users = alter("users");
+        let mut email = field("email", "TEXT");
+        email.is_unique = true;
+        users.add_fields.push(email);
+        diff.alter_models.push(users);
+        let sql = SqliteGenerator.generate(&diff);
+        assert!(sql.down.is_empty(), "{}", sql.down);
+        assert_eq!(sql.irreversible.len(), 1);
+        for (needle, diff) in irreversible_diffs() {
+            let sql = SqliteGenerator.generate(&diff);
+            if sql.up.is_empty() {
+                continue;
+            }
+            assert!(sql.down.is_empty(), "{needle}: {}", sql.down);
+            assert!(!sql.irreversible.is_empty(), "{needle}");
+        }
+    }
+
+    #[test]
+    fn mssql_down_inverts_reversible_changes_and_refuses_irreversible_ones() {
+        let sql = MssqlGenerator.generate(&create_and_alter_mix());
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        assert_eq!(
+            statements(&sql.down, "\n\nGO\n\n"),
+            vec![
+                "ALTER TABLE [users] DROP CONSTRAINT [users_tag_id_fkey];",
+                "ALTER TABLE [users] DROP COLUMN [tag_id];",
+                "DROP TABLE IF EXISTS [tags];",
+            ]
+        );
+        // A column with a (server-named) default constraint cannot be dropped
+        // by name.
+        let mut diff = SchemaDiff::default();
+        let mut users = alter("users");
+        let mut flag = field("flag", "BIT");
+        flag.default = Some("0".to_string());
+        users.add_fields.push(flag);
+        diff.alter_models.push(users);
+        assert!(MssqlGenerator.generate(&diff).down.is_empty());
+        for (needle, diff) in irreversible_diffs() {
+            let sql = MssqlGenerator.generate(&diff);
+            if sql.up.is_empty() {
+                continue;
+            }
+            assert!(sql.down.is_empty(), "{needle}: {}", sql.down);
+            assert!(!sql.irreversible.is_empty(), "{needle}");
+        }
+    }
+
+    #[test]
+    fn duckdb_down_inverts_reversible_changes_and_refuses_irreversible_ones() {
+        let mut diff = create_and_alter_mix();
+        // DuckDB cannot drop a constraint from an existing table.
+        diff.alter_models[0].add_foreign_keys.clear();
+        let sql = DuckDbSqlGenerator.generate(&diff);
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        assert_eq!(
+            statements(&sql.down, "\n\n"),
+            vec![
+                "DROP INDEX IF EXISTS \"users_tag_id_idx\";",
+                "ALTER TABLE \"users\" DROP COLUMN \"tag_id\";",
+                "DROP TABLE IF EXISTS \"tags\";",
+            ]
+        );
+        assert!(
+            DuckDbSqlGenerator
+                .generate(&create_and_alter_mix())
+                .down
+                .is_empty()
+        );
+        for (needle, diff) in irreversible_diffs() {
+            let sql = DuckDbSqlGenerator.generate(&diff);
+            if sql.up.is_empty() {
+                continue;
+            }
+            assert!(sql.down.is_empty(), "{needle}: {}", sql.down);
+            assert!(!sql.irreversible.is_empty(), "{needle}");
+        }
     }
 }

@@ -287,6 +287,7 @@ mod tests {
                 up: "SELECT 1;".to_string(),
                 down: String::new(),
                 warnings: Vec::new(),
+                irreversible: Vec::new(),
             },
         );
         f.baseline = baseline;
