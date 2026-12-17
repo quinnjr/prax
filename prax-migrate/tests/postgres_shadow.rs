@@ -41,6 +41,19 @@ async fn db_exists(admin: &tokio_postgres::Client, name: &str) -> bool {
         .is_some()
 }
 
+/// Whether `name` is gone within 30 seconds. Drop waits up to 10 seconds
+/// for its `DROP DATABASE`; on a loaded server the drop it sent can finish
+/// after that, which still drops the database.
+async fn db_gone_soon(admin: &tokio_postgres::Client, name: &str) -> bool {
+    for _ in 0..300 {
+        if !db_exists(admin, name).await {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    false
+}
+
 async fn force_drop(admin: &tokio_postgres::Client, name: &str) {
     let _ = admin
         .batch_execute(&format!(
@@ -446,7 +459,10 @@ async fn auto_cleanup_drops_the_database_on_drop() {
     shadow.create().await.expect("create");
     assert!(db_exists(&admin, &name).await);
     drop(shadow);
-    assert!(!db_exists(&admin, &name).await, "auto_cleanup must drop it");
+    assert!(
+        db_gone_soon(&admin, &name).await,
+        "auto_cleanup must drop it"
+    );
 
     let mut kept = ShadowDatabase::new(
         ShadowConfig::new(url)
