@@ -4496,6 +4496,87 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A column's type change whose old index (`gin_trgm_ops`) does not fit
+    /// the new type applies: the index is dropped before the type changes
+    /// and the new one created after.
+    #[tokio::test]
+    async fn a_type_change_drops_the_old_index_first() {
+        let Some(url) = e2e_url() else { return };
+        let _serial = EXTENSION_TESTS.lock().await;
+        let p = Project::with_search_path_and_public(&url);
+        let schema = |body: &str, index: &str| {
+            format!(
+                "datasource db {{\n    provider   = \"postgresql\"\n    \
+                 extensions = [pg_trgm]\n}}\n\n\
+                 model Doc {{\n    id   Int @id @auto\n    body {body}\n\n    {index}\n}}\n"
+            )
+        };
+        p.schema_file(&schema(
+            "String",
+            "@@index([body], type: Gin, ops: gin_trgm_ops)",
+        ));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file(&schema("Int", "@@index([body])"));
+        p.prax(&["migrate", "dev", "--name", "retype", "--skip-seed"])
+            .assert()
+            .success();
+        let defs = index_defs(&p).await;
+        assert!(
+            defs["idx_Doc_body"].ends_with("USING btree (body)"),
+            "{defs:#?}"
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// Dropping a relation and the unique it referenced in one change
+    /// applies: the foreign key (on the table altered last) is dropped
+    /// before the unique.
+    #[tokio::test]
+    async fn a_relation_and_its_unique_drop_together() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(
+            "model Org {\n  id      Int      @id @auto\n  code    String   @unique\n  \
+             members Member[]\n}\n\n\
+             model Member {\n  id      Int    @id @auto\n  orgCode String\n  \
+             org     Org    @relation(fields: [orgCode], references: [code], map: \"member_org_fk\")\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file(
+            "model Org {\n  id   Int    @id @auto\n  code String\n}\n\n\
+             model Member {\n  id      Int    @id @auto\n  orgCode String\n}\n",
+        );
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "unrelate",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        let constraints: i64 = p
+            .client()
+            .await
+            .query_one(
+                "SELECT count(*) FROM pg_constraint \
+                 WHERE connamespace = $1::text::regnamespace AND contype IN ('u', 'f')",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(constraints, 0);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// When `dev` cannot apply the migration it just generated, it removes
     /// that directory (only that one) and shows the SQL; `status` and
     /// `deploy` then do not report the failed id as missing on disk.

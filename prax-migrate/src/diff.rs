@@ -325,7 +325,7 @@ pub struct ModelDiff {
 }
 
 /// Diff for altering a model.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ModelAlterDiff {
     /// Model name.
     pub name: String,

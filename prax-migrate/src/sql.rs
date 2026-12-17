@@ -333,10 +333,25 @@ impl PostgresSqlGenerator {
                         ));
                 }
             }
-
-            for step in self.alter_table_steps(alter) {
-                down.record(&step);
-                up.push(step.up);
+        }
+        // Across every altered table: drop indexes and foreign keys first,
+        // change columns, then create indexes and foreign keys. An index
+        // that would not fit a column's new type is gone before the type
+        // changes, and a relation dropped with the unique it referenced (in
+        // another table) is gone before the unique.
+        let phases: [fn(&Self, &ModelAlterDiff) -> Vec<Paired>; 5] = [
+            Self::alter_table_drop_foreign_keys,
+            Self::alter_table_drop_indexes,
+            Self::alter_table_columns,
+            Self::alter_table_create_indexes,
+            Self::alter_table_add_foreign_keys,
+        ];
+        for phase in phases {
+            for alter in &diff.alter_models {
+                for step in phase(self, alter) {
+                    down.record(&step);
+                    up.push(step.up);
+                }
             }
         }
 
@@ -622,8 +637,53 @@ impl PostgresSqlGenerator {
             .collect()
     }
 
-    /// Generate ALTER TABLE statements, each with its inverse.
+    /// The statements of `alter`, in the order [`Self::generate`] emits
+    /// them across tables: foreign key and index drops, columns, index
+    /// creates, foreign keys.
+    #[cfg(test)]
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let mut stmts = self.alter_table_drop_foreign_keys(alter);
+        stmts.extend(self.alter_table_drop_indexes(alter));
+        stmts.extend(self.alter_table_columns(alter));
+        stmts.extend(self.alter_table_create_indexes(alter));
+        stmts.extend(self.alter_table_add_foreign_keys(alter));
+        stmts
+    }
+
+    /// The first phase of `alter`: drop its foreign keys (only the name is
+    /// known).
+    fn alter_table_drop_foreign_keys(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        alter
+            .drop_foreign_keys
+            .iter()
+            .map(|name| {
+                Paired::irreversible(format!(
+                    "ALTER TABLE \"{}\" DROP CONSTRAINT IF EXISTS \"{}\";",
+                    alter.table_name, name
+                ))
+            })
+            .collect()
+    }
+
+    /// The second phase of `alter`: drop the indexes it drops (a UNIQUE
+    /// constraint's as a constraint) and the database's form of those it
+    /// changes, undone by creating them again.
+    fn alter_table_drop_indexes(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let mut stmts = Vec::new();
+        for index in &alter.drop_indexes {
+            stmts.push(Paired::irreversible(self.drop_index_of(index)));
+        }
+        for change in &alter.change_indexes {
+            stmts.push(Paired::reversible(
+                self.drop_index_of(&change.old),
+                self.create_index_of(&change.old),
+            ));
+        }
+        stmts
+    }
+
+    /// The third phase of `alter`: add, drop and alter its columns.
+    fn alter_table_columns(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let table = &alter.table_name;
         let mut stmts = Vec::new();
 
@@ -651,47 +711,37 @@ impl PostgresSqlGenerator {
             )));
         }
 
-        // Alter columns
         for field in &alter.alter_fields {
             stmts.extend(self.alter_column_steps(table, field));
         }
+        stmts
+    }
 
-        // Add indexes (a UNIQUE constraint's as a constraint)
+    /// The fourth phase of `alter`: create the indexes it adds and the
+    /// schema's form of those it changes (a UNIQUE constraint's as a
+    /// constraint), each undone by dropping it.
+    fn alter_table_create_indexes(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let mut stmts = Vec::new();
         for index in &alter.add_indexes {
             stmts.push(Paired::reversible(
                 self.create_index_of(index),
                 self.drop_index_of(index),
             ));
         }
-
-        // Drop indexes (a UNIQUE constraint's as a constraint).
-        for index in &alter.drop_indexes {
-            stmts.push(Paired::irreversible(self.drop_index_of(index)));
-        }
-
-        // Changed indexes: drop the database's and create the schema's;
-        // undone by dropping the new one and creating the old one again,
-        // as a constraint when it was one.
         for change in &alter.change_indexes {
-            stmts.push(Paired::reversible(
-                self.drop_index_of(&change.old),
-                self.create_index_of(&change.old),
-            ));
             stmts.push(Paired::reversible(
                 self.create_index_of(&change.new),
                 self.drop_index_of(&change.new),
             ));
         }
+        stmts
+    }
 
-        // Drop foreign keys: only the name is known.
-        for name in &alter.drop_foreign_keys {
-            stmts.push(Paired::irreversible(format!(
-                "ALTER TABLE \"{}\" DROP CONSTRAINT IF EXISTS \"{}\";",
-                table, name
-            )));
-        }
-
-        // Add foreign keys
+    /// The last phase of `alter`: add its foreign keys, each undone by
+    /// dropping it.
+    fn alter_table_add_foreign_keys(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
+        let mut stmts = Vec::new();
         for fk in &alter.add_foreign_keys {
             stmts.push(Paired::reversible(
                 format!(
@@ -705,7 +755,6 @@ impl PostgresSqlGenerator {
                 ),
             ));
         }
-
         stmts
     }
 
@@ -3274,6 +3323,71 @@ mod tests {
     /// A UNIQUE constraint's index is created, dropped and recreated (by
     /// a down) as the constraint, never with CREATE/DROP INDEX, which
     /// cannot drop it.
+    /// Across the alters of one migration, indexes and foreign keys are
+    /// dropped before any column changes, and created after: a type change
+    /// whose old index does not fit the new type, and a relation dropped
+    /// with the unique it referenced (in another table, altered first),
+    /// both apply.
+    #[test]
+    fn alters_drop_indexes_first_and_create_them_last() {
+        use crate::diff::{FieldAlterDiff, IndexChange};
+        let g = PostgresSqlGenerator;
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "Doc".into(),
+            table_name: "Doc".into(),
+            alter_fields: vec![FieldAlterDiff {
+                name: "body".into(),
+                column_name: "body".into(),
+                old_type: Some("TEXT".into()),
+                new_type: Some("INTEGER".into()),
+                old_nullable: Some(false),
+                new_nullable: None,
+                old_default: None,
+                new_default: None,
+            }],
+            change_indexes: vec![IndexChange {
+                old: IndexDiff {
+                    index_type: Some(prax_schema::ast::IndexType::Gin),
+                    ..IndexDiff::new("idx_Doc_body", "Doc", vec!["body".into()])
+                }
+                .with_opclass("gin_trgm_ops"),
+                new: IndexDiff::new("idx_Doc_body", "Doc", vec!["body".into()]),
+            }],
+            ..Default::default()
+        });
+        diff.alter_models.push(ModelAlterDiff {
+            name: "Org".into(),
+            table_name: "Org".into(),
+            drop_indexes: vec![
+                IndexDiff::new("Org_code_key", "Org", vec!["code".into()]).as_constraint(),
+            ],
+            ..Default::default()
+        });
+        diff.alter_models.push(ModelAlterDiff {
+            name: "Member".into(),
+            table_name: "Member".into(),
+            drop_fields: vec!["orgCode".into()],
+            drop_foreign_keys: vec!["member_org_fk".into()],
+            ..Default::default()
+        });
+        let up = g.generate(&diff).up;
+        let at = |needle: &str| {
+            up.find(needle)
+                .unwrap_or_else(|| panic!("{needle} not in:\n{up}"))
+        };
+        let drop_fk = at("DROP CONSTRAINT IF EXISTS \"member_org_fk\"");
+        let drop_unique = at("DROP CONSTRAINT IF EXISTS \"Org_code_key\"");
+        let drop_old = at("DROP INDEX IF EXISTS \"idx_Doc_body\"");
+        let retype = at("ALTER COLUMN \"body\" TYPE INTEGER");
+        let drop_column = at("DROP COLUMN IF EXISTS \"orgCode\"");
+        let create_new = at("CREATE INDEX \"idx_Doc_body\"");
+        assert!(drop_fk < drop_unique, "{up}");
+        assert!(drop_unique < retype && drop_old < retype, "{up}");
+        assert!(drop_fk < drop_column, "{up}");
+        assert!(retype < create_new, "{up}");
+    }
+
     #[test]
     fn test_postgres_constraint_indexes_stay_constraints() {
         use crate::diff::IndexChange;
