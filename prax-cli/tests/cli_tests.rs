@@ -5470,6 +5470,72 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A primary key change held back (a kept table's foreign key
+    /// references the old key) holds back the new key's column too: the
+    /// table is left without a half-applied key (no `uid` column); with
+    /// `--allow-destructive` all of it goes, and the next `dev` is a no-op.
+    #[tokio::test]
+    async fn a_held_back_primary_key_holds_back_its_new_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(
+            "model Org {\n  id      Int      @id @auto\n  members Member[]\n}\n\n\
+             model Member {\n  id    Int @id @auto\n  orgId Int\n  \
+             org   Org @relation(fields: [orgId], references: [id], map: \"member_org_fk\")\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file(
+            "model Org {\n  id  Int    @unique @auto\n  uid String @id @default(uuid())\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "uid", "--skip-seed"])
+            .assert()
+            .stdout(
+                predicate::str::contains("Change the primary key of table \"Org\"").and(
+                    predicate::str::contains(
+                        "Add column \"uid\" to table \"Org\" (a column of the primary key \
+                         change held back)",
+                    ),
+                ),
+            );
+        let columns: Vec<String> = p
+            .client()
+            .await
+            .query(
+                "SELECT column_name::text FROM information_schema.columns \
+                 WHERE table_schema = $1 AND table_name = 'Org' ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(columns, vec!["id".to_string()]);
+        assert!(primary_keys(&p).await.contains(&(
+            "Org".to_string(),
+            "Org_pkey".to_string(),
+            "id".to_string()
+        )));
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "uid",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        assert_eq!(
+            primary_keys(&p).await,
+            vec![("Org".to_string(), "Org_pkey".to_string(), "uid".to_string())]
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// One `dev` adds `slug @unique` to an existing `Org` and a new
     /// `Member` referencing it: the foreign key is added after the unique,
     /// the next `dev` is a no-op, and rollback undoes it all.

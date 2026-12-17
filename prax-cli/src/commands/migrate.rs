@@ -2190,28 +2190,99 @@ fn strip_destructive(
     for alter in &mut diff.alter_models {
         hold_back(&mut alter.drop_indexes, &mut notes);
     }
-    // Nor can a primary key one of them references change.
+    // Nor can a primary key one of them references change. The new key's
+    // columns this migration adds are held back with it (and the indexes
+    // and foreign keys on them), so no half of the change is applied.
+    let mut held_columns: Vec<(String, String)> = Vec::new();
     for alter in &mut diff.alter_models {
-        let Some(old) = alter
-            .primary_key
-            .as_ref()
-            .filter(|c| !c.is_rename())
-            .and_then(|c| c.old.as_ref())
-        else {
+        let Some(change) = alter.primary_key.as_ref().filter(|c| !c.is_rename()) else {
+            continue;
+        };
+        let Some(old) = change.old.as_ref() else {
             continue;
         };
         let mut columns = old.columns.clone();
         columns.sort();
-        if let Some((_, _, fk, table)) = kept_foreign_keys
+        let Some((_, _, fk, table)) = kept_foreign_keys
             .iter()
             .find(|(t, referenced, _, _)| *t == alter.table_name && *referenced == columns)
-        {
+        else {
+            continue;
+        };
+        notes.push(format!(
+            "Change the primary key of table \"{}\" (foreign key \"{fk}\" of table \
+             \"{table}\", which is kept, references it)",
+            alter.table_name
+        ));
+        let new_columns: Vec<String> = change
+            .new
+            .as_ref()
+            .map(|k| {
+                k.columns
+                    .iter()
+                    .filter(|c| !old.columns.contains(c))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        alter.primary_key = None;
+        let table_name = alter.table_name.clone();
+        alter.add_fields.retain(|field| {
+            if !new_columns.contains(&field.column_name) {
+                return true;
+            }
             notes.push(format!(
-                "Change the primary key of table \"{}\" (foreign key \"{fk}\" of table \
-                 \"{table}\", which is kept, references it)",
-                alter.table_name
+                "Add column \"{}\" to table \"{table_name}\" (a column of the primary key \
+                 change held back)",
+                field.column_name
             ));
-            alter.primary_key = None;
+            held_columns.push((table_name.clone(), field.column_name.clone()));
+            false
+        });
+    }
+    let held = |table: &str, columns: &[String]| {
+        columns
+            .iter()
+            .any(|c| held_columns.iter().any(|(t, h)| t == table && h == c))
+    };
+    if !held_columns.is_empty() {
+        for alter in &mut diff.alter_models {
+            let table = alter.table_name.clone();
+            alter.add_indexes.retain(|index| {
+                if !held(&table, &index.columns) {
+                    return true;
+                }
+                notes.push(format!(
+                    "Create index \"{}\" on table \"{table}\" (on a column held back)",
+                    index.name
+                ));
+                false
+            });
+            alter.add_foreign_keys.retain(|fk| {
+                if !held(&table, &fk.columns) && !held(&fk.referenced_table, &fk.referenced_columns)
+                {
+                    return true;
+                }
+                notes.push(format!(
+                    "Add foreign key \"{}\" to table \"{table}\" (on a column held back)",
+                    fk.constraint_name
+                ));
+                false
+            });
+        }
+        for model in &mut diff.create_models {
+            let table = model.table_name.clone();
+            model.foreign_keys.retain(|fk| {
+                if !held(&fk.referenced_table, &fk.referenced_columns) {
+                    return true;
+                }
+                notes.push(format!(
+                    "Add foreign key \"{}\" to table \"{table}\" (it references a column \
+                     held back)",
+                    fk.constraint_name
+                ));
+                false
+            });
         }
     }
     for name in std::mem::take(&mut diff.drop_enums) {
@@ -3231,6 +3302,17 @@ mod tests {
             notes.iter().any(|n| n
                 == "Change the primary key of table \"Org\" (foreign key \"m_org\" of table \
                     \"Member\", which is kept, references it)"),
+            "{notes:?}"
+        );
+        // The new key's column is held back with it: no half-applied key.
+        assert!(
+            org(&diff).is_none_or(|a| a.add_fields.is_empty()),
+            "{diff:#?}"
+        );
+        assert!(
+            notes.iter().any(|n| n
+                == "Add column \"uid\" to table \"Org\" (a column of the primary key change \
+                    held back)"),
             "{notes:?}"
         );
     }
