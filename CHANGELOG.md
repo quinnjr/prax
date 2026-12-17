@@ -365,13 +365,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `--rolled-back` or `--checksum`.
 
 - **migrate**: `ModelAlterDiff` gains `change_indexes: Vec<IndexChange>`
-  (an index recreated because its definition changed), `IndexDiff` gains
-  `opclass`, `default_opclass`, `predicate` and `nulls_not_distinct`, and
-  `introspect::IndexInfo` gains `opclass`, `default_opclass`, `predicate`,
-  `nulls_not_distinct` and `options` (it now derives `Default`). In
-  prax-query, `introspection::IndexInfo` gains `nulls_not_distinct` and
-  `options`, and `IndexColumn` gains `opclass` and `opclass_is_default`.
-  Code building these by hand needs the fields.
+  (an index recreated because its definition changed), and its
+  `drop_indexes` is now `Vec<IndexDiff>` (the dropped indexes as the
+  database has them, so a UNIQUE constraint's is dropped as a constraint),
+  not their names. `IndexDiff` gains `opclasses` and `default_opclasses`
+  (one operator class for every column, or one per column; see
+  `column_opclasses`), `predicate`, `nulls_not_distinct` and `constraint`
+  (a UNIQUE constraint's index), and `introspect::IndexInfo` gains
+  `opclasses`, `default_opclasses`, `predicate`, `nulls_not_distinct`,
+  `options` and `is_constraint` (it now derives `Default`). In
+  prax-query, `introspection::IndexInfo` gains `nulls_not_distinct`,
+  `options` and `is_constraint`, and `IndexColumn` gains `opclass` and
+  `opclass_is_default`. Code building these by hand needs the fields.
 
 ### Added
 
@@ -379,18 +384,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (generated, introspected, compared, recreated when changed): `type:`
   (`BTree`, `Hash`, `Gin`, `Gist`, `SpGist`, `Brin`, `Hnsw`, `IvfFlat`),
   `ops:` (a pgvector distance or any operator class, e.g.
-  `jsonb_path_ops`), `where:` (partial indexes and partial uniques),
+  `jsonb_path_ops`: one for every column, or a list of one per column,
+  `ops: [int4_ops, gin_trgm_ops]`), `where:` (partial indexes and partial
+  uniques),
   `nulls: NotDistinct`, and `m:`, `ef_construction:`, `lists:`. An option
   the database cannot honour, or a malformed one, is an error naming the
   model and the index. Changing an index's method, operator class,
-  predicate or parameters drops and recreates it, reversibly. MySQL,
-  SQLite and SQL Server alters now also create added indexes.
+  predicate or parameters drops and recreates it, reversibly; a UNIQUE
+  constraint is dropped and restored as a constraint, and one a foreign
+  key references is not recreated (`dev` stops, naming the foreign key).
+  Indexes pair one to one, so two indexes on the same columns (a B-tree
+  and a partial one, HNSW cosine and inner product) stay two. A pgvector
+  parameter left out compares as pgvector's default (`m` 16,
+  `ef_construction` 64, `lists` 100). A well-known operator class on a
+  column of another type (`gin_trgm_ops` on an `Int`) is an error naming
+  the column. GiST and SP-GiST are exercised end to end. MySQL, SQLite
+  and SQL Server alters now also create added indexes.
 - **migrate**: SQL-expression defaults (`@default(dbgenerated(...))`,
   `now() + interval '1 day'`, casts, arithmetic) and partial index
   predicates are compared in PostgreSQL's own form, rendered in one
   rolled-back round trip, so `dev` converges on expressions PostgreSQL
   rewrites (`CanonicalForms`, `canonical_requests`). Offline they are
-  compared as written.
+  compared as written. The rendering resolves names in `[migrate].schema`
+  first (it need not be on the connection's `search_path`) and waits at
+  most 5 s for a lock and 10 s for a statement
+  (`CANONICAL_LOCK_TIMEOUT_MS`, `CANONICAL_STATEMENT_TIMEOUT_MS`); past
+  that `dev` warns and compares as written.
 - **cli**: `prax migrate diff --from-empty` prints the schema's full DDL
   without connecting to the database (e.g. for squashing migrations).
 
@@ -495,6 +514,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: a single-column `@@unique` converges (the second `dev`
+  failed with 42P07: the database's constraint reads back as a field-level
+  `@unique`, which the differ did not see as an index); adding or removing
+  `@unique` on an existing column now creates or drops the UNIQUE
+  constraint (it was ignored).
+- **cli**: `migrate dev` removes the migration directory it generated when
+  that migration fails to apply (unless a step of it was applied), and
+  shows its SQL with the error.
+- **cli**: the generated-client compile test builds under
+  `CARGO_TARGET_DIR` when it is set.
 - **schema**: list defaults validate for every element type
   (`Boolean[] @default([true, false])`, `DateTime[]`, `Bytes[]`, `Uuid[]`),
   and Boolean list defaults converge.
