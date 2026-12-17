@@ -82,6 +82,7 @@ fn example_basic_table(generator: &DuckDbSqlGenerator) {
             },
         ],
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -154,6 +155,7 @@ fn example_analytical_types(generator: &DuckDbSqlGenerator) {
             },
         ],
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -245,6 +247,7 @@ fn example_enums_and_views(generator: &DuckDbSqlGenerator) {
             },
         ],
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -329,6 +332,7 @@ fn example_warnings(generator: &DuckDbSqlGenerator) {
         }],
         drop_foreign_keys: vec![],
         rename_foreign_keys: Vec::new(),
+        primary_key: None,
     });
 
     let migration = generator.generate(&diff);

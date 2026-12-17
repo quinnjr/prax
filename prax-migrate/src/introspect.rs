@@ -514,6 +514,36 @@ impl SchemaBuilder {
             model.add_field(self.build_field(column, &pk_columns, &unique_columns)?);
         }
 
+        // On PostgreSQL the primary key's own name is read too: `@@id`
+        // over its columns, in key order, with `map:` naming it, so a key
+        // the schema names differently is renamed.
+        if self.postgres_native_types
+            && let Some(key) = constraints
+                .iter()
+                .find(|c| c.constraint_type == "PRIMARY KEY" && !c.columns.is_empty())
+        {
+            model.attributes.push(Attribute::new(
+                Ident::new("id", span),
+                vec![
+                    AttributeArg::positional(
+                        AttributeValue::FieldRefList(
+                            key.columns
+                                .iter()
+                                .map(|c| field_name_for_column(c).into())
+                                .collect(),
+                        ),
+                        span,
+                    ),
+                    AttributeArg::named(
+                        Ident::new("map", span),
+                        AttributeValue::String(key.name.clone()),
+                        span,
+                    ),
+                ],
+                span,
+            ));
+        }
+
         // Synthesize relation fields from foreign key constraints.
         for fk in constraints.iter().filter(|c| {
             c.constraint_type == "FOREIGN KEY"

@@ -2125,7 +2125,8 @@ pub fn generate_migration_sql(
 /// Whatever depends on something held back is held back with it, so the
 /// migration never fails on a dependency it leaves in place: a table kept
 /// keeps its foreign keys (read from `source`, the database's schema), so a
-/// unique index one of them references is not dropped either.
+/// unique index one of them references is not dropped either, nor a
+/// primary key one of them references changed.
 ///
 /// `alter_views` is intentionally **kept**: a view alter recreates the view
 /// (drop + create), but views hold no data, so recreation is non-destructive
@@ -2187,6 +2188,30 @@ fn strip_destructive(
     hold_back(&mut diff.drop_indexes, &mut notes);
     for alter in &mut diff.alter_models {
         hold_back(&mut alter.drop_indexes, &mut notes);
+    }
+    // Nor can a primary key one of them references change.
+    for alter in &mut diff.alter_models {
+        let Some(old) = alter
+            .primary_key
+            .as_ref()
+            .filter(|c| !c.is_rename())
+            .and_then(|c| c.old.as_ref())
+        else {
+            continue;
+        };
+        let mut columns = old.columns.clone();
+        columns.sort();
+        if let Some((_, _, fk, table)) = kept_foreign_keys
+            .iter()
+            .find(|(t, referenced, _, _)| *t == alter.table_name && *referenced == columns)
+        {
+            notes.push(format!(
+                "Change the primary key of table \"{}\" (foreign key \"{fk}\" of table \
+                 \"{table}\", which is kept, references it)",
+                alter.table_name
+            ));
+            alter.primary_key = None;
+        }
     }
     for name in std::mem::take(&mut diff.drop_enums) {
         notes.push(format!("Drop enum \"{name}\""));
@@ -3034,6 +3059,7 @@ mod tests {
                 add_foreign_keys: Vec::new(),
                 drop_foreign_keys: vec![foreign_key("fk_old")],
                 rename_foreign_keys: Vec::new(),
+                primary_key: None,
             }],
             ..Default::default()
         };
@@ -3159,6 +3185,55 @@ mod tests {
         );
     }
 
+    /// A table kept (its drop held back) keeps its foreign key, so the
+    /// primary key it references cannot change either: held back with a
+    /// note naming the foreign key.
+    #[test]
+    fn a_primary_key_a_kept_table_references_is_held_back() {
+        use prax_migrate::{PrimaryKeyChange, PrimaryKeyDiff, SchemaDiff, SchemaDiffer};
+        let source = parse(
+            "model Org {\n  id Int @id @auto\n  members Member[]\n}\n\
+             model Member {\n  id Int @id @auto\n  orgId Int\n  \
+             org Org @relation(fields: [orgId], references: [id], map: \"m_org\")\n}\n",
+        );
+        let target =
+            parse("model Org {\n  id Int @unique @auto\n  uid String @id @default(uuid())\n}\n");
+        let mut diff: SchemaDiff = SchemaDiffer::new(target)
+            .with_source(source.clone())
+            .diff()
+            .unwrap();
+        let org = |diff: &SchemaDiff| {
+            diff.alter_models
+                .iter()
+                .find(|a| a.table_name == "Org")
+                .cloned()
+        };
+        assert_eq!(
+            org(&diff).unwrap().primary_key,
+            Some(PrimaryKeyChange {
+                old: Some(PrimaryKeyDiff {
+                    name: "Org_pkey".into(),
+                    columns: vec!["id".into()],
+                }),
+                new: Some(PrimaryKeyDiff {
+                    name: "Org_pkey".into(),
+                    columns: vec!["uid".into()],
+                }),
+            })
+        );
+        let notes = strip_destructive(&mut diff, Some(&source));
+        assert!(
+            org(&diff).is_none_or(|a| a.primary_key.is_none()),
+            "{diff:#?}"
+        );
+        assert!(
+            notes.iter().any(|n| n
+                == "Change the primary key of table \"Org\" (foreign key \"m_org\" of table \
+                    \"Member\", which is kept, references it)"),
+            "{notes:?}"
+        );
+    }
+
     #[test]
     fn test_strip_destructive_notes_cover_every_category() {
         use prax_migrate::{EnumAlterDiff, IndexDiff, ModelAlterDiff, ProcedureDiff, SchemaDiff};
@@ -3186,6 +3261,7 @@ mod tests {
                 add_foreign_keys: Vec::new(),
                 drop_foreign_keys: vec![foreign_key("fk")],
                 rename_foreign_keys: Vec::new(),
+                primary_key: None,
             }],
             procedures: Some(ProcedureDiff {
                 drop: vec!["p".into()],

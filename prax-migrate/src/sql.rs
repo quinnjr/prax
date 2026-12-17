@@ -395,25 +395,19 @@ impl PostgresSqlGenerator {
         // taken) and before the creates (a name a renamed index frees can
         // be taken by a new one).
         type Phase = fn(&PostgresSqlGenerator, &ModelAlterDiff) -> Vec<Paired>;
-        let rest: [Phase; 2] = [Self::alter_table_columns, Self::alter_table_create_indexes];
+        let rest: [Phase; 3] = [
+            Self::alter_table_columns,
+            Self::alter_table_add_primary_key,
+            Self::alter_table_create_indexes,
+        ];
         let mut steps = Vec::new();
         for alter in &diff.alter_models {
             steps.extend(self.alter_table_drop_foreign_keys(alter, diff));
         }
-        steps.extend(rename_steps(
-            diff.alter_models.iter().flat_map(|a| {
-                a.rename_foreign_keys.iter().map(|r| {
-                    (
-                        a.table_name.as_str(),
-                        r.old.constraint_name.clone(),
-                        r.new.constraint_name.clone(),
-                    )
-                })
-            }),
-            |table, from, to| {
-                format!("ALTER TABLE \"{table}\" RENAME CONSTRAINT \"{from}\" TO \"{to}\";")
-            },
-        ));
+        for alter in &diff.alter_models {
+            steps.extend(self.alter_table_drop_primary_key(alter));
+        }
+        steps.extend(self.rename_constraint_steps(&diff.alter_models));
         for alter in &diff.alter_models {
             steps.extend(self.alter_table_drop_indexes(alter));
         }
@@ -590,7 +584,10 @@ impl PostgresSqlGenerator {
                 .iter()
                 .map(|c| format!("\"{}\"", c))
                 .collect();
-            columns.push(format!("PRIMARY KEY ({})", pk_cols.join(", ")));
+            columns.push(match &model.primary_key_name {
+                Some(name) => format!("CONSTRAINT \"{name}\" PRIMARY KEY ({})", pk_cols.join(", ")),
+                None => format!("PRIMARY KEY ({})", pk_cols.join(", ")),
+            });
         }
 
         // Add unique constraints
@@ -700,7 +697,9 @@ impl PostgresSqlGenerator {
             parts.push(sql_type);
         }
 
-        if !field.nullable && !field.is_primary_key {
+        // A primary key column is NOT NULL whether or not the key is
+        // declared with it (a column added for a new key is).
+        if !field.nullable || field.is_primary_key {
             parts.push("NOT NULL".to_string());
         }
 
@@ -735,21 +734,12 @@ impl PostgresSqlGenerator {
     #[cfg(test)]
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let mut stmts = self.alter_table_drop_foreign_keys(alter, &SchemaDiff::default());
-        stmts.extend(rename_steps(
-            alter.rename_foreign_keys.iter().map(|r| {
-                (
-                    alter.table_name.as_str(),
-                    r.old.constraint_name.clone(),
-                    r.new.constraint_name.clone(),
-                )
-            }),
-            |table, from, to| {
-                format!("ALTER TABLE \"{table}\" RENAME CONSTRAINT \"{from}\" TO \"{to}\";")
-            },
-        ));
+        stmts.extend(self.alter_table_drop_primary_key(alter));
+        stmts.extend(self.rename_constraint_steps(std::slice::from_ref(alter)));
         stmts.extend(self.alter_table_drop_indexes(alter));
         stmts.extend(self.rename_index_steps(std::slice::from_ref(alter)));
         stmts.extend(self.alter_table_columns(alter));
+        stmts.extend(self.alter_table_add_primary_key(alter));
         stmts.extend(self.alter_table_create_indexes(alter));
         stmts.extend(self.alter_table_add_foreign_keys(alter));
         stmts
@@ -799,6 +789,80 @@ impl PostgresSqlGenerator {
                 }
             })
             .collect()
+    }
+
+    /// Drop the primary key `alter` replaces (not one it only renames),
+    /// added back by the down when its columns still exist after the
+    /// migration, else irreversible. The foreign keys referencing it are
+    /// dropped before (see [`crate::diff::PrimaryKeyChange`]).
+    fn alter_table_drop_primary_key(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let Some(change) = alter.primary_key.as_ref().filter(|c| !c.is_rename()) else {
+            return Vec::new();
+        };
+        let Some(old) = &change.old else {
+            return Vec::new();
+        };
+        let drop = format!(
+            "ALTER TABLE \"{}\" DROP CONSTRAINT IF EXISTS \"{}\";",
+            alter.table_name, old.name
+        );
+        if old.columns.iter().any(|c| alter.drop_fields.contains(c)) {
+            vec![Paired::irreversible(drop)]
+        } else {
+            vec![Paired::reversible(
+                drop,
+                self.add_primary_key(&alter.table_name, old),
+            )]
+        }
+    }
+
+    /// Add the primary key `alter` declares in place of the database's,
+    /// once its columns exist, undone by dropping it.
+    fn alter_table_add_primary_key(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let Some(change) = alter.primary_key.as_ref().filter(|c| !c.is_rename()) else {
+            return Vec::new();
+        };
+        let Some(new) = &change.new else {
+            return Vec::new();
+        };
+        vec![Paired::reversible(
+            self.add_primary_key(&alter.table_name, new),
+            format!(
+                "ALTER TABLE \"{}\" DROP CONSTRAINT IF EXISTS \"{}\";",
+                alter.table_name, new.name
+            ),
+        )]
+    }
+
+    /// `ALTER TABLE ... ADD CONSTRAINT ... PRIMARY KEY (...)`.
+    fn add_primary_key(&self, table: &str, key: &crate::diff::PrimaryKeyDiff) -> String {
+        let columns: Vec<String> = key.columns.iter().map(|c| format!("\"{c}\"")).collect();
+        format!(
+            "ALTER TABLE \"{table}\" ADD CONSTRAINT \"{}\" PRIMARY KEY ({});",
+            key.name,
+            columns.join(", ")
+        )
+    }
+
+    /// Rename the foreign keys and primary keys of `alters` the schema
+    /// names differently (`ALTER TABLE ... RENAME CONSTRAINT`, which
+    /// renames a primary key's index too), each renamed back by the down.
+    fn rename_constraint_steps(&self, alters: &[ModelAlterDiff]) -> Vec<Paired> {
+        let renames = alters.iter().flat_map(|a| {
+            let keys = a
+                .primary_key
+                .iter()
+                .filter(|c| c.is_rename())
+                .filter_map(|c| Some((c.old.as_ref()?.name.clone(), c.new.as_ref()?.name.clone())));
+            a.rename_foreign_keys
+                .iter()
+                .map(|r| (r.old.constraint_name.clone(), r.new.constraint_name.clone()))
+                .chain(keys)
+                .map(|(from, to)| (a.table_name.as_str(), from, to))
+        });
+        rename_steps(renames, |table, from, to| {
+            format!("ALTER TABLE \"{table}\" RENAME CONSTRAINT \"{from}\" TO \"{to}\";")
+        })
     }
 
     /// The second phase of `alter`: drop the indexes it drops (a UNIQUE
@@ -1424,6 +1488,27 @@ impl MySqlGenerator {
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let table = &alter.table_name;
         let mut stmts = Vec::new();
+        let add_key = |key: &crate::diff::PrimaryKeyDiff| {
+            let columns: Vec<String> = key.columns.iter().map(|c| format!("`{c}`")).collect();
+            format!(
+                "ALTER TABLE `{table}` ADD PRIMARY KEY ({});",
+                columns.join(", ")
+            )
+        };
+        let drop_key = format!("ALTER TABLE `{table}` DROP PRIMARY KEY;");
+        // A primary key that changes (MySQL's is always `PRIMARY`, so
+        // never renamed): the old one dropped first, added back by the
+        // down unless one of its columns is dropped.
+        let key_change = alter.primary_key.as_ref().filter(|c| !c.is_rename());
+        if let Some(old) = key_change.and_then(|c| c.old.as_ref()) {
+            stmts.push(
+                if old.columns.iter().any(|c| alter.drop_fields.contains(c)) {
+                    Paired::irreversible(drop_key.clone())
+                } else {
+                    Paired::reversible(drop_key.clone(), add_key(old))
+                },
+            );
+        }
 
         // Add columns (dropping one drops its indexes with it)
         for field in &alter.add_fields {
@@ -1455,6 +1540,11 @@ impl MySqlGenerator {
                     .into_iter()
                     .map(Paired::irreversible),
             );
+        }
+
+        // The new primary key, once its columns exist.
+        if let Some(new) = key_change.and_then(|c| c.new.as_ref()) {
+            stmts.push(Paired::reversible(add_key(new), drop_key));
         }
 
         // Indexes: added ones are dropped by the down, dropped ones
@@ -1750,6 +1840,13 @@ impl SqliteGenerator {
                     "Renaming foreign key '{}' of table '{}' to '{}' requires a table rebuild - \
                      SQLite cannot alter the constraints of an existing table",
                     rename.old.constraint_name, alter.table_name, rename.new.constraint_name
+                ));
+            }
+            if alter.primary_key.is_some() {
+                warnings.push(format!(
+                    "Changing the primary key of table '{}' requires a table rebuild - SQLite \
+                     cannot alter the constraints of an existing table, so it is not applied",
+                    alter.table_name
                 ));
             }
 
@@ -2369,6 +2466,35 @@ impl MssqlGenerator {
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let table = &alter.table_name;
         let mut stmts = Vec::new();
+        // A primary key that changes: the old one (whatever the server
+        // named it) dropped first, added back by the down as `PK_<table>`
+        // unless one of its columns is dropped; the new one added as
+        // `PK_<table>` once its columns exist.
+        let add_key = |key: &crate::diff::PrimaryKeyDiff| {
+            let columns: Vec<String> = key.columns.iter().map(|c| format!("[{c}]")).collect();
+            format!(
+                "ALTER TABLE [{table}] ADD CONSTRAINT [PK_{table}] PRIMARY KEY ({});",
+                columns.join(", ")
+            )
+        };
+        let key_change = alter.primary_key.as_ref().filter(|c| !c.is_rename());
+        if let Some(old) = key_change.and_then(|c| c.old.as_ref()) {
+            let literal = |text: &str| text.replace('\'', "''");
+            let drop = format!(
+                "DECLARE @prax_drop_pk nvarchar(max) = (SELECT N'ALTER TABLE {b} DROP \
+                 CONSTRAINT ' + QUOTENAME(name) FROM sys.key_constraints WHERE type = 'PK' AND \
+                 parent_object_id = OBJECT_ID(N'{b}')); IF @prax_drop_pk IS NOT NULL EXEC \
+                 sp_executesql @prax_drop_pk;",
+                b = literal(&format!("[{}]", table.replace(']', "]]"))),
+            );
+            stmts.push(
+                if old.columns.iter().any(|c| alter.drop_fields.contains(c)) {
+                    Paired::irreversible(drop)
+                } else {
+                    Paired::reversible(drop, add_key(old))
+                },
+            );
+        }
 
         // Add columns
         for field in &alter.add_fields {
@@ -2405,6 +2531,13 @@ impl MssqlGenerator {
                     .into_iter()
                     .map(Paired::irreversible),
             );
+        }
+
+        if let Some(new) = key_change.and_then(|c| c.new.as_ref()) {
+            stmts.push(Paired::reversible(
+                add_key(new),
+                format!("ALTER TABLE [{table}] DROP CONSTRAINT [PK_{table}];"),
+            ));
         }
 
         // Indexes: added ones are dropped by the down, dropped ones
@@ -2707,6 +2840,17 @@ impl DuckDbSqlGenerator {
             for step in self.alter_table_steps(alter) {
                 down.record(&step);
                 up.push(step.up);
+            }
+        }
+
+        // DuckDB cannot change a table's primary key.
+        for alter in &diff.alter_models {
+            if alter.primary_key.is_some() {
+                warnings.push(format!(
+                    "Changing the primary key of table '{}' is not supported by DuckDB - \
+                     recreate the table to change it; it is not applied",
+                    alter.table_name
+                ));
             }
         }
 
@@ -3164,6 +3308,7 @@ mod tests {
                 add_foreign_keys: vec![],
                 drop_foreign_keys: vec![],
                 rename_foreign_keys: Vec::new(),
+                primary_key: None,
             });
             diff.timescale.changes.push(TimescaleChange::ungated(
                 TimescaleChangeKind::ReplaceRetentionPolicy {
@@ -3405,6 +3550,7 @@ mod tests {
                 },
             ],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
@@ -3512,6 +3658,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         };
 
         let stmts = generator.alter_table(&alter);
@@ -3583,6 +3730,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
         let sql = PostgresSqlGenerator.generate(&diff);
         assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
@@ -3982,6 +4130,150 @@ mod tests {
         assert!(mssql.irreversible.is_empty(), "{:?}", mssql.irreversible);
     }
 
+    fn key_field(name: &str, sql_type: &str) -> FieldDiff {
+        FieldDiff {
+            name: name.into(),
+            column_name: name.into(),
+            sql_type: sql_type.into(),
+            nullable: false,
+            default: None,
+            is_primary_key: true,
+            is_auto_increment: false,
+            is_unique: false,
+            vector: None,
+            enum_name: None,
+            generated: None,
+        }
+    }
+
+    /// An `@id` column is NOT NULL when created and when added, and a
+    /// named key is created under its name.
+    #[test]
+    fn primary_key_columns_are_not_null_and_keys_named() {
+        let g = PostgresSqlGenerator;
+        let model = ModelDiff {
+            name: "T".into(),
+            table_name: "T".into(),
+            fields: vec![key_field("id", "INTEGER")],
+            primary_key: vec!["id".into()],
+            primary_key_name: Some("t_pk".into()),
+            indexes: Vec::new(),
+            unique_constraints: Vec::new(),
+            foreign_keys: Vec::new(),
+        };
+        assert_eq!(
+            g.create_table(&model),
+            "CREATE TABLE \"T\" (\n    \"id\" INTEGER NOT NULL,\n    \
+             CONSTRAINT \"t_pk\" PRIMARY KEY (\"id\")\n);"
+        );
+        assert_eq!(
+            g.create_table(&ModelDiff {
+                primary_key_name: None,
+                ..model
+            }),
+            "CREATE TABLE \"T\" (\n    \"id\" INTEGER NOT NULL,\n    PRIMARY KEY (\"id\")\n);"
+        );
+    }
+
+    /// A primary key moved to another column: the old key is dropped
+    /// before the columns change and the new one added after them (the
+    /// down reverses both); a key renamed is renamed.
+    #[test]
+    fn a_changed_primary_key_is_dropped_and_added() {
+        use crate::diff::{PrimaryKeyChange, PrimaryKeyDiff};
+        let key = |name: &str, column: &str| PrimaryKeyDiff {
+            name: name.into(),
+            columns: vec![column.into()],
+        };
+        let mut uid = key_field("uid", "TEXT");
+        uid.default = Some("gen_random_uuid()".into());
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "T".into(),
+            table_name: "T".into(),
+            add_fields: vec![uid],
+            primary_key: Some(PrimaryKeyChange {
+                old: Some(key("T_pkey", "id")),
+                new: Some(key("T_pkey", "uid")),
+            }),
+            ..Default::default()
+        });
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE \"T\" DROP CONSTRAINT IF EXISTS \"T_pkey\";\n\n\
+             ALTER TABLE \"T\" ADD COLUMN \"uid\" TEXT NOT NULL DEFAULT gen_random_uuid();\n\n\
+             ALTER TABLE \"T\" ADD CONSTRAINT \"T_pkey\" PRIMARY KEY (\"uid\");"
+        );
+        assert_eq!(
+            sql.down,
+            "ALTER TABLE \"T\" DROP CONSTRAINT IF EXISTS \"T_pkey\";\n\n\
+             ALTER TABLE \"T\" DROP COLUMN IF EXISTS \"uid\";\n\n\
+             ALTER TABLE \"T\" ADD CONSTRAINT \"T_pkey\" PRIMARY KEY (\"id\");"
+        );
+        let mysql = MySqlGenerator.generate(&diff);
+        assert!(
+            mysql.up.starts_with("ALTER TABLE `T` DROP PRIMARY KEY;")
+                && mysql
+                    .up
+                    .ends_with("ALTER TABLE `T` ADD PRIMARY KEY (`uid`);"),
+            "{}",
+            mysql.up
+        );
+        let mssql = MssqlGenerator.generate(&diff);
+        assert!(
+            mssql.up.contains("sys.key_constraints")
+                && mssql
+                    .up
+                    .contains("ALTER TABLE [T] ADD CONSTRAINT [PK_T] PRIMARY KEY ([uid]);"),
+            "{}",
+            mssql.up
+        );
+        assert!(
+            SqliteGenerator
+                .generate(&diff)
+                .warnings
+                .iter()
+                .any(|w| w.contains("primary key of table 'T'"))
+        );
+        assert!(
+            DuckDbSqlGenerator
+                .generate(&diff)
+                .warnings
+                .iter()
+                .any(|w| w.contains("primary key of table 'T'"))
+        );
+
+        // The old key's column dropped: its key cannot come back.
+        diff.alter_models[0].drop_fields = vec!["id".into()];
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert!(
+            sql.irreversible.iter().any(|s| s.contains("T_pkey")),
+            "{:?}",
+            sql.irreversible
+        );
+
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "T".into(),
+            table_name: "T".into(),
+            primary_key: Some(PrimaryKeyChange {
+                old: Some(key("T_pkey", "id")),
+                new: Some(key("t_pk", "id")),
+            }),
+            ..Default::default()
+        });
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE \"T\" RENAME CONSTRAINT \"T_pkey\" TO \"t_pk\";"
+        );
+        assert_eq!(
+            sql.down,
+            "ALTER TABLE \"T\" RENAME CONSTRAINT \"t_pk\" TO \"T_pkey\";"
+        );
+    }
+
     /// A dropped foreign key loses no data: the down adds it back, with
     /// its actions, when its columns and the ones it references still
     /// exist; when one of them is dropped too, it is irreversible.
@@ -4088,6 +4380,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
         let sql = g.generate(&diff);
         assert_eq!(
@@ -4142,6 +4435,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
         let sql = PostgresSqlGenerator.generate(&diff);
         assert!(sql.down.ends_with(create), "{}", sql.down);
@@ -4386,6 +4680,7 @@ mod tests {
                 generated: None,
             }],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
@@ -4563,6 +4858,7 @@ mod tests {
                 generated: None,
             }],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
@@ -4603,6 +4899,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -4652,6 +4949,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -4693,6 +4991,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -4721,6 +5020,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -4808,6 +5108,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -4872,6 +5173,7 @@ mod tests {
                 },
             ],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
@@ -4962,6 +5264,7 @@ mod tests {
                 },
             ],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
@@ -5010,6 +5313,7 @@ mod tests {
                 generated: None,
             }],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
@@ -5108,6 +5412,7 @@ mod tests {
                 generated: None,
             }],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
@@ -5263,6 +5568,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -5312,6 +5618,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -5354,6 +5661,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -5415,6 +5723,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -5464,6 +5773,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -5506,6 +5816,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -5555,6 +5866,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -5604,6 +5916,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -5646,6 +5959,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let sql = generator.generate(&diff);
@@ -5692,6 +6006,7 @@ mod tests {
                 generated: None,
             }],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: refs
@@ -6146,6 +6461,7 @@ mod duckdb_tests {
                 },
             ],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
@@ -6192,6 +6508,7 @@ mod duckdb_tests {
                 },
             ],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
@@ -6242,6 +6559,7 @@ mod duckdb_tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         };
 
         let statements = generator.alter_table(&alter);
@@ -6266,6 +6584,7 @@ mod duckdb_tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let migration = generator.generate(&diff);
@@ -6301,6 +6620,7 @@ mod duckdb_tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let migration = generator.generate(&diff);
@@ -6428,6 +6748,7 @@ mod duckdb_tests {
             }],
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         });
 
         let migration = generator.generate(&diff);
@@ -6465,6 +6786,7 @@ mod duckdb_tests {
             }],
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         };
 
         let stmts = generator.alter_table(&alter);
@@ -6683,6 +7005,7 @@ mod down_inverse_tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            primary_key: None,
         }
     }
 
@@ -6695,6 +7018,7 @@ mod down_inverse_tests {
             table_name: table.to_string(),
             fields: vec![id],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),

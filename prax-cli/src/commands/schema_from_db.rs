@@ -219,7 +219,12 @@ fn map_constraints(table: &TableInfo) -> Vec<ConstraintInfo> {
 
     if !table.primary_key.is_empty() {
         constraints.push(ConstraintInfo {
-            name: format!("{}_pkey", table.name),
+            // The primary key's index carries the constraint's name.
+            name: table
+                .indexes
+                .iter()
+                .find(|i| i.is_primary)
+                .map_or_else(|| format!("{}_pkey", table.name), |i| i.name.clone()),
             constraint_type: "PRIMARY KEY".to_string(),
             table_name: table.name.clone(),
             columns: table.primary_key.clone(),

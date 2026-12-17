@@ -141,6 +141,7 @@ mod tests {
                 generated: None,
             }],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),

@@ -20,7 +20,11 @@ prax migrate dev --name add_user_roles --create-only
 # CASCADE). Foreign keys are compared on their whole definition (columns,
 # referenced table and columns, onDelete/onUpdate): one that changes is
 # dropped and added again, and one with the same definition under another
-# name (a raw-SQL <table>_<column>_fkey) is renamed. Foreign keys
+# name (a raw-SQL <table>_<column>_fkey) is renamed. The primary key is
+# compared too (its columns, and its name: <table>_pkey, or map: on @id or
+# @@id): one that moves is dropped and added (an @id column is always NOT
+# NULL), the foreign keys referencing its old columns dropped first and added
+# again after; one renamed is renamed. Foreign keys
 # are added after every table, column and unique the migration creates, so
 # a new table can reference a unique added in the same migration. Dropping
 # an index, a unique or a foreign key loses no data, so it needs no

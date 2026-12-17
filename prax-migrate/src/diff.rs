@@ -316,6 +316,10 @@ pub struct ModelDiff {
     pub fields: Vec<FieldDiff>,
     /// Primary key columns.
     pub primary_key: Vec<String>,
+    /// The primary key constraint's name when the schema names it
+    /// (`@@id(..., map: "...")` or `@id(map: "...")`); `None` leaves it to
+    /// the database (`<table>_pkey` on PostgreSQL).
+    pub primary_key_name: Option<String>,
     /// Indexes.
     pub indexes: Vec<IndexDiff>,
     /// Unique constraints.
@@ -362,6 +366,40 @@ pub struct ModelAlterDiff {
     /// definition: renamed (`ALTER TABLE ... RENAME CONSTRAINT`),
     /// reversibly. `old` carries the database's name, `new` the schema's.
     pub rename_foreign_keys: Vec<ForeignKeyRename>,
+    /// The primary key, when its columns or its name change.
+    pub primary_key: Option<PrimaryKeyChange>,
+}
+
+/// A table's primary key constraint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryKeyDiff {
+    /// Constraint name.
+    pub name: String,
+    /// Columns, in key order.
+    pub columns: Vec<String>,
+}
+
+/// A primary key that changes: `old` (the database's) is dropped and `new`
+/// (the schema's) added, unless only the name changes, which renames it.
+/// The foreign keys that reference the old key's columns (in other tables
+/// too) are dropped first and added again after.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryKeyChange {
+    /// The primary key the database has, if any.
+    pub old: Option<PrimaryKeyDiff>,
+    /// The primary key the schema declares, if any.
+    pub new: Option<PrimaryKeyDiff>,
+}
+
+impl PrimaryKeyChange {
+    /// Whether only the name changes (same columns): a rename.
+    #[must_use]
+    pub fn is_rename(&self) -> bool {
+        match (&self.old, &self.new) {
+            (Some(old), Some(new)) => old.columns == new.columns && old.name != new.name,
+            _ => false,
+        }
+    }
 }
 
 /// A foreign key renamed, its definition unchanged.
@@ -396,6 +434,7 @@ impl ModelAlterDiff {
             && self.add_foreign_keys.is_empty()
             && self.drop_foreign_keys.is_empty()
             && self.rename_foreign_keys.is_empty()
+            && self.primary_key.is_none()
     }
 }
 
@@ -1638,6 +1677,92 @@ impl SchemaDiffer {
             }
         }
 
+        // A primary key that changes (not only its name) cannot be dropped
+        // while a foreign key references it: each foreign key of the
+        // database referencing the old key's columns, which the migration
+        // keeps, is dropped first and added again after (its definition
+        // unchanged; the schema must still give those columns a unique
+        // key, see `relation_reference_problems`). One renamed is dropped
+        // and added under its new name instead. A table dropped takes its
+        // foreign keys with it.
+        if let Some(source) = &self.source {
+            let sorted = |columns: &[String]| {
+                let mut columns = columns.to_vec();
+                columns.sort();
+                columns
+            };
+            let changed_keys: Vec<(String, Vec<String>)> = result
+                .alter_models
+                .iter()
+                .filter_map(|a| {
+                    let change = a.primary_key.as_ref().filter(|c| !c.is_rename())?;
+                    let old = change.old.as_ref()?;
+                    Some((a.table_name.clone(), sorted(&old.columns)))
+                })
+                .collect();
+            let mut referencing: Vec<&Model> = source.models.values().collect();
+            referencing.sort_by_key(|m| m.table_name());
+            for (table, columns) in &changed_keys {
+                for model in &referencing {
+                    let model_table = model.table_name();
+                    if result.drop_models.iter().any(|t| t == model_table) {
+                        continue;
+                    }
+                    for fk in extract_foreign_keys(model, source) {
+                        if fk.referenced_table != *table
+                            || sorted(&fk.referenced_columns) != *columns
+                        {
+                            continue;
+                        }
+                        let position = match result
+                            .alter_models
+                            .iter()
+                            .position(|a| a.table_name == model_table)
+                        {
+                            Some(i) => i,
+                            None => {
+                                let name = target_models
+                                    .get(model_table)
+                                    .map_or_else(|| model.name(), |m| m.name());
+                                let at = result
+                                    .alter_models
+                                    .partition_point(|a| a.table_name.as_str() < model_table);
+                                result.alter_models.insert(
+                                    at,
+                                    ModelAlterDiff {
+                                        name: name.to_string(),
+                                        table_name: model_table.to_string(),
+                                        ..Default::default()
+                                    },
+                                );
+                                at
+                            }
+                        };
+                        let alter = &mut result.alter_models[position];
+                        if alter
+                            .drop_foreign_keys
+                            .iter()
+                            .any(|d| d.constraint_name == fk.constraint_name)
+                        {
+                            continue;
+                        }
+                        if let Some(i) = alter
+                            .rename_foreign_keys
+                            .iter()
+                            .position(|r| r.old.constraint_name == fk.constraint_name)
+                        {
+                            let rename = alter.rename_foreign_keys.remove(i);
+                            alter.drop_foreign_keys.push(rename.old);
+                            alter.add_foreign_keys.push(rename.new);
+                            continue;
+                        }
+                        alter.drop_foreign_keys.push(fk.clone());
+                        alter.add_foreign_keys.push(fk);
+                    }
+                }
+            }
+        }
+
         // Diff enums similarly
         let source_enums: HashMap<&str, _> = self
             .source
@@ -1908,6 +2033,7 @@ fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
         table_name: model.table_name().to_string(),
         fields,
         primary_key,
+        primary_key_name: explicit_primary_key_name(model),
         indexes,
         unique_constraints,
         foreign_keys,
@@ -3538,6 +3664,33 @@ fn diff_models(
     let (add_foreign_keys, drop_foreign_keys, rename_foreign_keys) =
         pair_foreign_keys(&source_fks, &target_fks, mysql);
 
+    // The primary key: its columns (in any order), and on PostgreSQL its
+    // name, as the database keeps it.
+    let postgres = names_are_truncated(target_schema)
+        && checks.backend.is_none_or(|b| b == SqlBackend::Postgres);
+    let primary_key_of = |model: &Model| {
+        let columns = primary_key_columns(model);
+        (!columns.is_empty()).then(|| PrimaryKeyDiff {
+            name: pg_identifier(&primary_key_name(model)),
+            columns,
+        })
+    };
+    let (old_key, new_key) = (primary_key_of(source), primary_key_of(target));
+    let key_columns = |key: &Option<PrimaryKeyDiff>| {
+        key.as_ref().map(|k| {
+            let mut columns = k.columns.clone();
+            columns.sort();
+            columns
+        })
+    };
+    let renamed =
+        postgres && matches!((&old_key, &new_key), (Some(old), Some(new)) if old.name != new.name);
+    let primary_key =
+        (key_columns(&old_key) != key_columns(&new_key) || renamed).then_some(PrimaryKeyChange {
+            old: old_key,
+            new: new_key,
+        });
+
     if add_fields.is_empty()
         && drop_fields.is_empty()
         && alter_fields.is_empty()
@@ -3548,6 +3701,7 @@ fn diff_models(
         && add_foreign_keys.is_empty()
         && drop_foreign_keys.is_empty()
         && rename_foreign_keys.is_empty()
+        && primary_key.is_none()
     {
         Ok(None)
     } else {
@@ -3564,6 +3718,7 @@ fn diff_models(
             add_foreign_keys,
             drop_foreign_keys,
             rename_foreign_keys,
+            primary_key,
         }))
     }
 }
@@ -4229,6 +4384,7 @@ mod tests {
                 add_foreign_keys: vec![],
                 drop_foreign_keys: vec![],
                 rename_foreign_keys: Vec::new(),
+                primary_key: None,
             }
         }
 
@@ -4724,6 +4880,7 @@ mod tests {
             table_name: "users".to_string(),
             fields: Vec::new(),
             primary_key: Vec::new(),
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
@@ -4867,6 +5024,7 @@ mod tests {
             table_name: name.to_string(),
             fields: Vec::new(),
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: refs
@@ -5665,6 +5823,112 @@ mod tests {
                 mysql(org_member("  @@index([id, slug])\n", "", "slug")).len(),
                 1
             );
+        }
+    }
+
+    mod primary_keys {
+        use super::*;
+
+        fn diff_of(source: &str, target: &str) -> SchemaDiff {
+            SchemaDiffer::new(prax_schema::parse_schema(target).unwrap())
+                .with_source(prax_schema::parse_schema(source).unwrap())
+                .diff()
+                .unwrap()
+        }
+
+        fn pk(name: &str, columns: &[&str]) -> Option<PrimaryKeyDiff> {
+            Some(PrimaryKeyDiff {
+                name: name.into(),
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+            })
+        }
+
+        fn alter<'a>(diff: &'a SchemaDiff, table: &str) -> &'a ModelAlterDiff {
+            diff.alter_models
+                .iter()
+                .find(|a| a.table_name == table)
+                .unwrap_or_else(|| panic!("no alter of {table}: {diff:#?}"))
+        }
+
+        /// The key moves to another column: the old key is dropped and the
+        /// new one added (under PostgreSQL's `<table>_pkey`), and the new
+        /// `@id` column is added NOT NULL.
+        #[test]
+        fn a_moved_primary_key_is_dropped_and_added() {
+            let diff = diff_of(
+                "model T {\n  id Int @id @auto\n  name String\n}\n",
+                "model T {\n  uid String @id @default(uuid())\n  name String\n}\n",
+            );
+            let t = alter(&diff, "T");
+            assert_eq!(
+                t.primary_key,
+                Some(PrimaryKeyChange {
+                    old: pk("T_pkey", &["id"]),
+                    new: pk("T_pkey", &["uid"]),
+                })
+            );
+            let uid = t
+                .add_fields
+                .iter()
+                .find(|f| f.column_name == "uid")
+                .unwrap();
+            assert!(uid.is_primary_key && !uid.nullable);
+        }
+
+        /// The same columns under another name (`map:`) are renamed; the
+        /// same key in another column order, or written as `@@id` rather
+        /// than `@id`, is no change.
+        #[test]
+        fn a_renamed_primary_key_and_an_unchanged_one() {
+            let diff = diff_of(
+                "model T {\n  id Int @id\n}\n",
+                "model T {\n  id Int @id(map: \"t_pk\")\n}\n",
+            );
+            let change = alter(&diff, "T").primary_key.clone().unwrap();
+            assert!(change.is_rename(), "{change:?}");
+            assert_eq!(change.new, pk("t_pk", &["id"]));
+            let same = diff_of(
+                "model T {\n  a Int\n  b Int\n  @@id([a, b])\n}\n",
+                "model T {\n  a Int\n  b Int\n  @@id([b, a])\n}\n",
+            );
+            assert!(same.alter_models.is_empty(), "{same:#?}");
+            let same = diff_of(
+                "model T {\n  id Int @id\n}\n",
+                "model T {\n  id Int\n  @@id([id])\n}\n",
+            );
+            assert!(same.alter_models.is_empty(), "{same:#?}");
+        }
+
+        /// A foreign key referencing the old key's columns (here from
+        /// another table) is dropped before the key changes and added again
+        /// after, the column keeping a unique key.
+        #[test]
+        fn foreign_keys_on_the_old_key_are_dropped_and_added_again() {
+            let member = "model Member {\n  id Int @id @auto\n  orgId Int\n  \
+                          org Org @relation(fields: [orgId], references: [id], map: \"m_org\")\n}\n";
+            let diff = diff_of(
+                &format!("model Org {{\n  id Int @id @auto\n  members Member[]\n}}\n{member}"),
+                &format!(
+                    "model Org {{\n  id Int @unique @auto\n  uid String @id @default(uuid())\n  \
+                     members Member[]\n}}\n{member}"
+                ),
+            );
+            let org = alter(&diff, "Org");
+            assert_eq!(
+                org.primary_key,
+                Some(PrimaryKeyChange {
+                    old: pk("Org_pkey", &["id"]),
+                    new: pk("Org_pkey", &["uid"]),
+                })
+            );
+            let m = alter(&diff, "Member");
+            let names = |fks: &[ForeignKeyDiff]| {
+                fks.iter()
+                    .map(|f| f.constraint_name.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(names(&m.drop_foreign_keys), ["m_org"]);
+            assert_eq!(names(&m.add_foreign_keys), ["m_org"]);
         }
     }
 

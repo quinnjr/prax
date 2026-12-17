@@ -51,6 +51,7 @@ fn make_model(name: &str, table_name: &str, fields: Vec<FieldDiff>) -> ModelDiff
         table_name: table_name.to_string(),
         fields,
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -124,6 +125,7 @@ fn test_duckdb_generate_drop_operations_with_warnings() {
         add_foreign_keys: vec![],
         drop_foreign_keys: vec![],
         rename_foreign_keys: Vec::new(),
+        primary_key: None,
     });
 
     let migration = generator.generate(&diff);
@@ -192,6 +194,7 @@ fn test_duckdb_generate_list_type() {
             },
         ],
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -249,6 +252,7 @@ fn test_duckdb_generate_enum_with_table() {
             },
         ],
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -402,6 +406,7 @@ fn test_duckdb_foreign_key_unenforced_warning() {
         }],
         drop_foreign_keys: vec![],
         rename_foreign_keys: Vec::new(),
+        primary_key: None,
     });
 
     let migration = generator.generate(&diff);

@@ -4902,6 +4902,178 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The project schema's primary keys: (table, name, columns), and the
+    /// columns that are nullable.
+    async fn primary_keys(p: &Project) -> Vec<(String, String, String)> {
+        p.client()
+            .await
+            .query(
+                "SELECT c.conrelid::regclass::text, c.conname::text, \
+                 (SELECT string_agg(a.attname::text || CASE WHEN a.attnotnull THEN '' \
+                   ELSE ' NULL' END, ', ' ORDER BY k.ord) \
+                  FROM unnest(c.conkey) WITH ORDINALITY AS k(attnum, ord) \
+                  JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum) \
+                 FROM pg_constraint c \
+                 WHERE c.connamespace = $1::text::regnamespace AND c.contype = 'p' ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| {
+                let table: String = r.get(0);
+                (
+                    table
+                        .rsplit('.')
+                        .next()
+                        .unwrap()
+                        .trim_matches('"')
+                        .to_string(),
+                    r.get(1),
+                    r.get(2),
+                )
+            })
+            .filter(|(table, _, _)| !table.starts_with("_prax"))
+            .collect()
+    }
+
+    /// The reviewer's repro: `id Int @id @auto` becomes `uid String @id
+    /// @default(uuid())` (`--allow-destructive`, as `id` is dropped). One
+    /// `dev` leaves `uid` the NOT NULL primary key, and the next is a
+    /// no-op.
+    #[tokio::test]
+    async fn a_moved_primary_key_converges_in_one_dev() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file("model T {\n  id   Int    @id @auto\n  name String\n}\n");
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "INSERT INTO \"{}\".\"T\" (name) VALUES ('a'), ('b')",
+            p.schema
+        ))
+        .await
+        .unwrap();
+        p.schema_file("model T {\n  uid  String @id @default(uuid())\n  name String\n}\n");
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "uid",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        assert_eq!(
+            primary_keys(&p).await,
+            vec![("T".to_string(), "T_pkey".to_string(), "uid".to_string())]
+        );
+        dev_no_op(&p);
+        assert_eq!(p.migration_dirs().len(), 2);
+        p.teardown().await;
+    }
+
+    /// The primary key moved to a new column while a relation references
+    /// the old one (kept `@unique`): the foreign key is dropped before the
+    /// key changes and added after, rows keep their references, the next
+    /// `dev` is a no-op, and rollback restores the old key.
+    #[tokio::test]
+    async fn a_moved_primary_key_keeps_its_relations_and_rolls_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let member = "model Member {\n  id    Int @id @auto\n  orgId Int\n  \
+                      org   Org @relation(fields: [orgId], references: [id], map: \"member_org_fk\")\n}\n";
+        p.schema_file(&format!(
+            "model Org {{\n  id      Int      @id @auto\n  members Member[]\n}}\n\n{member}"
+        ));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "SET search_path TO \"{}\"; INSERT INTO \"Org\" DEFAULT VALUES; \
+                 INSERT INTO \"Member\" (\"orgId\") VALUES (1)",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let before = vec![
+            (
+                "Member".to_string(),
+                "Member_pkey".to_string(),
+                "id".to_string(),
+            ),
+            ("Org".to_string(), "Org_pkey".to_string(), "id".to_string()),
+        ];
+        assert_eq!(primary_keys(&p).await, before);
+        let fk = vec![(
+            "member_org_fk".to_string(),
+            "FOREIGN KEY (\"orgId\") REFERENCES \"Org\"(id)".to_string(),
+        )];
+
+        p.schema_file(&format!(
+            "model Org {{\n  id      Int      @unique @auto\n  \
+             uid     String   @id @default(uuid())\n  members Member[]\n}}\n\n{member}"
+        ));
+        p.prax(&["migrate", "dev", "--name", "uid", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(
+            primary_keys(&p).await,
+            vec![
+                (
+                    "Member".to_string(),
+                    "Member_pkey".to_string(),
+                    "id".to_string()
+                ),
+                ("Org".to_string(), "Org_pkey".to_string(), "uid".to_string()),
+            ]
+        );
+        assert_eq!(foreign_key_defs(&p).await, fk);
+        dev_no_op(&p);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(primary_keys(&p).await, before);
+        assert_eq!(foreign_key_defs(&p).await, fk);
+        p.teardown().await;
+    }
+
+    /// A primary key named with `map:` is created under its name, and a
+    /// key renamed is renamed (and renamed back by rollback).
+    #[tokio::test]
+    async fn a_primary_key_name_is_created_and_renamed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file("model T {\n  id Int @id @auto\n}\n");
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file("model T {\n  id Int @id(map: \"t_pk\") @auto\n}\n");
+        p.prax(&["migrate", "dev", "--name", "rename", "--skip-seed"])
+            .assert()
+            .success();
+        assert!(
+            latest_up(&p).contains("ALTER TABLE \"T\" RENAME CONSTRAINT \"T_pkey\" TO \"t_pk\";"),
+            "{}",
+            latest_up(&p)
+        );
+        assert_eq!(
+            primary_keys(&p).await,
+            vec![("T".to_string(), "t_pk".to_string(), "id".to_string())]
+        );
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(
+            primary_keys(&p).await,
+            vec![("T".to_string(), "T_pkey".to_string(), "id".to_string())]
+        );
+        p.teardown().await;
+    }
+
     /// A relation and the `@unique` it references removed together: the
     /// foreign key drop is not destructive (nor is the unique's), so `dev`
     /// without `--allow-destructive` drops both, foreign key first; the
