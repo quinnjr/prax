@@ -347,6 +347,31 @@ impl MigrationError {
     }
 }
 
+/// What to do when a migration step fails because a NOT NULL column has
+/// rows without a value (`23502`, "column ... contains null values"): the
+/// usual cause is a required column added to a table that has rows.
+const NOT_NULL_HINT: &str = "(hint: the column is NOT NULL, but rows already in the table \
+    have no value for it. Give the field a `@default(...)`, make it optional (`Type?`), or \
+    add it in a manual migration step: add the column nullable, backfill it, then SET NOT \
+    NULL)";
+
+/// `err`, the error of a failed migration step, with a hint appended to a
+/// SQL error's message when there is one for it (see `NOT_NULL_HINT`).
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+pub(crate) fn with_step_hint(err: MigrationError) -> MigrationError {
+    match err {
+        MigrationError::Sql { message, sqlstate }
+            if sqlstate.as_deref() == Some("23502") && message.contains("contains null values") =>
+        {
+            MigrationError::Sql {
+                message: format!("{message} {NOT_NULL_HINT}"),
+                sqlstate,
+            }
+        }
+        other => other,
+    }
+}
+
 /// Whether a SQLSTATE says the server refused or ended a session for a
 /// reason that can pass: class `08` (connection exception), `53300` (too
 /// many connections), `57P01` (admin shutdown), `57P02` (crash shutdown)
@@ -364,6 +389,40 @@ pub fn is_session_ended_sqlstate(code: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A NOT NULL column the table's rows have no value for (`23502`,
+    /// "column ... contains null values") gets a hint saying what to do;
+    /// any other error is left as it is.
+    #[test]
+    fn a_not_null_column_with_null_rows_gets_a_hint() {
+        let null_rows = MigrationError::Sql {
+            message: "Invalid parameter [P5003]: column \"name\" of relation \"T\" contains \
+                      null values"
+                .to_string(),
+            sqlstate: Some("23502".to_string()),
+        };
+        let hinted = with_step_hint(null_rows);
+        assert_eq!(hinted.sqlstate(), Some("23502"));
+        let text = hinted.to_string();
+        for needle in [
+            "contains null values",
+            "@default(...)",
+            "optional",
+            "backfill",
+            "manual migration step",
+        ] {
+            assert!(text.contains(needle), "{needle}: {text}");
+        }
+
+        let other = MigrationError::Sql {
+            message: "relation \"T\" does not exist".to_string(),
+            sqlstate: Some("42P01".to_string()),
+        };
+        assert_eq!(
+            with_step_hint(other).to_string(),
+            "SQL error: relation \"T\" does not exist"
+        );
+    }
 
     #[test]
     fn rust_step_needs_application_display_is_exact() {

@@ -346,7 +346,7 @@ impl MigrationExecutor for PgExecutor {
             migration_id: migration.id.clone(),
             step_index: index,
             step_name: step.name().to_string(),
-            cause: Box::new(cause),
+            cause: Box::new(crate::error::with_step_hint(cause)),
         };
         if step.transactional() {
             return self
@@ -405,7 +405,7 @@ fn non_transactional_failure(
             step_name: step_name.to_string(),
         };
     }
-    let cause = match err {
+    let cause = match crate::error::with_step_hint(err) {
         MigrationError::Sql { message, sqlstate } => MigrationError::Sql {
             message: format!("{message} {NON_TRANSACTIONAL_HINT}"),
             sqlstate,

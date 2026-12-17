@@ -4845,6 +4845,38 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A required column added to a table that has rows fails on the
+    /// rows' missing values, and the error says what to do about it.
+    #[tokio::test]
+    async fn a_required_column_on_a_populated_table_fails_with_a_hint() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file("model T {\n  id Int @id @auto\n}\n");
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO \"{}\".\"T\" DEFAULT VALUES",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        p.schema_file("model T {\n  id   Int    @id @auto\n  name String\n}\n");
+        p.prax(&["migrate", "dev", "--name", "name", "--skip-seed"])
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("contains null values")
+                    .and(predicate::str::contains("@default(...)"))
+                    .and(predicate::str::contains("make it optional"))
+                    .and(predicate::str::contains("backfill")),
+            );
+        assert_eq!(p.migration_dirs().len(), 1);
+        p.teardown().await;
+    }
+
     /// When `dev` cannot apply the migration it just generated, it removes
     /// that directory (only that one) and shows the SQL; `status` and
     /// `deploy` then do not report the failed id as missing on disk.
