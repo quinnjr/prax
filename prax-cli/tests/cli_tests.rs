@@ -25,6 +25,35 @@ fn test_help_command() {
         .stdout(predicate::str::contains("db"));
 }
 
+/// Colored output follows NO_COLOR (https://no-color.org) and the
+/// terminal: piped output (as here) is plain, FORCE_COLOR turns color on,
+/// and NO_COLOR wins over FORCE_COLOR.
+#[test]
+fn colored_output_honours_no_color_and_the_terminal() {
+    let temp = TempDir::new().unwrap();
+    let run = |envs: &[(&str, &str)]| {
+        let mut cmd = prax_cmd();
+        cmd.current_dir(temp.path())
+            .env_remove("NO_COLOR")
+            .env_remove("FORCE_COLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .args(["migrate", "status"]);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        let mut text = String::from_utf8(out.stdout).unwrap();
+        text.push_str(&String::from_utf8(out.stderr).unwrap());
+        text
+    };
+    let plain = run(&[]);
+    assert!(!plain.contains('\x1b'), "piped output is plain: {plain:?}");
+    let forced = run(&[("FORCE_COLOR", "1")]);
+    assert!(forced.contains('\x1b'), "FORCE_COLOR colors: {forced:?}");
+    let no_color = run(&[("FORCE_COLOR", "1"), ("NO_COLOR", "1")]);
+    assert!(!no_color.contains('\x1b'), "NO_COLOR wins: {no_color:?}");
+}
+
 #[test]
 fn test_version_command() {
     // The workspace version is bumped on every release (see

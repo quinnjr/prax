@@ -117,6 +117,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to `ErrorCode::AuthenticationFailed` instead of `ConnectionFailed`.
 - **cli**: `prax migrate` reports a wrong password (or another refusal by
   the server) with the server's message, never as "Database unreachable".
+- **cli**: colored output honours `NO_COLOR` (and `FORCE_COLOR` /
+  `CLICOLOR_FORCE`), and is plain when stdout/stderr is not a terminal.
 - **migrate**: ids an operator types (`PgMigrator::resolve`,
   `accept_checksum`, `rollback_to`, `history_of`; `prax migrate resolve`,
   `rollback --to`, `history --migration`) are matched by full directory
