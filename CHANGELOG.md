@@ -50,10 +50,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: two migration directories with the same id, and an empty
   `drop_legacy = []` step, are now errors.
 - **migrate**: `ResolutionConfig::add` returns `MigrateResult<()>` and
-  refuses (`ResolutionConflict`) a resolution of a different kind for a
-  migration that already has one, instead of silently replacing it; one of
-  the same kind still replaces it. `ResolutionConfig::load` refuses an entry
-  whose `migration_id` differs from its key.
+  never replaces an entry silently: adding an identical resolution (same
+  action) is a no-op, and any other resolution for a migration that already
+  has one is a `ResolutionConflict`, as is a resolution keyed by the
+  directory id a `Rename` maps (or a `Rename` whose `from_id` is another
+  entry's key). `ResolutionConfig::load` refuses an entry whose
+  `migration_id` differs from its key, and the same `Rename` overlap.
+- **migrate**: `ResolutionWarning::BaselineNotFound` and
+  `RenameSourceNotFound` are removed: nothing ever produced them (there is
+  no check of resolutions against the migration files that reports
+  warnings).
 - **cli**: `prax migrate` writes `up.sql` and `down.sql` instead of
   `migration.sql`. `migration.sql` is still read, as an alias for `up.sql`.
 - **cli**: on PostgreSQL, `migrate deploy`, `resolve`, `history`,
