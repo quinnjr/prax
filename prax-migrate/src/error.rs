@@ -27,13 +27,18 @@ pub enum MigrationError {
     ConnectionFailed(String),
 
     /// The database became unreachable part-way through an operation that
-    /// had already connected (it holds the migration advisory lock). Work
-    /// committed before then stays committed: each migration commits
-    /// together with its event, so the event log shows where it stopped.
+    /// had already connected (it holds the migration advisory lock). Each
+    /// transactional step commits together with its event, so the event log
+    /// shows the last one that completed; a non-transactional step
+    /// (`transactional = false`) that was running may have partly run
+    /// without being recorded.
     #[error(
-        "Lost the connection to the database during the operation: {0}. Anything committed \
-         before then is recorded in the event log (each migration commits with its event); \
-         check `prax migrate status` once the database is reachable"
+        "Lost the connection to the database during the operation: {0}. Transactional steps \
+         commit together with their event, so `prax migrate status` and `prax migrate \
+         history` show the last one that completed once the database is reachable; a \
+         non-transactional step (`transactional = false`) that was running may have partly \
+         run without being recorded (for example leaving an INVALID index from CREATE INDEX \
+         CONCURRENTLY), so check its effects before deploying again"
     )]
     ConnectionLost(String),
 
@@ -271,11 +276,17 @@ impl MigrationError {
         }
     }
 
-    /// Check if this is a recoverable error.
+    /// Check if this is a recoverable error: retrying later can succeed (a
+    /// lock that was busy, a database that could not be reached or whose
+    /// connection was lost).
     pub fn is_recoverable(&self) -> bool {
         matches!(
             self,
-            Self::LockFailed(_) | Self::AlreadyApplied(_) | Self::NoChanges
+            Self::LockFailed(_)
+                | Self::AlreadyApplied(_)
+                | Self::NoChanges
+                | Self::ConnectionFailed(_)
+                | Self::ConnectionLost(_)
         )
     }
 }
@@ -353,5 +364,28 @@ mod tests {
         assert!(MigrationError::NoChanges.is_recoverable());
         assert!(MigrationError::LockFailed("timeout".to_string()).is_recoverable());
         assert!(!MigrationError::Database("connection".to_string()).is_recoverable());
+    }
+
+    /// A connection that failed or was lost is worth retrying once the
+    /// database is reachable again.
+    #[test]
+    fn connection_failures_are_recoverable() {
+        assert!(MigrationError::ConnectionFailed("refused".to_string()).is_recoverable());
+        assert!(MigrationError::ConnectionLost("reset".to_string()).is_recoverable());
+    }
+
+    /// A lost connection does not promise that every migration committed
+    /// atomically: non-transactional steps may have partly run.
+    #[test]
+    fn connection_lost_message_mentions_non_transactional_steps() {
+        let msg = MigrationError::ConnectionLost("reset by peer".to_string()).to_string();
+        assert!(msg.contains("reset by peer"), "{msg}");
+        assert!(
+            !msg.contains("each migration commits with its event"),
+            "{msg}"
+        );
+        assert!(msg.contains("transactional = false"), "{msg}");
+        assert!(msg.contains("partly"), "{msg}");
+        assert!(msg.contains("prax migrate status"), "{msg}");
     }
 }
