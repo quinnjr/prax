@@ -1105,7 +1105,7 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
                 true,
             );
             push(
-                pg_object_name(model.table_name(), None, "pkey"),
+                primary_key_name(model),
                 format!("the primary key of model {}", model.name()),
                 true,
             );
@@ -1876,6 +1876,33 @@ pub(crate) fn primary_key_columns(model: &Model) -> Vec<String> {
                 .unwrap_or_else(|| f.name().to_string())
         })
         .collect()
+}
+
+/// The name the schema gives `model`'s primary key constraint itself:
+/// `map:` on `@@id([...], map: "...")`, else on a field's `@id(map:
+/// "...")`; `None` when it leaves the name to the database.
+pub(crate) fn explicit_primary_key_name(model: &Model) -> Option<String> {
+    let mapped = |attr: &prax_schema::ast::Attribute| {
+        attr.get_arg("map")
+            .and_then(|v| v.as_string())
+            .map(str::to_string)
+    };
+    if let Some(attr) = model.get_attribute("id") {
+        return mapped(attr);
+    }
+    model
+        .fields
+        .values()
+        .filter_map(|f| f.get_attribute("id"))
+        .find_map(mapped)
+}
+
+/// The name of `model`'s primary key constraint: the schema's own
+/// ([`explicit_primary_key_name`]), else PostgreSQL's `<table>_pkey`
+/// (shortened as PostgreSQL shortens it to fit 63 bytes).
+pub(crate) fn primary_key_name(model: &Model) -> String {
+    explicit_primary_key_name(model)
+        .unwrap_or_else(|| pg_object_name(model.table_name(), None, "pkey"))
 }
 
 /// Map an `@@index`/`@@unique` field reference to its column name,
@@ -5304,6 +5331,32 @@ mod tests {
                  model B {\n  id Int @id @auto\n}\n",
             );
             assert!(err.contains("primary key of model B"), "{err}");
+        }
+
+        /// A primary key named with `map:` (on `@@id` or `@id`) holds that
+        /// name, not `<table>_pkey`: an index may take `<table>_pkey`, and
+        /// not the key's own name.
+        #[test]
+        fn a_mapped_primary_key_holds_its_own_name() {
+            for id in [
+                "id Int @id(map: \"t_pk\")\n  x Int",
+                "id Int\n  x Int\n  @@id([id], map: \"t_pk\")",
+            ] {
+                let free = prax_schema::parse_schema(&format!(
+                    "model T {{\n  {id}\n  @@index([x], map: \"T_pkey\")\n}}\n"
+                ))
+                .unwrap();
+                assert!(
+                    index_name_conflicts(&free).is_empty(),
+                    "{:?}",
+                    index_name_conflicts(&free)
+                );
+                let err = diff_err(&format!(
+                    "model T {{\n  {id}\n  @@index([x], map: \"t_pk\")\n}}\n"
+                ));
+                assert!(err.contains("\"t_pk\""), "{err}");
+                assert!(err.contains("the primary key of model T"), "{err}");
+            }
         }
 
         /// Names are compared as PostgreSQL keeps them: cut to 63 bytes
