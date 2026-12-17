@@ -1163,7 +1163,10 @@ pub mod postgres {
                     fk.referenced_columns.push(ref_column);
                 }
 
+                // Grouped in a map: sort by name, so the schema (and the
+                // warnings about it) come out the same way every run.
                 table.foreign_keys = fk_map.into_values().collect();
+                table.foreign_keys.sort_by(|a, b| a.name.cmp(&b.name));
 
                 let mut idx_map: HashMap<String, IndexInfo> = HashMap::new();
                 for idx_row in indexes_by_table.remove(&table.name).unwrap_or_default() {
@@ -1227,6 +1230,7 @@ pub mod postgres {
                 }
 
                 table.indexes = idx_map.into_values().collect();
+                table.indexes.sort_by(|a, b| a.name.cmp(&b.name));
             }
 
             // Get enums
@@ -1253,6 +1257,7 @@ pub mod postgres {
             }
 
             db_schema.enums = enum_map.into_values().collect();
+            db_schema.enums.sort_by(|a, b| a.name.cmp(&b.name));
 
             // Get views
             if options.include_views || options.include_materialized_views {

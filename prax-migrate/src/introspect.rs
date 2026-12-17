@@ -339,6 +339,9 @@ impl SchemaBuilder {
         let mut schema = Schema::new();
         let mut skipped_tables = Vec::new();
         let mut warnings = Vec::new();
+        // Indexes a schema cannot declare, by (table, index): reported
+        // sorted, whatever order they were read in.
+        let mut unmanaged = Vec::new();
 
         // Add enums first (they may be referenced by columns)
         if self.config.include_enums {
@@ -381,7 +384,7 @@ impl SchemaBuilder {
                 continue;
             }
 
-            match self.build_model(table, &mut warnings) {
+            match self.build_model(table, &mut unmanaged) {
                 Ok(model) => {
                     schema.add_model(model);
                 }
@@ -394,6 +397,9 @@ impl SchemaBuilder {
                 }
             }
         }
+
+        unmanaged.sort();
+        warnings.extend(unmanaged.into_iter().map(|(_, warning)| warning));
 
         Ok(IntrospectionResult {
             schema,
@@ -449,8 +455,13 @@ impl SchemaBuilder {
         prax_enum
     }
 
-    /// Build a model from table info.
-    fn build_model(&self, table: &TableInfo, warnings: &mut Vec<String>) -> MigrateResult<Model> {
+    /// Build a model from table info. Each index a schema cannot declare
+    /// adds its warning to `unmanaged`, keyed by (table, index).
+    fn build_model(
+        &self,
+        table: &TableInfo,
+        unmanaged: &mut Vec<((String, String), String)>,
+    ) -> MigrateResult<Model> {
         let span = Span::new(0, 0);
         let name = Ident::new(to_pascal_case(&table.name), span);
         let mut model = Model::new(name, span);
@@ -528,18 +539,21 @@ impl SchemaBuilder {
             // compared, and the differ neither drops nor recreates it (nor
             // creates a schema index of the same name).
             let method = index.index_method.to_ascii_lowercase();
-            let unmanaged = match &index.unsupported {
+            let unmanaged_reason = match &index.unsupported {
                 Some(reason) => Some(reason.clone()),
                 None if prax_schema::ast::IndexType::from_str(&method).is_none() => {
                     Some(format!("method `{method}`"))
                 }
                 None => None,
             };
-            if let Some(reason) = unmanaged {
-                warnings.push(format!(
-                    "index \"{}\" on \"{}\" has {reason}, which a prax schema cannot \
-                     declare: migrations leave it as it is",
-                    index.name, table.name
+            if let Some(reason) = unmanaged_reason {
+                unmanaged.push((
+                    (table.name.clone(), index.name.clone()),
+                    format!(
+                        "index \"{}\" on \"{}\" has {reason}, which a prax schema cannot \
+                         declare: migrations leave it as it is",
+                        index.name, table.name
+                    ),
                 ));
                 model.attributes.push(Attribute::new(
                     Ident::new("index", span),
@@ -2002,6 +2016,49 @@ mod tests {
             model_unique("docs_pair").get_arg("constraint"),
             Some(AttributeValue::Boolean(true))
         ));
+    }
+
+    /// The warnings about indexes a schema cannot declare come out sorted
+    /// by table, then index name, whatever order the tables and indexes
+    /// were read in.
+    #[test]
+    fn unmanaged_index_warnings_are_sorted_by_table_and_name() {
+        let index = |name: &str, table: &str| IndexInfo {
+            name: name.to_string(),
+            table_name: table.to_string(),
+            columns: vec!["code".to_string()],
+            index_method: "btree".to_string(),
+            unsupported: Some("a key that is an expression".into()),
+            ..Default::default()
+        };
+        let mut builder = SchemaBuilder::new(IntrospectionConfig::default())
+            .with_tables(vec![table("b", "BASE TABLE"), table("a", "BASE TABLE")]);
+        for t in ["b", "a"] {
+            builder = builder
+                .with_columns(
+                    t,
+                    vec![
+                        column("id", "int8", "bigint", false),
+                        column("code", "text", "text", false),
+                    ],
+                )
+                .with_constraints(t, vec![primary_key(t, &["id"])])
+                .with_indexes(t, vec![index("z_idx", t), index("m_idx", t)]);
+        }
+        let warnings = builder.build().unwrap().warnings;
+        let order: Vec<(String, String)> = warnings
+            .iter()
+            .map(|w| {
+                let parts: Vec<&str> = w.split('"').collect();
+                (parts[3].to_string(), parts[1].to_string())
+            })
+            .collect();
+        let expected: Vec<(String, String)> = [("a", "m_idx"), ("a", "z_idx"), ("b", "m_idx")]
+            .into_iter()
+            .chain([("b", "z_idx")])
+            .map(|(t, i)| (t.to_string(), i.to_string()))
+            .collect();
+        assert_eq!(order, expected, "{warnings:?}");
     }
 
     /// An index's method, operator class, predicate, `NULLS NOT DISTINCT`

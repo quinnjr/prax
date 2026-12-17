@@ -1278,7 +1278,11 @@ impl SchemaDiffer {
         // when `self.source` is `Some`, so the fallback to target is never
         // taken in the alter path — it only keeps the call total.
         let source_schema = self.source.as_ref().unwrap_or(&self.target);
-        for (name, target_model) in &target_models {
+        // By table name, so the alters (and the warnings they raise) come
+        // out in the same order every run.
+        let mut sorted_targets: Vec<(&&str, &&Model)> = target_models.iter().collect();
+        sorted_targets.sort_by_key(|(name, _)| **name);
+        for (name, target_model) in sorted_targets {
             if let Some(source_model) = source_models.get(name)
                 && let Some(alter) = diff_models(
                     source_model,
