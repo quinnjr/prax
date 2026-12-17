@@ -394,6 +394,10 @@ model Order {
           anything else, such as a field whose <code>@unique</code> was removed while the relation
           stayed, is a schema error from <code>prax validate</code>, <code>prax migrate dev</code>
           and <code>prax migrate diff</code> (exit code 3), naming the relation and the field.
+          That holds on PostgreSQL, SQLite and SQL Server. On MySQL (InnoDB), which accepts a
+          non-unique key, the referenced columns need only be indexed: by an index (the primary
+          key, a unique or an <code>@@index</code>) whose first columns are the referenced ones,
+          in order.
         </p>
         <CodeBlock code={relationBasics} lang="prax" filename="prax/schema.prax" />
         <div class="mt-6 grid md:grid-cols-3 gap-4">

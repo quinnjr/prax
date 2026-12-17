@@ -1192,7 +1192,11 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
 /// `where:`, in any column order), as a message naming the relation and
 /// the referenced fields: a foreign key can only reference such a key, so
 /// removing the `@unique` a relation references (and keeping the
-/// relation) is an error. Empty for a MongoDB schema (no foreign keys).
+/// relation) is an error. That holds on PostgreSQL, SQLite and SQL Server
+/// (and when the schema names no provider). MySQL (InnoDB) only needs the
+/// referenced columns indexed, unique or not: an index (the primary key,
+/// a unique or a plain one) whose first columns are the referenced ones,
+/// in order. Empty for a MongoDB schema (no foreign keys).
 ///
 /// [`SchemaDiffer::diff`] fails with these, and `prax validate` and `prax
 /// migrate dev` report them as schema errors.
@@ -1231,6 +1235,44 @@ pub fn relation_reference_problems(schema: &Schema) -> Vec<String> {
         }
         keys
     };
+    let mysql = matches!(
+        schema.datasource.as_ref().map(|d| &d.provider),
+        Some(&prax_schema::ast::DatabaseProvider::MySQL)
+    );
+    // The indexes of `model` (MySQL), each as its field names in order:
+    // the primary key, each `@unique`, each `@@unique` and `@@index`.
+    let indexes = |model: &Model| -> Vec<Vec<String>> {
+        let mut indexes: Vec<Vec<String>> = Vec::new();
+        let ids: Vec<String> = model
+            .fields
+            .values()
+            .filter(|f| !f.is_relation() && f.has_attribute("id"))
+            .map(|f| f.name().to_string())
+            .collect();
+        if !ids.is_empty() {
+            indexes.push(ids);
+        }
+        indexes.extend(
+            model
+                .fields
+                .values()
+                .filter(|f| !f.is_relation() && f.has_attribute("unique"))
+                .map(|f| vec![f.name().to_string()]),
+        );
+        for attr in &model.attributes {
+            if !(attr.is("id") || attr.is("unique") || attr.is("index")) {
+                continue;
+            }
+            if let Some(names) = attr
+                .get_arg("fields")
+                .or_else(|| attr.first_arg())
+                .and_then(|v| v.as_field_names())
+            {
+                indexes.push(names.into_iter().map(str::to_string).collect());
+            }
+        }
+        indexes
+    };
     let mut models: Vec<&Model> = schema.models.values().collect();
     models.sort_by_key(|m| m.name());
     let mut problems = Vec::new();
@@ -1251,13 +1293,33 @@ pub fn relation_reference_problems(schema: &Schema) -> Vec<String> {
             };
             let references: Vec<String> =
                 relation.references.iter().map(|r| r.to_string()).collect();
-            if keys(target).contains(&sorted(references.clone())) {
-                continue;
-            }
             let referenced: Vec<String> = references
                 .iter()
                 .map(|r| format!("{}.{r}", target.name()))
                 .collect();
+            if mysql {
+                if indexes(target)
+                    .iter()
+                    .any(|index| index.starts_with(&references))
+                {
+                    continue;
+                }
+                problems.push(format!(
+                    "relation {}.{} references {}, which no index of model {} covers: MySQL \
+                     needs an index whose first columns are the referenced ones; add \
+                     `@@index([{}])` to {}, or reference its primary key",
+                    model.name(),
+                    field.name(),
+                    referenced.join(", "),
+                    target.name(),
+                    references.join(", "),
+                    target.name(),
+                ));
+                continue;
+            }
+            if keys(target).contains(&sorted(references.clone())) {
+                continue;
+            }
             let suggestion = if references.len() == 1 {
                 format!("add `@unique` to {}", referenced[0])
             } else {
@@ -5458,6 +5520,54 @@ mod tests {
             // A composite key, referenced in another column order.
             assert!(problems(&org_member("  @@unique([slug, id])\n", "", "id, slug")).is_empty());
             assert!(problems(&org_member("", "", "id, slug")).len() == 1);
+        }
+
+        fn with_provider(provider: &str, src: &str) -> String {
+            format!("datasource db {{\n  provider = \"{provider}\"\n  url = \"x://y\"\n}}\n{src}")
+        }
+
+        /// SQLite and SQL Server need a unique key, as PostgreSQL does.
+        #[test]
+        fn sqlite_and_mssql_need_a_unique_key() {
+            for provider in ["postgresql", "sqlite", "sqlserver"] {
+                let found = problems(&with_provider(provider, &org_member("", "", "slug")));
+                assert_eq!(found.len(), 1, "{provider}: {found:?}");
+                assert!(
+                    problems(&with_provider(provider, &org_member("", "@unique", "slug")))
+                        .is_empty(),
+                    "{provider}"
+                );
+                // A plain index is not enough.
+                let found = problems(&with_provider(
+                    provider,
+                    &org_member("  @@index([slug])\n", "", "slug"),
+                ));
+                assert_eq!(found.len(), 1, "{provider}: {found:?}");
+            }
+        }
+
+        /// MySQL (InnoDB) needs the referenced columns indexed, unique or
+        /// not: an index whose first columns are the referenced ones, in
+        /// order.
+        #[test]
+        fn mysql_needs_the_referenced_columns_indexed() {
+            let mysql = |src: String| problems(&with_provider("mysql", &src));
+            assert!(mysql(org_member("  @@index([slug])\n", "", "slug")).is_empty());
+            assert!(mysql(org_member("  @@index([slug, id])\n", "", "slug")).is_empty());
+            assert!(mysql(org_member("", "@unique", "slug")).is_empty());
+            assert!(mysql(org_member("", "", "id")).is_empty());
+            assert!(mysql(org_member("  @@index([slug, id])\n", "", "slug, id")).is_empty());
+            // Not indexed, or only as a later column.
+            let found = mysql(org_member("", "", "slug"));
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("Member.org"), "{found:?}");
+            assert!(found[0].contains("Org.slug"), "{found:?}");
+            assert!(found[0].contains("index"), "{found:?}");
+            assert!(found[0].contains("@@index([slug])"), "{found:?}");
+            assert_eq!(
+                mysql(org_member("  @@index([id, slug])\n", "", "slug")).len(),
+                1
+            );
         }
     }
 
