@@ -116,6 +116,12 @@ pub(super) enum AdoptionPlan {
     },
 }
 
+/// The remedy for an unconfigured legacy tracking table, as the library
+/// states it. A front end with its own way to configure adoption (the CLI's
+/// `[migrate.adopt]`) replaces this text in the error's message.
+pub const CONFIGURE_ADOPTION_HINT: &str =
+    "Configure adoption (`PgMigratorBuilder::adoption`) to take it over";
+
 fn refuse(msg: String) -> MigrationError {
     MigrationError::InvalidMigration(msg)
 }
@@ -161,8 +167,8 @@ pub(super) async fn plan_adoption(
             return Err(refuse(match config {
                 None => format!(
                     "table {table} exists but is not a prax migration event log; \
-                     it looks like a legacy migration tracking table. Configure \
-                     adoption (`PgMigratorBuilder::adoption`) to take it over"
+                     it looks like a legacy migration tracking table. \
+                     {CONFIGURE_ADOPTION_HINT}"
                 ),
                 Some(c) if legacy_in_log_slot => format!(
                     "table {table} exists but is not a prax migration event log, and \

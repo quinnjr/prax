@@ -300,7 +300,11 @@ async fn run_deploy(args: crate::cli::MigrateDeployArgs) -> CliResult<()> {
     output::newline();
 
     output::step(1, 2, "Applying migrations...");
-    let result = migrator.deploy().await.map_err(cli_migrate_error)?;
+    let dir = migrations_dir(&cwd, &config);
+    let result = migrator
+        .deploy()
+        .await
+        .map_err(|e| cli_migrate_error(with_directory_names(e, &dir)))?;
 
     output::step(2, 2, "Done");
     report_deploy(&result, args.dry_run);
@@ -925,6 +929,29 @@ fn describe_event(data: &prax_migrate::EventData) -> String {
 fn cli_migrate_error(err: prax_migrate::MigrationError) -> CliError {
     use prax_migrate::MigrationError;
     match err {
+        // The library's message names its own remedies (`PgMigrator`,
+        // resolutions.toml entries); the CLI user's is `resolve`.
+        MigrationError::ChecksumMismatch {
+            id,
+            expected,
+            actual,
+        } => CliError::Migration(format!(
+            "Checksum mismatch for migration '{id}': recorded {expected}, file now {actual}. \
+             If the change is intended, accept it with `prax migrate resolve --checksum {id}`; \
+             otherwise restore the file as it was applied"
+        )),
+        #[cfg(feature = "postgres")]
+        MigrationError::InvalidMigration(msg)
+            if msg.contains(prax_migrate::postgres::CONFIGURE_ADOPTION_HINT) =>
+        {
+            CliError::Migration(format!(
+                "Invalid migration: {}",
+                msg.replace(
+                    prax_migrate::postgres::CONFIGURE_ADOPTION_HINT,
+                    "Configure `[migrate.adopt]` in prax.toml to take it over",
+                )
+            ))
+        }
         MigrationError::ConnectionFailed(msg) => CliError::Unreachable(msg),
         MigrationError::ConnectionRefused { message, .. } => CliError::ConnectionRefused(message),
         MigrationError::InvalidDatabaseUrl(message) => {
@@ -932,6 +959,42 @@ fn cli_migrate_error(err: prax_migrate::MigrationError) -> CliError {
         }
         other => CliError::Migration(other.to_string()),
     }
+}
+
+/// `err` with a migration id it names replaced by the migration's directory
+/// name in `dir` (`20240101000000` → `20240101000000_init`), the name
+/// `prax migrate resolve` and the listings use.
+fn with_directory_names(
+    err: prax_migrate::MigrationError,
+    dir: &Path,
+) -> prax_migrate::MigrationError {
+    match err {
+        prax_migrate::MigrationError::ChecksumMismatch {
+            id,
+            expected,
+            actual,
+        } => prax_migrate::MigrationError::ChecksumMismatch {
+            id: directory_name_of(dir, &id).unwrap_or(id),
+            expected,
+            actual,
+        },
+        other => other,
+    }
+}
+
+/// The name of the one directory in `dir` holding migration `id`.
+fn directory_name_of(dir: &Path, id: &str) -> Option<String> {
+    let mut names = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(Result::ok)
+        .filter(|e| e.path().is_dir())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| prax_migrate::normalize_migration_id(name) == id);
+    let name = names.next()?;
+    if names.next().is_some() {
+        return None;
+    }
+    Some(name)
 }
 
 /// The schema the migrations run in: `[migrate].schema`, else

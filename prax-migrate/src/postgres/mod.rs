@@ -41,7 +41,7 @@ mod lock;
 mod migrator;
 mod store;
 
-pub use adopt::{AdoptionVerifier, EntrySetVerifier};
+pub use adopt::{AdoptionVerifier, CONFIGURE_ADOPTION_HINT, EntrySetVerifier};
 pub use executor::DataStepFn;
 pub use lock::pg_advisory_lock;
 pub use migrator::{PgMigrator, PgMigratorBuilder, RollbackOptions, RollbackToError};

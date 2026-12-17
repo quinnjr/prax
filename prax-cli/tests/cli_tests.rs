@@ -2254,13 +2254,25 @@ model Native {
         ] {
             p.prax(args)
                 .assert()
-                .failure()
+                .code(5)
                 .stderr(predicate::str::contains("Checksum mismatch"))
                 .stderr(predicate::str::contains(
                     "prax migrate resolve --checksum 20240101000000_one",
-                ));
+                ))
+                .stderr(predicate::str::contains("PgMigrator").not())
+                .stderr(predicate::str::contains("AcceptChecksum").not());
             assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
         }
+        // deploy names the directory too, and no library API.
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .code(5)
+            .stderr(predicate::str::contains("Checksum mismatch"))
+            .stderr(predicate::str::contains(
+                "prax migrate resolve --checksum 20240101000000_one",
+            ))
+            .stderr(predicate::str::contains("PgMigrator").not())
+            .stderr(predicate::str::contains("AcceptChecksum").not());
         assert!(!p.table_exists("Alpha").await);
         p.teardown().await;
     }
@@ -2441,6 +2453,32 @@ model Native {
             .stdout(predicate::str::contains("Rolled back 20260102000000").not());
         assert!(!p.table_exists("c").await);
         assert!(p.table_exists("b").await);
+        p.teardown().await;
+    }
+
+    /// A legacy tracking table without `[migrate.adopt]` is refused with
+    /// the CLI's remedy, not the library's builder method.
+    #[tokio::test]
+    async fn an_unconfigured_legacy_table_points_at_migrate_adopt() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let schema = p.schema.clone();
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "CREATE SCHEMA \"{schema}\"; \
+             CREATE TABLE \"{schema}\"._prax_migrations (filename TEXT PRIMARY KEY);"
+        ))
+        .await
+        .unwrap();
+        p.schema_file(MODEL_A);
+        p.migration("20240101000000_one", &[("up.sql", "SELECT 1;")]);
+        for args in [&["migrate", "deploy"][..], &["migrate", "status"][..]] {
+            p.prax(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("[migrate.adopt]"))
+                .stderr(predicate::str::contains("PgMigratorBuilder").not());
+        }
         p.teardown().await;
     }
 

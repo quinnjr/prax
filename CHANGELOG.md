@@ -500,6 +500,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **cli**: a migration `migrate dev` creates without `--name` is
   `<timestamp>_migration`, no longer repeating the timestamp
   (`<timestamp>_migration_<timestamp>`).
+- **cli**: a checksum mismatch from `migrate deploy` or `migrate dev` names
+  the migration's directory and the CLI's remedy (`prax migrate resolve
+  --checksum <directory>`), and a legacy tracking table without adoption
+  points at `[migrate.adopt]`; neither names library API
+  (`PgMigrator::accept_checksum`, `PgMigratorBuilder::adoption`) any more.
+  The library's messages are unchanged; the adoption remedy is
+  `prax_migrate::postgres::CONFIGURE_ADOPTION_HINT`.
 
 ## [0.15.0] - 2026-12-12
 
