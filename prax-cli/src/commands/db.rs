@@ -176,7 +176,8 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
 ///
 /// When the catalog cannot be read, warns and falls back to a plain
 /// introspection: the tables and views are still pulled, only their TimescaleDB
-/// state is not.
+/// state is not. A read that gave up behind a locked table
+/// ([`CliError::Locked`]) is not retried: it would wait on the lock again.
 async fn introspect_for_pull(
     config: &Config,
     database_url: &str,
@@ -195,6 +196,8 @@ async fn introspect_for_pull(
     }
     match introspect_database_with_catalog(provider, database_url, options, true).await {
         Ok(pulled) => Ok(pulled),
+        // A table stays locked: reading again would only wait again.
+        Err(e @ CliError::Locked(_)) => Err(e),
         Err(e) => {
             let schema = introspect_database(provider, database_url, options).await?;
             warn(&format!(

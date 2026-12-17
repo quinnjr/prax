@@ -219,8 +219,8 @@ sql = "up.sql"
           first. That transaction waits at most 5 seconds for a lock (a table locked by another
           session) and runs no statement longer than 10 seconds; past that, <code>dev</code> warns
           and compares the expressions as written.
-          Reading the database itself (over which <code>dev</code> and <code>diff</code> compare)
-          waits at most 10 seconds for a lock on a table: past that the command fails, naming
+          Reading the database itself (over which <code>dev</code> and <code>diff</code> compare,
+          and which <code>prax db pull</code> renders) waits at most 10 seconds for a lock on a table: past that the command fails, naming
           the locked table, having written nothing.
         </p>
         <p class="text-muted mb-4">

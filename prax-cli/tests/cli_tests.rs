@@ -4381,4 +4381,75 @@ model Thing {
         assert_eq!(p.migration_dirs(), before, "no migration directory");
         p.teardown().await;
     }
+
+    /// `db pull` reads the database over the same session as `migrate dev`:
+    /// behind a table another session holds `ACCESS EXCLUSIVE`, each read
+    /// (the catalog read for the Prax format, its fallback, and the plain
+    /// read for JSON) gives up after the lock timeout with the same message,
+    /// and nothing is written.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E=1 and POSTGRES_URL"]
+    async fn db_pull_fails_clearly_when_a_table_stays_locked() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(
+            "model Doc {\n    id     Int     @id @auto\n    title  String  @default(\"x\")\n    \
+             active Boolean @default(true)\n    \
+             @@index([title], where: \"active = true\", map: \"doc_active_title\")\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+
+        let locker = p.client().await;
+        locker
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE \"{}\".\"Doc\" IN ACCESS EXCLUSIVE MODE",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let mut runs = Vec::new();
+        for (format, file) in [("prax", "pulled.prax"), ("json", "pulled.json")] {
+            let started = std::time::Instant::now();
+            let output = p
+                .prax(&[
+                    "db", "pull", "--schema", &p.schema, "--format", format, "--output", file,
+                    "--force",
+                ])
+                .timeout(std::time::Duration::from_secs(90))
+                .output()
+                .unwrap();
+            runs.push((format, file, output, started.elapsed()));
+        }
+        // Release the lock before asserting: the teardown must not wait on
+        // it.
+        locker.batch_execute("ROLLBACK").await.unwrap();
+        drop(locker);
+        for (format, file, output, elapsed) in runs {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{format}: {output:?}");
+            assert!(
+                stderr.contains(&format!(
+                    "table {}.\"Doc\" is locked by another session",
+                    p.schema
+                )) && stderr.contains("Nothing was written"),
+                "{format}: {stderr}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&output.stdout).contains("Could not read the extension"),
+                "{format}: no fallback read"
+            );
+            // One lock wait, not one per read.
+            assert!(
+                elapsed < std::time::Duration::from_secs(20),
+                "{format}: {elapsed:?}"
+            );
+            assert!(
+                !p.dir.path().join(file).exists(),
+                "{format}: nothing written"
+            );
+        }
+        p.teardown().await;
+    }
 }

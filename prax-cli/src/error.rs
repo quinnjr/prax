@@ -66,6 +66,14 @@ pub enum CliError {
     #[diagnostic(code(prax::feature_unavailable))]
     FeatureUnavailable(String),
 
+    /// Reading the database gave up behind another session's lock on a
+    /// table (the introspection session's `lock_timeout`); the message
+    /// names the tables. Distinct from [`CliError::Database`] so a caller
+    /// with a fallback read (`db pull`) does not wait on the lock again.
+    #[error("Database error: {0}")]
+    #[diagnostic(code(prax::database_locked))]
+    Locked(String),
+
     /// Command error
     #[error("Command error: {0}")]
     #[diagnostic(code(prax::command))]
@@ -108,6 +116,7 @@ impl CliError {
             CliError::Migration(_) => exit_code::MIGRATION,
             CliError::Io(_)
             | CliError::Database(_)
+            | CliError::Locked(_)
             | CliError::FeatureUnavailable(_)
             | CliError::Command(_)
             | CliError::Format(_)
@@ -206,6 +215,7 @@ mod tests {
             (CliError::Migration("x".into()), 5),
             (CliError::Command("x".into()), 1),
             (CliError::Database("x".into()), 1),
+            (CliError::Locked("x".into()), 1),
             (CliError::Io(std::io::Error::other("x")), 1),
         ];
         for (err, code) in cases {
