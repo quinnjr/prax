@@ -28,7 +28,8 @@ prax migrate deploy --dry-run
 prax migrate rollback --reason "bad index" --user joseph
 
 # Roll back until a migration is the last applied one
-# (<id> is the timestamp or the directory name)
+# (<id> is the directory name, which always names that directory, or its
+# timestamp; a timestamp that a Rename resolution makes ambiguous is refused)
 prax migrate rollback --to <id>
 
 # Record that a migration was applied / rolled back by hand
@@ -189,7 +190,7 @@ const migrationFiles = `prax/
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate status</code></td>
-                <td class="py-3 px-4">Applied and pending migrations, from the event log (PostgreSQL)</td>
+                <td class="py-3 px-4">Applied and pending migrations sorted by id, from the event log (PostgreSQL); an applied migration whose file changed is marked, with the <code>resolve --checksum</code> command to accept it</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate resolve</code></td>
