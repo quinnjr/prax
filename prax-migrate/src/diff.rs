@@ -768,9 +768,39 @@ pub struct ViewFieldDiff {
     pub nullable: bool,
 }
 
+/// The text of a string quoted with `quote` whose opening quote is just
+/// before `body` (a doubled quote is one quote; with `backslash_escapes`, as
+/// in `E'...'`, a backslash escapes the next character), and what follows
+/// its closing quote.
+fn quoted(body: &str, quote: char, backslash_escapes: bool) -> (String, &str) {
+    let mut text = String::new();
+    let mut chars = body.char_indices();
+    while let Some((i, d)) = chars.next() {
+        if backslash_escapes && d == '\\' {
+            if let Some((_, escaped)) = chars.next() {
+                text.push(escaped);
+            }
+            continue;
+        }
+        if d == quote {
+            let after = &body[i + d.len_utf8()..];
+            if after.starts_with(quote) {
+                text.push(quote);
+                chars.next();
+                continue;
+            }
+            return (text, after);
+        }
+        text.push(d);
+    }
+    (text, "")
+}
+
 /// The extensions `sql` creates (`CREATE EXTENSION [IF NOT EXISTS] name`,
 /// keywords in any case, the name quoted or not), lowercased, in the order
-/// they appear. Comments and string literals are skipped.
+/// they appear. Comments, string literals (`'...'`, `E'...'` with its
+/// backslash escapes) and dollar-quoted bodies (`$$...$$`, `$tag$...$tag$`,
+/// as a function's) are skipped: a CREATE EXTENSION in one is text.
 ///
 /// [`SchemaDiffer::with_migrated_extensions`] takes these, read from every
 /// migration file, so a declared extension is written into a migration
@@ -784,43 +814,41 @@ pub fn extensions_created_by(sql: &str) -> Vec<String> {
         Other,
     }
     let mut tokens = Vec::new();
-    let mut chars = sql.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut rest = sql;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
         if c.is_whitespace() {
+            rest = after;
             continue;
         }
-        if c == '-' && chars.peek() == Some(&'-') {
-            for c in chars.by_ref() {
-                if c == '\n' {
-                    break;
-                }
-            }
+        if rest.starts_with("--") {
+            rest = rest.find('\n').map_or("", |end| &rest[end + 1..]);
             continue;
         }
-        if c == '/' && chars.peek() == Some(&'*') {
-            chars.next();
-            let mut prev = ' ';
-            for c in chars.by_ref() {
-                if prev == '*' && c == '/' {
-                    break;
-                }
-                prev = c;
-            }
+        if let Some(body) = rest.strip_prefix("/*") {
+            rest = body.find("*/").map_or("", |end| &body[end + 2..]);
+            continue;
+        }
+        // A dollar-quoted string (`$$...$$`, `$tag$...$tag$`): text up to
+        // the same delimiter. `$1` (a parameter) is not one.
+        if c == '$'
+            && let Some(close) = after.find('$')
+            && after[..close]
+                .chars()
+                .enumerate()
+                .all(|(i, d)| d == '_' || d.is_alphabetic() || (i > 0 && d.is_ascii_digit()))
+        {
+            let delimiter = &rest[..close + 2];
+            let body = &rest[delimiter.len()..];
+            rest = body
+                .find(delimiter)
+                .map_or("", |end| &body[end + delimiter.len()..]);
+            tokens.push(Token::Other);
             continue;
         }
         if c == '\'' || c == '"' {
-            let mut text = String::new();
-            while let Some(d) = chars.next() {
-                if d == c {
-                    if chars.peek() == Some(&c) {
-                        chars.next();
-                        text.push(c);
-                        continue;
-                    }
-                    break;
-                }
-                text.push(d);
-            }
+            let (text, remainder) = quoted(after, c, false);
+            rest = remainder;
             tokens.push(if c == '"' {
                 Token::Quoted(text)
             } else {
@@ -829,18 +857,25 @@ pub fn extensions_created_by(sql: &str) -> Vec<String> {
             continue;
         }
         if c.is_alphanumeric() || c == '_' {
-            let mut word = String::from(c);
-            while let Some(&d) = chars.peek() {
-                if d.is_alphanumeric() || d == '_' || d == '$' {
-                    word.push(d);
-                    chars.next();
-                } else {
-                    break;
-                }
+            let end = rest
+                .find(|d: char| !(d.is_alphanumeric() || d == '_' || d == '$'))
+                .unwrap_or(rest.len());
+            let word = rest[..end].to_ascii_lowercase();
+            rest = &rest[end..];
+            // An escape string (`E'...'`): a backslash escapes the next
+            // character, a quote included.
+            if word == "e"
+                && let Some(body) = rest.strip_prefix('\'')
+            {
+                let (_, remainder) = quoted(body, '\'', true);
+                rest = remainder;
+                tokens.push(Token::Other);
+                continue;
             }
-            tokens.push(Token::Word(word.to_ascii_lowercase()));
+            tokens.push(Token::Word(word));
             continue;
         }
+        rest = after;
         tokens.push(Token::Other);
     }
 
@@ -3842,6 +3877,28 @@ mod tests {
         assert_eq!(
             extensions_created_by(sql),
             vec!["vector", "pg_trgm", "uuid-ossp"]
+        );
+    }
+
+    /// A dollar-quoted body (`$$...$$`, `$tag$...$tag$`) and an escape
+    /// string (`E'...\'...'`) are text, not statements: a CREATE EXTENSION
+    /// inside one is not created by the migration.
+    #[test]
+    fn extensions_created_by_skips_dollar_quoted_bodies_and_escape_strings() {
+        let sql = "CREATE FUNCTION f() RETURNS void AS $$\n\
+                   BEGIN EXECUTE 'x'; CREATE EXTENSION in_plain_dollars; END\n\
+                   $$ LANGUAGE plpgsql;\n\
+                   CREATE FUNCTION g() RETURNS void AS $body$\n\
+                   -- $$ is not the end here\n\
+                   CREATE EXTENSION in_tagged_dollars;\n\
+                   $body$ LANGUAGE plpgsql;\n\
+                   SELECT E'it\\'s CREATE EXTENSION in_an_escape_string';\n\
+                   SELECT e'\\\\'; CREATE EXTENSION after_a_backslash;\n\
+                   SELECT $1 FROM t; CREATE EXTENSION after_a_parameter;\n\
+                   CREATE EXTENSION \"real\";";
+        assert_eq!(
+            extensions_created_by(sql),
+            vec!["after_a_backslash", "after_a_parameter", "real"]
         );
     }
 
