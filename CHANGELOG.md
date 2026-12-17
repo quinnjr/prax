@@ -207,8 +207,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ShadowConfig::with_statement_timeout` (`statement_timeout_seconds`) asks
   for one, as deploy does, and mark the shadows `cleanup_all` drops as
   `Dropped`. `cleanup_all` (and `ShadowDatabaseManager::is_shadow_database`)
-  match only names of the generated shape, `{prefix}{hex}_{hex}`, so a
-  prefix such as `app` never matches `app_production`. `ShadowConfig::validate_base_url`.
+  match only names of the exact generated shape, the prefix, 11 lowercase
+  hex digits (the millisecond timestamp), `_` and 8 lowercase hex digits
+  (`generate_name` now zero-pads both parts), so a prefix such as `app`
+  never matches `app_production`, nor `app_` match `app_dead_beef`. `ShadowConfig::validate_base_url`.
 - **postgres**: `PgConfig::from_url` honours libpq's `options` parameter
   (`?options=-csearch_path%3Dapp`, as tokio-postgres and psql take it):
   its `-c key=value` / `--key=value` assignments become `options` entries.

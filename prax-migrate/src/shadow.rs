@@ -51,6 +51,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::error::{MigrateResult, MigrationError};
 use crate::file::MigrationFile;
 
+/// Hex digits of the millisecond timestamp in a generated shadow name
+/// (enough until the year 2527).
+const SHADOW_TIMESTAMP_HEX_DIGITS: usize = 11;
+/// Hex digits of the random part of a generated shadow name (a `u32`).
+const SHADOW_RANDOM_HEX_DIGITS: usize = 8;
+
 /// Configuration for shadow database operations.
 #[derive(Debug, Clone)]
 pub struct ShadowConfig {
@@ -138,14 +144,24 @@ impl ShadowConfig {
         self
     }
 
-    /// Generate a unique shadow database name.
+    /// Generate a unique shadow database name: the prefix, the Unix time in
+    /// milliseconds as 11 lowercase hex digits, `_`, and 8 random lowercase
+    /// hex digits.
     pub fn generate_name(&self) -> String {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
         let random: u32 = rand_simple();
-        format!("{}{:x}_{:x}", self.prefix, timestamp, random)
+        // Fixed widths, so `is_shadow_database` can require this exact shape.
+        format!(
+            "{}{:0ts$x}_{:0rnd$x}",
+            self.prefix,
+            timestamp,
+            random,
+            ts = SHADOW_TIMESTAMP_HEX_DIGITS,
+            rnd = SHADOW_RANDOM_HEX_DIGITS
+        )
     }
 
     /// Fail unless [`base_url`](Self::base_url) is a URL (`scheme://...`).
@@ -833,9 +849,9 @@ impl ShadowDatabaseManager {
         &self.active_shadows
     }
 
-    /// Whether `name` has the shape of a name
-    /// [`ShadowConfig::generate_name`] produces: the prefix, then lowercase
-    /// hex digits, `_`, and lowercase hex digits (`{prefix}{hex}_{hex}`).
+    /// Whether `name` has the exact shape of a name
+    /// [`ShadowConfig::generate_name`] produces: the prefix, 11 lowercase
+    /// hex digits, `_`, and 8 lowercase hex digits.
     ///
     /// The prefix alone is not enough, so a prefix such as `app` never
     /// matches a database such as `app_production`.
@@ -843,13 +859,16 @@ impl ShadowDatabaseManager {
         let Some(rest) = name.strip_prefix(&self.config.prefix) else {
             return false;
         };
-        let is_hex = |s: &str| {
-            !s.is_empty()
+        let is_hex = |s: &str, len: usize| {
+            s.len() == len
                 && s.bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         };
         match rest.split_once('_') {
-            Some((timestamp, random)) => is_hex(timestamp) && is_hex(random),
+            Some((timestamp, random)) => {
+                is_hex(timestamp, SHADOW_TIMESTAMP_HEX_DIGITS)
+                    && is_hex(random, SHADOW_RANDOM_HEX_DIGITS)
+            }
             None => false,
         }
     }
@@ -1385,7 +1404,7 @@ mod tests {
         let generated = config.generate_name();
         let manager = ShadowDatabaseManager::new(config);
         assert!(manager.is_shadow_database(&generated), "{generated}");
-        assert!(manager.is_shadow_database("app19b2c3d4e5f_a1b2c3"));
+        assert!(manager.is_shadow_database("app19b2c3d4e5f_a1b2c3d4"));
         // The prefix alone is not enough.
         for lookalike in [
             "app",
@@ -1398,7 +1417,21 @@ mod tests {
             "app19B2C3_a1",
             "app19b2c3_a1x",
             "xapp19b2c3_a1",
+            "app19b2c3d4e5f_a1b2c3",
+            "app19b2c3d4e5_a1b2c3d4",
+            "app19b2c3d4e5f0_a1b2c3d4",
         ] {
+            assert!(!manager.is_shadow_database(lookalike), "{lookalike}");
+        }
+    }
+
+    #[test]
+    fn shadow_names_reject_hex_lookalikes_under_an_underscore_prefix() {
+        let config = ShadowConfig::new("postgresql://localhost").with_prefix("app_");
+        let generated = config.generate_name();
+        let manager = ShadowDatabaseManager::new(config);
+        assert!(manager.is_shadow_database(&generated), "{generated}");
+        for lookalike in ["app_dead_beef", "app_cafe_1", "app_beef_cafe", "app_0_0"] {
             assert!(!manager.is_shadow_database(lookalike), "{lookalike}");
         }
     }
