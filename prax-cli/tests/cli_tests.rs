@@ -3171,10 +3171,27 @@ model Doc {{
                 "        baseline = true\n\n        [[steps]]\n        sql = \"up.sql\"",
             ));
         fs::write(&manifest, written).unwrap();
+        // Before adoption, status shows the baseline as deploy will treat
+        // it: adopted (recorded, not run), not already applied.
+        p.prax(&["migrate", "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "20260101000000_baseline - ◐ Adopt pending (baseline)",
+            ))
+            .stdout(predicate::str::contains("20260102000000_m2 - ○ Pending"))
+            .stdout(predicate::str::contains("✓ Applied").not());
         p.prax(&["migrate", "deploy"])
             .assert()
             .success()
             .stdout(predicate::str::contains("Adopted 20260101000000"));
+        p.prax(&["migrate", "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "20260101000000_baseline - ✓ Applied",
+            ))
+            .stdout(predicate::str::contains("Adopt pending").not());
         assert!(p.table_exists("m2_t").await);
         p.prax(&["migrate", "deploy"])
             .assert()

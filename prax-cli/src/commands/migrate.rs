@@ -675,7 +675,11 @@ async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
         "Total",
         &(status.total_applied + status.total_pending).to_string(),
     );
-    output::kv("Applied", &status.total_applied.to_string());
+    let adopting = usize::from(status.pending_adoption.is_some());
+    output::kv("Applied", &(status.total_applied - adopting).to_string());
+    if adopting > 0 {
+        output::kv("Adopt pending", &adopting.to_string());
+    }
     output::kv("Pending", &status.total_pending.to_string());
     if !status.modified.is_empty() {
         output::kv("Modified", &status.modified.len().to_string());
@@ -772,6 +776,10 @@ fn status_rows(status: &prax_migrate::MigrationStatus) -> Vec<(String, String)> 
                 )),
                 None if status.missing.contains(&record.id) => {
                     output::style_error("✗ Applied, but its migration directory is missing")
+                }
+                // Deploy records it as applied without running it.
+                None if status.pending_adoption.as_ref() == Some(&record.id) => {
+                    output::style_pending("◐ Adopt pending (baseline)")
                 }
                 None => output::style_success("✓ Applied"),
             };

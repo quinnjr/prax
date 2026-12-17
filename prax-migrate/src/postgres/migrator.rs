@@ -689,6 +689,10 @@ impl PgMigrator {
             let _warnings = self.missing_on_disk(&status.applied).await?;
             return Ok(status);
         }
+        let pending_adoption = match &adoption {
+            AdoptionPlan::Adopt { baseline, .. } => Some(baseline.id.clone()),
+            AdoptionPlan::Nothing => None,
+        };
         let applied: Vec<MigrationRecord> = match adoption {
             // `applied_at`: the legacy table's latest `applied_at`, else the
             // Unix epoch (a fixed value, never "now").
@@ -726,6 +730,7 @@ impl PgMigrator {
             // migration is the baseline, whose checksum is its file's
             // current checksum (adoption records exactly that).
             modified: Vec::new(),
+            pending_adoption,
         })
     }
 

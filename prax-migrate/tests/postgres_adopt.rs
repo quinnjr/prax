@@ -646,6 +646,7 @@ async fn status_and_dry_run_report_adoption_without_mutating() {
         vec![BASELINE_ID]
     );
     assert_eq!(status.pending, vec![M2_ID.to_string()]);
+    assert_eq!(status.pending_adoption.as_deref(), Some(BASELINE_ID));
     assert_untouched(&env, "_prax_migrations").await;
 
     let dry = env

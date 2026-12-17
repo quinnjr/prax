@@ -931,6 +931,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
             modified,
             missing,
             directories,
+            pending_adoption: None,
         })
     }
 
@@ -1174,6 +1175,12 @@ pub struct MigrationStatus {
     /// id [`applied`](Self::applied) and [`pending`](Self::pending) list it
     /// under.
     pub directories: std::collections::BTreeMap<String, String>,
+    /// The baseline a pending adoption of a legacy tracking table will
+    /// record as applied, without running it, on the next deploy (`None`
+    /// when there is no adoption to do). It is listed in
+    /// [`applied`](Self::applied), as deploy treats it, but nothing is
+    /// recorded yet.
+    pub pending_adoption: Option<String>,
 }
 
 impl MigrationStatus {
