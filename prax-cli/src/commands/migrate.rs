@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use prax_migrate::timescale::comment_safe;
 
 use crate::cli::MigrateArgs;
-use crate::commands::seed::{SeedRunner, find_seed_file, get_database_url};
+use crate::commands::seed::{
+    SeedRunner, configured_database_url, find_seed_file, get_database_url,
+};
 use crate::config::{CONFIG_FILE_NAME, Config, SCHEMA_FILE_PATH};
 use crate::error::{CliError, CliResult};
 use crate::output::{self, success, warn};
@@ -87,8 +89,16 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
     output::step(4, total_steps, "Generating migration...");
     let Some(migration_sql) = generated.statements_sql() else {
         output::newline();
-        report_no_statements(&generated, "No migration created.");
-        return Ok(());
+        if generated.skipped.is_empty() {
+            report_no_statements(&generated, "No migration created.");
+            return Ok(());
+        }
+        // Only changes that need --allow-destructive remain: the database
+        // still does not match the schema, which is a migration error.
+        print_notes(&generated);
+        return Err(CliError::Migration(dev_skipped_error(
+            generated.skipped.len(),
+        )));
     };
     print_notes(&generated);
     let migration_path = create_migration(
@@ -159,7 +169,8 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 /// may be applied, so pending migrations are an error instead.
 ///
 /// Runs before anything is written. The status may go unread only when
-/// - no database URL is configured, or
+/// - no database URL is configured (no `[database] url` and no
+///   `DATABASE_URL`; a `url` referencing an unset variable is an error), or
 /// - the database cannot be reached ([`MigrationError::ConnectionFailed`])
 ///   and the migrations directory holds no migrations,
 ///
@@ -173,8 +184,11 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 ///
 /// [`MigrationError::ConnectionFailed`]: prax_migrate::MigrationError::ConnectionFailed
 async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool) -> CliResult<()> {
-    let Ok(url) = get_database_url(config) else {
-        output::info("No DATABASE_URL configured; not checking for pending migrations.");
+    // A `[database] url` referencing an unset variable is an error here,
+    // before anything is written; only a project with no URL at all skips
+    // the check.
+    let Some(url) = configured_database_url(config)? else {
+        output::info("No database URL configured; not checking for pending migrations.");
         return Ok(());
     };
     let dir = migrations_dir(cwd, config);
@@ -569,8 +583,8 @@ async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
     }
 
     output::section("Migrations");
-    for (n, (id, state)) in status_rows(&status).into_iter().enumerate() {
-        output::numbered_item(n + 1, &format!("{id} - {state}"));
+    for (n, (name, state)) in status_rows(&status).into_iter().enumerate() {
+        output::numbered_item(n + 1, &format!("{name} - {state}"));
     }
     output::newline();
     output::kv(
@@ -581,11 +595,62 @@ async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
     output::kv("Pending", &status.total_pending.to_string());
     if !status.modified.is_empty() {
         output::kv("Modified", &status.modified.len().to_string());
-        // Non-zero exit: deploy refuses to run until each change is
-        // reverted or accepted, so scripts checking status see it.
-        return Err(CliError::Migration(modified_status_error(&status.modified)));
+    }
+    if !status.missing.is_empty() {
+        output::kv("Missing", &status.missing.len().to_string());
+        output::newline();
+        warn(&missing_status_warning(
+            &status.missing,
+            &migrations_dir(cwd, config),
+        ));
+    }
+    // Non-zero exit, so scripts checking status see it: deploy refuses to
+    // run until each modified migration is reverted or accepted, and an
+    // applied migration without its directory cannot be rolled back
+    // (usually the wrong checkout or migrations directory).
+    let mut problems = Vec::new();
+    if !status.modified.is_empty() {
+        problems.push(modified_status_error(&status.modified));
+    }
+    if !status.missing.is_empty() {
+        problems.push(missing_status_error(&status.missing));
+    }
+    if !problems.is_empty() {
+        return Err(CliError::Migration(problems.join("; ")));
     }
     Ok(())
+}
+
+/// The `migrate status` warning for applied migrations with no directory in
+/// `dir`, worded as deploy's warning.
+fn missing_status_warning(missing: &[String], dir: &Path) -> String {
+    let n = missing.len();
+    let what = if n == 1 {
+        "applied migration has"
+    } else {
+        "applied migrations have"
+    };
+    format!(
+        "{n} {what} no migration directory in '{}': {}",
+        dir.display(),
+        missing.join(", ")
+    )
+}
+
+/// The `migrate status` error for applied migrations with no directory.
+fn missing_status_error(missing: &[String]) -> String {
+    let n = missing.len();
+    let (what, pronoun) = if n == 1 {
+        ("applied migration has", "it")
+    } else {
+        ("applied migrations have", "they")
+    };
+    format!(
+        "{n} {what} no migration directory ({}), so {pronoun} cannot be rolled back; \
+         restore the directory, or point [migrations].directory at the directory holding \
+         your migrations",
+        missing.join(", ")
+    )
 }
 
 /// The `migrate status` error for applied migrations whose file changed.
@@ -605,10 +670,12 @@ fn modified_status_error(modified: &[prax_migrate::ModifiedMigration]) -> String
 }
 
 /// The rows of `migrate status`: every applied and pending migration,
-/// sorted by id, with its styled state. An applied migration whose file
-/// changed since it was applied says so and how to accept the change.
+/// sorted by id, named by its directory (the id alone when it has none on
+/// disk), with its styled state. An applied migration whose file changed
+/// since it was applied says so and how to accept the change; one whose
+/// directory is missing says that.
 fn status_rows(status: &prax_migrate::MigrationStatus) -> Vec<(String, String)> {
-    let mut rows: Vec<(String, String)> = status
+    let mut rows: Vec<(&str, String, String)> = status
         .applied
         .iter()
         .map(|record| {
@@ -617,19 +684,29 @@ fn status_rows(status: &prax_migrate::MigrationStatus) -> Vec<(String, String)> 
                     "✗ Modified since applied — run `prax migrate resolve --checksum {}`",
                     m.directory
                 )),
+                None if status.missing.contains(&record.id) => {
+                    output::style_error("✗ Applied, but its migration directory is missing")
+                }
                 None => output::style_success("✓ Applied"),
             };
-            (record.id.clone(), state)
+            (
+                record.id.as_str(),
+                status.display_name(&record.id).to_string(),
+                state,
+            )
         })
-        .chain(
-            status
-                .pending
-                .iter()
-                .map(|id| (id.clone(), output::style_pending("○ Pending"))),
-        )
+        .chain(status.pending.iter().map(|id| {
+            (
+                id.as_str(),
+                status.display_name(id).to_string(),
+                output::style_pending("○ Pending"),
+            )
+        }))
         .collect();
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    rows
+    rows.sort_by(|a, b| a.0.cmp(b.0));
+    rows.into_iter()
+        .map(|(_, name, state)| (name, state))
+        .collect()
 }
 
 /// Run `prax migrate resolve` - resolve migration issues
@@ -846,9 +923,17 @@ fn describe_event(data: &prax_migrate::EventData) -> String {
     }
 }
 
-/// Convert a library error for the CLI.
+/// Convert a library error for the CLI: a database that could not be
+/// reached, or refused the connection, before anything ran is a connection
+/// error (exit code 4); everything else, a connection lost part-way
+/// included, is a migration error (exit code 5).
 fn cli_migrate_error(err: prax_migrate::MigrationError) -> CliError {
-    CliError::Migration(err.to_string())
+    use prax_migrate::MigrationError;
+    match err {
+        MigrationError::ConnectionFailed(msg) => CliError::Unreachable(msg),
+        MigrationError::ConnectionRefused { message, .. } => CliError::ConnectionRefused(message),
+        other => CliError::Migration(other.to_string()),
+    }
 }
 
 /// The schema the migrations run in: `[migrate].schema`, else
@@ -1185,9 +1270,10 @@ async fn resolve_source_schema(
     config: &Config,
     target: &prax_schema::ast::Schema,
 ) -> CliResult<Option<DiffSource>> {
-    // No URL configured/available → greenfield source.
-    let Ok(database_url) = get_database_url(config) else {
-        output::list_item("No DATABASE_URL configured; treating as a new database.");
+    // No URL configured at all → greenfield source. A `[database] url`
+    // referencing an unset variable is a configuration error instead.
+    let Some(database_url) = configured_database_url(config)? else {
+        output::list_item("No database URL configured; treating as a new database.");
         return Ok(None);
     };
 
@@ -1243,7 +1329,7 @@ async fn introspect_source_schema(
     with_timescale: bool,
 ) -> CliResult<Option<DiffSource>> {
     use crate::commands::introspect::introspect_database_with_catalog;
-    use crate::commands::schema_from_db::schema_from_database;
+    use crate::commands::schema_from_db::{postgres_schema_from_database, schema_from_database};
 
     let options = dev_introspection_options(config, database_url);
 
@@ -1256,7 +1342,12 @@ async fn introspect_source_schema(
     .await
     {
         Ok((db_schema, catalog)) => {
-            let result = schema_from_database(&db_schema, dev_introspection_config(config))?;
+            let introspection = dev_introspection_config(config);
+            let result = if is_postgres_provider(&config.database.provider) {
+                postgres_schema_from_database(&db_schema, introspection)?
+            } else {
+                schema_from_database(&db_schema, introspection)?
+            };
             for warning in &result.warnings {
                 output::warn(warning);
             }
@@ -1540,6 +1631,17 @@ fn lower_first(s: &str) -> String {
         Some(first) => first.to_lowercase().chain(chars).collect(),
         None => String::new(),
     }
+}
+
+/// The `migrate dev` error when every change it found needs
+/// `--allow-destructive`, so it created nothing.
+fn dev_skipped_error(skipped: usize) -> String {
+    let verb = if skipped == 1 { "needs" } else { "need" };
+    format!(
+        "the database does not match the schema: {} {verb} --allow-destructive, so no \
+         migration was created",
+        output::count(skipped, "change", "changes")
+    )
 }
 
 /// How many changes were skipped for lacking `--allow-destructive`.

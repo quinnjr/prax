@@ -185,7 +185,7 @@ fn init_url_goes_in_a_gitignored_env_file() {
         "{config}"
     );
     let env = fs::read_to_string(project.join(".env")).unwrap();
-    assert!(env.contains(&format!("DATABASE_URL={url}")), "{env}");
+    assert!(env.contains(&format!("DATABASE_URL='{url}'")), "{env}");
     let gitignore = fs::read_to_string(project.join(".gitignore")).unwrap();
     assert!(gitignore.lines().any(|l| l.trim() == ".env"), "{gitignore}");
 
@@ -218,6 +218,59 @@ fn init_url_goes_in_a_gitignored_env_file() {
         .stderr(predicate::str::contains("DATABASE_URL is not set"));
 }
 
+/// `prax init -u` writes the URL so it reads back exactly: a password
+/// with `$`, `\` or quotes is not expanded, escaped or dropped. `db pull`
+/// shows the URL it uses (password masked) before failing to connect to
+/// port 1, so the host part after the password shows it was read whole.
+/// (`#` and spaces, which a URL must percent-encode, are covered by the
+/// `.env` round-trip unit tests.)
+#[test]
+fn init_url_with_special_characters_reads_back() {
+    for password in ["pa$HOME", "pa\\ss", "it's", "say\"hi"] {
+        let temp = TempDir::new().unwrap();
+        let url = format!("postgres://someone:{password}@127.0.0.1:1/nodb");
+        prax_cmd()
+            .current_dir(temp.path())
+            .args(["init", "p", "--yes", "--provider", "postgresql", "-u", &url])
+            .assert()
+            .success();
+        let project = temp.path().join("p");
+        prax_cmd()
+            .current_dir(&project)
+            .env_remove("DATABASE_URL")
+            .env("HOME", "/expanded")
+            .args(["db", "pull"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("someone:****@127.0.0.1:1/nodb"))
+            .stdout(predicate::str::contains("cannot be parsed").not())
+            .stderr(predicate::str::contains("DATABASE_URL is not set").not());
+    }
+}
+
+/// A `.env` line that does not parse is reported with its file and line,
+/// instead of DATABASE_URL silently reading as unset.
+#[test]
+fn an_unparseable_env_line_is_reported_with_its_line() {
+    let dir = dev_project(Some("${DATABASE_URL}"));
+    fs::write(
+        dir.path().join(".env"),
+        "OTHER=1\nDATABASE_URL=postgres://u:pa\\ss@127.0.0.1:1/d\n",
+    )
+    .unwrap();
+    prax_cmd()
+        .current_dir(dir.path())
+        .env_remove("DATABASE_URL")
+        .args(["migrate", "status"])
+        .assert()
+        .code(2)
+        .stdout(predicate::str::contains(
+            ".env:2: the value of DATABASE_URL cannot be parsed",
+        ))
+        .stdout(predicate::str::contains("pa\\ss").not())
+        .stderr(predicate::str::contains("DATABASE_URL is not set"));
+}
+
 /// Re-running init keeps an existing `.gitignore` and `.env`: `.env` is
 /// appended to the former once, and a URL given while `.env` already
 /// sets DATABASE_URL is not silently dropped.
@@ -241,7 +294,7 @@ fn init_keeps_an_existing_gitignore_and_env() {
     let env = fs::read_to_string(project.join(".env")).unwrap();
     assert_eq!(env.matches("DATABASE_URL=").count(), 1, "{env}");
     assert!(env.starts_with("OTHER=1\n"), "{env}");
-    assert!(env.contains(&format!("DATABASE_URL={url}")), "{env}");
+    assert!(env.contains(&format!("DATABASE_URL='{url}'")), "{env}");
     // A different URL while .env already sets one: left alone, with a warning.
     prax_cmd()
         .current_dir(temp.path())
@@ -256,7 +309,7 @@ fn init_keeps_an_existing_gitignore_and_env() {
         ])
         .assert()
         .success()
-        .stdout(predicate::str::contains(".env already sets DATABASE_URL"));
+        .stdout(predicate::str::contains(".env:2 already sets DATABASE_URL"));
     let env = fs::read_to_string(project.join(".env")).unwrap();
     assert!(!env.contains("other@h"), "{env}");
 }
@@ -937,6 +990,40 @@ fn init_example_schema_uses_an_explicit_join_model() {
         .stdout(predicate::str::contains("no column backs").not());
 }
 
+/// A `[database] url` referencing a variable set nowhere is a configuration
+/// error (exit code 2) for `dev` and `diff`, before anything is written;
+/// it is never taken for "no URL configured".
+#[test]
+fn an_unset_url_reference_is_a_configuration_error_and_writes_nothing() {
+    let dir = dev_project(Some("${DATABASE_URL}"));
+    for args in [
+        &["migrate", "dev", "--skip-seed", "--name", "init"][..],
+        &[
+            "migrate",
+            "dev",
+            "--skip-seed",
+            "--name",
+            "init",
+            "--create-only",
+        ][..],
+        &["migrate", "diff"][..],
+    ] {
+        prax_cmd()
+            .current_dir(dir.path())
+            .env_remove("DATABASE_URL")
+            .args(args)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(
+                "references ${DATABASE_URL}, but DATABASE_URL is not set",
+            ))
+            .stdout(predicate::str::contains("No DATABASE_URL configured").not())
+            .stdout(predicate::str::contains("No database URL configured").not())
+            .stdout(predicate::str::contains("treating as a new database").not());
+        assert!(dev_migration_dirs(&dir).is_empty(), "{args:?}");
+    }
+}
+
 /// A fresh project with no database URL still gets its first migration.
 #[test]
 fn dev_without_a_database_url_creates_the_first_migration() {
@@ -981,22 +1068,32 @@ fn dev_with_an_unreachable_database_and_existing_migrations_writes_nothing() {
 fn an_unreachable_database_reads_the_same_for_every_command() {
     let dir = dev_project(Some("postgres://u:p@127.0.0.1:1/db"));
     fs::create_dir_all(dir.path().join("prax/migrations")).unwrap();
+    let mut messages = Vec::new();
     for args in [
         &["migrate", "status"][..],
         &["migrate", "history"][..],
         &["migrate", "deploy"][..],
         &["migrate", "rollback"][..],
+        &["migrate", "reset", "--force"][..],
+        &["migrate", "resolve", "--applied", "20240101000000"][..],
     ] {
-        prax_cmd()
+        let out = prax_cmd()
             .current_dir(dir.path())
             .env_remove("DATABASE_URL")
             .args(args)
             .assert()
-            .failure()
+            .code(4)
             .stderr(predicate::str::contains(
                 "Could not connect to the database",
             ))
-            .stderr(predicate::str::contains("unreachable").not());
+            .stderr(predicate::str::contains("unreachable").not())
+            .stderr(predicate::str::contains("advisory lock").not());
+        let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+        messages.push((args.join(" "), stderr.trim().to_string()));
+    }
+    // The same failure reads the same on every command.
+    for (args, message) in &messages[1..] {
+        assert_eq!(message, &messages[0].1, "{args} vs {}", messages[0].0);
     }
 }
 
@@ -1557,20 +1654,249 @@ mod migrate_e2e {
             config.replace(&format!("url = \"{url}\""), &format!("url = \"{wrong}\"")),
         )
         .unwrap();
+        let mut messages = Vec::new();
         for args in [
             &["migrate", "status"][..],
+            &["migrate", "history"][..],
             &["migrate", "deploy"][..],
+            &["migrate", "rollback"][..],
+            &["migrate", "reset", "--force"][..],
             &["migrate", "dev", "--name", "a", "--skip-seed"][..],
         ] {
-            p.prax(args)
+            let out = p
+                .prax(args)
                 .assert()
-                .failure()
+                .code(4)
                 .stderr(predicate::str::contains("28P01"))
                 .stderr(predicate::str::contains("password authentication failed"))
                 .stderr(predicate::str::contains("unreachable").not())
-                .stderr(predicate::str::contains("Could not connect").not());
+                .stderr(predicate::str::contains("Could not connect").not())
+                .stderr(predicate::str::contains("advisory lock").not());
+            let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            let line = stderr
+                .lines()
+                .find(|l| l.contains("28P01"))
+                .unwrap()
+                .to_string();
+            messages.push((args.join(" "), line));
+        }
+        // The same refusal reads the same on every command.
+        for (args, message) in &messages[1..] {
+            assert_eq!(message, &messages[0].1, "{args} vs {}", messages[0].0);
         }
         assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+        p.teardown().await;
+    }
+
+    /// A migration whose SQL fails ends deploy with the migration-error exit
+    /// code (5).
+    #[tokio::test]
+    async fn a_failed_migration_exits_with_the_migration_code() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.migration(
+            "20240101000000_bad",
+            &[("up.sql", "SELECT * FROM prax_no_such_table_r5;")],
+        );
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .code(5)
+            .stderr(predicate::str::contains("prax_no_such_table_r5"));
+        p.teardown().await;
+    }
+
+    /// `prax init -u` with a password holding `$` (and `$NAME`): the URL is
+    /// written so it reads back exactly, and `migrate status` logs in.
+    #[tokio::test]
+    async fn init_with_a_dollar_password_authenticates() {
+        let Some(url) = e2e_url() else { return };
+        let admin = Project::new(&url);
+        let role = format!("prax_r5_{}", uuid::Uuid::new_v4().simple());
+        let password = "pa$HOME$x-1";
+        let c = admin.client().await;
+        c.batch_execute(&format!(
+            "CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}'"
+        ))
+        .await
+        .unwrap();
+        let (scheme, rest) = url.split_once("://").unwrap();
+        let (_, host) = rest.split_once('@').unwrap();
+        let role_url = format!("{scheme}://{role}:{password}@{host}");
+        let temp = TempDir::new().unwrap();
+        prax_cmd()
+            .current_dir(temp.path())
+            .args([
+                "init",
+                "p",
+                "--yes",
+                "--provider",
+                "postgresql",
+                "-u",
+                &role_url,
+            ])
+            .assert()
+            .success();
+        let project = temp.path().join("p");
+        // Its own (absent) event-log schema, so nothing else's is read.
+        let config = fs::read_to_string(project.join("prax.toml")).unwrap();
+        assert!(config.contains("# schema = \"public\""), "{config}");
+        fs::write(
+            project.join("prax.toml"),
+            config.replace(
+                "# schema = \"public\"",
+                &format!("schema = \"{}\"", admin.schema),
+            ),
+        )
+        .unwrap();
+        let status = prax_cmd()
+            .current_dir(&project)
+            .env_remove("DATABASE_URL")
+            .env("HOME", "/expanded")
+            .env("x", "expanded")
+            .args(["migrate", "status"])
+            .output()
+            .unwrap();
+        c.batch_execute(&format!("DROP ROLE IF EXISTS \"{role}\""))
+            .await
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&status.stdout);
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        assert!(status.status.success(), "{stdout}\n{stderr}");
+        assert!(stdout.contains("No migrations found"), "{stdout}");
+        admin.teardown().await;
+    }
+
+    /// `migrate status` names migrations by directory, and an applied
+    /// migration whose directory is gone is warned about and fails status
+    /// (exit code 5), as deploy warns about it.
+    #[tokio::test]
+    async fn status_names_directories_and_fails_on_a_missing_one() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.migration("20260101000000_first", &[("up.sql", "SELECT 1;")]);
+        p.migration("20260102000000_second", &[("up.sql", "SELECT 2;")]);
+        p.prax(&["migrate", "deploy"]).assert().success();
+        p.migration("20260103000000_third", &[("up.sql", "SELECT 3;")]);
+        p.prax(&["migrate", "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("20260101000000_first - "))
+            .stdout(predicate::str::contains("20260102000000_second - "))
+            .stdout(predicate::str::contains("20260103000000_third - "));
+        fs::remove_dir_all(p.dir.path().join("prax/migrations/20260101000000_first")).unwrap();
+        let out = p
+            .prax(&["migrate", "status"])
+            .assert()
+            .code(5)
+            .stdout(predicate::str::contains(
+                "1 applied migration has no migration directory in",
+            ))
+            .stderr(predicate::str::contains(
+                "1 applied migration has no migration directory (20260101000000)",
+            ));
+        let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        let line = stdout
+            .lines()
+            .find(|l| l.contains("20260101000000"))
+            .unwrap();
+        assert!(line.contains("migration directory is missing"), "{line}");
+        assert!(!line.contains("20260101000000_"), "{line}");
+        p.teardown().await;
+    }
+
+    /// `migrate dev` whose only changes need --allow-destructive creates
+    /// nothing and exits with the migration-error code (5).
+    #[tokio::test]
+    async fn dev_with_only_destructive_changes_exits_with_the_migration_code() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(MODEL_A);
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file("model Alpha {\n    id   Int    @id @auto\n}\n");
+        p.prax(&["migrate", "dev", "--name", "drop", "--skip-seed"])
+            .assert()
+            .code(5)
+            .stdout(predicate::str::contains("Drop column \"name\""))
+            .stderr(predicate::str::contains(
+                "the database does not match the schema: 1 change needs \
+                 --allow-destructive, so no migration was created",
+            ));
+        assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+        p.teardown().await;
+    }
+
+    /// Every `@db.*` native type the PostgreSQL generator emits, and a
+    /// default with a quote, converge: a second `migrate dev` finds no
+    /// changes and writes nothing.
+    #[tokio::test]
+    async fn dev_twice_with_native_types_and_quoted_defaults_is_a_no_op() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(
+            "model Native {
+    id    Int      @id @auto
+    vc    String   @db.VarChar(40)
+    vcn   String   @db.VarChar
+    ch    String   @db.Char(3)
+    ch1   String   @db.Char
+    txt   String   @db.Text
+    uu    String   @db.Uuid
+    ine   String   @db.Inet
+    dec   Decimal  @db.Decimal(10, 2)
+    dec1  Decimal  @db.Decimal(10)
+    num   Decimal  @db.Numeric(12, 4)
+    numa  Decimal  @db.Numeric
+    re    Float    @db.Real
+    dp    Float    @db.DoublePrecision
+    si    Int      @db.SmallInt
+    it    Int      @db.Integer
+    bi    BigInt   @db.BigInt
+    bo    Boolean  @db.Boolean
+    js    Json     @db.Json
+    jb    Json     @db.JsonB
+    da    DateTime @db.Date
+    ti    DateTime @db.Time
+    ti3   DateTime @db.Time(3)
+    ts    DateTime @db.Timestamp
+    ts3   DateTime @db.Timestamp(3)
+    ts6   DateTime @db.Timestamp(6)
+    tz    DateTime @db.Timestamptz
+    tz3   DateTime @db.Timestamptz(3)
+    by    Bytes    @db.Bytea
+    q     String   @default(\"it's\")
+    q2    String   @default(\"a::b\")
+    q3    String   @db.VarChar(20) @default(\"o'k\")
+    neg   Int      @default(-1)
+    fl    Float    @default(-1.5)
+    rd    Float    @db.Real @default(2.5)
+    dd    Decimal  @db.Decimal(10, 2) @default(3.25)
+}
+",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(p.migration_dirs().len(), 1);
+        p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "No changes: the database already matches the schema",
+            ));
+        assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+        // The precision the schema asks for is the one created.
+        let c = p.client().await;
+        let row = c
+            .query_one(
+                "SELECT datetime_precision FROM information_schema.columns \
+                 WHERE table_schema = $1 AND table_name = 'Native' AND column_name = 'ts3'",
+                &[&p.schema],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, Option<i32>>(0), Some(3));
         p.teardown().await;
     }
 

@@ -50,6 +50,13 @@ pub enum CliError {
     #[diagnostic(code(prax::database_unreachable))]
     Unreachable(String),
 
+    /// The server answered a new connection and refused it (a wrong
+    /// password, a missing database, too many connections, ...). Worded
+    /// like `MigrationError::ConnectionRefused`.
+    #[error("The database refused the connection: {0}")]
+    #[diagnostic(code(prax::database_refused))]
+    ConnectionRefused(String),
+
     /// The requested backend's introspection support was not compiled in
     /// (its cargo feature is off). Callers such as `migrate dev` treat this
     /// like an unreachable database (greenfield source) rather than a hard
@@ -73,6 +80,40 @@ pub enum CliError {
     #[error("Codegen error: {0}")]
     #[diagnostic(code(prax::codegen))]
     Codegen(String),
+}
+
+/// The process exit codes the CLI documents (see the README's "Exit
+/// Codes").
+pub mod exit_code {
+    /// Any error without a more specific code.
+    pub const GENERAL: i32 = 1;
+    /// A configuration error (prax.toml, `.env`, an unset variable).
+    pub const CONFIG: i32 = 2;
+    /// The schema does not parse or validate.
+    pub const SCHEMA: i32 = 3;
+    /// The database could not be reached or refused the connection.
+    pub const CONNECTION: i32 = 4;
+    /// A migration error (a failed or refused migration, a changed or
+    /// missing migration, a database that does not match the schema).
+    pub const MIGRATION: i32 = 5;
+}
+
+impl CliError {
+    /// The exit code the CLI ends with for this error (see [`exit_code`]).
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            CliError::Config(_) => exit_code::CONFIG,
+            CliError::Schema(_) | CliError::Validation(_) => exit_code::SCHEMA,
+            CliError::Unreachable(_) | CliError::ConnectionRefused(_) => exit_code::CONNECTION,
+            CliError::Migration(_) => exit_code::MIGRATION,
+            CliError::Io(_)
+            | CliError::Database(_)
+            | CliError::FeatureUnavailable(_)
+            | CliError::Command(_)
+            | CliError::Format(_)
+            | CliError::Codegen(_) => exit_code::GENERAL,
+        }
+    }
 }
 
 impl From<toml::de::Error> for CliError {
@@ -147,4 +188,28 @@ fn render_schema_error(err: &prax_schema::SchemaError, sources: &prax_schema::So
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each error maps to the exit code the README documents.
+    #[test]
+    fn exit_codes_follow_the_readme_table() {
+        let cases = [
+            (CliError::Config("x".into()), 2),
+            (CliError::Schema("x".into()), 3),
+            (CliError::Validation("x".into()), 3),
+            (CliError::Unreachable("x".into()), 4),
+            (CliError::ConnectionRefused("x".into()), 4),
+            (CliError::Migration("x".into()), 5),
+            (CliError::Command("x".into()), 1),
+            (CliError::Database("x".into()), 1),
+            (CliError::Io(std::io::Error::other("x")), 1),
+        ];
+        for (err, code) in cases {
+            assert_eq!(err.exit_code(), code, "{err:?}");
+        }
+    }
 }

@@ -13,7 +13,7 @@ async fn main() {
     if let Err(e) = run().await {
         output::newline();
         output::error(&e.to_string());
-        std::process::exit(1);
+        std::process::exit(e.exit_code());
     }
 }
 
