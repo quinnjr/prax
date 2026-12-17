@@ -139,6 +139,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   together, sorted by id (they used to come out in hash order), and marks
   an applied migration whose file changed since it was applied ("✗
   Modified since applied — run `prax migrate resolve --checksum <dir>`").
+  When any is modified, `status` then exits non-zero naming them (deploy
+  would refuse to run); pending migrations alone still exit 0.
 - **cli**: `prax migrate dev` refuses, before generating anything, when an
   applied migration's file changed (the checksum mismatch `deploy`
   reports), and when the migrations directory is missing while the

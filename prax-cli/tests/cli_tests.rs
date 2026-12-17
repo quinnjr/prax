@@ -1334,8 +1334,18 @@ mod migrate_e2e {
         }
         p.prax(&["migrate", "deploy"]).assert().success();
         p.migration("20260101000200_pending", &[("up.sql", "SELECT 2;")]);
+        // Before the change, status exits 0.
+        p.prax(&["migrate", "status"]).assert().success();
         p.migration("20260101000101_m", &[("up.sql", "SELECT 'changed';")]);
-        let out = p.prax(&["migrate", "status"]).assert().success();
+        // A modified applied migration makes status exit non-zero (deploy
+        // would refuse), after printing the full list.
+        let out =
+            p.prax(&["migrate", "status"])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(
+                    "1 applied migration changed since it was applied",
+                ));
         let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
         let mut expected: Vec<&str> = ids.to_vec();
         expected.push("20260101000200");

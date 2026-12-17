@@ -541,13 +541,27 @@ async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
     output::kv("Pending", &status.total_pending.to_string());
     if !status.modified.is_empty() {
         output::kv("Modified", &status.modified.len().to_string());
-        output::newline();
-        warn(
-            "Modified migrations changed since they were applied; deploy refuses to run \
-             until each change is reverted or accepted.",
-        );
+        // Non-zero exit: deploy refuses to run until each change is
+        // reverted or accepted, so scripts checking status see it.
+        return Err(CliError::Migration(modified_status_error(&status.modified)));
     }
     Ok(())
+}
+
+/// The `migrate status` error for applied migrations whose file changed.
+fn modified_status_error(modified: &[prax_migrate::ModifiedMigration]) -> String {
+    let n = modified.len();
+    let (verb, pronoun) = if n == 1 {
+        ("migration changed since it was", "it")
+    } else {
+        ("migrations changed since they were", "each")
+    };
+    let dirs: Vec<&str> = modified.iter().map(|m| m.directory.as_str()).collect();
+    format!(
+        "{n} applied {verb} applied ({}); deploy refuses to run until {pronoun} is \
+         reverted, or accepted with `prax migrate resolve --checksum <directory>`",
+        dirs.join(", ")
+    )
 }
 
 /// The rows of `migrate status`: every applied and pending migration,

@@ -281,7 +281,8 @@ prax migrate deploy --dry-run
 # Show the SQL the schema needs, without writing or applying it
 prax migrate diff
 
-# Applied and pending migrations, sorted by id; flags modified ones
+# Applied and pending migrations, sorted by id; flags modified ones and
+# then exits non-zero (deploy refuses to run until they are resolved)
 prax migrate status
 
 # Record a decision without running anything

@@ -22,7 +22,8 @@ prax migrate dev --name add_user_roles --create-only
 # Regenerate the Prax client (never done automatically)
 prax generate`;
 
-const prodWorkflow = `# Show applied and pending migrations
+const prodWorkflow = `# Show applied and pending migrations (exits non-zero when an applied
+# migration's file changed since it was applied, which deploy refuses)
 prax migrate status
 
 # Apply every pending migration (under an advisory lock)
@@ -281,7 +282,7 @@ sql = "up.sql"
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate status</code></td>
-                <td class="py-3 px-4">Applied and pending migrations sorted by id, from the event log (PostgreSQL); an applied migration whose file changed is marked, with the <code>resolve --checksum</code> command to accept it</td>
+                <td class="py-3 px-4">Applied and pending migrations sorted by id, from the event log (PostgreSQL); an applied migration whose file changed is marked, with the <code>resolve --checksum</code> command to accept it, and makes <code>status</code> exit non-zero (pending migrations do not)</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate resolve</code></td>
