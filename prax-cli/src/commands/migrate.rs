@@ -2012,8 +2012,9 @@ fn one_line_safe(notes: Vec<String>) -> Vec<String> {
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Config`] for a provider with no SQL backend, and
-/// [`CliError::Migration`] when `schema` opts into TimescaleDB but the
+/// Returns [`CliError::Config`] for a provider with no SQL backend,
+/// [`CliError::Validation`] when two index names clash or a relation
+/// references no unique key, and [`CliError::Migration`] when `schema` opts into TimescaleDB but the
 /// installed extension is older than
 /// [`prax_migrate::timescale::TIMESCALE_MIN_VERSION`], or when the diff fails.
 #[doc(hidden)]
@@ -2026,6 +2027,15 @@ pub fn generate_migration_sql(
     use prax_migrate::{SchemaDiffer, SqlDialect};
 
     let backend = sql_backend_for_provider(&config.database.provider)?;
+
+    // Problems with the schema itself (clashing index names, a relation
+    // referencing no unique key) are schema errors, as `prax validate`
+    // reports them, not migration errors.
+    let mut problems = prax_migrate::index_name_conflicts(schema);
+    problems.extend(prax_migrate::relation_reference_problems(schema));
+    if !problems.is_empty() {
+        return Err(CliError::Validation(problems.join("; ")));
+    }
 
     // The differ owns the TimescaleDB opt-in and minimum-version policy, so
     // pass it whatever the source carries.

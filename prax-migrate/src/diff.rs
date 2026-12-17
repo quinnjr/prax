@@ -967,28 +967,137 @@ fn model_index_name(model: &Model, attr: &prax_schema::ast::Attribute) -> Option
     })
 }
 
-/// Every index name two declarations of one model share, as a message
-/// naming both declarations: two `@@index([name])` with different options
-/// (both `idx_<Model>_name`), an `@@unique` and an explicit `map:`, a
-/// field's `@unique` (`<table>_<column>_key`) and another index's `map:`.
-/// The database would have only one of them; `map:` gives each its own
-/// name. Empty when every name is distinct.
+/// PostgreSQL's longest identifier, in bytes (`NAMEDATALEN - 1`).
+const PG_MAX_IDENTIFIER_BYTES: usize = 63;
+
+/// `name` as PostgreSQL keeps it: cut to 63 bytes, never inside a
+/// character (as `pg_mbcliplen` cuts it).
+pub(crate) fn pg_identifier(name: &str) -> String {
+    clip_to_bytes(name, PG_MAX_IDENTIFIER_BYTES).to_string()
+}
+
+/// The longest prefix of `text` of at most `bytes` bytes that ends on a
+/// character boundary.
+fn clip_to_bytes(text: &str, bytes: usize) -> &str {
+    if text.len() <= bytes {
+        return text;
+    }
+    let mut end = bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The name PostgreSQL gives an object it names itself (`makeObjectName`):
+/// `<name1>_<name2>_<label>`, with `name1` and `name2` shortened (the
+/// longer first) so the whole fits in 63 bytes and the label survives. An
+/// inline `UNIQUE` on column `c` of table `t` is `t_c_key`, a primary key
+/// `t_pkey`.
+pub(crate) fn pg_object_name(name1: &str, name2: Option<&str>, label: &str) -> String {
+    let overhead = label.len() + 1 + usize::from(name2.is_some());
+    let available = PG_MAX_IDENTIFIER_BYTES.saturating_sub(overhead);
+    let mut len1 = name1.len();
+    let mut len2 = name2.map_or(0, str::len);
+    while len1 + len2 > available {
+        if len1 > len2 {
+            len1 -= 1;
+        } else {
+            len2 -= 1;
+        }
+    }
+    let mut name = clip_to_bytes(name1, len1).to_string();
+    if let Some(name2) = name2 {
+        name.push('_');
+        name.push_str(clip_to_bytes(name2, len2));
+    }
+    name.push('_');
+    name.push_str(label);
+    name
+}
+
+/// Whether `schema`'s indexes and constraints are named across the whole
+/// database schema (PostgreSQL, where indexes, constraints' indexes and
+/// tables share one namespace; SQLite), rather than per table (MySQL).
+fn names_share_a_namespace(schema: &Schema) -> bool {
+    use prax_schema::ast::DatabaseProvider;
+    !matches!(
+        schema.datasource.as_ref().map(|d| &d.provider),
+        Some(&DatabaseProvider::MySQL | &DatabaseProvider::MongoDB)
+    )
+}
+
+/// Whether the database cuts names to 63 bytes (PostgreSQL; also assumed
+/// when the schema names no provider).
+fn names_are_truncated(schema: &Schema) -> bool {
+    use prax_schema::ast::DatabaseProvider;
+    matches!(
+        schema.datasource.as_ref().map(|d| &d.provider),
+        None | Some(&DatabaseProvider::PostgreSQL)
+    )
+}
+
+/// One name a schema gives the database: the model declaring it, the name
+/// as written or derived, and the declaration as written.
+struct DeclaredName {
+    model: String,
+    name: String,
+    declaration: String,
+    /// Whether the name is a table's or a primary key's rather than an
+    /// index's: two of those never clash with each other here (a duplicate
+    /// table is another error).
+    relation: bool,
+}
+
+/// Every index name two declarations share, as a message naming both
+/// declarations: two `@@index([name])` with different options (both
+/// `idx_<Model>_name`), an `@@unique` and an explicit `map:`, a field's
+/// `@unique` (`<table>_<column>_key`) and another index's `map:`. The
+/// database would have only one of them; `map:` gives each its own name.
+/// Empty when every name is distinct.
+///
+/// On PostgreSQL (and when the schema names no provider) names are compared
+/// as the database keeps them, cut to 63 bytes, and across every model:
+/// indexes, UNIQUE constraints, primary keys (`<table>_pkey`) and tables
+/// share one namespace per database schema. SQLite shares the namespace
+/// too; MySQL names indexes per table.
 ///
 /// [`SchemaDiffer::diff`] fails with these, so `prax migrate dev` and
 /// `diff` write nothing; `prax validate` reports them too.
 #[must_use]
 pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
+    let truncate = names_are_truncated(schema);
+    let shared = names_share_a_namespace(schema);
     let mut models: Vec<&Model> = schema.models.values().collect();
     models.sort_by_key(|m| m.name());
-    let mut conflicts = Vec::new();
+    let mut declared: Vec<DeclaredName> = Vec::new();
     for model in models {
-        let mut declared: Vec<(String, String)> = Vec::new();
+        let mut push = |name: String, declaration: String, relation: bool| {
+            declared.push(DeclaredName {
+                model: model.name().to_string(),
+                name,
+                declaration,
+                relation,
+            });
+        };
+        if shared {
+            push(
+                model.table_name().to_string(),
+                format!("the table of model {}", model.name()),
+                true,
+            );
+            push(
+                pg_object_name(model.table_name(), None, "pkey"),
+                format!("the primary key of model {}", model.name()),
+                true,
+            );
+        }
         for attr in &model.attributes {
             if attr.name() != "index" && attr.name() != "unique" {
                 continue;
             }
             if let Some(name) = model_index_name(model, attr) {
-                declared.push((name, render_model_attribute(attr)));
+                push(name, render_model_attribute(attr), false);
             }
         }
         for field in model.fields.values() {
@@ -998,27 +1107,160 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
             let Some(unique) = field.get_attribute("unique") else {
                 continue;
             };
-            let name = unique
-                .get_arg("map")
-                .and_then(|v| v.as_string())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    format!("{}_{}_key", model.table_name(), field_column_name(field))
-                });
-            declared.push((name, format!("@unique on {}", field.name())));
-        }
-        for (i, (name, first)) in declared.iter().enumerate() {
-            if let Some((_, second)) = declared[i + 1..].iter().find(|(n, _)| n == name) {
-                conflicts.push(format!(
-                    "model {}: {first} and {second} are both named \"{name}\", but a table's \
-                     indexes need names of their own; give one of them its own name with \
-                     `map:` (e.g. `map: \"{name}_2\"`)",
-                    model.name()
-                ));
-            }
+            let name = match unique.get_arg("map").and_then(|v| v.as_string()) {
+                Some(name) => name.to_string(),
+                None if truncate => {
+                    pg_object_name(model.table_name(), Some(field_column_name(field)), "key")
+                }
+                None => format!("{}_{}_key", model.table_name(), field_column_name(field)),
+            };
+            push(name, format!("@unique on {}", field.name()), false);
         }
     }
+
+    let kept = |name: &str| {
+        if truncate {
+            pg_identifier(name)
+        } else {
+            name.to_string()
+        }
+    };
+    let mut conflicts = Vec::new();
+    for (i, first) in declared.iter().enumerate() {
+        let Some(second) = declared[i + 1..].iter().find(|other| {
+            !(first.relation && other.relation)
+                && (shared || other.model == first.model)
+                && kept(&other.name) == kept(&first.name)
+        }) else {
+            continue;
+        };
+        let name = kept(&first.name);
+        let truncated = if first.name != second.name {
+            format!(
+                " (PostgreSQL cuts names to 63 bytes: \"{}\" and \"{}\" are both \"{name}\")",
+                first.name, second.name
+            )
+        } else {
+            String::new()
+        };
+        conflicts.push(if first.model == second.model {
+            format!(
+                "model {}: {} and {} are both named \"{name}\"{truncated}, but a table's \
+                 indexes need names of their own; give one of them its own name with \
+                 `map:` (e.g. `map: \"{}_2\"`)",
+                first.model,
+                first.declaration,
+                second.declaration,
+                clip_to_bytes(&name, PG_MAX_IDENTIFIER_BYTES - 2)
+            )
+        } else {
+            format!(
+                "model {}: {} and model {}: {} are both named \"{name}\"{truncated}, but \
+                 index, constraint and table names share one namespace per database schema; \
+                 give one of them its own name with `map:` (e.g. `map: \"{}_2\"`)",
+                first.model,
+                first.declaration,
+                second.model,
+                second.declaration,
+                clip_to_bytes(&name, PG_MAX_IDENTIFIER_BYTES - 2)
+            )
+        });
+    }
     conflicts
+}
+
+/// Every relation of `schema` whose `references:` is neither its model's
+/// primary key nor one of its unique keys (`@unique`, `@@unique` without
+/// `where:`, in any column order), as a message naming the relation and
+/// the referenced fields: a foreign key can only reference such a key, so
+/// removing the `@unique` a relation references (and keeping the
+/// relation) is an error. Empty for a MongoDB schema (no foreign keys).
+///
+/// [`SchemaDiffer::diff`] fails with these, and `prax validate` and `prax
+/// migrate dev` report them as schema errors.
+#[must_use]
+pub fn relation_reference_problems(schema: &Schema) -> Vec<String> {
+    if matches!(
+        schema.datasource.as_ref().map(|d| &d.provider),
+        Some(&prax_schema::ast::DatabaseProvider::MongoDB)
+    ) {
+        return Vec::new();
+    }
+    let sorted = |mut names: Vec<String>| {
+        names.sort();
+        names
+    };
+    // The unique keys of `model`, each as its sorted field names.
+    let keys = |model: &Model| -> Vec<Vec<String>> {
+        let mut keys: Vec<Vec<String>> = model
+            .fields
+            .values()
+            .filter(|f| !f.is_relation() && (f.has_attribute("id") || f.has_attribute("unique")))
+            .map(|f| vec![f.name().to_string()])
+            .collect();
+        for attr in &model.attributes {
+            let partial = attr.get_arg("where").is_some();
+            if !(attr.is("id") || (attr.is("unique") && !partial)) {
+                continue;
+            }
+            if let Some(names) = attr
+                .get_arg("fields")
+                .or_else(|| attr.first_arg())
+                .and_then(|v| v.as_field_names())
+            {
+                keys.push(sorted(names.into_iter().map(str::to_string).collect()));
+            }
+        }
+        keys
+    };
+    let mut models: Vec<&Model> = schema.models.values().collect();
+    models.sort_by_key(|m| m.name());
+    let mut problems = Vec::new();
+    for model in models {
+        for field in model.fields.values().filter(|f| f.is_relation()) {
+            let attrs = field.extract_attributes();
+            let Some(relation) = &attrs.relation else {
+                continue;
+            };
+            if relation.fields.is_empty() || relation.references.is_empty() {
+                continue;
+            }
+            let FieldType::Model(target_name) = &field.field_type else {
+                continue;
+            };
+            let Some(target) = schema.models.get(target_name.as_str()) else {
+                continue;
+            };
+            let references: Vec<String> =
+                relation.references.iter().map(|r| r.to_string()).collect();
+            if keys(target).contains(&sorted(references.clone())) {
+                continue;
+            }
+            let referenced: Vec<String> = references
+                .iter()
+                .map(|r| format!("{}.{r}", target.name()))
+                .collect();
+            let suggestion = if references.len() == 1 {
+                format!("add `@unique` to {}", referenced[0])
+            } else {
+                format!(
+                    "add `@@unique([{}])` to {}",
+                    references.join(", "),
+                    target.name()
+                )
+            };
+            problems.push(format!(
+                "relation {}.{} references {}, which is neither the primary key nor a unique \
+                 key of model {}: a foreign key can only reference one; {suggestion}, or \
+                 reference its primary key",
+                model.name(),
+                field.name(),
+                referenced.join(", "),
+                target.name(),
+            ));
+        }
+    }
+    problems
 }
 
 /// Schema differ for comparing schemas.
@@ -1233,10 +1475,12 @@ impl SchemaDiffer {
             extensions: &available_extensions,
         };
 
-        // Two indexes of a table cannot share a name.
-        let conflicts = index_name_conflicts(&self.target);
-        if !conflicts.is_empty() {
-            return Err(MigrationError::InvalidMigration(conflicts.join("; ")));
+        // Two indexes cannot share a name, and a relation must reference
+        // a unique key.
+        let mut problems = index_name_conflicts(&self.target);
+        problems.extend(relation_reference_problems(&self.target));
+        if !problems.is_empty() {
+            return Err(MigrationError::InvalidMigration(problems.join("; ")));
         }
 
         // Every index option must be one the backend can honour.
@@ -2080,7 +2324,8 @@ fn index_matches(source: &IndexDiff, target: &IndexDiff, canonical: &CanonicalFo
 /// The UNIQUE constraint of each field-level `@unique` of `model` (not
 /// `@id`, not a relation, not of a type prax cannot manage, not on a column
 /// in `skip`), as a single-column unique index named `@unique(map: ...)`
-/// or, by default, as PostgreSQL names an inline one: `<table>_<column>_key`.
+/// or, by default, as PostgreSQL names an inline one: `<table>_<column>_key`
+/// (shortened as PostgreSQL shortens it to fit 63 bytes).
 fn field_unique_indexes(model: &Model, skip: &[String]) -> Vec<IndexDiff> {
     let mut indexes: Vec<IndexDiff> = model
         .fields
@@ -2097,7 +2342,7 @@ fn field_unique_indexes(model: &Model, skip: &[String]) -> Vec<IndexDiff> {
                 .map(str::to_string);
             let name = explicit
                 .clone()
-                .unwrap_or_else(|| format!("{}_{column}_key", model.table_name()));
+                .unwrap_or_else(|| pg_object_name(model.table_name(), Some(&column), "key"));
             let mut index = IndexDiff::new(name, model.table_name(), vec![column]).as_constraint();
             index.explicit_name = explicit.is_some();
             index
@@ -4966,6 +5211,132 @@ mod tests {
             .unwrap();
             assert!(index_name_conflicts(&target).is_empty());
             SchemaDiffer::new(target).diff().unwrap();
+        }
+
+        /// PostgreSQL index and constraint names share one namespace per
+        /// schema: two models cannot use one name, nor an index a table's
+        /// or a primary key's name.
+        #[test]
+        fn names_clash_across_models() {
+            let err = diff_err(
+                "model A {\n  id Int @id @auto\n  x Int\n  @@index([x], map: \"shared\")\n}\n\
+                 model B {\n  id Int @id @auto\n  y Int\n  @@index([y], map: \"shared\")\n}\n",
+            );
+            assert!(err.contains("\"shared\""), "{err}");
+            assert!(err.contains("model A"), "{err}");
+            assert!(err.contains("model B"), "{err}");
+            assert!(err.contains("namespace"), "{err}");
+            let err = diff_err(
+                "model A {\n  id Int @id @auto\n  x Int\n  @@index([x], map: \"B\")\n}\n\
+                 model B {\n  id Int @id @auto\n}\n",
+            );
+            assert!(err.contains("table of model B"), "{err}");
+            let err = diff_err(
+                "model A {\n  id Int @id @auto\n  x Int\n  @@index([x], map: \"B_pkey\")\n}\n\
+                 model B {\n  id Int @id @auto\n}\n",
+            );
+            assert!(err.contains("primary key of model B"), "{err}");
+        }
+
+        /// Names are compared as PostgreSQL keeps them: cut to 63 bytes
+        /// (never inside a character), explicit and derived alike.
+        #[test]
+        fn names_clash_once_truncated_to_63_bytes() {
+            let long = "a".repeat(63);
+            let err = diff_err(&format!(
+                "model T {{\n  id Int @id @auto\n  x Int\n  y Int\n  \
+                 @@index([x], map: \"{long}_x\")\n  @@index([y], map: \"{long}_y\")\n}}\n"
+            ));
+            assert!(err.contains(&format!("\"{long}\"")), "{err}");
+            assert!(err.contains("63 bytes"), "{err}");
+            // Derived: `idx_<table>_<column>` of a long table name.
+            let table = "t".repeat(60);
+            let err = diff_err(&format!(
+                "model T {{\n  id Int @id @auto\n  x Int\n  y Int\n  @@index([x])\n  \
+                 @@index([y])\n  @@map(\"{table}\")\n}}\n"
+            ));
+            assert!(err.contains("63 bytes"), "{err}");
+
+            assert_eq!(pg_identifier(&"é".repeat(40)).len(), 62);
+            assert_eq!(pg_identifier("short"), "short");
+            // PostgreSQL's own `<table>_<column>_key`: both parts are
+            // shortened so the label survives.
+            let name = pg_object_name(&"t".repeat(60), Some(&"c".repeat(30)), "key");
+            assert_eq!(name.len(), 63, "{name}");
+            assert!(name.ends_with("_key"), "{name}");
+            assert_eq!(pg_object_name("T", Some("a"), "key"), "T_a_key");
+            assert_eq!(pg_object_name("T", None, "pkey"), "T_pkey");
+        }
+
+        /// MySQL names indexes per table: two tables may share one.
+        #[test]
+        fn mysql_index_names_are_per_table() {
+            let target = prax_schema::parse_schema(
+                "datasource db {\n  provider = \"mysql\"\n  url = \"mysql://x\"\n}\n\
+                 model A {\n  id Int @id @auto\n  x Int\n  @@index([x], map: \"shared\")\n}\n\
+                 model B {\n  id Int @id @auto\n  y Int\n  @@index([y], map: \"shared\")\n}\n",
+            )
+            .unwrap();
+            assert!(index_name_conflicts(&target).is_empty());
+        }
+    }
+
+    mod relation_references {
+        use super::*;
+
+        fn problems(src: &str) -> Vec<String> {
+            relation_reference_problems(&prax_schema::parse_schema(src).unwrap())
+        }
+
+        fn org_member(org_attrs: &str, slug_attrs: &str, references: &str) -> String {
+            format!(
+                "model Org {{\n  id Int @id @auto\n  slug String {slug_attrs}\n  \
+                 members Member[]\n{org_attrs}}}\n\
+                 model Member {{\n  id Int @id @auto\n  orgId Int\n  orgSlug String\n  \
+                 org Org @relation(fields: [{fields}], references: [{references}])\n}}\n",
+                fields = if references.contains(',') {
+                    "orgId, orgSlug"
+                } else if references == "id" {
+                    "orgId"
+                } else {
+                    "orgSlug"
+                },
+            )
+        }
+
+        /// A relation must reference the primary key or a unique key of
+        /// its model: one that references neither (a `@unique` removed) is
+        /// an error naming the relation and the field.
+        #[test]
+        fn a_relation_must_reference_a_unique_key() {
+            let found = problems(&org_member("", "", "slug"));
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("Member.org"), "{found:?}");
+            assert!(found[0].contains("Org.slug"), "{found:?}");
+            assert!(found[0].contains("@unique"), "{found:?}");
+            let err =
+                SchemaDiffer::new(prax_schema::parse_schema(&org_member("", "", "slug")).unwrap())
+                    .diff()
+                    .unwrap_err()
+                    .to_string();
+            assert!(err.contains("Member.org"), "{err}");
+            // A partial unique cannot be referenced either.
+            let found = problems(&org_member(
+                "  @@unique([slug], where: \"slug <> ''\", map: \"org_slug_partial\")\n",
+                "",
+                "slug",
+            ));
+            assert_eq!(found.len(), 1, "{found:?}");
+        }
+
+        #[test]
+        fn a_primary_or_unique_key_can_be_referenced() {
+            assert!(problems(&org_member("", "", "id")).is_empty());
+            assert!(problems(&org_member("", "@unique", "slug")).is_empty());
+            assert!(problems(&org_member("  @@unique([slug])\n", "", "slug")).is_empty());
+            // A composite key, referenced in another column order.
+            assert!(problems(&org_member("  @@unique([slug, id])\n", "", "id, slug")).is_empty());
+            assert!(problems(&org_member("", "", "id, slug")).len() == 1);
         }
     }
 

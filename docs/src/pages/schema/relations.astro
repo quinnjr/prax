@@ -387,6 +387,14 @@ model Order {
           Relations define how models connect to each other. They create foreign key constraints
           in the database and enable type-safe queries with nested data loading in your Rust code.
         </p>
+        <p class="text-muted mb-4">
+          A relation's <code>references:</code> must be its model's primary key or one of its
+          unique keys (<code>@unique</code>, or <code>@@unique</code> without <code>where:</code>,
+          in any column order): a foreign key can only reference one. A relation that references
+          anything else, such as a field whose <code>@unique</code> was removed while the relation
+          stayed, is a schema error from <code>prax validate</code>, <code>prax migrate dev</code>
+          and <code>prax migrate diff</code> (exit code 3), naming the relation and the field.
+        </p>
         <CodeBlock code={relationBasics} lang="prax" filename="prax/schema.prax" />
         <div class="mt-6 grid md:grid-cols-3 gap-4">
           <div class="p-4 rounded-xl bg-surface border border-border text-center">

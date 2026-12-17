@@ -171,6 +171,8 @@ fn validate_schema(schema: &prax_schema::ast::Schema) -> Result<(), Vec<String>>
 
     // Two indexes of a table cannot share a name (a derived one included).
     errors.extend(prax_migrate::index_name_conflicts(schema));
+    // A relation must reference a primary or unique key.
+    errors.extend(prax_migrate::relation_reference_problems(schema));
 
     // Check for duplicate model/enum names
     let mut type_names = std::collections::HashSet::new();

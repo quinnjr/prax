@@ -492,6 +492,7 @@ fn clashing_index_names_are_an_error() {
         ])
         .assert()
         .failure()
+        .code(3)
         .stderr(names_both());
     assert!(!out.exists());
     prax_cmd()
@@ -499,7 +500,56 @@ fn clashing_index_names_are_an_error() {
         .args(["validate"])
         .assert()
         .failure()
+        .code(3)
         .stdout(names_both());
+}
+
+/// A relation referencing a field that is neither the primary key nor
+/// unique (its `@unique` removed) is a schema error (exit 3) from
+/// `migrate diff` and `validate`, naming the relation and the field.
+#[test]
+fn a_relation_must_reference_a_unique_key() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("prax.toml"),
+        "[database]\nprovider = \"postgresql\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(temp.path().join("prax")).unwrap();
+    fs::write(
+        temp.path().join("prax/schema.prax"),
+        "model Org {\n  id      Int      @id @auto\n  slug    String\n  members Member[]\n}\n\
+         model Member {\n  id      Int    @id @auto\n  orgSlug String\n  \
+         org     Org    @relation(fields: [orgSlug], references: [slug])\n}\n",
+    )
+    .unwrap();
+    let out = temp.path().join("out.sql");
+    let names_it = || {
+        predicate::str::contains("relation Member.org references Org.slug")
+            .and(predicate::str::contains("add `@unique` to Org.slug"))
+    };
+    prax_cmd()
+        .current_dir(temp.path())
+        .env_remove("DATABASE_URL")
+        .args([
+            "migrate",
+            "diff",
+            "--from-empty",
+            "--output",
+            out.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .code(3)
+        .stderr(names_it());
+    assert!(!out.exists());
+    prax_cmd()
+        .current_dir(temp.path())
+        .args(["validate"])
+        .assert()
+        .failure()
+        .code(3)
+        .stdout(names_it());
 }
 
 #[test]

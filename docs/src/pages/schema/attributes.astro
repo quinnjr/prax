@@ -1344,9 +1344,13 @@ const vectorOpsTable = [
           declarations whose names clash (<code>@@index([name])</code> and
           <code>@@index([name], type: Gin, ops: gin_trgm_ops)</code> both derive
           <code>idx_&lt;Model&gt;_name</code>; likewise <code>@@unique</code>, <code>@unique</code>
-          and explicit names) are an error from <code>prax migrate dev</code>,
+          and explicit names) are a schema error (exit code 3) from <code>prax migrate dev</code>,
           <code>prax migrate diff</code> and <code>prax validate</code> naming both, and nothing is
-          written: give one of them its own name with <code>map:</code>. A pgvector parameter left out is
+          written: give one of them its own name with <code>map:</code>. On PostgreSQL, index,
+          UNIQUE constraint, primary key (<code>&lt;table&gt;_pkey</code>) and table names share
+          one namespace per database schema, so names are checked across all models, and as
+          PostgreSQL keeps them: cut to 63 bytes (two long names that differ only after the 63rd
+          byte clash). A pgvector parameter left out is
           pgvector's default (<code>m: 16</code>, <code>ef_construction: 64</code>,
           <code>lists: 100</code>). Only PostgreSQL
           honours them (MySQL: <code>type: FullText</code>); an option the database cannot honour
