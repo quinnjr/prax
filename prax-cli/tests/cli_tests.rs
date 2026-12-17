@@ -4496,6 +4496,66 @@ model Thing {
         p.teardown().await;
     }
 
+    /// Dropping `@@index`, `@unique` and `@@unique` needs no
+    /// `--allow-destructive` (an index holds no data), and a rollback
+    /// restores each exactly, a constraint as a constraint.
+    #[tokio::test]
+    async fn index_drops_are_not_destructive_and_roll_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let constraints = || async {
+            p.client()
+                .await
+                .query(
+                    "SELECT conname::text, contype::text FROM pg_constraint \
+                     WHERE connamespace = $1::text::regnamespace ORDER BY 1",
+                    &[&p.schema],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+                .collect::<Vec<_>>()
+        };
+        p.schema_file(
+            "model Doc {\n  id     Int     @id @auto\n  email  String  @unique\n  \
+             title  String\n  code   String\n  active Boolean\n  \
+             @@index([title])\n  \
+             @@index([title], where: \"active = true\", map: \"doc_active_title\")\n  \
+             @@unique([code, title], nulls: NotDistinct)\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let doc_indexes = || async {
+            let mut defs = index_defs(&p).await;
+            defs.retain(|_, def| def.contains(".\"Doc\" "));
+            defs
+        };
+        let defs = doc_indexes().await;
+        let created = constraints().await;
+        assert_eq!(defs.len(), 5, "{defs:#?}");
+
+        p.schema_file(
+            "model Doc {\n  id     Int     @id @auto\n  email  String\n  \
+             title  String\n  code   String\n  active Boolean\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "unindex", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("--allow-destructive").not())
+            .stderr(predicate::str::contains("--allow-destructive").not());
+        assert_eq!(doc_indexes().await.len(), 1, "only the primary key");
+        let dirs = p.migration_dirs();
+        assert!(dirs[1].join("down.sql").exists());
+        dev_no_op(&p);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(doc_indexes().await, defs);
+        assert_eq!(constraints().await, created);
+        p.teardown().await;
+    }
+
     /// A column's type change whose old index (`gin_trgm_ops`) does not fit
     /// the new type applies: the index is dropped before the type changes
     /// and the new one created after.

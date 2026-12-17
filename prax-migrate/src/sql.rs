@@ -361,11 +361,10 @@ impl PostgresSqlGenerator {
             down.undo(self.drop_index(&index.name, &index.table_name));
         }
 
-        // Drop indexes
+        // Drop indexes: recreated by the down from their definition.
         for index in &diff.drop_indexes {
-            let stmt = self.drop_index(&index.name, &index.table_name);
-            down.irreversible(&stmt);
-            up.push(stmt);
+            up.push(self.drop_index_of(index));
+            down.undo(self.create_index_of(index));
         }
 
         // Create views (after tables they depend on)
@@ -667,11 +666,15 @@ impl PostgresSqlGenerator {
 
     /// The second phase of `alter`: drop the indexes it drops (a UNIQUE
     /// constraint's as a constraint) and the database's form of those it
-    /// changes, undone by creating them again.
+    /// changes, undone by creating them again from the database's
+    /// definition (an index holds no data of its own).
     fn alter_table_drop_indexes(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let mut stmts = Vec::new();
         for index in &alter.drop_indexes {
-            stmts.push(Paired::irreversible(self.drop_index_of(index)));
+            stmts.push(Paired::reversible(
+                self.drop_index_of(index),
+                self.create_index_of(index),
+            ));
         }
         for change in &alter.change_indexes {
             stmts.push(Paired::reversible(
@@ -1063,9 +1066,8 @@ impl MySqlGenerator {
 
         // Drop indexes
         for index in &diff.drop_indexes {
-            let stmt = self.drop_index(&index.name, &index.table_name);
-            down.irreversible(&stmt);
-            up.push(stmt);
+            up.push(self.drop_index(&index.name, &index.table_name));
+            down.undo(self.create_index(index));
         }
 
         // Create views (after tables they depend on)
@@ -1261,16 +1263,19 @@ impl MySqlGenerator {
             );
         }
 
-        // Indexes: added ones are dropped by the down; dropped ones (only
-        // the name is known) cannot be restored; changed ones are recreated.
+        // Indexes: added ones are dropped by the down, dropped ones
+        // recreated from their definition; changed ones are recreated.
         for index in &alter.add_indexes {
             stmts.push(Paired::reversible(
                 self.create_index(index),
                 self.drop_index(&index.name, &index.table_name),
             ));
         }
-        for name in &alter.drop_indexes {
-            stmts.push(Paired::irreversible(self.drop_index(&name.name, table)));
+        for index in &alter.drop_indexes {
+            stmts.push(Paired::reversible(
+                self.drop_index(&index.name, table),
+                self.create_index(index),
+            ));
         }
         for change in &alter.change_indexes {
             stmts.push(Paired::reversible(
@@ -1533,9 +1538,8 @@ impl SqliteGenerator {
 
         // Drop indexes
         for index in &diff.drop_indexes {
-            let stmt = self.drop_index(&index.name);
-            down.irreversible(&stmt);
-            up.push(stmt);
+            up.push(self.drop_index(&index.name));
+            down.undo(self.create_index(index));
         }
 
         // Create views (after tables they depend on)
@@ -1768,16 +1772,19 @@ impl SqliteGenerator {
             )));
         }
 
-        // Indexes: added ones are dropped by the down; dropped ones (only
-        // the name is known) cannot be restored; changed ones are recreated.
+        // Indexes: added ones are dropped by the down, dropped ones
+        // recreated from their definition; changed ones are recreated.
         for index in &alter.add_indexes {
             stmts.push(Paired::reversible(
                 self.create_index(index),
                 self.drop_index(&index.name),
             ));
         }
-        for name in &alter.drop_indexes {
-            stmts.push(Paired::irreversible(self.drop_index(&name.name)));
+        for index in &alter.drop_indexes {
+            stmts.push(Paired::reversible(
+                self.drop_index(&index.name),
+                self.create_index(index),
+            ));
         }
         for change in &alter.change_indexes {
             stmts.push(Paired::reversible(
@@ -1953,9 +1960,8 @@ impl MssqlGenerator {
 
         // Drop indexes
         for index in &diff.drop_indexes {
-            let stmt = self.drop_index(&index.name, &index.table_name);
-            down.irreversible(&stmt);
-            up.push(stmt);
+            up.push(self.drop_index(&index.name, &index.table_name));
+            down.undo(self.create_index(index));
         }
 
         // Create views (after tables they depend on)
@@ -2171,16 +2177,19 @@ impl MssqlGenerator {
             );
         }
 
-        // Indexes: added ones are dropped by the down; dropped ones (only
-        // the name is known) cannot be restored; changed ones are recreated.
+        // Indexes: added ones are dropped by the down, dropped ones
+        // recreated from their definition; changed ones are recreated.
         for index in &alter.add_indexes {
             stmts.push(Paired::reversible(
                 self.create_index(index),
                 self.drop_index(&index.name, &index.table_name),
             ));
         }
-        for name in &alter.drop_indexes {
-            stmts.push(Paired::irreversible(self.drop_index(&name.name, table)));
+        for index in &alter.drop_indexes {
+            stmts.push(Paired::reversible(
+                self.drop_index(&index.name, table),
+                self.create_index(index),
+            ));
         }
         for change in &alter.change_indexes {
             stmts.push(Paired::reversible(
@@ -2467,9 +2476,8 @@ impl DuckDbSqlGenerator {
 
         // Drop indexes
         for index in &diff.drop_indexes {
-            let stmt = self.drop_index(&index.name);
-            down.irreversible(&stmt);
-            up.push(stmt);
+            up.push(self.drop_index(&index.name));
+            down.undo(self.create_index(index));
         }
 
         // Create views (after tables they depend on)
@@ -2710,8 +2718,11 @@ impl DuckDbSqlGenerator {
         }
 
         // Drop indexes
-        for name in &alter.drop_indexes {
-            stmts.push(Paired::irreversible(self.drop_index(&name.name)));
+        for index in &alter.drop_indexes {
+            stmts.push(Paired::reversible(
+                self.drop_index(&index.name),
+                self.create_index(index),
+            ));
         }
 
         // Changed indexes: recreated.
@@ -3323,6 +3334,32 @@ mod tests {
     /// A UNIQUE constraint's index is created, dropped and recreated (by
     /// a down) as the constraint, never with CREATE/DROP INDEX, which
     /// cannot drop it.
+    /// A dropped index (a UNIQUE constraint's as a constraint) is restored
+    /// by the down, from the database's definition: dropping an index is
+    /// reversible.
+    #[test]
+    fn dropped_indexes_are_restored_by_the_down() {
+        let g = PostgresSqlGenerator;
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "T".into(),
+            table_name: "t".into(),
+            drop_indexes: vec![
+                IndexDiff::new("t_email_key", "t", vec!["email".into()]).as_constraint(),
+                IndexDiff::new("t_title_active", "t", vec!["title".into()])
+                    .with_predicate("(active = true)"),
+            ],
+            ..Default::default()
+        });
+        let sql = g.generate(&diff);
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        assert_eq!(
+            sql.down,
+            "CREATE INDEX \"t_title_active\" ON \"t\"(\"title\") WHERE (active = true);\n\n\
+             ALTER TABLE \"t\" ADD CONSTRAINT \"t_email_key\" UNIQUE (\"email\");"
+        );
+    }
+
     /// Across the alters of one migration, indexes and foreign keys are
     /// dropped before any column changes, and created after: a type change
     /// whose old index does not fit the new type, and a relation dropped
@@ -6182,18 +6219,6 @@ mod down_inverse_tests {
 
         let mut d = SchemaDiff::default();
         let mut a = alter("users");
-        a.drop_indexes
-            .push(IndexDiff::new("users_age_idx", "users", vec!["age".into()]));
-        d.alter_models.push(a);
-        cases.push(("DROP INDEX", d));
-
-        let mut d = SchemaDiff::default();
-        d.drop_indexes
-            .push(index("users_name_idx", "users", "name"));
-        cases.push(("DROP INDEX", d));
-
-        let mut d = SchemaDiff::default();
-        let mut a = alter("users");
         a.drop_foreign_keys.push("users_org_fkey".to_string());
         d.alter_models.push(a);
         cases.push(("DROP CONSTRAINT", d));
@@ -6273,7 +6298,14 @@ mod down_inverse_tests {
             "{}",
             sql.up
         );
-        assert_eq!(sql.irreversible.len(), 1, "{:?}", sql.irreversible);
+        // A dropped index is recreated by the down.
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        assert!(
+            sql.down
+                .contains("CREATE INDEX `users_gone_idx` ON `users`(`g`);"),
+            "{}",
+            sql.down
+        );
 
         let mut users = alter("users");
         users.change_indexes.push(IndexChange {

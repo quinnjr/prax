@@ -13,8 +13,11 @@ prax migrate dev --name add_user_roles --create-only
 #   prax/migrations/<timestamp>_add_user_roles/down.sql
 #
 # down.sql undoes up.sql statement by statement, in reverse order (an added
-# column is dropped, an added index or foreign key is dropped, new tables and
-# enum types are dropped last, never with CASCADE). When any statement cannot
+# column is dropped, an added index or foreign key is dropped, a dropped or
+# renamed index is restored from the database's definition (a UNIQUE
+# constraint as a constraint), new tables and enum types are dropped last,
+# never with CASCADE). Dropping an index or a unique loses no data, so it
+# needs no --allow-destructive. When any statement cannot
 # be undone (a dropped table or column, a column type change, an added enum
 # value, ...) no down.sql is written: dev warns "No down.sql written" and
 # names those statements, and rollback refuses the migration.
