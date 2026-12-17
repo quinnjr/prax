@@ -971,7 +971,10 @@ pub(crate) fn current_checksum_for(file: &MigrationFile, recorded: &str) -> Stri
 
 /// The id the history records `file` under: a `Rename` resolution maps its
 /// directory's id to the recorded id.
-pub(crate) fn recorded_id<'a>(resolutions: &'a ResolutionConfig, file: &'a MigrationFile) -> &'a str {
+pub(crate) fn recorded_id<'a>(
+    resolutions: &'a ResolutionConfig,
+    file: &'a MigrationFile,
+) -> &'a str {
     resolutions.get_renamed(&file.id).unwrap_or(&file.id)
 }
 
@@ -2126,8 +2129,7 @@ mod tests {
     async fn force_apply_rerun_resumes_after_its_completed_steps() {
         let temp = tempfile::tempdir().unwrap();
         // The file changed after it was applied: ForceApply re-runs it.
-        write_manifest_migration(temp.path(), "20240101000000_a", &["S0;", "S1 new;", "S2;"])
-            .await;
+        write_manifest_migration(temp.path(), "20240101000000_a", &["S0;", "S1 new;", "S2;"]).await;
 
         let event_store = InMemoryEventStore::new();
         // The original run: two old steps, then `Applied`.

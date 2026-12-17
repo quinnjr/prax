@@ -50,13 +50,11 @@ fn check_migrations_dir(dir: &Path) -> MigrateResult<()> {
             "migrations directory '{}' is not a directory",
             dir.display()
         ))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(MigrationError::other(format!(
-                "migrations directory '{}' does not exist; create it, or point \
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(MigrationError::other(format!(
+            "migrations directory '{}' does not exist; create it, or point \
                  migrations_dir at the directory holding your migrations",
-                dir.display()
-            )))
-        }
+            dir.display()
+        ))),
         Err(e) => Err(MigrationError::other(format!(
             "cannot read migrations directory '{}': {e}",
             dir.display()
@@ -486,7 +484,9 @@ impl PgMigrator {
             result.baselined_migrations.insert(0, id);
         }
         let applied = self.store.get_applied().await?;
-        result.warnings.extend(self.missing_on_disk(&applied).await?);
+        result
+            .warnings
+            .extend(self.missing_on_disk(&applied).await?);
         Ok(result)
     }
 
@@ -529,7 +529,9 @@ impl PgMigrator {
             // The engine is in dry-run mode: it only reads.
             let mut result = self.engine.migrate_with_lock_held().await?;
             let applied = self.store.get_applied().await?;
-            result.warnings.extend(self.missing_on_disk(&applied).await?);
+            result
+                .warnings
+                .extend(self.missing_on_disk(&applied).await?);
             return Ok(result);
         }
         // No event log yet: every migration is pending, except a baseline

@@ -330,15 +330,15 @@ pub mod postgres {
             let connect_timeout =
                 std::time::Duration::from_secs(super::INTROSPECT_CONNECT_TIMEOUT_SECS);
             let client = if tls_disabled {
-                let (client, connection) = tokio::time::timeout(
-                    connect_timeout,
-                    config.connect(NoTls),
-                )
-                .await
-                .map_err(|_| {
-                    CliError::Unreachable("Failed to connect: connection timed out".to_string())
-                })?
-                .map_err(|e| CliError::Unreachable(format!("Failed to connect: {}", e)))?;
+                let (client, connection) =
+                    tokio::time::timeout(connect_timeout, config.connect(NoTls))
+                        .await
+                        .map_err(|_| {
+                            CliError::Unreachable(
+                                "Failed to connect: connection timed out".to_string(),
+                            )
+                        })?
+                        .map_err(|e| CliError::Unreachable(format!("Failed to connect: {}", e)))?;
                 tokio::spawn(async move {
                     if let Err(e) = connection.await {
                         eprintln!("Connection error: {}", e);
@@ -1006,7 +1006,8 @@ pub mod postgres {
             assert_eq!(libpq.get_options(), Some("-csearch_path=app"));
             assert_eq!(libpq.get_ports(), &[5433]);
             // `search_path` is no libpq parameter; PgConfig makes it a GUC.
-            let prax = connection_config("postgres://u:p@localhost:5433/db?search_path=app").unwrap();
+            let prax =
+                connection_config("postgres://u:p@localhost:5433/db?search_path=app").unwrap();
             assert_eq!(prax.get_options(), Some("-c search_path=app"));
             assert_eq!(prax.get_dbname(), Some("db"));
             assert_eq!(prax.get_ports(), &[5433]);

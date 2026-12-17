@@ -563,7 +563,10 @@ async fn failed_non_transactional_step_is_not_retried() {
         .await,
         1
     );
-    assert_eq!(migrator.status().await.unwrap().pending, vec!["20240101000000"]);
+    assert_eq!(
+        migrator.status().await.unwrap().pending,
+        vec!["20240101000000"]
+    );
 
     env.teardown().await;
 }
@@ -807,7 +810,10 @@ async fn build_refuses_a_missing_or_non_directory_migrations_dir() {
         Err(e) => e,
     };
     let msg = err.to_string();
-    assert!(msg.contains("no_such_dir") && msg.contains("does not exist"), "{msg}");
+    assert!(
+        msg.contains("no_such_dir") && msg.contains("does not exist"),
+        "{msg}"
+    );
 
     let file = temp.path().join("a_file");
     std::fs::write(&file, "").unwrap();
@@ -821,7 +827,10 @@ async fn build_refuses_a_missing_or_non_directory_migrations_dir() {
         Err(e) => e,
     };
     let msg = err.to_string();
-    assert!(msg.contains("a_file") && msg.contains("not a directory"), "{msg}");
+    assert!(
+        msg.contains("a_file") && msg.contains("not a directory"),
+        "{msg}"
+    );
 }
 
 #[tokio::test]
@@ -831,7 +840,11 @@ async fn deploy_and_status_refuse_a_vanished_migrations_dir() {
     };
     let env = Env::new(&url).await;
     let dir = env.dir.path().join("migrations");
-    write_simple(&dir, "20240101000000_t", &format!("CREATE TABLE {} (id INT);", env.t("t")));
+    write_simple(
+        &dir,
+        "20240101000000_t",
+        &format!("CREATE TABLE {} (id INT);", env.t("t")),
+    );
     let migrator = env.migrator().migrations_dir(&dir).build().await.unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 
@@ -850,12 +863,20 @@ async fn deploy_warns_about_applied_migrations_missing_on_disk() {
         return;
     };
     let env = Env::new(&url).await;
-    write_simple(env.dir.path(), "20240101000000_a", &format!("CREATE TABLE {} (id INT);", env.t("a")));
+    write_simple(
+        env.dir.path(),
+        "20240101000000_a",
+        &format!("CREATE TABLE {} (id INT);", env.t("a")),
+    );
     let migrator = env.migrator().build().await.unwrap();
     migrator.deploy().await.unwrap();
 
     std::fs::remove_dir_all(env.dir.path().join("20240101000000_a")).unwrap();
-    write_simple(env.dir.path(), "20240102000000_b", &format!("CREATE TABLE {} (id INT);", env.t("b")));
+    write_simple(
+        env.dir.path(),
+        "20240102000000_b",
+        &format!("CREATE TABLE {} (id INT);", env.t("b")),
+    );
     let result = migrator.deploy().await.unwrap();
     assert_eq!(result.applied_migrations, vec!["20240102000000"]);
     assert!(
@@ -1673,7 +1694,11 @@ async fn deploy_refuses_a_rename_onto_an_existing_directory_id() {
     };
     let env = Env::new(&url).await;
     write_simple(env.dir.path(), "20240101000000_kept", "SELECT 1;");
-    write_simple(env.dir.path(), "20230101000000_old", &format!("CREATE TABLE {} (id INT);", env.t("old")));
+    write_simple(
+        env.dir.path(),
+        "20230101000000_old",
+        &format!("CREATE TABLE {} (id INT);", env.t("old")),
+    );
     save_resolutions(
         env.dir.path(),
         vec![prax_migrate::Resolution::rename(
@@ -1686,7 +1711,14 @@ async fn deploy_refuses_a_rename_onto_an_existing_directory_id() {
     for err in [
         migrator.deploy().await.unwrap_err(),
         migrator.status().await.unwrap_err(),
-        env.migrator().dry_run(true).build().await.unwrap().deploy().await.unwrap_err(),
+        env.migrator()
+            .dry_run(true)
+            .build()
+            .await
+            .unwrap()
+            .deploy()
+            .await
+            .unwrap_err(),
     ] {
         let msg = err.to_string();
         assert!(msg.contains("ambiguous"), "{msg}");
@@ -1744,7 +1776,10 @@ async fn rollback_refuses_a_migration_changed_since_it_was_applied() {
     assert!(of_type(&migrator.history().await.unwrap(), EventType::RolledBack).is_empty());
 
     // Accepting the new content allows the rollback.
-    migrator.accept_checksum("20240102000000", "edited").await.unwrap();
+    migrator
+        .accept_checksum("20240102000000", "edited")
+        .await
+        .unwrap();
     assert_eq!(
         migrator.rollback_last().await.unwrap(),
         Some("20240102000000".to_string())
@@ -1770,31 +1805,58 @@ async fn force_apply_rerun_resumes_after_a_failure() {
             "20240101000000_log",
             manifest,
             &[
-                ("00.sql", &format!("CREATE TABLE IF NOT EXISTS {log} (n INT);")),
+                (
+                    "00.sql",
+                    &format!("CREATE TABLE IF NOT EXISTS {log} (n INT);"),
+                ),
                 ("01.sql", one),
                 ("02.sql", two),
             ],
         );
     };
     write(&format!("INSERT INTO {log} VALUES (1);"), "SELECT 1;");
-    env.migrator().build().await.unwrap().deploy().await.unwrap();
+    env.migrator()
+        .build()
+        .await
+        .unwrap()
+        .deploy()
+        .await
+        .unwrap();
 
     // Change the applied migration and force it to run again; its last step
     // fails.
     write(&format!("INSERT INTO {log} VALUES (2);"), "SELECT 1/0;");
     save_resolutions(
         env.dir.path(),
-        vec![prax_migrate::Resolution::force_apply("20240101000000", "re-run")],
+        vec![prax_migrate::Resolution::force_apply(
+            "20240101000000",
+            "re-run",
+        )],
     );
-    let err = env.migrator().build().await.unwrap().deploy().await.unwrap_err();
+    let err = env
+        .migrator()
+        .build()
+        .await
+        .unwrap()
+        .deploy()
+        .await
+        .unwrap_err();
     assert!(err.to_string().contains("division by zero"), "{err}");
 
     // Fixed: the re-run resumes at step 2, so step 1 does not insert again.
     write(&format!("INSERT INTO {log} VALUES (2);"), "SELECT 2;");
-    let result = env.migrator().build().await.unwrap().deploy().await.unwrap();
+    let result = env
+        .migrator()
+        .build()
+        .await
+        .unwrap()
+        .deploy()
+        .await
+        .unwrap();
     assert_eq!(result.applied_migrations, vec!["20240101000000"]);
     assert_eq!(
-        env.count(&format!("SELECT count(*)::bigint AS n FROM {log}")).await,
+        env.count(&format!("SELECT count(*)::bigint AS n FROM {log}"))
+            .await,
         2
     );
     env.teardown().await;

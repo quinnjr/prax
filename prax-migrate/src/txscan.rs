@@ -296,7 +296,10 @@ mod tests {
         assert_eq!(tc("/* a /* nested */ comment */ COMMIT;"), Some("COMMIT"));
         assert_eq!(tc("SELECT 'a;b'; COMMIT;"), Some("COMMIT"));
         assert_eq!(tc("SELECT $$ ; $$; COMMIT;"), Some("COMMIT"));
-        assert_eq!(tc("SELECT CASE WHEN true THEN 1 END; COMMIT;"), Some("COMMIT"));
+        assert_eq!(
+            tc("SELECT CASE WHEN true THEN 1 END; COMMIT;"),
+            Some("COMMIT")
+        );
         assert_eq!(
             tc("CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; COMMIT;"),
             Some("COMMIT")
@@ -318,10 +321,7 @@ mod tests {
             None
         );
         // A `$$` inside a tagged body does not end it.
-        assert_eq!(
-            tc("DO $a$ BEGIN PERFORM '$$'; END; $a$; SELECT 1;"),
-            None
-        );
+        assert_eq!(tc("DO $a$ BEGIN PERFORM '$$'; END; $a$; SELECT 1;"), None);
     }
 
     #[test]
@@ -354,20 +354,23 @@ mod tests {
         assert_eq!(tc("INSERT INTO log VALUES ('x'';\nCOMMIT;');"), None);
         assert_eq!(tc("INSERT INTO log VALUES (E'it\\'s;\nCOMMIT;');"), None);
         assert_eq!(tc("SELECT 1; -- COMMIT;\nSELECT 2;"), None);
-        assert_eq!(tc("SELECT 1; /* ; COMMIT; /* ; END; */ ; ROLLBACK; */ SELECT 2;"), None);
+        assert_eq!(
+            tc("SELECT 1; /* ; COMMIT; /* ; END; */ ; ROLLBACK; */ SELECT 2;"),
+            None
+        );
         assert_eq!(tc("ALTER TABLE t ADD COLUMN \"end\" INT;"), None);
         assert_eq!(tc("SELECT 1;\n\"end\";"), None);
-        assert_eq!(tc("CREATE TABLE \"commit\" (\"begin\" INT, \"end\" INT);"), None);
+        assert_eq!(
+            tc("CREATE TABLE \"commit\" (\"begin\" INT, \"end\" INT);"),
+            None
+        );
     }
 
     #[test]
     fn similar_statements_do_not_count() {
         assert_eq!(tc("COMMENT ON TABLE t IS 'commit log';"), None);
         assert_eq!(tc("COMMENT ON COLUMN t.\"end\" IS 'END';"), None);
-        assert_eq!(
-            tc("CREATE TEMP TABLE tmp (id INT) ON COMMIT DROP;"),
-            None
-        );
+        assert_eq!(tc("CREATE TEMP TABLE tmp (id INT) ON COMMIT DROP;"), None);
         assert_eq!(tc("SELECT 1 AS committed; SELECT starts FROM t;"), None);
         assert_eq!(tc("START_TIME;"), None);
         assert_eq!(tc("SAVEPOINT s; RELEASE SAVEPOINT s;"), None);

@@ -1326,9 +1326,16 @@ mod migrate_e2e {
         let p = Project::with_search_path(&url);
         p.schema_file(MODEL_A);
         // A: generated, not applied.
-        p.prax(&["migrate", "dev", "--name", "a", "--create-only", "--skip-seed"])
-            .assert()
-            .success();
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "a",
+            "--create-only",
+            "--skip-seed",
+        ])
+        .assert()
+        .success();
         let dirs = p.migration_dirs();
         assert_eq!(dirs.len(), 1);
         let a_sql = fs::read_to_string(dirs[0].join("up.sql")).unwrap();
@@ -1337,11 +1344,18 @@ mod migrate_e2e {
 
         // B with --create-only while A is pending: refused, nothing written.
         p.schema_file(&format!("{MODEL_A}\n{MODEL_B}"));
-        p.prax(&["migrate", "dev", "--name", "b", "--create-only", "--skip-seed"])
-            .assert()
-            .failure()
-            .stderr(predicate::str::contains("apply pending migrations first"))
-            .stderr(predicate::str::contains("prax migrate deploy"));
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "b",
+            "--create-only",
+            "--skip-seed",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("apply pending migrations first"))
+        .stderr(predicate::str::contains("prax migrate deploy"));
         assert_eq!(p.migration_dirs().len(), 1);
 
         // B: applies A first (and says so), then generates only Beta.
@@ -1381,15 +1395,29 @@ mod migrate_e2e {
         .await
         .unwrap();
         p.schema_file(MODEL_A);
-        p.prax(&["migrate", "dev", "--name", "a", "--skip-seed", "--allow-destructive"])
-            .assert()
-            .success();
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "a",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
         assert!(p.table_exists("Alpha").await);
         // Nothing left to change: no drop of _prax_migrations(_legacy).
-        p.prax(&["migrate", "dev", "--name", "again", "--skip-seed", "--allow-destructive"])
-            .assert()
-            .success()
-            .stdout(predicate::str::contains("No migration created"));
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "again",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No migration created"));
         assert_eq!(p.migration_dirs().len(), 1);
         assert!(p.table_exists("_prax_migrations_legacy").await);
         p.teardown().await;

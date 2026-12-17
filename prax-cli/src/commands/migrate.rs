@@ -2316,9 +2316,15 @@ mod tests {
     fn dev_introspects_the_configured_schema() {
         let mut config = pg_config();
         let url = "postgres://u:p@localhost/db";
-        assert_eq!(dev_introspection_options(&config, url).schema.as_deref(), Some("public"));
+        assert_eq!(
+            dev_introspection_options(&config, url).schema.as_deref(),
+            Some("public")
+        );
         config.migrate.schema = Some("app".to_string());
-        assert_eq!(dev_introspection_options(&config, url).schema.as_deref(), Some("app"));
+        assert_eq!(
+            dev_introspection_options(&config, url).schema.as_deref(),
+            Some("app")
+        );
         // MySQL keeps scoping to the URL's database.
         config.database.provider = "mysql".to_string();
         assert_eq!(

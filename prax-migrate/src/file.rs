@@ -914,7 +914,9 @@ mod tests {
         for (name, content) in files {
             std::fs::write(dir.join(name), content).unwrap();
         }
-        MigrationFileManager::new(temp.path()).list_migrations().await
+        MigrationFileManager::new(temp.path())
+            .list_migrations()
+            .await
     }
 
     #[tokio::test]
@@ -922,7 +924,10 @@ mod tests {
         let err = list_one("20240101000000_empty", &[("down.sql", "SELECT 1;")])
             .await
             .unwrap_err();
-        assert!(matches!(err, MigrationError::InvalidMigration(_)), "{err:?}");
+        assert!(
+            matches!(err, MigrationError::InvalidMigration(_)),
+            "{err:?}"
+        );
         let msg = err.to_string();
         assert!(msg.contains("20240101000000_empty"), "{msg}");
         assert!(msg.contains("up.sql"), "{msg}");
@@ -947,7 +952,10 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(matches!(err, MigrationError::InvalidMigration(_)), "{err:?}");
+        assert!(
+            matches!(err, MigrationError::InvalidMigration(_)),
+            "{err:?}"
+        );
         let msg = err.to_string();
         assert!(msg.contains("BEGIN"), "{msg}");
         assert!(msg.contains("up.sql"), "{msg}");
@@ -989,7 +997,9 @@ mod tests {
     async fn function_bodies_are_not_transaction_control() {
         let up = "CREATE FUNCTION touch() RETURNS trigger AS $$\nBEGIN\n  RETURN NEW;\nEND;\n$$ \
                   LANGUAGE plpgsql;\nCOMMENT ON FUNCTION touch() IS 'COMMIT';\n";
-        let files = list_one("20240101000000_fn", &[("up.sql", up)]).await.unwrap();
+        let files = list_one("20240101000000_fn", &[("up.sql", up)])
+            .await
+            .unwrap();
         assert_eq!(files.len(), 1);
     }
 
