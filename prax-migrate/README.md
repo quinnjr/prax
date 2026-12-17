@@ -151,7 +151,17 @@ is refused if a completed step has changed.
 
 Checksums are SHA-256. Migrations recorded with the older checksum still match.
 Two migration directories with the same id are an error, as is a
-`drop_legacy = []` step.
+`drop_legacy = []` step, and so is a `<timestamp>_<name>` directory holding
+none of `up.sql`, `migration.sql` or `migration.toml` (directories without a
+timestamp name are ignored).
+
+Each transactional SQL step (`up.sql`, or a manifest step without
+`transactional = false`) runs in a transaction prax opens, together with its
+`StepApplied` event. A top-level `BEGIN`, `START TRANSACTION`, `COMMIT`,
+`ROLLBACK`, `ABORT` or `END` statement in it is refused when the migration
+is loaded; put such SQL in a step with `transactional = false`. Statements
+inside strings, quoted identifiers, comments, dollar-quoted bodies (PL/pgSQL
+`BEGIN ... END`) and `BEGIN ATOMIC ... END` function bodies do not count.
 
 ### Locking and retry
 

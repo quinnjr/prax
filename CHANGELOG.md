@@ -49,6 +49,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is in the legacy form, `actual` also shows the file's legacy form.
 - **migrate**: two migration directories with the same id, and an empty
   `drop_legacy = []` step, are now errors.
+- **migrate**: a `<timestamp>_<name>` migration directory with none of
+  `up.sql`, `migration.sql` or `migration.toml` is an `InvalidMigration`
+  error naming the directory instead of being skipped (directories without
+  a timestamp name are still ignored).
+- **migrate**: a transactional SQL step (`up.sql`, or a manifest step
+  without `transactional = false`) that contains a top-level `BEGIN`,
+  `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `ABORT` or `END` statement is
+  refused when the migration is loaded, with an error suggesting
+  `transactional = false`. Strings, quoted identifiers, comments,
+  dollar-quoted bodies and `BEGIN ATOMIC ... END` bodies are not scanned.
 - **migrate**: `ResolutionConfig::add` returns `MigrateResult<()>` and
   never replaces an entry silently: adding an identical resolution (same
   action and same `expires_at`; `reason` and `created_by` are not compared)

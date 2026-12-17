@@ -174,6 +174,7 @@ pub mod sql;
 pub mod state;
 pub mod step;
 pub mod timescale;
+mod txscan;
 
 // Re-exports
 pub use adopt::AdoptionConfig;

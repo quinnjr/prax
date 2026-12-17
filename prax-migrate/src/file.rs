@@ -367,8 +367,20 @@ impl MigrationFileManager {
         let mut paths = Vec::new();
         while let Some(entry) = entries.next_entry().await.map_err(MigrationError::Io)? {
             let path = entry.path();
-            if path.is_dir() && is_migration_dir(&path) {
+            if !path.is_dir() {
+                continue;
+            }
+            if is_migration_dir(&path) {
                 paths.push(path);
+            } else if has_migration_name(&path) {
+                // A migration directory whose files are missing (a partial
+                // checkout, a typo in a file name): refuse rather than skip
+                // it, which would leave a hole in the history.
+                return Err(MigrationError::InvalidMigration(format!(
+                    "migration directory '{}' has none of up.sql, {LEGACY_UP_FILE} or \
+                     {MANIFEST_FILE}; add its migration file or remove the directory",
+                    path.display()
+                )));
             }
         }
 
@@ -430,6 +442,11 @@ impl MigrationFileManager {
             let up_sql = tokio::fs::read_to_string(&up_path)
                 .await
                 .map_err(MigrationError::Io)?;
+            let step_name = up_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("up.sql");
+            check_transactional_sql(step_name, &up_sql)?;
             let checksum = compute_checksum(&up_sql);
             let steps = vec![up_sql_step(&up_sql)];
 
@@ -488,6 +505,9 @@ impl MigrationFileManager {
                         e
                     ))
                 })?;
+                if transactional {
+                    check_transactional_sql(&file, &sql)?;
+                }
                 checksum_parts.push(sql.clone());
                 steps.push(MigrationStep::Sql {
                     name: file,
@@ -612,6 +632,32 @@ fn is_migration_dir(path: &Path) -> bool {
     path.join("up.sql").exists()
         || path.join(LEGACY_UP_FILE).exists()
         || path.join(MANIFEST_FILE).exists()
+}
+
+/// Whether `path`'s directory name has the `<timestamp>_<name>` form of a
+/// migration directory.
+fn has_migration_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| parse_migration_name(n).is_ok())
+}
+
+/// Refuse a transactional SQL step holding a top-level transaction-control
+/// statement (`BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `ABORT`,
+/// `END`): prax runs the step in its own transaction together with its
+/// `StepApplied` event, which such a statement would end or break. See
+/// [`crate::txscan`] for what counts as top-level.
+fn check_transactional_sql(step_name: &str, sql: &str) -> MigrateResult<()> {
+    if let Some(keyword) = crate::txscan::transaction_control_statement(sql) {
+        return Err(MigrationError::InvalidMigration(format!(
+            "SQL step '{step_name}' is transactional but contains a top-level `{keyword}` \
+             statement; prax runs each transactional step in a transaction of its own \
+             (with its StepApplied event), which transaction control would break. Remove \
+             the statement, or run the SQL as a step with `transactional = false` in \
+             {MANIFEST_FILE}"
+        )));
+    }
+    Ok(())
 }
 
 /// The migration id for `name_or_id`, which may be a bare id (the
@@ -858,6 +904,93 @@ mod tests {
         assert_eq!(files[0].up_sql, sql);
         assert_eq!(files[0].checksum, files[1].checksum);
         assert_eq!(files[0].steps, files[1].steps);
+    }
+
+    /// `list_migrations` over one directory `dir_name` holding `files`.
+    async fn list_one(dir_name: &str, files: &[(&str, &str)]) -> MigrateResult<Vec<MigrationFile>> {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(dir_name);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, content) in files {
+            std::fs::write(dir.join(name), content).unwrap();
+        }
+        MigrationFileManager::new(temp.path()).list_migrations().await
+    }
+
+    #[tokio::test]
+    async fn timestamp_directory_without_migration_files_is_an_error() {
+        let err = list_one("20240101000000_empty", &[("down.sql", "SELECT 1;")])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MigrationError::InvalidMigration(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("20240101000000_empty"), "{msg}");
+        assert!(msg.contains("up.sql"), "{msg}");
+        let err = list_one("20240101000000_bare", &[]).await.unwrap_err();
+        assert!(err.to_string().contains("20240101000000_bare"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn non_timestamp_directory_without_migration_files_is_ignored() {
+        let files = list_one("notes", &[("readme.txt", "hi")]).await.unwrap();
+        assert!(files.is_empty());
+        let files = list_one("2024_draft", &[]).await.unwrap();
+        assert!(files.is_empty());
+    }
+
+    #[tokio::test]
+    async fn transactional_step_with_transaction_control_is_refused() {
+        // Plain up.sql: one transactional step.
+        let err = list_one(
+            "20240101000000_tx",
+            &[("up.sql", "BEGIN;\nCREATE TABLE t (id INT);\nCOMMIT;\n")],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, MigrationError::InvalidMigration(_)), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("BEGIN"), "{msg}");
+        assert!(msg.contains("up.sql"), "{msg}");
+        assert!(msg.contains("transactional = false"), "{msg}");
+
+        // A manifest step (transactional by default).
+        let err = list_one(
+            "20240101000000_tx",
+            &[
+                ("migration.toml", "[[steps]]\nsql = \"01.sql\"\n"),
+                ("01.sql", "CREATE TABLE t (id INT);\nCOMMIT;"),
+            ],
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("COMMIT") && msg.contains("01.sql"), "{msg}");
+        assert!(msg.contains("transactional = false"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn non_transactional_step_may_hold_transaction_control() {
+        let files = list_one(
+            "20240101000000_tx",
+            &[
+                (
+                    "migration.toml",
+                    "[[steps]]\nsql = \"01.sql\"\ntransactional = false\n",
+                ),
+                ("01.sql", "BEGIN; CREATE TABLE t (id INT); COMMIT;"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(files.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn function_bodies_are_not_transaction_control() {
+        let up = "CREATE FUNCTION touch() RETURNS trigger AS $$\nBEGIN\n  RETURN NEW;\nEND;\n$$ \
+                  LANGUAGE plpgsql;\nCOMMENT ON FUNCTION touch() IS 'COMMIT';\n";
+        let files = list_one("20240101000000_fn", &[("up.sql", up)]).await.unwrap();
+        assert_eq!(files.len(), 1);
     }
 
     #[tokio::test]
