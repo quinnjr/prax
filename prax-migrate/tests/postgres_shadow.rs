@@ -477,3 +477,82 @@ async fn cleanup_all_marks_its_shadows_dropped() {
     assert_eq!(shadow.state(), ShadowState::Dropped);
     assert!(!shadow.is_ready_for_introspection());
 }
+
+/// The SQL the Postgres generator writes for a new schema (an enum, tables
+/// that use it and reference each other, indexes) round-trips on a shadow
+/// database: up, then down, leaves no tables or types, and up runs again.
+#[tokio::test]
+async fn generated_down_undoes_generated_up_on_a_shadow() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let schema = prax_schema::validate_schema(
+        r#"
+model User {
+    id    Int    @id @auto
+    email String @unique
+    role  Role   @default(USER)
+    posts Post[]
+    @@map("users")
+    @@index([email])
+}
+
+model Post {
+    id       Int  @id @auto
+    author   User @relation(fields: [authorId], references: [id])
+    authorId Int  @map("author_id")
+    roles    Role[]
+    @@map("posts")
+    @@index([authorId])
+}
+
+enum Role {
+    USER
+    ADMIN
+}
+"#,
+    )
+    .expect("schema");
+    let diff = prax_migrate::SchemaDiffer::new(schema)
+        .diff()
+        .expect("diff");
+    let sql = prax_migrate::PostgresSqlGenerator.generate(&diff);
+    assert!(sql.down.contains("DROP TYPE"), "{}", sql.down);
+
+    let admin = connect(&url).await;
+    let mut shadow =
+        ShadowDatabase::new(ShadowConfig::new(url.clone()).with_prefix(unique_prefix()));
+    let name = shadow.name().to_owned();
+    let result = async {
+        shadow.create().await.expect("create");
+        shadow
+            .apply_migration(&migration("20260101000000", &sql.up))
+            .await
+            .expect("up");
+        shadow
+            .apply_migration(&migration("20260101000001", &sql.down))
+            .await
+            .expect("down after up");
+        let inside = connect(&shadow.url()).await;
+        let left: i64 = inside
+            .query_one(
+                "SELECT (SELECT count(*) FROM pg_tables WHERE schemaname = 'public') \
+                 + (SELECT count(*) FROM pg_type t JOIN pg_namespace n \
+                    ON n.oid = t.typnamespace WHERE n.nspname = 'public' AND t.typtype = 'e')",
+                &[],
+            )
+            .await
+            .expect("count")
+            .get(0);
+        assert_eq!(left, 0, "down left objects behind");
+        drop(inside);
+        shadow
+            .apply_migration(&migration("20260101000002", &sql.up))
+            .await
+            .expect("up again after down");
+        shadow.drop().await.expect("drop");
+    }
+    .await;
+    force_drop(&admin, &name).await;
+    result
+}

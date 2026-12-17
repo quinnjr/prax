@@ -1640,6 +1640,46 @@ mod migrate_e2e {
         p.teardown().await;
     }
 
+    /// The first migration of a `prax init` project (an enum and the
+    /// tables using it) rolls back: its down.sql drops the tables before
+    /// the enum type, leaving no tables or types behind.
+    #[tokio::test]
+    async fn dev_then_rollback_on_the_init_example_schema_empties_the_schema() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(&init_example_schema());
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        assert!(p.table_exists("users").await);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        let c = p.client().await;
+        let tables: Vec<String> = c
+            .query(
+                "SELECT table_name::text FROM information_schema.tables \
+                 WHERE table_schema = $1 ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(tables, ["_prax_migrations"], "{tables:?}");
+        let types: i64 = c
+            .query_one(
+                "SELECT count(*) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace \
+                 WHERE n.nspname = $1 AND t.typtype IN ('e', 'd', 'c') \
+                 AND NOT EXISTS (SELECT 1 FROM pg_class c WHERE c.reltype = t.oid)",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(types, 0);
+        p.teardown().await;
+    }
+
     /// An invalid migration (a transactional step with `COMMIT`) stops
     /// `dev` against a reachable database before anything is written.
     #[tokio::test]

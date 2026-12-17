@@ -89,8 +89,9 @@ impl PostgresSqlGenerator {
         for model in &ordered_creates {
             up.push(self.create_table(model));
         }
-        // Down migration drops in reverse order so dependent tables drop first.
-        for model in ordered_creates.iter().rev() {
+        // `down` is built in `up` order and reversed at the end, so dependent
+        // tables drop first.
+        for model in &ordered_creates {
             down.push(self.drop_table(&model.table_name));
         }
 
@@ -173,6 +174,10 @@ impl PostgresSqlGenerator {
             }
         }
 
+        // `down` was built in `up` order: reverse it so rollback drops
+        // dependants (procedures, views, indexes, dependent tables) before
+        // what they depend on (tables, enum types, extensions).
+        down.reverse();
         // TimescaleDB: pre-phase statements lead `up`, post-phase statements
         // trail it; `down` mirrors that.
         let mut full_up = ts_pre.up;
@@ -638,8 +643,9 @@ impl MySqlGenerator {
         for model in &ordered_creates {
             up.push(self.create_table(model));
         }
-        // Down migration drops in reverse order so dependent tables drop first.
-        for model in ordered_creates.iter().rev() {
+        // `down` is built in `up` order and reversed at the end, so dependent
+        // tables drop first.
+        for model in &ordered_creates {
             down.push(self.drop_table(&model.table_name));
         }
 
@@ -717,6 +723,10 @@ impl MySqlGenerator {
             }
         }
 
+        // `down` was built in `up` order: reverse it so rollback drops
+        // dependants (procedures, views, indexes, dependent tables) before
+        // what they depend on (tables, enum types, extensions).
+        down.reverse();
         MigrationSql {
             up: up.join("\n\n"),
             down: down.join("\n\n"),
@@ -1011,11 +1021,12 @@ impl SqliteGenerator {
             up.extend(self.create_vector_virtual_tables(model));
         }
 
-        // Down drops virtual tables and main tables in reverse FK order so
-        // dependent tables drop before the tables they reference.
-        for model in ordered_creates.iter().rev() {
-            down.extend(self.drop_vector_virtual_tables(model));
+        // `down` is built in `up` order and reversed at the end, so each
+        // model's virtual tables drop before it, and dependent tables drop
+        // before the tables they reference.
+        for model in &ordered_creates {
             down.push(self.drop_table(&model.table_name));
+            down.extend(self.drop_vector_virtual_tables(model));
         }
 
         // Drop models
@@ -1102,6 +1113,10 @@ impl SqliteGenerator {
             }
         }
 
+        // `down` was built in `up` order: reverse it so rollback drops
+        // dependants (procedures, views, indexes, dependent tables) before
+        // what they depend on (tables, enum types, extensions).
+        down.reverse();
         MigrationSql {
             up: up.join("\n\n"),
             down: down.join("\n\n"),
@@ -1388,8 +1403,9 @@ impl MssqlGenerator {
         for model in &ordered_creates {
             up.push(self.create_table(model));
         }
-        // Down migration drops in reverse order so dependent tables drop first.
-        for model in ordered_creates.iter().rev() {
+        // `down` is built in `up` order and reversed at the end, so dependent
+        // tables drop first.
+        for model in &ordered_creates {
             down.push(self.drop_table(&model.table_name));
         }
 
@@ -1467,6 +1483,10 @@ impl MssqlGenerator {
             }
         }
 
+        // `down` was built in `up` order: reverse it so rollback drops
+        // dependants (procedures, views, indexes, dependent tables) before
+        // what they depend on (tables, enum types, extensions).
+        down.reverse();
         MigrationSql {
             up: up.join("\n\nGO\n\n"),
             down: down.join("\n\nGO\n\n"),
@@ -1821,8 +1841,9 @@ impl DuckDbSqlGenerator {
         for model in &ordered_creates {
             up.push(self.create_table(model));
         }
-        // Down migration drops in reverse order so dependent tables drop first.
-        for model in ordered_creates.iter().rev() {
+        // `down` is built in `up` order and reversed at the end, so dependent
+        // tables drop first.
+        for model in &ordered_creates {
             down.push(self.drop_table(&model.table_name));
         }
 
@@ -4191,6 +4212,143 @@ mod tests {
             pos_users < pos_orders,
             "users must precede orders:\n{}",
             sql.up
+        );
+    }
+
+    /// A diff that creates an extension, an enum, two tables (`orders`
+    /// references `users` and has an enum column), an index and a view.
+    fn down_order_diff() -> SchemaDiff {
+        let mut diff = SchemaDiff::default();
+        diff.create_extensions.push(ExtensionDiff {
+            name: "pgcrypto".to_string(),
+            schema: None,
+            version: None,
+        });
+        diff.create_enums.push(EnumDiff {
+            name: "Role".to_string(),
+            values: vec!["USER".to_string(), "ADMIN".to_string()],
+        });
+        let mut orders = fk_only_model("orders", &["users"]);
+        orders.fields.push(FieldDiff {
+            name: "role".to_string(),
+            column_name: "role".to_string(),
+            sql_type: "\"Role\"".to_string(),
+            nullable: false,
+            default: None,
+            is_primary_key: false,
+            is_auto_increment: false,
+            is_unique: false,
+            vector: None,
+            enum_name: Some("Role".to_string()),
+            generated: None,
+        });
+        diff.create_models.push(orders);
+        diff.create_models.push(fk_only_model("users", &[]));
+        diff.create_indexes.push(IndexDiff::new(
+            "orders_users_id_idx",
+            "orders",
+            vec!["users_id".to_string()],
+        ));
+        diff.create_views.push(ViewDiff {
+            name: "OrderView".to_string(),
+            view_name: "order_view".to_string(),
+            sql_query: "SELECT id FROM orders".to_string(),
+            is_materialized: false,
+            refresh_interval: None,
+            fields: Vec::new(),
+        });
+        diff
+    }
+
+    /// Assert every needle is in `down`, in the given order.
+    fn assert_down_order(dialect: &str, down: &str, needles: &[&str]) {
+        let found: Vec<(&str, usize)> = needles
+            .iter()
+            .map(|n| {
+                let p = down
+                    .find(n)
+                    .unwrap_or_else(|| panic!("{dialect}: `{n}` missing from down:\n{down}"));
+                (*n, p)
+            })
+            .collect();
+        for pair in found.windows(2) {
+            assert!(
+                pair[0].1 < pair[1].1,
+                "{dialect}: `{}` must come before `{}` in down:\n{down}",
+                pair[0].0,
+                pair[1].0
+            );
+        }
+    }
+
+    /// down.sql undoes up.sql in reverse: views, indexes, then tables
+    /// (dependents first), then enum types, then extensions. Dropping a type
+    /// before the tables that use it fails on PostgreSQL ("cannot drop type
+    /// because other objects depend on it"), and dropping an index after its
+    /// table fails on MySQL and SQL Server.
+    #[test]
+    fn down_drops_dependants_before_what_they_depend_on() {
+        let diff = down_order_diff();
+        let pg = PostgresSqlGenerator.generate(&diff).down;
+        assert!(pg.contains("DROP TYPE"), "{pg}");
+        assert!(pg.contains("DROP EXTENSION"), "{pg}");
+        assert_down_order(
+            "postgres",
+            &pg,
+            &[
+                "DROP VIEW",
+                "DROP INDEX",
+                "DROP TABLE IF EXISTS \"orders\"",
+                "DROP TABLE IF EXISTS \"users\"",
+                "DROP TYPE",
+                "DROP EXTENSION",
+            ],
+        );
+        let duck = DuckDbSqlGenerator.generate(&diff).down;
+        assert!(duck.contains("DROP TYPE"), "{duck}");
+        assert_down_order(
+            "duckdb",
+            &duck,
+            &[
+                "DROP VIEW",
+                "DROP INDEX",
+                "DROP TABLE IF EXISTS \"orders\"",
+                "DROP TABLE IF EXISTS \"users\"",
+                "DROP TYPE",
+            ],
+        );
+        let mysql = MySqlGenerator.generate(&diff).down;
+        assert_down_order(
+            "mysql",
+            &mysql,
+            &[
+                "DROP VIEW",
+                "DROP INDEX",
+                "DROP TABLE IF EXISTS `orders`",
+                "DROP TABLE IF EXISTS `users`",
+            ],
+        );
+        let sqlite = SqliteGenerator.generate(&diff).down;
+        assert_down_order(
+            "sqlite",
+            &sqlite,
+            &[
+                "DROP VIEW",
+                "DROP INDEX",
+                "DROP TABLE IF EXISTS \"orders\"",
+                "DROP TABLE IF EXISTS \"users\"",
+            ],
+        );
+        let mssql = MssqlGenerator.generate(&diff).down;
+        assert_down_order(
+            "mssql",
+            &mssql,
+            &[
+                "DROP VIEW",
+                "DROP INDEX",
+                "DROP TABLE IF EXISTS [orders]",
+                "DROP TABLE IF EXISTS [users]",
+            ],
         );
     }
 }

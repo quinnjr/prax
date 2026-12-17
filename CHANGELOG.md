@@ -83,6 +83,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory with its own `Rename` is known by its recorded id only, so a
   rename chain (`b` recorded as `a`, `a` recorded as `z`) is not
   ambiguous.
+- **migrate**: generated `down.sql` undoes `up.sql` in reverse order for
+  every dialect: procedures, views and indexes first, then tables
+  (dependents first), then enum types, then extensions. PostgreSQL used to
+  drop an enum type before the tables using it, so rolling back the first
+  migration of a `prax init` project failed ("cannot drop type ... because
+  other objects depend on it"); MySQL and SQL Server dropped indexes after
+  their tables, and DuckDB dropped referenced tables before their
+  dependents.
 - **migrate**: ids an operator types (`PgMigrator::resolve`,
   `accept_checksum`, `rollback_to`, `history_of`; `prax migrate resolve`,
   `rollback --to`, `history --migration`) are matched by full directory
