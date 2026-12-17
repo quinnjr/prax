@@ -497,6 +497,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   follows it.
 - **cli**: a UTF-8 byte order mark at the start of `.env` is skipped instead
   of making its first line unparseable.
+- **cli**: a migration `migrate dev` creates without `--name` is
+  `<timestamp>_migration`, no longer repeating the timestamp
+  (`<timestamp>_migration_<timestamp>`).
 
 ## [0.15.0] - 2026-12-12
 

@@ -71,14 +71,9 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 
     // 3. Diff schema against database
     output::step(3, total_steps, "Comparing schema to database...");
-    let migration_name = args.name.unwrap_or_else(|| {
-        format!(
-            "migration_{}",
-            time::OffsetDateTime::now_utc()
-                .format(MIGRATION_ID_FORMAT)
-                .unwrap_or_default()
-        )
-    });
+    // The directory is `<timestamp>_<name>`: an unnamed migration is
+    // just `migration`, without repeating the timestamp.
+    let migration_name = args.name.unwrap_or_else(|| "migration".to_string());
 
     // Resolve the current database structure as the diff source (introspected),
     // or None when no database is reachable (greenfield → full-creation DDL).

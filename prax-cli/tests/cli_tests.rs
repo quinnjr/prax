@@ -988,6 +988,21 @@ fn dev_warns_about_implicit_many_to_many_relations() {
     assert!(!up.contains("_Post_to_Tag"), "{up}");
 }
 
+/// A migration created without `--name` is `<timestamp>_migration`: the
+/// timestamp is not repeated in the name.
+#[test]
+fn an_unnamed_migration_does_not_repeat_its_timestamp() {
+    let dir = dev_project(None);
+    dev_cmd(&dir, &["--create-only"]).assert().success();
+    let dirs = dev_migration_dirs(&dir);
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    let name = dirs[0].file_name().unwrap().to_str().unwrap().to_string();
+    let (id, rest) = name.split_once('_').unwrap();
+    assert_eq!(id.len(), 14, "{name}");
+    assert!(id.chars().all(|c| c.is_ascii_digit()), "{name}");
+    assert_eq!(rest, "migration", "{name}");
+}
+
 /// `prax init`'s example schema only shows relations that work end to end:
 /// Post and Tag are related through the explicit join model `PostTag`, so
 /// `migrate dev` has nothing to warn about, and `prax validate` accepts it
