@@ -75,7 +75,7 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
     // Create config
     let mut config = Config::default_for_provider(&provider.to_string());
     config.database.url = db_url.clone();
-    config.save(&config_path)?;
+    std::fs::write(&config_path, config_file(&config)?)?;
 
     output::step(3, 4, "Creating schema file...");
 
@@ -120,6 +120,41 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
     output::kv(".env", "Environment variables");
 
     Ok(())
+}
+
+/// The commented `[migrate]` table `prax init` writes: every key is
+/// optional, so each is shown commented out with its default.
+const MIGRATE_TEMPLATE: &str = r#"# Migration runtime (`prax migrate dev`, `deploy`, `status`, `rollback`, ...).
+# Every key is optional; uncomment one to change its default. The event log
+# table is always `_prax_migrations`, in `schema`.
+[migrate]
+# schema = "public"          # schema holding the event log (default:
+#                            # [migrations].schema, then "public")
+# lock_key = 42424242        # advisory lock key (i64) serialising deploys
+# lock_timeout_ms = 5000     # per-statement lock_timeout, 1..=2147483647
+#                            # (env PRAX_MIGRATE_LOCK_TIMEOUT_MS overrides)
+# lock_retries = 9           # retries after a lock timeout
+#                            # (env PRAX_MIGRATE_LOCK_RETRIES overrides)
+# lock_backoff_ms = 4000     # pause between retries, in milliseconds
+
+# Take over a legacy migration tracking table on the first deploy:
+# [migrate.adopt]
+# legacy_table = "schema_migrations"                  # the legacy table
+# key_column = "version"                              # one row per applied migration
+# rename_to = "_prax_migrations_legacy"               # its name after adoption
+# expected_entries_file = "prax/legacy_migrations.txt" # expected keys, one per line
+# baseline = "20260101000000_baseline"                # migration recorded as adopted
+# legacy_objects = [{ trigger = "t", table = "users" }] # tolerated until drop_legacy
+"#;
+
+/// The prax.toml `prax init` writes: `config`, with the `[migrate]` table
+/// documented in comments.
+fn config_file(config: &Config) -> CliResult<String> {
+    let body = toml::to_string_pretty(config)?;
+    // `[migrate]` serializes last, empty: replace it with the documented one.
+    let body = body.trim_end();
+    let body = body.strip_suffix("[migrate]").unwrap_or(body).trim_end();
+    Ok(format!("{body}\n\n{MIGRATE_TEMPLATE}"))
 }
 
 /// Create the project directory structure

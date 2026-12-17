@@ -49,6 +49,7 @@ impl Config {
     pub fn load(path: &Path) -> CliResult<Self> {
         let content = std::fs::read_to_string(path)?;
         let config: Config = toml::from_str(&content)?;
+        config.migrations.check_table_name()?;
         Ok(config)
     }
 
@@ -130,8 +131,11 @@ pub struct MigrationConfig {
     /// Directory for migration files
     pub directory: String,
 
-    /// Migration table name
-    pub table_name: String,
+    /// Not configurable: the migration event log table is always
+    /// `_prax_migrations` (in `[migrate].schema`). Accepted only with that
+    /// value, which `prax init` used to write; any other value is an error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table_name: Option<String>,
 
     /// Schema for migration table (PostgreSQL only)
     pub schema: Option<String>,
@@ -141,11 +145,28 @@ impl Default for MigrationConfig {
     fn default() -> Self {
         Self {
             directory: MIGRATIONS_DIR.to_string(),
-            table_name: "_prax_migrations".to_string(),
+            table_name: None,
             schema: None,
         }
     }
 }
+
+impl MigrationConfig {
+    /// Refuse a `table_name` other than the event log's fixed name.
+    pub fn check_table_name(&self) -> CliResult<()> {
+        match self.table_name.as_deref() {
+            None | Some(EVENT_LOG_TABLE) => Ok(()),
+            Some(other) => Err(CliError::Config(format!(
+                "[migrations].table_name = \"{other}\" is not supported: the migration event \
+                 log table is always `{EVENT_LOG_TABLE}`. Remove the key; to keep several \
+                 services' migrations apart, give each its own [migrate].schema"
+            ))),
+        }
+    }
+}
+
+/// The migration event log's table name (fixed).
+pub const EVENT_LOG_TABLE: &str = "_prax_migrations";
 
 /// Migration runtime configuration (`[migrate]`).
 ///
@@ -380,6 +401,24 @@ impl SeedConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The event log table is always `_prax_migrations`: `[migrations]
+    /// .table_name` may say so (prax.toml files written by older `prax
+    /// init`), any other value is a configuration error.
+    #[test]
+    fn migrations_table_name_other_than_the_event_log_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prax.toml");
+        std::fs::write(&path, "[migrations]\ntable_name = \"_prax_migrations\"\n").unwrap();
+        Config::load(&path).unwrap();
+        std::fs::write(&path, "[migrations]\ntable_name = \"schema_migrations\"\n").unwrap();
+        let err = Config::load(&path).unwrap_err().to_string();
+        assert!(err.contains("table_name"), "{err}");
+        assert!(err.contains("always `_prax_migrations`"), "{err}");
+        // Not written by default.
+        let written = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!written.contains("table_name"), "{written}");
+    }
 
     #[test]
     fn config_parses_migrate_table() {

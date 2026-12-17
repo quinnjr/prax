@@ -163,6 +163,53 @@ fn test_init_creates_project_structure() {
     // Note: src directory may not be created immediately, depends on implementation
 }
 
+/// `prax init` writes a prax.toml without `[migrations].table_name` (the
+/// event log table is always `_prax_migrations`), whose `[migrate]` table
+/// documents every key in comments, and which the CLI loads.
+#[test]
+fn test_init_config_documents_migrate_keys() {
+    let temp_dir = TempDir::new().unwrap();
+    prax_cmd()
+        .current_dir(temp_dir.path())
+        .args(["init", "p", "--yes", "--provider", "postgresql"])
+        .assert()
+        .success();
+    let config = fs::read_to_string(temp_dir.path().join("p/prax.toml")).unwrap();
+    assert!(!config.contains("table_name"), "{config}");
+    assert!(config.contains("[migrate]"), "{config}");
+    assert!(config.contains("_prax_migrations"), "{config}");
+    for key in [
+        "schema",
+        "lock_key",
+        "lock_timeout_ms",
+        "lock_retries",
+        "lock_backoff_ms",
+        "[migrate.adopt]",
+        "legacy_table",
+        "key_column",
+        "rename_to",
+        "expected_entries_file",
+        "baseline",
+        "legacy_objects",
+    ] {
+        assert!(
+            config
+                .lines()
+                .any(|l| l.trim_start().starts_with('#') && l.contains(key)),
+            "{key} is not documented:\n{config}"
+        );
+    }
+    toml::from_str::<toml::Value>(&config).unwrap();
+    // The CLI loads it (status gets as far as the database URL).
+    prax_cmd()
+        .current_dir(temp_dir.path().join("p"))
+        .env_remove("DATABASE_URL")
+        .args(["migrate", "status"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Database URL not found"));
+}
+
 #[test]
 fn test_init_with_different_providers() {
     for provider in ["postgresql", "mysql", "sqlite"] {

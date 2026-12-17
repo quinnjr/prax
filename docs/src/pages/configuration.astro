@@ -74,8 +74,8 @@ directory = "./prax/migrations"
 # Auto-apply migrations in development (default: false)
 auto_migrate = false
 
-# Migration history table name
-table_name = "_prax_migrations"
+# The migration event log table is always "_prax_migrations" (not
+# configurable); [migrate].schema chooses its schema.
 
 # =============================================================================
 # Seeding Configuration
@@ -250,9 +250,9 @@ directory = "./prax/migrations"
 # WARNING: Never enable in production
 auto_migrate = false
 
-# Name of the migration history table
-# Default: "_prax_migrations"
-table_name = "_prax_migrations"`;
+# The migration event log table is always "_prax_migrations"; a
+# table_name key with any other value is a configuration error. Use
+# [migrate].schema to keep several services' event logs apart.`;
 
 // Seed configuration
 const seedConfig = `[seed]
@@ -488,7 +488,9 @@ tracing = true
 
 [migrations]
 directory = "./prax/migrations"
-table_name = "_prax_migrations_orders_svc"
+
+[migrate]
+schema = "orders_svc"   # this service's _prax_migrations event log
 
 [debug]
 slow_query_threshold = 500

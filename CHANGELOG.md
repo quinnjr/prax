@@ -122,6 +122,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **docs**: the `prax-migrate` README lists the real `prax migrate`
   commands (`dev`, `deploy`, `diff`, `reset`, `status`, `resolve`,
   `rollback`, `history`), not `generate`/`up`/`down`.
+- **cli**: `[migrations].table_name` was never honoured (the event log
+  table is always `_prax_migrations`). Any other value is now a
+  configuration error naming the fixed table; `prax init` no longer writes
+  the key, and its `[migrate]` table documents every key in comments.
 - **migrate**: ids an operator types (`PgMigrator::resolve`,
   `accept_checksum`, `rollback_to`, `history_of`; `prax migrate resolve`,
   `rollback --to`, `history --migration`) are matched by full directory
