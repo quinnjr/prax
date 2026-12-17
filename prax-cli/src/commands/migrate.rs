@@ -2034,6 +2034,7 @@ pub fn generate_migration_sql(
     // reports them, not migration errors.
     let mut problems = prax_migrate::index_name_conflicts(schema);
     problems.extend(prax_migrate::relation_reference_problems(schema));
+    problems.extend(prax_migrate::identifier_length_problems(schema));
     if !problems.is_empty() {
         return Err(CliError::Validation(problems.join("; ")));
     }

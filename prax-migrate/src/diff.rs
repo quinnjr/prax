@@ -1116,10 +1116,49 @@ struct DeclaredName {
     model: String,
     name: String,
     declaration: String,
-    /// Whether the name is a table's or a primary key's rather than an
-    /// index's: two of those never clash with each other here (a duplicate
-    /// table is another error).
-    relation: bool,
+    kind: NameKind,
+}
+
+/// What a [`DeclaredName`] names, which says what it can clash with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameKind {
+    /// A table: two of those (or a table and a primary key) never clash
+    /// here (a duplicate table is another error).
+    Table,
+    /// A primary key: a constraint of its table, and an index.
+    PrimaryKey,
+    /// A UNIQUE constraint: a constraint of its table, and an index.
+    Unique,
+    /// An index that is no constraint's.
+    Index,
+    /// A foreign key: a constraint of its table, and no index.
+    ForeignKey,
+}
+
+impl NameKind {
+    /// Whether the name is a relation's (a table or an index), in the
+    /// namespace shared by the database schema (PostgreSQL, SQLite) or
+    /// by the table (MySQL).
+    fn is_relation(self) -> bool {
+        self != Self::ForeignKey
+    }
+
+    /// Whether the name is a constraint's, which its table's other
+    /// constraints cannot share.
+    fn is_constraint(self) -> bool {
+        matches!(self, Self::PrimaryKey | Self::Unique | Self::ForeignKey)
+    }
+
+    /// Whether two names of these kinds clash when equal: two relations
+    /// (in the namespace `shared` says), or two constraints of one table.
+    fn clash(self, other: Self, same_model: bool, shared: bool) -> bool {
+        let tables = |k: Self| matches!(k, Self::Table | Self::PrimaryKey);
+        if tables(self) && tables(other) {
+            return false;
+        }
+        (self.is_relation() && other.is_relation() && (shared || same_model))
+            || (self.is_constraint() && other.is_constraint() && same_model)
+    }
 }
 
 /// Every index name two declarations share, as a message naming both
@@ -1145,32 +1184,43 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
     models.sort_by_key(|m| m.name());
     let mut declared: Vec<DeclaredName> = Vec::new();
     for model in models {
-        let mut push = |name: String, declaration: String, relation: bool| {
+        let mut push = |name: String, declaration: String, kind: NameKind| {
             declared.push(DeclaredName {
                 model: model.name().to_string(),
                 name,
                 declaration,
-                relation,
+                kind,
             });
         };
         if shared {
             push(
                 model.table_name().to_string(),
                 format!("the table of model {}", model.name()),
-                true,
+                NameKind::Table,
             );
             push(
                 primary_key_name(model),
                 format!("the primary key of model {}", model.name()),
-                true,
+                NameKind::PrimaryKey,
             );
         }
         for attr in &model.attributes {
             if attr.name() != "index" && attr.name() != "unique" {
                 continue;
             }
+            // A `@@unique` with no method, operator class or predicate is
+            // a UNIQUE constraint.
+            let constraint = attr.is("unique")
+                && ["where", "type", "ops", "m", "ef_construction", "lists"]
+                    .iter()
+                    .all(|a| attr.get_arg(a).is_none());
+            let kind = if constraint {
+                NameKind::Unique
+            } else {
+                NameKind::Index
+            };
             if let Some(name) = model_index_name(model, attr) {
-                push(name, render_model_attribute(attr), false);
+                push(name, render_model_attribute(attr), kind);
             }
         }
         for field in model.fields.values() {
@@ -1187,7 +1237,32 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
                 }
                 None => format!("{}_{}_key", model.table_name(), field_column_name(field)),
             };
-            push(name, format!("@unique on {}", field.name()), false);
+            push(
+                name,
+                format!("@unique on {}", field.name()),
+                NameKind::Unique,
+            );
+        }
+        for field in model.fields.values().filter(|f| f.is_relation()) {
+            let Some(relation) = field.extract_attributes().relation else {
+                continue;
+            };
+            if relation.fields.is_empty() || relation.references.is_empty() {
+                continue;
+            }
+            let name = relation.map.clone().unwrap_or_else(|| {
+                let columns: Vec<String> = relation
+                    .fields
+                    .iter()
+                    .map(|f| index_column_name(model, f))
+                    .collect();
+                format!("fk_{}_{}", model.table_name(), columns.join("_"))
+            });
+            push(
+                name,
+                format!("@relation on {}", field.name()),
+                NameKind::ForeignKey,
+            );
         }
     }
 
@@ -1201,8 +1276,9 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
     let mut conflicts = Vec::new();
     for (i, first) in declared.iter().enumerate() {
         let Some(second) = declared[i + 1..].iter().find(|other| {
-            !(first.relation && other.relation)
-                && (shared || other.model == first.model)
+            first
+                .kind
+                .clash(other.kind, other.model == first.model, shared)
                 && kept(&other.name) == kept(&first.name)
         }) else {
             continue;
@@ -1219,8 +1295,8 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
         conflicts.push(if first.model == second.model {
             format!(
                 "model {}: {} and {} are both named \"{name}\"{truncated}, but a table's \
-                 indexes need names of their own; give one of them its own name with \
-                 `map:` (e.g. `map: \"{}_2\"`)",
+                 indexes and constraints need names of their own; give one of them its own \
+                 name with `map:` (e.g. `map: \"{}_2\"`)",
                 first.model,
                 first.declaration,
                 second.declaration,
@@ -1240,6 +1316,189 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
         });
     }
     conflicts
+}
+
+/// Every name `schema` gives explicitly that PostgreSQL would cut (over
+/// 63 bytes), as a message naming it, where it is given and its length: a
+/// table's or enum's `@@map`, a column's `@map`, the `map:` (or `name:`) of
+/// an `@@index`, `@@unique`, `@unique`, `@relation`, `@id` or `@@id`. A
+/// derived name over 63 bytes is not one: it is compared and emitted as
+/// PostgreSQL keeps it. Empty unless the schema is PostgreSQL's (or names
+/// no provider).
+///
+/// [`SchemaDiffer::diff`] fails with these, and `prax validate` and `prax
+/// migrate dev` report them as schema errors.
+#[must_use]
+pub fn identifier_length_problems(schema: &Schema) -> Vec<String> {
+    if !names_are_truncated(schema) {
+        return Vec::new();
+    }
+    let mut problems = Vec::new();
+    let mut check = |owner: String, given: String, name: &str| {
+        if name.len() > PG_MAX_IDENTIFIER_BYTES {
+            problems.push(format!(
+                "{owner}: {given} names \"{name}\", which is {} bytes, but PostgreSQL names are \
+                 at most {PG_MAX_IDENTIFIER_BYTES} bytes (it would cut it to \"{}\"); give it a \
+                 shorter name",
+                name.len(),
+                pg_identifier(name)
+            ));
+        }
+    };
+    let named = |attr: &prax_schema::ast::Attribute, args: &[&str]| -> Option<String> {
+        args.iter()
+            .find_map(|a| attr.get_arg(a))
+            .and_then(|v| v.as_string())
+            .map(str::to_string)
+    };
+    let mut models: Vec<&Model> = schema.models.values().collect();
+    models.sort_by_key(|m| m.name());
+    for model in models {
+        let owner = format!("model {}", model.name());
+        for attr in &model.attributes {
+            let name = match attr.name() {
+                "map" => attr
+                    .first_arg()
+                    .and_then(|v| v.as_string())
+                    .map(str::to_string),
+                "index" | "unique" => named(attr, &["map", "name"]),
+                "id" => named(attr, &["map"]),
+                _ => None,
+            };
+            if let Some(name) = name {
+                check(owner.clone(), render_model_attribute(attr), &name);
+            }
+        }
+        for field in model.fields.values() {
+            for attr in &field.attributes {
+                let name = match attr.name() {
+                    "map" => attr
+                        .first_arg()
+                        .and_then(|v| v.as_string())
+                        .map(str::to_string),
+                    "unique" | "id" | "relation" => named(attr, &["map"]),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    check(
+                        owner.clone(),
+                        format!("@{} on {}", attr.name(), field.name()),
+                        &name,
+                    );
+                }
+            }
+        }
+    }
+    let mut enums: Vec<_> = schema.enums.values().collect();
+    enums.sort_by_key(|e| e.name());
+    for enum_def in enums {
+        if let Some(name) = enum_def
+            .attributes
+            .iter()
+            .find(|a| a.is("map"))
+            .and_then(|a| a.first_arg())
+            .and_then(|v| v.as_string())
+        {
+            check(
+                format!("enum {}", enum_def.name()),
+                "@@map".to_string(),
+                name,
+            );
+        }
+    }
+    problems
+}
+
+/// `schema` with every name it leaves to be derived that is over 63 bytes
+/// pinned to the name PostgreSQL keeps for it (cut to 63 bytes, see
+/// [`pg_identifier`]): a model's table (`@@map`), a field's column
+/// (`@map`), an enum's type (`@@map`), and a relation's foreign key
+/// (`fk_<table>_<columns>`, `map:`). `None` when no name needs it. Index
+/// names are cut where they are derived (see [`names_as_kept`]).
+fn names_as_postgres_keeps_them(schema: &Schema) -> Option<Schema> {
+    use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Ident, Span};
+    let long = |name: &str| name.len() > PG_MAX_IDENTIFIER_BYTES;
+    let map = |name: &str| {
+        let span = Span::new(0, 0);
+        Attribute::new(
+            Ident::new("map", span),
+            vec![AttributeArg::positional(
+                AttributeValue::String(pg_identifier(name)),
+                span,
+            )],
+            span,
+        )
+    };
+    let mut kept = schema.clone();
+    let mut changed = false;
+    for model in kept.models.values_mut() {
+        if !model.attributes.iter().any(|a| a.is("map")) && long(model.name()) {
+            let attr = map(model.name());
+            model.attributes.push(attr);
+            changed = true;
+        }
+        for field in model.fields.values_mut() {
+            if !field.is_relation() && !field.has_attribute("map") && long(field.name()) {
+                let attr = map(field.name());
+                field.attributes.push(attr);
+                changed = true;
+            }
+        }
+    }
+    for model in kept.models.values_mut() {
+        let table = model.table_name().to_string();
+        let derived: Vec<(String, String)> = model
+            .fields
+            .values()
+            .filter_map(|field| {
+                let relation = field.extract_attributes().relation?;
+                if relation.fields.is_empty() || relation.map.is_some() {
+                    return None;
+                }
+                let columns: Vec<String> = relation
+                    .fields
+                    .iter()
+                    .map(|f| index_column_name(model, f))
+                    .collect();
+                let name = format!("fk_{table}_{}", columns.join("_"));
+                long(&name).then(|| (field.name().to_string(), pg_identifier(&name)))
+            })
+            .collect();
+        for (field_name, name) in derived {
+            if let Some(attr) = model
+                .fields
+                .get_mut(field_name.as_str())
+                .and_then(|f| f.attributes.iter_mut().find(|a| a.is("relation")))
+            {
+                let span = attr.span;
+                attr.args.push(AttributeArg::named(
+                    Ident::new("map", span),
+                    AttributeValue::String(name),
+                    span,
+                ));
+                changed = true;
+            }
+        }
+    }
+    for enum_def in kept.enums.values_mut() {
+        if !enum_def.attributes.iter().any(|a| a.is("map")) && long(enum_def.name()) {
+            let attr = map(enum_def.name());
+            enum_def.attributes.push(attr);
+            changed = true;
+        }
+    }
+    changed.then_some(kept)
+}
+
+/// Cut each derived name of `indexes` (of `schema`) to the name the
+/// database keeps for it (PostgreSQL: 63 bytes); an explicit one is never
+/// over (see [`identifier_length_problems`]).
+fn names_as_kept(indexes: &mut [IndexDiff], schema: &Schema) {
+    if names_are_truncated(schema) {
+        for index in indexes.iter_mut().filter(|i| !i.explicit_name) {
+            index.name = pg_identifier(&index.name);
+        }
+    }
 }
 
 /// Every relation of `schema` whose `references:` is neither its model's
@@ -1525,9 +1784,27 @@ impl SchemaDiffer {
     /// `@@timescale.*` attributes are invalid, or when a TimescaleDB change
     /// cannot be made (see [`crate::timescale::diff_timescale`]).
     pub fn diff(&self) -> MigrateResult<SchemaDiff> {
+        // An explicit name PostgreSQL would cut is an error; the derived
+        // ones are compared and emitted as PostgreSQL keeps them.
+        let problems = identifier_length_problems(&self.target);
+        if !problems.is_empty() {
+            return Err(MigrationError::InvalidMigration(problems.join("; ")));
+        }
+        if names_are_truncated(&self.target)
+            && self.backend.is_none_or(|b| b == SqlBackend::Postgres)
+            && let Some(target) = names_as_postgres_keeps_them(&self.target)
+        {
+            return self.diff_against(&target);
+        }
+        self.diff_against(&self.target)
+    }
+
+    /// [`Self::diff`] against `target` (the target schema, its derived
+    /// names as the database keeps them).
+    fn diff_against(&self, target: &Schema) -> MigrateResult<SchemaDiff> {
         // The Timescale catalog only applies to a target that opts in.
         let timescale_catalog = match &self.timescale_catalog {
-            Some(catalog) if opts_into_timescale(&self.target) => {
+            Some(catalog) if opts_into_timescale(target) => {
                 if let Some(message) = catalog.version_error() {
                     return Err(MigrationError::InvalidMigration(message));
                 }
@@ -1563,7 +1840,7 @@ impl SchemaDiffer {
                     .map(|n| prax_schema::ast::canonical_extension_name(n).to_ascii_lowercase())
                     .collect()
             });
-        if let Some(ds) = &self.target.datasource {
+        if let Some(ds) = &target.datasource {
             for ext in &ds.extensions {
                 let name = prax_schema::ast::canonical_extension_name(&ext.name);
                 let present = match &created_by_files {
@@ -1591,8 +1868,7 @@ impl SchemaDiffer {
             .map(|s| s.models.values().map(|m| (m.table_name(), m)).collect())
             .unwrap_or_default();
 
-        let target_models: HashMap<&str, &Model> = self
-            .target
+        let target_models: HashMap<&str, &Model> = target
             .models
             .values()
             .map(|m| (m.table_name(), m))
@@ -1612,15 +1888,15 @@ impl SchemaDiffer {
 
         // Two indexes cannot share a name, and a relation must reference
         // a unique key.
-        let mut problems = index_name_conflicts(&self.target);
-        problems.extend(relation_reference_problems(&self.target));
+        let mut problems = index_name_conflicts(target);
+        problems.extend(relation_reference_problems(target));
         if !problems.is_empty() {
             return Err(MigrationError::InvalidMigration(problems.join("; ")));
         }
 
         // Every index option must be one the backend can honour.
         if let Some(backend) = self.backend {
-            let mut models: Vec<&Model> = self.target.models.values().collect();
+            let mut models: Vec<&Model> = target.models.values().collect();
             models.sort_by_key(|m| m.name());
             for model in models {
                 for index in extract_index_diffs(model)? {
@@ -1635,7 +1911,7 @@ impl SchemaDiffer {
                 for field in model.fields.values().filter(|f| !f.is_relation()) {
                     checks.check(model.name(), field)?;
                 }
-                let model_diff = model_to_diff(model, &self.target)?;
+                let model_diff = model_to_diff(model, target)?;
                 // Populate create_indexes from the model's indexes
                 result.create_indexes.extend(model_diff.indexes.clone());
                 result.create_models.push(model_diff);
@@ -1656,7 +1932,7 @@ impl SchemaDiffer {
         // names), so pass it explicitly. `source_models` is only non-empty
         // when `self.source` is `Some`, so the fallback to target is never
         // taken in the alter path — it only keeps the call total.
-        let source_schema = self.source.as_ref().unwrap_or(&self.target);
+        let source_schema = self.source.as_ref().unwrap_or(target);
         // By table name, so the alters (and the warnings they raise) come
         // out in the same order every run.
         let mut sorted_targets: Vec<(&&str, &&Model)> = target_models.iter().collect();
@@ -1667,7 +1943,7 @@ impl SchemaDiffer {
                     source_model,
                     target_model,
                     source_schema,
-                    &self.target,
+                    target,
                     &checks,
                     &self.canonical,
                     &mut result.warnings,
@@ -1770,8 +2046,7 @@ impl SchemaDiffer {
             .map(|s| s.enums.values().map(|e| (e.name(), e)).collect())
             .unwrap_or_default();
 
-        let target_enums: HashMap<&str, _> =
-            self.target.enums.values().map(|e| (e.name(), e)).collect();
+        let target_enums: HashMap<&str, _> = target.enums.values().map(|e| (e.name(), e)).collect();
 
         for (name, enum_def) in &target_enums {
             if !source_enums.contains_key(name) {
@@ -1849,8 +2124,7 @@ impl SchemaDiffer {
         // plain or materialized view (a hand-off, dropped by the Timescale
         // pre-phase) is then a target view missing from the source, so it is
         // created below.
-        let target_aggregates: HashSet<&str> = self
-            .target
+        let target_aggregates: HashSet<&str> = target
             .views
             .values()
             .filter(|v| v.declares_timescale())
@@ -1872,8 +2146,7 @@ impl SchemaDiffer {
             })
             .unwrap_or_default();
 
-        let target_views: HashMap<&str, &View> = self
-            .target
+        let target_views: HashMap<&str, &View> = target
             .views
             .values()
             .filter(|v| !v.declares_timescale())
@@ -1883,7 +2156,7 @@ impl SchemaDiffer {
         // Find views to create
         for (name, view) in &target_views {
             if !source_views.contains_key(name)
-                && let Some(view_diff) = view_to_diff(view, &self.target)
+                && let Some(view_diff) = view_to_diff(view, target)
             {
                 result.create_views.push(view_diff);
             }
@@ -1904,7 +2177,7 @@ impl SchemaDiffer {
                     .source
                     .as_ref()
                     .and_then(|s| source_view.resolved_sql(s));
-                let target_sql = target_view.resolved_sql(&self.target);
+                let target_sql = target_view.resolved_sql(target);
 
                 // Check if SQL or materialized status changed
                 let sql_changed = source_sql != target_sql;
@@ -1912,7 +2185,7 @@ impl SchemaDiffer {
                     source_view.is_materialized() != target_view.is_materialized();
 
                 if (sql_changed || materialized_changed)
-                    && let Some(view_diff) = view_to_diff(target_view, &self.target)
+                    && let Some(view_diff) = view_to_diff(target_view, target)
                 {
                     result.alter_views.push(view_diff);
                 }
@@ -1931,8 +2204,7 @@ impl SchemaDiffer {
             })
             .unwrap_or_default();
 
-        let target_procedures: Vec<ProcedureDefinition> = self
-            .target
+        let target_procedures: Vec<ProcedureDefinition> = target
             .procedures
             .values()
             .map(ast_procedure_to_definition)
@@ -1952,8 +2224,7 @@ impl SchemaDiffer {
         // TYPE, and every column's `enum_name`) uses the database name.
         {
             use std::collections::HashMap as Map;
-            let enum_db: Map<String, String> = self
-                .target
+            let enum_db: Map<String, String> = target
                 .enums
                 .values()
                 .map(|e| (e.name().to_string(), e.database_name().to_string()))
@@ -1984,12 +2255,8 @@ impl SchemaDiffer {
             }
         }
 
-        result.timescale = diff_timescale(
-            &self.target,
-            self.source.as_ref(),
-            timescale_catalog,
-            &result,
-        )?;
+        result.timescale =
+            diff_timescale(target, self.source.as_ref(), timescale_catalog, &result)?;
 
         Ok(result)
     }
@@ -2016,7 +2283,9 @@ fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
     let mut indexes = Vec::new();
     let mut unique_constraints = Vec::new();
 
-    for index in extract_index_diffs(model)? {
+    let mut model_indexes = extract_index_diffs(model)?;
+    names_as_kept(&mut model_indexes, schema);
+    for index in model_indexes {
         if index.fits_a_constraint() {
             unique_constraints.push(UniqueConstraint {
                 name: Some(index.name),
@@ -3588,6 +3857,7 @@ fn diff_models(
     // on neither side, as the column is not: introspection leaves the
     // database's out, and the schema's is reported, not created.
     let mut source_indexes = extract_index_diffs(source)?;
+    names_as_kept(&mut source_indexes, source_schema);
     source_indexes.retain(|i| unmanaged_index_column(source, i).is_none());
     // An index the database has that a schema cannot declare (see
     // [`IndexDiff::unmanaged`]) is left alone, and a schema index of its
@@ -3612,7 +3882,9 @@ fn diff_models(
     };
     // A schema's `@@unique` that fits a constraint is created as one, as
     // CREATE TABLE creates it (the database's form is read, not assumed).
-    let mut target_indexes: Vec<IndexDiff> = extract_index_diffs(target)?
+    let mut target_indexes = extract_index_diffs(target)?;
+    names_as_kept(&mut target_indexes, target_schema);
+    let mut target_indexes: Vec<IndexDiff> = target_indexes
         .into_iter()
         .map(|i| {
             if i.fits_a_constraint() {
@@ -5823,6 +6095,172 @@ mod tests {
                 mysql(org_member("  @@index([id, slug])\n", "", "slug")).len(),
                 1
             );
+        }
+    }
+
+    mod identifier_lengths {
+        use super::*;
+
+        const MODEL: &str = "SubscriptionBillingEventLineItemDetail";
+        const COLUMN: &str = "subscriptionBillingEventCustomerReference";
+
+        fn reviewer_schema(fk_map: Option<&str>) -> String {
+            let map = fk_map.map_or_else(String::new, |m| format!(", map: \"{m}\""));
+            format!(
+                "model Customer {{\n  id Int @id @auto\n  details {MODEL}[]\n}}\n\
+                 model {MODEL} {{\n  id Int @id @auto\n  {COLUMN} Int\n  \
+                 customer Customer @relation(fields: [{COLUMN}], references: [id]{map})\n}}\n"
+            )
+        }
+
+        /// A derived foreign key name over 63 bytes is the name PostgreSQL
+        /// keeps (cut to 63 bytes): the database's foreign key of that name
+        /// is the schema's, and one created gets that name.
+        #[test]
+        fn a_long_derived_foreign_key_name_converges() {
+            let derived = format!("fk_{MODEL}_{COLUMN}");
+            assert!(derived.len() > 63);
+            let kept = pg_identifier(&derived);
+            let created =
+                SchemaDiffer::new(prax_schema::parse_schema(&reviewer_schema(None)).unwrap())
+                    .diff()
+                    .unwrap();
+            let model = created
+                .create_models
+                .iter()
+                .find(|m| m.table_name == MODEL)
+                .unwrap();
+            assert_eq!(model.foreign_keys[0].constraint_name, kept);
+            let diff =
+                SchemaDiffer::new(prax_schema::parse_schema(&reviewer_schema(None)).unwrap())
+                    .with_source(prax_schema::parse_schema(&reviewer_schema(Some(&kept))).unwrap())
+                    .diff()
+                    .unwrap();
+            assert!(diff.alter_models.is_empty(), "{diff:#?}");
+        }
+
+        /// Derived table, column, enum and index names over 63 bytes are
+        /// emitted as PostgreSQL keeps them.
+        #[test]
+        fn long_derived_names_are_emitted_as_kept() {
+            let model = format!("M{}", "a".repeat(70));
+            let field = format!("f{}", "b".repeat(70));
+            let enum_name = format!("E{}", "c".repeat(70));
+            let schema = format!(
+                "enum {enum_name} {{\n  A\n}}\n\
+                 model {model} {{\n  id Int @id @auto\n  {field} Int\n  kind {enum_name}\n  \
+                 @@index([{field}])\n}}\n"
+            );
+            let diff = SchemaDiffer::new(prax_schema::validate_schema(&schema).unwrap())
+                .diff()
+                .unwrap();
+            let created = &diff.create_models[0];
+            assert_eq!(created.table_name, pg_identifier(&model));
+            assert!(
+                created
+                    .fields
+                    .iter()
+                    .any(|f| f.column_name == pg_identifier(&field)),
+                "{created:#?}"
+            );
+            assert_eq!(diff.create_enums[0].name, pg_identifier(&enum_name));
+            assert!(
+                created
+                    .fields
+                    .iter()
+                    .any(|f| f.enum_name.as_deref() == Some(pg_identifier(&enum_name).as_str()))
+            );
+            assert!(
+                diff.create_indexes.iter().all(|i| i.name.len() <= 63),
+                "{:?}",
+                diff.create_indexes
+            );
+        }
+
+        /// An explicit name over 63 bytes is an error naming it and its
+        /// length, wherever it is given.
+        #[test]
+        fn an_explicit_name_over_63_bytes_is_an_error() {
+            let long = "n".repeat(64);
+            for schema in [
+                format!("model T {{\n  id Int @id @auto\n  @@map(\"{long}\")\n}}\n"),
+                format!("model T {{\n  id Int @id @auto @map(\"{long}\")\n}}\n"),
+                format!("model T {{\n  id Int @id(map: \"{long}\") @auto\n}}\n"),
+                format!("model T {{\n  id Int @auto\n  @@id([id], map: \"{long}\")\n}}\n"),
+                format!(
+                    "model T {{\n  id Int @id @auto\n  x Int\n  @@index([x], map: \"{long}\")\n}}\n"
+                ),
+                format!(
+                    "model T {{\n  id Int @id @auto\n  x Int\n  @@unique([x], name: \"{long}\")\n}}\n"
+                ),
+                format!("model T {{\n  id Int @id @auto\n  x Int @unique(map: \"{long}\")\n}}\n"),
+                format!("enum E {{\n  A\n  @@map(\"{long}\")\n}}\nmodel T {{\n  id Int @id\n}}\n"),
+                reviewer_schema(Some(&long)),
+            ] {
+                let parsed = prax_schema::parse_schema(&schema).unwrap();
+                let problems = identifier_length_problems(&parsed);
+                assert_eq!(problems.len(), 1, "{schema}: {problems:?}");
+                assert!(problems[0].contains(&format!("\"{long}\"")), "{problems:?}");
+                assert!(problems[0].contains("64 bytes"), "{problems:?}");
+                assert!(problems[0].contains("63"), "{problems:?}");
+                let err = SchemaDiffer::new(parsed).diff().unwrap_err().to_string();
+                assert!(err.contains("64 bytes"), "{err}");
+            }
+            // 63 bytes is fine; MySQL is not PostgreSQL.
+            let ok = format!(
+                "model T {{\n  id Int @id @auto\n  @@map(\"{}\")\n}}\n",
+                "n".repeat(63)
+            );
+            assert!(
+                identifier_length_problems(&prax_schema::parse_schema(&ok).unwrap()).is_empty()
+            );
+            let mysql = format!(
+                "datasource db {{\n  provider = \"mysql\"\n  url = \"x://y\"\n}}\n\
+                 model T {{\n  id Int @id @auto\n  @@map(\"{long}\")\n}}\n"
+            );
+            assert!(
+                identifier_length_problems(&prax_schema::parse_schema(&mysql).unwrap()).is_empty()
+            );
+        }
+
+        /// Foreign key and primary key names are in the clash check: a
+        /// table's constraints need names of their own (two relations, a
+        /// relation and a unique), and once cut to 63 bytes too.
+        #[test]
+        fn foreign_key_names_clash() {
+            let conflicts =
+                |schema: &str| index_name_conflicts(&prax_schema::parse_schema(schema).unwrap());
+            let two = "model Org {\n  id Int @id @auto\n  a Member[] @relation(\"a\")\n  \
+                       b Member[] @relation(\"b\")\n}\n\
+                       model Member {\n  id Int @id @auto\n  aId Int\n  bId Int\n  \
+                       a Org @relation(\"a\", fields: [aId], references: [id], map: \"m_fk\")\n  \
+                       b Org @relation(\"b\", fields: [bId], references: [id], map: \"m_fk\")\n}\n";
+            let found = conflicts(two);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("\"m_fk\""), "{found:?}");
+            assert!(found[0].contains("@relation on a"), "{found:?}");
+            let unique = "model Org {\n  id Int @id @auto\n  members Member[]\n}\n\
+                          model Member {\n  id Int @id @auto\n  orgId Int @unique(map: \"m_fk\")\n  \
+                          org Org @relation(fields: [orgId], references: [id], map: \"m_fk\")\n}\n";
+            assert_eq!(conflicts(unique).len(), 1, "{:?}", conflicts(unique));
+            // A plain index of the table, or a name in another table, does
+            // not clash with a foreign key (it is not a relation).
+            let fine = "model Org {\n  id Int @id @auto\n  x Int\n  members Member[]\n  \
+                        @@index([x], map: \"m_fk\")\n}\n\
+                        model Member {\n  id Int @id @auto\n  orgId Int\n  \
+                        org Org @relation(fields: [orgId], references: [id], map: \"m_fk\")\n}\n";
+            assert!(conflicts(fine).is_empty(), "{:?}", conflicts(fine));
+            // Two derived names that PostgreSQL cuts to one.
+            let long = "c".repeat(64);
+            let cut = format!(
+                "model Org {{\n  id Int @id @auto\n  a Member[] @relation(\"a\")\n  \
+                 b Member[] @relation(\"b\")\n}}\n\
+                 model Member {{\n  id Int @id @auto\n  {long}1 Int\n  {long}2 Int\n  \
+                 a Org @relation(\"a\", fields: [{long}1], references: [id])\n  \
+                 b Org @relation(\"b\", fields: [{long}2], references: [id])\n}}\n"
+            );
+            let found = conflicts(&cut);
+            assert!(found.iter().any(|c| c.contains("63 bytes")), "{found:?}");
         }
     }
 

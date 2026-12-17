@@ -173,6 +173,8 @@ fn validate_schema(schema: &prax_schema::ast::Schema) -> Result<(), Vec<String>>
     errors.extend(prax_migrate::index_name_conflicts(schema));
     // A relation must reference a primary or unique key.
     errors.extend(prax_migrate::relation_reference_problems(schema));
+    // An explicit name PostgreSQL would cut (over 63 bytes).
+    errors.extend(prax_migrate::identifier_length_problems(schema));
 
     // Check for duplicate model/enum names
     let mut type_names = std::collections::HashSet::new();

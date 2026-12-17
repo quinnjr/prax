@@ -504,6 +504,56 @@ fn clashing_index_names_are_an_error() {
         .stdout(names_both());
 }
 
+/// An explicit name PostgreSQL would cut (over 63 bytes) is a schema
+/// error (exit 3) from `migrate diff` and `validate`, naming it and its
+/// length.
+#[test]
+fn an_explicit_name_over_63_bytes_is_an_error() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("prax.toml"),
+        "[database]\nprovider = \"postgresql\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(temp.path().join("prax")).unwrap();
+    let long = "x".repeat(70);
+    fs::write(
+        temp.path().join("prax/schema.prax"),
+        format!(
+            "model Tag {{\n  id   Int    @id @auto\n  name String\n  \
+             @@index([name], map: \"{long}\")\n}}\n"
+        ),
+    )
+    .unwrap();
+    let out = temp.path().join("out.sql");
+    let names_it = || {
+        predicate::str::contains(format!("\"{long}\", which is 70 bytes"))
+            .and(predicate::str::contains("at most 63 bytes"))
+    };
+    prax_cmd()
+        .current_dir(temp.path())
+        .env_remove("DATABASE_URL")
+        .args([
+            "migrate",
+            "diff",
+            "--from-empty",
+            "--output",
+            out.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .code(3)
+        .stderr(names_it());
+    assert!(!out.exists());
+    prax_cmd()
+        .current_dir(temp.path())
+        .args(["validate"])
+        .assert()
+        .failure()
+        .code(3)
+        .stdout(names_it());
+}
+
 /// A relation referencing a field that is neither the primary key nor
 /// unique (its `@unique` removed) is a schema error (exit 3) from
 /// `migrate diff` and `validate`, naming the relation and the field.
@@ -4899,6 +4949,54 @@ model Thing {
             foreign_key_defs(&p).await,
             vec![("Member_orgId_fkey".to_string(), definition)]
         );
+        p.teardown().await;
+    }
+
+    /// The reviewer's repro: a relation whose derived foreign key name
+    /// (`fk_<table>_<column>`) is over 63 bytes is created under the name
+    /// PostgreSQL keeps, and the next `dev` is a no-op rather than a drop
+    /// and add of it every time. An explicit name that long is a schema
+    /// error (exit 3) that writes nothing.
+    #[tokio::test]
+    async fn a_long_derived_foreign_key_name_converges() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |map: &str| {
+            format!(
+                "model Customer {{\n  id      Int @id @auto\n  \
+                 details SubscriptionBillingEventLineItemDetail[]\n}}\n\n\
+                 model SubscriptionBillingEventLineItemDetail {{\n  id Int @id @auto\n  \
+                 subscriptionBillingEventCustomerReference Int\n  \
+                 customer Customer @relation(fields: [subscriptionBillingEventCustomerReference], \
+                 references: [id]{map})\n}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let names: Vec<String> = foreign_key_defs(&p)
+            .await
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            names,
+            ["fk_SubscriptionBillingEventLineItemDetail_subscriptionBillingEv"]
+        );
+        dev_no_op(&p);
+        dev_no_op(&p);
+        assert_eq!(p.migration_dirs().len(), 1);
+
+        let long = "fk_".to_string() + &"x".repeat(61);
+        p.schema_file(&schema(&format!(", map: \"{long}\"")));
+        p.prax(&["migrate", "dev", "--name", "long", "--skip-seed"])
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains(format!(
+                "\"{long}\", which is 64 bytes"
+            )));
+        assert_eq!(p.migration_dirs().len(), 1);
         p.teardown().await;
     }
 
