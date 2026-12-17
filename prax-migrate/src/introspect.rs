@@ -230,6 +230,9 @@ pub struct IndexInfo {
     pub nulls_not_distinct: bool,
     /// Storage parameters (`WITH (...)`), as `name=value`.
     pub options: Vec<String>,
+    /// Whether the index is a UNIQUE constraint's (PostgreSQL), which
+    /// `DROP INDEX` cannot drop.
+    pub is_constraint: bool,
 }
 
 /// Trait for database introspection.
@@ -550,17 +553,27 @@ impl SchemaBuilder {
             let options = index_option_args(index, &method, span);
             // `defaultOps:` only says which operator class an explicit
             // `ops:` would match: it does not set the index apart.
-            let plain = options
-                .iter()
-                .all(|a| a.name.as_ref().is_some_and(|n| n.as_str() == "defaultOps"));
+            // Nor does `constraint:`.
+            let plain = options.iter().all(|a| {
+                a.name
+                    .as_ref()
+                    .is_some_and(|n| matches!(n.as_str(), "defaultOps" | "constraint"))
+            });
 
-            // Single-column unique indexes map to field-level @unique,
-            // matching how single-column UNIQUE constraints are emitted
-            // (unless they have options, e.g. a predicate), named with
-            // `map:` unless PostgreSQL's inline-constraint name
-            // (`<table>_<column>_key`). A second one on the column is an
-            // `@@unique` of its own, never folded into the first.
-            if index.is_unique && field_names.len() == 1 && plain {
+            // Single-column UNIQUE constraints map to field-level @unique,
+            // matching how they are emitted (unless they have options, e.g.
+            // a predicate), named with `map:` unless PostgreSQL's
+            // inline-constraint name (`<table>_<column>_key`). On
+            // PostgreSQL, where whether an index is a constraint's is read,
+            // a unique index that is not one stays an `@@unique`. A second
+            // one on the column is an `@@unique` of its own, never folded
+            // into the first.
+            let backs_constraint = constraints.iter().any(|c| {
+                c.constraint_type == "UNIQUE" && c.name == index.name && c.columns.len() == 1
+            });
+            let a_constraint =
+                index.is_constraint || backs_constraint || !self.postgres_native_types;
+            if index.is_unique && field_names.len() == 1 && plain && a_constraint {
                 let default_name = format!("{}_{}_key", table.name, index.columns[0]);
                 let args = if index.name == default_name {
                     Vec::new()
@@ -572,10 +585,7 @@ impl SchemaBuilder {
                     )]
                 };
                 // The index of a UNIQUE constraint the field's `@unique`
-                // already stands for: name it.
-                let backs_constraint = constraints.iter().any(|c| {
-                    c.constraint_type == "UNIQUE" && c.name == index.name && c.columns.len() == 1
-                });
+                // already stands for (`backs_constraint`): name it.
                 if let Some(field) = model.fields.get_mut(field_names[0].as_str()) {
                     if backs_constraint || !field.has_attribute("unique") {
                         field.attributes.retain(|a| !a.is("unique"));
@@ -1043,8 +1053,9 @@ fn is_numeric_cast(cast: &str) -> bool {
 /// The `@@index` / `@@unique` options describing `index` (whose method,
 /// lowercased, is `method`): `type:` unless B-tree, `ops:` (a non-default
 /// operator class) or `defaultOps:` (the default one, which an explicit
-/// `ops:` naming it matches), `where:`, `nulls: NotDistinct`, and the
-/// storage parameters `m:`, `ef_construction:` and `lists:`.
+/// `ops:` naming it matches), `where:`, `nulls: NotDistinct`, `constraint:
+/// true` (a UNIQUE constraint's), and the storage parameters `m:`,
+/// `ef_construction:` and `lists:`.
 fn index_option_args(index: &IndexInfo, method: &str, span: Span) -> Vec<AttributeArg> {
     let named = |name: &str, value: AttributeValue| {
         AttributeArg::named(Ident::new(name, span), value, span)
@@ -1074,6 +1085,9 @@ fn index_option_args(index: &IndexInfo, method: &str, span: Span) -> Vec<Attribu
     }
     if index.nulls_not_distinct {
         args.push(named("nulls", AttributeValue::Ident("NotDistinct".into())));
+    }
+    if index.is_constraint && index.is_unique {
+        args.push(named("constraint", AttributeValue::Boolean(true)));
     }
     for option in &index.options {
         if let Some((name, value)) = option.split_once('=')
@@ -1882,6 +1896,81 @@ mod tests {
             .expect("@relation attribute present");
         assert_eq!(rel.fields, ["author_id"]);
         assert_eq!(rel.references, ["id"]);
+    }
+
+    /// On PostgreSQL a UNIQUE constraint on one column is a field-level
+    /// `@unique` (named with `map:` unless PostgreSQL's inline name), a
+    /// unique index that is no constraint's an `@@unique`, and a
+    /// multi-column constraint an `@@unique` with `constraint: true`.
+    #[test]
+    fn test_build_model_marks_unique_constraints() {
+        let unique = |name: &str, columns: &[&str], is_constraint: bool| IndexInfo {
+            name: name.to_string(),
+            table_name: "docs".to_string(),
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            is_unique: true,
+            is_constraint,
+            index_method: "btree".to_string(),
+            ..Default::default()
+        };
+        let builder = SchemaBuilder::new(IntrospectionConfig::default())
+            .with_postgres_native_types()
+            .with_tables(vec![table("docs", "BASE TABLE")])
+            .with_columns(
+                "docs",
+                vec![
+                    column("id", "int8", "bigint", false),
+                    column("code", "text", "text", false),
+                    column("email", "text", "text", false),
+                    column("slug", "text", "text", false),
+                ],
+            )
+            .with_constraints("docs", vec![primary_key("docs", &["id"])])
+            .with_indexes(
+                "docs",
+                vec![
+                    unique("docs_code_key", &["code"], true),
+                    unique("uq_docs_email", &["email"], true),
+                    unique("docs_slug_idx", &["slug"], false),
+                    unique("docs_pair", &["email", "slug"], true),
+                ],
+            );
+        let result = builder.build().unwrap();
+        let docs = result.schema.get_model("Docs").expect("Docs model built");
+        let field_unique = |field: &str| {
+            docs.get_field(field)
+                .and_then(|f| f.get_attribute("unique"))
+                .map(|a| {
+                    a.get_arg("map")
+                        .and_then(|v| v.as_string())
+                        .map(str::to_string)
+                })
+        };
+        assert_eq!(field_unique("code"), Some(None));
+        assert_eq!(
+            field_unique("email"),
+            Some(Some("uq_docs_email".to_string()))
+        );
+        assert_eq!(field_unique("slug"), None);
+        let model_unique = |map: &str| {
+            docs.attributes
+                .iter()
+                .find(|a| {
+                    a.name() == "unique"
+                        && a.get_arg("map").and_then(|v| v.as_string()) == Some(map)
+                })
+                .unwrap_or_else(|| panic!("@@unique {map}: {:?}", docs.attributes))
+                .clone()
+        };
+        assert!(
+            model_unique("docs_slug_idx")
+                .get_arg("constraint")
+                .is_none()
+        );
+        assert!(matches!(
+            model_unique("docs_pair").get_arg("constraint"),
+            Some(AttributeValue::Boolean(true))
+        ));
     }
 
     /// An index's method, operator class, predicate, `NULLS NOT DISTINCT`

@@ -1325,7 +1325,12 @@ const vectorOpsTable = [
           <code>m:</code>, <code>ef_construction:</code> and <code>lists:</code> for vector
           indexes; <code>map:</code> the index name. <code>prax migrate dev</code> compares them
           with the database (predicates in PostgreSQL's own form) and recreates an index whose
-          method, operator class, predicate or parameters changed, reversibly. Only PostgreSQL
+          method, operator class, predicate or parameters changed, reversibly (a UNIQUE
+          constraint is dropped, and restored by the rollback, as a constraint; one a foreign
+          key references is not recreated: <code>dev</code> stops, naming the foreign key). Two
+          indexes on the same columns are two indexes; a pgvector parameter left out is
+          pgvector's default (<code>m: 16</code>, <code>ef_construction: 64</code>,
+          <code>lists: 100</code>). Only PostgreSQL
           honours them (MySQL: <code>type: FullText</code>); an option the database cannot honour
           is an error naming the model and the index.
         </p>

@@ -266,6 +266,10 @@ pub struct IndexInfo {
     /// Storage parameters (`WITH (...)`), as `name=value`.
     #[serde(default)]
     pub options: Vec<String>,
+    /// Whether the index is a UNIQUE constraint's (PostgreSQL), which
+    /// `DROP INDEX` cannot drop.
+    #[serde(default)]
+    pub is_constraint: bool,
 }
 
 /// A column in an index.

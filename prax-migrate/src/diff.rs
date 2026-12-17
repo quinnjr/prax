@@ -339,8 +339,8 @@ pub struct ModelAlterDiff {
     pub alter_fields: Vec<FieldAlterDiff>,
     /// Indexes to add.
     pub add_indexes: Vec<IndexDiff>,
-    /// Indexes to drop.
-    pub drop_indexes: Vec<String>,
+    /// Indexes to drop, as the database has them.
+    pub drop_indexes: Vec<IndexDiff>,
     /// Indexes whose definition (method, operator class, predicate,
     /// `NULLS NOT DISTINCT`, storage parameters) changes: dropped and
     /// created again. Not destructive (no data is lost), and reversible.
@@ -536,6 +536,10 @@ pub struct IndexDiff {
     pub predicate: Option<String>,
     /// `NULLS NOT DISTINCT` (`nulls: NotDistinct`, unique indexes only).
     pub nulls_not_distinct: bool,
+    /// Whether the index is a UNIQUE constraint's (a field-level `@unique`,
+    /// or one introspection read as such: `constraint: true`): created
+    /// with `ADD CONSTRAINT ... UNIQUE` and dropped with `DROP CONSTRAINT`.
+    pub constraint: bool,
 }
 
 impl IndexDiff {
@@ -559,6 +563,7 @@ impl IndexDiff {
             default_opclasses: Vec::new(),
             predicate: None,
             nulls_not_distinct: false,
+            constraint: false,
         }
     }
 
@@ -626,6 +631,13 @@ impl IndexDiff {
             || self.hnsw_m.is_some()
             || self.hnsw_ef_construction.is_some()
             || self.ivfflat_lists.is_some()
+    }
+
+    /// Make this a UNIQUE constraint's index (implies unique).
+    pub fn as_constraint(mut self) -> Self {
+        self.unique = true;
+        self.constraint = true;
+        self
     }
 
     /// Set as unique index.
@@ -1390,7 +1402,9 @@ fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
 /// - `nulls:` `NotDistinct` (or `Distinct`, the default), `@@unique` only;
 /// - `m:` and `ef_construction:` (HNSW) and `lists:` (IVFFlat);
 /// - `defaultOps:` the default operator classes an introspected index uses,
-///   one or one per column (written by introspection, not by schemas).
+///   one or one per column (written by introspection, not by schemas);
+/// - `constraint: true` on `@@unique`: the index is a UNIQUE constraint's
+///   (written by introspection, not by schemas).
 fn read_index_options(
     attr: &prax_schema::ast::Attribute,
     index: &mut IndexDiff,
@@ -1499,6 +1513,14 @@ fn read_index_options(
         if index.nulls_not_distinct && !index.unique {
             return Err("`nulls: NotDistinct` applies to @@unique only".to_string());
         }
+    }
+    match attr.get_arg("constraint") {
+        None | Some(AttributeValue::Boolean(false)) => {}
+        Some(AttributeValue::Boolean(true)) if index.unique => index.constraint = true,
+        Some(AttributeValue::Boolean(true)) => {
+            return Err("`constraint: true` applies to @@unique only".to_string());
+        }
+        Some(_) => return Err("`constraint:` must be true or false".to_string()),
     }
     let hnsw = index.index_type == Some(IndexType::Hnsw);
     let ivfflat = index.index_type == Some(IndexType::IvfFlat);
@@ -1740,7 +1762,7 @@ fn field_unique_indexes(model: &Model, skip: &[String]) -> Vec<IndexDiff> {
                 .and_then(|v| v.as_string())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("{}_{column}_key", model.table_name()));
-            IndexDiff::new(name, model.table_name(), vec![column]).unique()
+            IndexDiff::new(name, model.table_name(), vec![column]).as_constraint()
         })
         .collect();
     indexes.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1824,6 +1846,43 @@ fn pair_indexes(
     let adds: Vec<IndexDiff> = targets.into_iter().flatten().cloned().collect();
     let drops: Vec<IndexDiff> = sources.into_iter().flatten().cloned().collect();
     (adds, drops, changes)
+}
+
+/// Fail when a unique index `changes` recreates is one a foreign key of
+/// `source` (the database) references: PostgreSQL cannot drop it while
+/// the foreign key depends on it, and dropping and re-adding the foreign
+/// key (revalidating every row, under a lock on the referencing table) is
+/// not something to do implicitly. The error names the foreign key.
+fn check_no_foreign_key_depends(changes: &[IndexChange], source: &Schema) -> MigrateResult<()> {
+    let referenced = |old: &IndexDiff| -> Option<(String, String)> {
+        if !old.unique || old.predicate.is_some() {
+            return None;
+        }
+        let mut columns = old.columns.clone();
+        columns.sort();
+        source.models.values().find_map(|model| {
+            extract_foreign_keys(model, source)
+                .into_iter()
+                .find_map(|fk| {
+                    let mut referenced = fk.referenced_columns.clone();
+                    referenced.sort();
+                    (fk.referenced_table == old.table_name && referenced == columns)
+                        .then(|| (fk.constraint_name, model.table_name().to_string()))
+                })
+        })
+    };
+    for change in changes {
+        if let Some((fk, table)) = referenced(&change.old) {
+            return Err(MigrationError::InvalidMigration(format!(
+                "unique index \"{}\" on \"{}\" changes, but foreign key \"{fk}\" on \"{table}\" \
+                 references it, so it cannot be dropped and created again: write this migration \
+                 by hand (drop \"{fk}\", recreate the index, add \"{fk}\" back), or change the \
+                 index and the relation in separate migrations",
+                change.old.name, change.old.table_name
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Extract foreign key constraints from a model's relation fields.
@@ -2670,7 +2729,7 @@ fn diff_models(
 
     let (add_indexes, drop_indexes, change_indexes) =
         pair_indexes(&source_indexes, &target_indexes, canonical);
-    let drop_indexes: Vec<String> = drop_indexes.into_iter().map(|i| i.name).collect();
+    check_no_foreign_key_depends(&change_indexes, source_schema)?;
 
     // Diff foreign keys. Each side resolves against its own schema so the
     // introspected source's PascalCase relation targets (`Users`) resolve
@@ -4024,7 +4083,8 @@ mod tests {
         assert_eq!(alter.add_indexes[0].name, "idx_posts_slug");
         assert_eq!(alter.add_indexes[0].columns, vec!["slug".to_string()]);
         assert!(!alter.add_indexes[0].unique);
-        assert_eq!(alter.drop_indexes, vec!["idx_posts_title".to_string()]);
+        let dropped: Vec<&str> = alter.drop_indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(dropped, vec!["idx_posts_title"]);
     }
 
     #[test]
@@ -4602,6 +4662,44 @@ mod tests {
             assert!(alter.drop_indexes.is_empty() && alter.change_indexes.is_empty());
         }
 
+        /// Recreating a unique index a foreign key references is an error
+        /// at generation naming the foreign key; one nothing references is
+        /// recreated.
+        #[test]
+        fn a_unique_index_a_foreign_key_references_is_not_recreated() {
+            let schema = |unique: &str| {
+                prax_schema::validate_schema(&format!(
+                    "model Org {{\n id Int @id\n code String\n slug String\n {unique}\n \
+                     @@unique([slug], map: \"org_slug\")\n members Member[]\n}}\n\
+                     model Member {{\n id Int @id\n orgCode String\n \
+                     org Org @relation(fields: [orgCode], references: [code], map: \"member_org_fk\")\n}}\n"
+                ))
+                .unwrap()
+            };
+            let source = schema("@@unique([code], map: \"org_code\", constraint: true)");
+            let error = SchemaDiffer::new(schema(
+                "@@unique([code], map: \"org_code\", nulls: NotDistinct)",
+            ))
+            .with_source(source.clone())
+            .diff()
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("\"org_code\"")
+                    && error.contains("foreign key \"member_org_fk\" on \"Member\""),
+                "{error}"
+            );
+            // An unreferenced unique index changes as usual.
+            let diff = SchemaDiffer::new(schema(
+                "@@unique([code], map: \"org_code\", constraint: true)\n \
+                 @@index([slug], map: \"org_slug_idx\")",
+            ))
+            .with_source(source)
+            .diff()
+            .unwrap();
+            assert_eq!(diff.alter_models[0].add_indexes.len(), 1);
+        }
+
         /// A field-level `@unique` and a single-column `@@unique` are the
         /// same UNIQUE constraint; adding or removing `@unique` on an
         /// existing column is a change of the table.
@@ -4643,7 +4741,9 @@ mod tests {
             assert_eq!(added.add_indexes[0].name, "T_email_key");
             assert!(added.add_indexes[0].unique);
             let dropped = diff(field("@unique"), field("")).expect("a constraint to drop");
-            assert_eq!(dropped.drop_indexes, vec!["T_email_key".to_string()]);
+            assert_eq!(dropped.drop_indexes.len(), 1);
+            assert_eq!(dropped.drop_indexes[0].name, "T_email_key");
+            assert!(dropped.drop_indexes[0].constraint);
         }
     }
 

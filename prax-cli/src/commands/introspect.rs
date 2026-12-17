@@ -912,8 +912,9 @@ pub mod postgres {
 
             // Each key column's operator class (`indclass` is indexed like
             // `indkey`) and whether it is its type's default; the storage
-            // parameters; and `NULLS NOT DISTINCT` (PostgreSQL 15+: read
-            // through `to_jsonb` so older servers report false).
+            // parameters; whether a UNIQUE constraint owns the index; and
+            // `NULLS NOT DISTINCT` (PostgreSQL 15+: read through `to_jsonb`
+            // so older servers report false).
             let idx_sql = "SELECT \
                     i.relname as index_name, \
                     a.attname as column_name, \
@@ -926,7 +927,10 @@ pub mod postgres {
                     COALESCE(oc.opcdefault, true) as opclass_is_default, \
                     COALESCE(array_to_string(i.reloptions, ','), '') as options, \
                     COALESCE((to_jsonb(ix) ->> 'indnullsnotdistinct')::boolean, false) \
-                        as nulls_not_distinct \
+                        as nulls_not_distinct, \
+                    EXISTS (SELECT 1 FROM pg_constraint co \
+                        WHERE co.conindid = ix.indexrelid AND co.conrelid = ix.indrelid \
+                          AND co.contype = 'u') as is_constraint \
                  FROM pg_index ix \
                  JOIN pg_class t ON t.oid = ix.indrelid \
                  JOIN pg_class i ON i.oid = ix.indexrelid \
@@ -1058,6 +1062,7 @@ pub mod postgres {
                     let opclass_is_default: bool = idx_row.try_get(8).unwrap_or(true);
                     let options: String = idx_row.try_get(9).unwrap_or_default();
                     let nulls_not_distinct: bool = idx_row.try_get(10).unwrap_or(false);
+                    let is_constraint: bool = idx_row.try_get(11).unwrap_or(false);
 
                     let idx = idx_map
                         .entry(idx_name.clone())
@@ -1069,6 +1074,7 @@ pub mod postgres {
                             index_type: idx_type,
                             filter,
                             nulls_not_distinct,
+                            is_constraint,
                             options: options
                                 .split(',')
                                 .filter(|o| !o.is_empty())

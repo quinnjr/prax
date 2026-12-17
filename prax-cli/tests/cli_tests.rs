@@ -3900,6 +3900,12 @@ model Doc {{
             .assert()
             .success();
         assert!(index_defs(&p).await.contains_key("T_email_key"));
+        // Added as a constraint, so the down drops it as one.
+        let down = fs::read_to_string(p.migration_dirs()[1].join("down.sql")).unwrap();
+        assert!(
+            down.contains("DROP CONSTRAINT IF EXISTS \"T_email_key\""),
+            "{down}"
+        );
         dev_no_op(&p);
 
         p.schema_file(&schema("", "    @@unique([code])\n"));
@@ -4189,6 +4195,80 @@ model Thing {
                 "No changes: the database already matches the schema",
             ));
         }
+        p.teardown().await;
+    }
+
+    /// A `@@unique` created as a UNIQUE constraint and changed (to `nulls:
+    /// NotDistinct`) is dropped as the constraint, and a rollback adds the
+    /// constraint back (not a bare unique index); one a foreign key
+    /// references is not recreated: `dev` fails before writing anything,
+    /// naming the foreign key.
+    #[tokio::test]
+    async fn unique_constraints_are_recreated_as_constraints() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |email_code: &str, code: &str| {
+            format!(
+                "model Org {{\n  id      Int      @id @auto\n  email   String\n  code    String\n  \
+                 members Member[]\n  @@unique([email, code]{email_code})\n  \
+                 @@unique([code]{code}, map: \"org_code\")\n}}\n\n\
+                 model Member {{\n  id      Int    @id @auto\n  orgCode String\n  \
+                 org     Org    @relation(fields: [orgCode], references: [code], map: \"member_org_fk\")\n}}\n"
+            )
+        };
+        let constraints = || async {
+            p.client()
+                .await
+                .query(
+                    "SELECT conname::text, contype::text FROM pg_constraint \
+                     WHERE connamespace = $1::text::regnamespace AND contype = 'u' ORDER BY 1",
+                    &[&p.schema],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+                .collect::<Vec<_>>()
+        };
+        p.schema_file(&schema("", ""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let created = constraints().await;
+        assert_eq!(
+            created,
+            vec![
+                ("org_code".to_string(), "u".to_string()),
+                ("uq_Org_email_code".to_string(), "u".to_string())
+            ]
+        );
+        dev_no_op(&p);
+
+        p.schema_file(&schema(", nulls: NotDistinct", ""));
+        p.prax(&["migrate", "dev", "--name", "nulls", "--skip-seed"])
+            .assert()
+            .success();
+        let defs = index_defs(&p).await;
+        assert!(
+            defs["uq_Org_email_code"].contains("NULLS NOT DISTINCT"),
+            "{defs:#?}"
+        );
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(constraints().await, created, "the constraint is back");
+        fs::remove_dir_all(&p.migration_dirs()[1]).unwrap();
+        p.schema_file(&schema("", ""));
+        dev_no_op(&p);
+
+        p.schema_file(&schema("", ", nulls: NotDistinct"));
+        p.prax(&["migrate", "dev", "--name", "fk", "--skip-seed"])
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("\"org_code\"")
+                    .and(predicate::str::contains("foreign key \"member_org_fk\"")),
+            );
+        assert_eq!(p.migration_dirs().len(), 1);
         p.teardown().await;
     }
 }

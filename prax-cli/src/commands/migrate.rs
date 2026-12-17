@@ -1996,7 +1996,7 @@ fn strip_destructive(diff: &mut prax_migrate::SchemaDiff) -> Vec<String> {
             ));
         }
         for index in std::mem::take(&mut alter.drop_indexes) {
-            notes.push(format!("Drop index \"{index}\""));
+            notes.push(format!("Drop index \"{}\"", index.name));
         }
         for fk in std::mem::take(&mut alter.drop_foreign_keys) {
             notes.push(format!(
@@ -2753,7 +2753,11 @@ mod tests {
                 drop_fields: vec!["obsolete".into()],
                 alter_fields: Vec::new(),
                 add_indexes: Vec::new(),
-                drop_indexes: vec!["idx_old".into()],
+                drop_indexes: vec![prax_migrate::IndexDiff::new(
+                    "idx_old",
+                    "t",
+                    vec!["c".into()],
+                )],
                 change_indexes: Vec::new(),
                 add_foreign_keys: Vec::new(),
                 drop_foreign_keys: vec!["fk_old".into()],
@@ -2895,7 +2899,7 @@ mod tests {
                 drop_fields: vec!["c".into()],
                 alter_fields: Vec::new(),
                 add_indexes: Vec::new(),
-                drop_indexes: vec!["i2".into()],
+                drop_indexes: vec![IndexDiff::new("i2", "t", vec!["c".into()])],
                 change_indexes: Vec::new(),
                 add_foreign_keys: Vec::new(),
                 drop_foreign_keys: vec!["fk".into()],

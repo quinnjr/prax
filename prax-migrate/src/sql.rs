@@ -656,31 +656,29 @@ impl PostgresSqlGenerator {
             stmts.extend(self.alter_column_steps(table, field));
         }
 
-        // Add indexes
+        // Add indexes (a UNIQUE constraint's as a constraint)
         for index in &alter.add_indexes {
             stmts.push(Paired::reversible(
-                self.create_index(index),
-                self.drop_index(&index.name, table),
+                self.create_index_of(index),
+                self.drop_index_of(index),
             ));
         }
 
-        // Drop indexes: only the name is known.
-        for name in &alter.drop_indexes {
-            stmts.push(Paired::irreversible(format!(
-                "DROP INDEX IF EXISTS \"{}\";",
-                name
-            )));
+        // Drop indexes (a UNIQUE constraint's as a constraint).
+        for index in &alter.drop_indexes {
+            stmts.push(Paired::irreversible(self.drop_index_of(index)));
         }
 
         // Changed indexes: drop the database's and create the schema's;
-        // undone by dropping the new one and creating the old one again.
+        // undone by dropping the new one and creating the old one again,
+        // as a constraint when it was one.
         for change in &alter.change_indexes {
             stmts.push(Paired::reversible(
                 self.drop_index_of(&change.old),
-                self.create_index(&change.old),
+                self.create_index_of(&change.old),
             ));
             stmts.push(Paired::reversible(
-                self.create_index(&change.new),
+                self.create_index_of(&change.new),
                 self.drop_index_of(&change.new),
             ));
         }
@@ -811,15 +809,47 @@ impl PostgresSqlGenerator {
         )
     }
 
-    /// Drop `index`, which may back a unique constraint (a `@@unique`
-    /// created in CREATE TABLE), which `DROP INDEX` cannot drop.
+    /// Create `index`: a UNIQUE constraint's (`constraint`, with no
+    /// method, operator class, predicate or parameters, which a constraint
+    /// cannot have) as the constraint, else with CREATE INDEX.
+    fn create_index_of(&self, index: &IndexDiff) -> String {
+        let plain = IndexDiff {
+            nulls_not_distinct: false,
+            ..index.clone()
+        };
+        if index.constraint && index.unique && !plain.has_options() {
+            let nulls = if index.nulls_not_distinct {
+                " NULLS NOT DISTINCT"
+            } else {
+                ""
+            };
+            let cols: Vec<String> = index.columns.iter().map(|c| format!("\"{c}\"")).collect();
+            format!(
+                "ALTER TABLE \"{}\" ADD CONSTRAINT \"{}\" UNIQUE{nulls} ({});",
+                index.table_name,
+                index.name,
+                cols.join(", ")
+            )
+        } else {
+            self.create_index(index)
+        }
+    }
+
+    /// Drop `index`: a UNIQUE constraint's with DROP CONSTRAINT (DROP
+    /// INDEX cannot drop it); another unique one, which may back a
+    /// constraint all the same (a `@@unique` created in CREATE TABLE, read
+    /// from a schema rather than the database), both ways; any other with
+    /// DROP INDEX.
     fn drop_index_of(&self, index: &IndexDiff) -> String {
         let drop = self.drop_index(&index.name, &index.table_name);
-        if index.unique {
-            format!(
-                "ALTER TABLE \"{}\" DROP CONSTRAINT IF EXISTS \"{}\";\n{drop}",
-                index.table_name, index.name
-            )
+        let drop_constraint = format!(
+            "ALTER TABLE \"{}\" DROP CONSTRAINT IF EXISTS \"{}\";",
+            index.table_name, index.name
+        );
+        if index.constraint {
+            drop_constraint
+        } else if index.unique {
+            format!("{drop_constraint}\n{drop}")
         } else {
             drop
         }
@@ -1191,7 +1221,7 @@ impl MySqlGenerator {
             ));
         }
         for name in &alter.drop_indexes {
-            stmts.push(Paired::irreversible(self.drop_index(name, table)));
+            stmts.push(Paired::irreversible(self.drop_index(&name.name, table)));
         }
         for change in &alter.change_indexes {
             stmts.push(Paired::reversible(
@@ -1698,7 +1728,7 @@ impl SqliteGenerator {
             ));
         }
         for name in &alter.drop_indexes {
-            stmts.push(Paired::irreversible(self.drop_index(name)));
+            stmts.push(Paired::irreversible(self.drop_index(&name.name)));
         }
         for change in &alter.change_indexes {
             stmts.push(Paired::reversible(
@@ -2101,7 +2131,7 @@ impl MssqlGenerator {
             ));
         }
         for name in &alter.drop_indexes {
-            stmts.push(Paired::irreversible(self.drop_index(name, table)));
+            stmts.push(Paired::irreversible(self.drop_index(&name.name, table)));
         }
         for change in &alter.change_indexes {
             stmts.push(Paired::reversible(
@@ -2632,7 +2662,7 @@ impl DuckDbSqlGenerator {
 
         // Drop indexes
         for name in &alter.drop_indexes {
-            stmts.push(Paired::irreversible(self.drop_index(name)));
+            stmts.push(Paired::irreversible(self.drop_index(&name.name)));
         }
 
         // Changed indexes: recreated.
@@ -3238,6 +3268,74 @@ mod tests {
         assert_eq!(
             PostgresSqlGenerator.drop_index_of(&unique),
             "ALTER TABLE \"t\" DROP CONSTRAINT IF EXISTS \"t_u\";\nDROP INDEX IF EXISTS \"t_u\";"
+        );
+    }
+
+    /// A UNIQUE constraint's index is created, dropped and recreated (by
+    /// a down) as the constraint, never with CREATE/DROP INDEX, which
+    /// cannot drop it.
+    #[test]
+    fn test_postgres_constraint_indexes_stay_constraints() {
+        use crate::diff::IndexChange;
+        let g = PostgresSqlGenerator;
+        let constraint = IndexDiff::new("t_email_code", "t", vec!["email".into(), "code".into()])
+            .as_constraint();
+        assert_eq!(
+            g.create_index_of(&constraint),
+            "ALTER TABLE \"t\" ADD CONSTRAINT \"t_email_code\" UNIQUE (\"email\", \"code\");"
+        );
+        assert_eq!(
+            g.create_index_of(&constraint.clone().nulls_not_distinct()),
+            "ALTER TABLE \"t\" ADD CONSTRAINT \"t_email_code\" UNIQUE NULLS NOT DISTINCT \
+             (\"email\", \"code\");"
+        );
+        assert_eq!(
+            g.drop_index_of(&constraint),
+            "ALTER TABLE \"t\" DROP CONSTRAINT IF EXISTS \"t_email_code\";"
+        );
+        // Made a partial unique index: the constraint is dropped, the index
+        // created; the down drops the index and adds the constraint back.
+        let partial = IndexDiff::new("t_email_code", "t", vec!["email".into(), "code".into()])
+            .unique()
+            .with_predicate("active");
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "T".into(),
+            table_name: "t".into(),
+            add_fields: Vec::new(),
+            drop_fields: Vec::new(),
+            alter_fields: Vec::new(),
+            add_indexes: Vec::new(),
+            drop_indexes: Vec::new(),
+            change_indexes: vec![IndexChange {
+                old: constraint.clone(),
+                new: partial,
+            }],
+            add_foreign_keys: Vec::new(),
+            drop_foreign_keys: Vec::new(),
+        });
+        let sql = g.generate(&diff);
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE \"t\" DROP CONSTRAINT IF EXISTS \"t_email_code\";\n\n\
+             CREATE UNIQUE INDEX \"t_email_code\" ON \"t\"(\"email\", \"code\") WHERE active;"
+        );
+        assert!(
+            sql.down.ends_with(
+                "ALTER TABLE \"t\" ADD CONSTRAINT \"t_email_code\" UNIQUE (\"email\", \"code\");"
+            ),
+            "{}",
+            sql.down
+        );
+
+        // A dropped constraint is dropped as one.
+        diff.alter_models[0].change_indexes.clear();
+        diff.alter_models[0]
+            .drop_indexes
+            .push(IndexDiff::new("t_x_key", "t", vec!["x".into()]).as_constraint());
+        assert_eq!(
+            g.generate(&diff).up,
+            "ALTER TABLE \"t\" DROP CONSTRAINT IF EXISTS \"t_x_key\";"
         );
     }
 
@@ -5970,7 +6068,8 @@ mod down_inverse_tests {
 
         let mut d = SchemaDiff::default();
         let mut a = alter("users");
-        a.drop_indexes.push("users_age_idx".to_string());
+        a.drop_indexes
+            .push(IndexDiff::new("users_age_idx", "users", vec!["age".into()]));
         d.alter_models.push(a);
         cases.push(("DROP INDEX", d));
 
@@ -6043,7 +6142,9 @@ mod down_inverse_tests {
         users
             .add_indexes
             .push(IndexDiff::new("users_a_idx", "users", vec!["a".into()]));
-        users.drop_indexes.push("users_gone_idx".into());
+        users
+            .drop_indexes
+            .push(IndexDiff::new("users_gone_idx", "users", vec!["g".into()]));
         let mut diff = SchemaDiff::default();
         diff.alter_models.push(users);
         let sql = MySqlGenerator.generate(&diff);
