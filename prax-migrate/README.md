@@ -166,9 +166,14 @@ inside strings, quoted identifiers, comments, dollar-quoted bodies (PL/pgSQL
 ### Locking and retry
 
 Deploys hold a `pg_advisory_lock` on a dedicated session, released when the
-lock is dropped. Steps that hit a lock timeout (SQLSTATE `55P03`) or deadlock
-(`40P01`) are retried per `LockRetryPolicy` (default: 5s lock timeout, 9
-retries, 4s backoff); use `LockRetryPolicy::from_env_vars` to configure it
+lock is dropped. Transactional steps that hit a lock timeout (SQLSTATE
+`55P03`) or deadlock (`40P01`) are retried per `LockRetryPolicy` (default: 5s
+lock timeout, 9 retries, 4s backoff). Non-transactional steps
+(`transactional = false`) are never retried: nothing rolled the failed
+attempt back, so deploy records one `Failed` event and returns the error
+(SQLSTATE kept). A failed `CREATE INDEX CONCURRENTLY` leaves an `INVALID`
+index; find it through `pg_index.indisvalid` and drop it before deploying
+again. Use `LockRetryPolicy::from_env_vars` to configure it
 from the environment (the CLI reads `PRAX_MIGRATE_LOCK_TIMEOUT_MS` and
 `PRAX_MIGRATE_LOCK_RETRIES`, which override `[migrate]`). A lock timeout must
 be between 1ms and `i32::MAX` ms; `build()` refuses anything else. The lock

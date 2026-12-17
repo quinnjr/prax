@@ -23,19 +23,26 @@
 //! so statements that refuse to run in a transaction block (`CREATE INDEX
 //! CONCURRENTLY`, `VACUUM`, ...) must be the only statement in their step.
 //!
-//! A failed `CREATE INDEX CONCURRENTLY` leaves an `INVALID` index behind.
-//! The retry (or the next deploy) then fails with "already exists", or, with
-//! `IF NOT EXISTS`, succeeds while keeping the invalid index. Check
-//! `pg_index.indisvalid` and drop such an index by hand before re-deploying.
-//! It also waits for every transaction in the database older than itself,
-//! so a long-running transaction elsewhere can make it hit `lock_timeout`.
+//! **A failed non-transactional step is never retried**, whatever its
+//! SQLSTATE: deploy records one `Failed` event and returns the error (its
+//! SQLSTATE kept). Nothing rolled the step back, so it may have left
+//! partial effects that a retry would build on. In particular, a failed
+//! `CREATE INDEX CONCURRENTLY` leaves an `INVALID` index behind; a retry (or
+//! the next deploy) then fails with "already exists", or, with `IF NOT
+//! EXISTS`, succeeds while keeping the invalid index. Check
+//! `pg_index.indisvalid` and drop such an index by hand before re-deploying;
+//! the error says so. `CREATE INDEX CONCURRENTLY` also waits for every
+//! transaction in the database older than itself, so a long-running
+//! transaction elsewhere can make it hit `lock_timeout`.
 //!
 //! # Lock-timeout retry
 //!
-//! When an attempt fails with a retryable SQLSTATE ([`is_retryable_sql_state`])
-//! it is retried after `backoff`, up to `retries` more times. Every failed
-//! attempt appends a `Failed` event on its own connection, outside the
-//! rolled-back transaction, so the failure history persists.
+//! When an attempt at a **transactional** step (or a rollback) fails with a
+//! retryable SQLSTATE ([`is_retryable_sql_state`]) it is retried after
+//! `backoff`, up to `retries` more times; its transaction rolled back, so
+//! the retry starts from a clean slate. Every failed attempt appends a
+//! `Failed` event on its own connection, outside the rolled-back
+//! transaction, so the failure history persists.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -107,13 +114,30 @@ impl PgExecutor {
         &self,
         migration_id: &str,
         sql_preview: Option<String>,
+        attempt: F,
+    ) -> MigrateResult<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = MigrateResult<T>>,
+    {
+        self.with_retries(self.policy.retries, migration_id, sql_preview, attempt)
+            .await
+    }
+
+    /// [`with_retry`](Self::with_retry) with at most `retries` retries
+    /// (0: a single attempt, still recorded as `Failed` when it fails).
+    async fn with_retries<T, F, Fut>(
+        &self,
+        retries: u32,
+        migration_id: &str,
+        sql_preview: Option<String>,
         mut attempt: F,
     ) -> MigrateResult<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = MigrateResult<T>>,
     {
-        let mut retries_left = self.policy.retries;
+        let mut retries_left = retries;
         loop {
             let err = match attempt().await {
                 Ok(value) => {
@@ -324,15 +348,42 @@ impl MigrationExecutor for PgExecutor {
             step_name: step.name().to_string(),
             cause: Box::new(cause),
         };
-        self.with_retry(&migration.id, sql_preview, || async {
-            let outcome = if step.transactional() {
-                self.attempt_transactional(migration, index, step).await
-            } else {
-                self.attempt_non_transactional(migration, index, step).await
-            };
-            outcome.map_err(wrap)
+        if step.transactional() {
+            return self
+                .with_retry(&migration.id, sql_preview, || async {
+                    self.attempt_transactional(migration, index, step)
+                        .await
+                        .map_err(wrap)
+                })
+                .await;
+        }
+        // Never retried: nothing rolled the failed attempt back (see the
+        // module docs).
+        self.with_retries(0, &migration.id, sql_preview, || async {
+            self.attempt_non_transactional(migration, index, step)
+                .await
+                .map_err(|e| wrap(non_transactional_failure(e)))
         })
         .await
+    }
+}
+
+/// Guidance appended to the error of a failed non-transactional step.
+const NON_TRANSACTIONAL_HINT: &str = "(non-transactional step: not retried, and \
+    not rolled back, so it may have left partial effects. A failed CREATE INDEX \
+    CONCURRENTLY leaves an INVALID index: find it with `SELECT indexrelid::regclass \
+    FROM pg_index WHERE NOT indisvalid` (pg_index.indisvalid) and drop it before \
+    deploying again)";
+
+/// `err` from a non-transactional step, with [`NON_TRANSACTIONAL_HINT`]
+/// added to a SQL error's message (its SQLSTATE kept).
+fn non_transactional_failure(err: MigrationError) -> MigrationError {
+    match err {
+        MigrationError::Sql { message, sqlstate } => MigrationError::Sql {
+            message: format!("{message} {NON_TRANSACTIONAL_HINT}"),
+            sqlstate,
+        },
+        other => other,
     }
 }
 

@@ -49,6 +49,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is in the legacy form, `actual` also shows the file's legacy form.
 - **migrate**: two migration directories with the same id, and an empty
   `drop_legacy = []` step, are now errors.
+- **migrate**: a failed non-transactional step (`transactional = false`)
+  is never retried, whatever its SQLSTATE: deploy records exactly one
+  `Failed` event and returns the error with its SQLSTATE, plus guidance on
+  finding an `INVALID` index left by `CREATE INDEX CONCURRENTLY`
+  (`pg_index.indisvalid`). A retry used to build on the failed attempt's
+  partial effects (`CREATE INDEX CONCURRENTLY IF NOT EXISTS` "succeeded"
+  and kept the invalid index). Transactional steps are retried as before.
 - **migrate**: a `<timestamp>_<name>` migration directory with none of
   `up.sql`, `migration.sql` or `migration.toml` is an `InvalidMigration`
   error naming the directory instead of being skipped (directories without

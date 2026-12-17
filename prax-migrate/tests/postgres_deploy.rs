@@ -494,6 +494,81 @@ async fn lock_timeout_exhausts_retries_cleanly() {
 }
 
 #[tokio::test]
+async fn failed_non_transactional_step_is_not_retried() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    env.create_schema().await;
+    let t = env.t("cic");
+    env.exec(&format!("CREATE TABLE {t} (id INT)")).await;
+    write_manifest(
+        env.dir.path(),
+        "20240101000000_cic",
+        "[[steps]]\nsql = \"01.sql\"\ntransactional = false\n",
+        &[(
+            "01.sql",
+            &format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS cic_id ON {t} (id)"),
+        )],
+    );
+
+    // An open write transaction on the table: CREATE INDEX CONCURRENTLY
+    // creates its (invalid) index, then waits for that transaction and hits
+    // lock_timeout.
+    let config = prax_postgres::PgConfig::from_url(url.clone()).unwrap();
+    let holder = prax_postgres::connect_standalone(&config).await.unwrap();
+    holder
+        .batch_execute(&format!("BEGIN; INSERT INTO {t} VALUES (1)"))
+        .await
+        .unwrap();
+
+    let migrator = env
+        .migrator()
+        .lock_retry(LockRetryPolicy {
+            timeout: Duration::from_millis(200),
+            retries: 2,
+            backoff: Duration::from_millis(50),
+        })
+        .build()
+        .await
+        .unwrap();
+    let outcome = migrator.deploy().await;
+    // End the holder before any assertion: a panic with it open would block
+    // the schema guard's DROP SCHEMA.
+    holder.batch_execute("ROLLBACK").await.unwrap();
+    drop(holder);
+
+    let err = outcome.unwrap_err();
+    assert_eq!(err.sqlstate(), Some("55P03"), "{err:?}");
+    let text = err.to_string();
+    assert!(text.contains("lock timeout"), "{text}");
+    // The error tells the operator how to find the leftover index.
+    assert!(text.contains("pg_index.indisvalid"), "{text}");
+
+    // One attempt, one Failed event; never recorded as applied.
+    let events = migrator.history().await.unwrap();
+    assert_eq!(of_type(&events, EventType::Failed).len(), 1, "{events:?}");
+    assert!(of_type(&events, EventType::StepApplied).is_empty());
+    assert!(of_type(&events, EventType::Applied).is_empty());
+    // The failed attempt left an INVALID index behind, which a retry with
+    // IF NOT EXISTS would have kept while reporting success.
+    assert_eq!(
+        env.count(&format!(
+            "SELECT count(*)::bigint AS n FROM pg_index i \
+             JOIN pg_class c ON c.oid = i.indexrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = '{}' AND c.relname = 'cic_id' AND NOT i.indisvalid",
+            env.schema
+        ))
+        .await,
+        1
+    );
+    assert_eq!(migrator.status().await.unwrap().pending, vec!["20240101000000"]);
+
+    env.teardown().await;
+}
+
+#[tokio::test]
 async fn drop_legacy_step_is_noop_on_fresh_db() {
     let Some(url) = e2e_url() else {
         return;
