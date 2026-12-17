@@ -1224,7 +1224,7 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
             }
         }
         for field in model.fields.values() {
-            if field.is_relation() || field.has_attribute("id") {
+            if field.is_relation() {
                 continue;
             }
             let Some(unique) = field.get_attribute("unique") else {
@@ -2283,8 +2283,17 @@ fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
     let mut indexes = Vec::new();
     let mut unique_constraints = Vec::new();
 
-    let mut model_indexes = extract_index_diffs(model)?;
-    names_as_kept(&mut model_indexes, schema);
+    // A field's `@unique` that its column does not carry inline (one named
+    // with `map:`, or on an `@id` field) is a named table constraint.
+    let inline: Vec<String> = fields
+        .iter()
+        .filter(|f| f.is_unique)
+        .map(|f| f.column_name.clone())
+        .collect();
+    let mut model_indexes = field_unique_indexes(model, &inline);
+    let mut declared = extract_index_diffs(model)?;
+    names_as_kept(&mut declared, schema);
+    model_indexes.extend(declared);
     for index in model_indexes {
         if index.fits_a_constraint() {
             unique_constraints.push(UniqueConstraint {
@@ -2842,16 +2851,31 @@ fn index_matches(source: &IndexDiff, target: &IndexDiff, canonical: &CanonicalFo
         && source.effective_ivfflat_lists() == target.effective_ivfflat_lists()
 }
 
-/// The UNIQUE constraint of each field-level `@unique` of `model` (not
-/// `@id`, not a relation, not of a type prax cannot manage, not on a column
-/// in `skip`), as a single-column unique index named `@unique(map: ...)`
-/// or, by default, as PostgreSQL names an inline one: `<table>_<column>_key`
-/// (shortened as PostgreSQL shortens it to fit 63 bytes).
+/// Whether `field`'s `@unique` is written into its column definition
+/// (`email TEXT UNIQUE`, which the database names `<table>_<column>_key`):
+/// one with no `map:`, on a field that is not `@id`. A named one, or one on
+/// an `@id` field (which a column's `PRIMARY KEY UNIQUE` would not create:
+/// PostgreSQL folds a unique that repeats the key into the key), is a
+/// table constraint of its own ([`field_unique_indexes`]).
+fn unique_is_inline(field: &Field) -> bool {
+    field
+        .get_attribute("unique")
+        .is_some_and(|u| u.get_arg("map").is_none())
+        && !field.has_attribute("id")
+}
+
+/// The UNIQUE constraint of each field-level `@unique` of `model` (not a
+/// relation, not of a type prax cannot manage, not on a column in `skip`),
+/// as a single-column unique index named `@unique(map: ...)` or, by
+/// default, as PostgreSQL names an inline one: `<table>_<column>_key`
+/// (shortened as PostgreSQL shortens it to fit 63 bytes). An `@id` field's
+/// `@unique` is one too, on both sides of a diff alike: introspection reads
+/// a unique on a primary key column as the column's `@unique`.
 fn field_unique_indexes(model: &Model, skip: &[String]) -> Vec<IndexDiff> {
     let mut indexes: Vec<IndexDiff> = model
         .fields
         .values()
-        .filter(|f| !f.is_relation() && f.has_attribute("unique") && !f.has_attribute("id"))
+        .filter(|f| !f.is_relation() && f.has_attribute("unique"))
         .filter(|f| matches!(column_type(f), ColumnType::Sql(_)))
         .map(|f| (f, field_column_name(f).to_string()))
         .filter(|(_, column)| !skip.contains(column))
@@ -3329,7 +3353,7 @@ fn field_to_diff(field: &Field) -> FieldDiff {
     let nullable = field.is_optional();
     let is_primary_key = field.has_attribute("id");
     let is_auto_increment = is_auto_increment(field);
-    let is_unique = field.has_attribute("unique");
+    let is_unique = unique_is_inline(field);
 
     let default = field_default_sql(field);
 
@@ -3913,7 +3937,11 @@ fn diff_models(
     // (introspection reads a single-column unique index as one), and adding
     // or removing `@unique` on an existing column changes the table. A
     // column added or dropped here carries its own (inline) constraint.
-    let added: Vec<String> = add_fields.iter().map(|f| f.column_name.clone()).collect();
+    let added: Vec<String> = add_fields
+        .iter()
+        .filter(|f| f.is_unique)
+        .map(|f| f.column_name.clone())
+        .collect();
     source_indexes.extend(field_unique_indexes(source, &drop_fields));
     target_indexes.extend(field_unique_indexes(target, &added));
     target_indexes.retain(|i| !declared_unmanaged(i, warnings));
@@ -4911,6 +4939,54 @@ mod tests {
     fn test_schema_diff_empty() {
         let diff = SchemaDiff::default();
         assert!(diff.is_empty());
+    }
+
+    /// A unique on primary key columns is compared on both sides alike: the
+    /// database's `@unique` on a composite key's column (read as `@@id`) or
+    /// on an `@id` column matches the schema's, and one the schema adds is
+    /// added. A field's `@unique` its column cannot carry inline (named, or
+    /// on an `@id`) is a named constraint of the new table.
+    #[test]
+    fn uniques_on_primary_key_columns_compare_alike() {
+        let differ = |source: &str, target: &str| {
+            SchemaDiffer::new(prax_schema::parse_schema(target).unwrap())
+                .with_source(prax_schema::parse_schema(source).unwrap())
+                .diff()
+                .unwrap()
+        };
+        let composite = "model T {\n  a Int @unique\n  b Int\n  @@id([a, b])\n  @@map(\"T\")\n}\n";
+        assert!(differ(composite, composite).is_empty());
+        let single = "model T {\n  id Int @id @unique(map: \"uq_T_id\")\n  @@map(\"T\")\n}\n";
+        let declared = "model T {\n  id Int @id\n  @@unique([id])\n}\n";
+        assert!(
+            differ(single, declared).is_empty(),
+            "{:?}",
+            differ(single, declared)
+        );
+        let plain = "model T {\n  id Int @id\n}\n";
+        let added = differ(plain, "model T {\n  id Int @id @unique\n}\n");
+        assert_eq!(added.alter_models.len(), 1);
+        assert_eq!(added.alter_models[0].add_indexes[0].name, "T_id_key");
+
+        let created = differ(
+            "",
+            "model T {\n  id Int @id @unique\n  e Int @unique(map: \"t_e\")\n  f Int @unique\n}\n",
+        );
+        let model = &created.create_models[0];
+        let mut names: Vec<_> = model
+            .unique_constraints
+            .iter()
+            .map(|u| u.name.clone().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["T_id_key".to_string(), "t_e".to_string()]);
+        let inline: Vec<_> = model
+            .fields
+            .iter()
+            .filter(|f| f.is_unique)
+            .map(|f| f.column_name.as_str())
+            .collect();
+        assert_eq!(inline, vec!["f"]);
     }
 
     #[test]

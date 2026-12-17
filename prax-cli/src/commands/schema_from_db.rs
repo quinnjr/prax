@@ -758,9 +758,10 @@ mod tests {
             .schema
             .get_model("Memberships")
             .expect("Memberships model");
-        // Composite PK -> both id fields carry @id.
-        assert!(model.get_field("team_id").unwrap().has_attribute("id"));
-        assert!(model.get_field("user_id").unwrap().has_attribute("id"));
+        // Composite PK -> the model's @@id; neither field is @id.
+        assert!(!model.get_field("team_id").unwrap().has_attribute("id"));
+        assert!(!model.get_field("user_id").unwrap().has_attribute("id"));
+        assert!(model.get_attribute("id").is_some());
         // Multi-column unique index -> @@unique.
         assert!(model.get_attribute("unique").is_some());
     }

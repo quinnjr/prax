@@ -573,7 +573,41 @@ impl PostgresSqlGenerator {
     fn create_table(&self, model: &ModelDiff) -> String {
         let mut columns = Vec::new();
 
+        // CREATE TABLE folds a unique that repeats the primary key's
+        // columns (or an earlier unique's) into it, so the database would
+        // not have it: such a unique is added after the table, by an ALTER
+        // TABLE, which keeps it.
+        let mut keys: Vec<(Vec<String>, bool)> = Vec::new();
+        if !model.primary_key.is_empty() {
+            keys.push((model.primary_key.clone(), false));
+        }
+        let mut repeated: Vec<String> = Vec::new();
+        let add_unique = |name: Option<&str>, cols: &[String], nulls: bool| {
+            let cols: Vec<String> = cols.iter().map(|c| format!("\"{c}\"")).collect();
+            let nulls = if nulls { " NULLS NOT DISTINCT" } else { "" };
+            let constraint = match name {
+                Some(name) => format!("CONSTRAINT \"{name}\" "),
+                None => String::new(),
+            };
+            format!(
+                "ALTER TABLE \"{}\" ADD {constraint}UNIQUE{nulls} ({});",
+                model.table_name,
+                cols.join(", ")
+            )
+        };
+
         for field in &model.fields {
+            let key = (vec![field.column_name.clone()], false);
+            if field.is_unique && keys.contains(&key) {
+                let mut plain = field.clone();
+                plain.is_unique = false;
+                columns.push(self.column_definition(&plain));
+                repeated.push(add_unique(None, &key.0, false));
+                continue;
+            }
+            if field.is_unique {
+                keys.push(key);
+            }
             columns.push(self.column_definition(field));
         }
 
@@ -592,6 +626,16 @@ impl PostgresSqlGenerator {
 
         // Add unique constraints
         for uc in &model.unique_constraints {
+            let key = (uc.columns.clone(), uc.nulls_not_distinct);
+            if keys.contains(&key) {
+                repeated.push(add_unique(
+                    uc.name.as_deref(),
+                    &uc.columns,
+                    uc.nulls_not_distinct,
+                ));
+                continue;
+            }
+            keys.push(key);
             let cols: Vec<String> = uc.columns.iter().map(|c| format!("\"{}\"", c)).collect();
             let nulls = if uc.nulls_not_distinct {
                 " NULLS NOT DISTINCT"
@@ -613,11 +657,16 @@ impl PostgresSqlGenerator {
         // Foreign keys are added after every table, column and unique the
         // migration creates (see `generate`).
 
-        format!(
+        let mut sql = format!(
             "CREATE TABLE \"{}\" (\n    {}\n);",
             model.table_name,
             columns.join(",\n    ")
-        )
+        );
+        for statement in repeated {
+            sql.push('\n');
+            sql.push_str(&statement);
+        }
+        sql
     }
 
     /// Generate a FOREIGN KEY constraint clause.
@@ -6022,6 +6071,33 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    /// PostgreSQL's CREATE TABLE folds a unique that repeats the primary
+    /// key (or an earlier unique) into it: such a unique is added after the
+    /// table by ALTER TABLE, which keeps it; others stay in the table.
+    #[test]
+    fn postgres_adds_a_unique_repeating_a_key_after_the_table() {
+        let schema = prax_schema::parse_schema(
+            "model T {\n  id Int @id @unique\n  a Int @unique\n  b Int\n  \
+             @@unique([a], map: \"t_a_again\")\n  @@unique([b])\n}\n",
+        )
+        .unwrap();
+        let diff = crate::diff::SchemaDiffer::new(schema).diff().unwrap();
+        let sql = PostgresSqlGenerator.generate(&diff).up;
+        assert!(sql.contains("\"a\" INTEGER NOT NULL UNIQUE"), "{sql}");
+        assert!(
+            sql.contains("CONSTRAINT \"uq_T_b\" UNIQUE (\"b\")"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(");\nALTER TABLE \"T\" ADD CONSTRAINT \"T_id_key\" UNIQUE (\"id\");"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("ALTER TABLE \"T\" ADD CONSTRAINT \"t_a_again\" UNIQUE (\"a\");"),
+            "{sql}"
+        );
     }
 
     fn create_table_position(sql: &str, table: &str, quote: &str) -> Option<usize> {

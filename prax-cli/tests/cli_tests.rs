@@ -5172,6 +5172,151 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The project schema's UNIQUE constraints: (name, definition).
+    async fn unique_defs(p: &Project) -> Vec<(String, String)> {
+        p.client()
+            .await
+            .query(
+                "SELECT conname::text, pg_get_constraintdef(oid) FROM pg_constraint \
+                 WHERE connamespace = $1::text::regnamespace AND contype = 'u' ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect()
+    }
+
+    /// The reviewer's repro: a `@unique` on a column of a composite
+    /// primary key. Introspection reads the key as `@@id` (its columns are
+    /// not `@id`) and the unique as the column's own, so the second and
+    /// third `dev` are no-ops (the second used to add the unique again,
+    /// failing with 42P07).
+    #[tokio::test]
+    async fn a_unique_on_a_composite_primary_key_column_converges() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file("model T {\n  a Int @unique\n  b Int\n  @@id([a, b])\n}\n");
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(
+            primary_keys(&p).await,
+            vec![("T".to_string(), "T_pkey".to_string(), "a, b".to_string())]
+        );
+        assert_eq!(
+            unique_defs(&p).await,
+            vec![("T_a_key".to_string(), "UNIQUE (a)".to_string())]
+        );
+        dev_no_op(&p);
+        dev_no_op(&p);
+        assert_eq!(p.migration_dirs().len(), 1);
+        p.teardown().await;
+    }
+
+    /// A single `@id` with a redundant unique on it (`@@unique([id])`, or
+    /// `@id @unique`): the unique is created with the table and read back
+    /// as it is, so the next two `dev` are no-ops.
+    #[tokio::test]
+    async fn a_unique_on_a_single_primary_key_column_converges() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |extra: &str| {
+            format!(
+                "model T {{\n  id   Int @id @auto\n  code Int @unique(map: \"t_code\")\n{extra}  \
+                 @@unique([id])\n}}\n\nmodel U {{\n  id Int @id @unique\n}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let mut expected = vec![
+            ("U_id_key".to_string(), "UNIQUE (id)".to_string()),
+            ("t_code".to_string(), "UNIQUE (code)".to_string()),
+            ("uq_T_id".to_string(), "UNIQUE (id)".to_string()),
+        ];
+        assert_eq!(unique_defs(&p).await, expected);
+        dev_no_op(&p);
+        dev_no_op(&p);
+        assert_eq!(p.migration_dirs().len(), 1);
+        // A column added with a named `@unique` gets that name at once.
+        p.schema_file(&schema("  extra Int? @unique(map: \"t_extra\")\n"));
+        p.prax(&["migrate", "dev", "--name", "extra", "--skip-seed"])
+            .assert()
+            .success();
+        expected.insert(2, ("t_extra".to_string(), "UNIQUE (extra)".to_string()));
+        assert_eq!(unique_defs(&p).await, expected);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// The primary key moves from `id` to `(id, region)`, `id` keeping a
+    /// `@unique` that a relation references: one `dev` moves it (the
+    /// foreign key dropped first and added again on the unique), the
+    /// next is a no-op, and rollback restores the old key.
+    #[tokio::test]
+    async fn a_primary_key_moved_to_a_composite_converges_and_rolls_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let member = "model Member {\n  id    Int @id @auto\n  orgId Int\n  \
+                      org   Org @relation(fields: [orgId], references: [id], map: \"member_org_fk\")\n}\n";
+        p.schema_file(&format!(
+            "model Org {{\n  id      Int      @id @auto\n  region  String   @default(\"eu\")\n  \
+             members Member[]\n}}\n\n{member}"
+        ));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "SET search_path TO \"{}\"; INSERT INTO \"Org\" DEFAULT VALUES; \
+                 INSERT INTO \"Member\" (\"orgId\") VALUES (1)",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let before = primary_keys(&p).await;
+        let fk = foreign_key_defs(&p).await;
+
+        p.schema_file(&format!(
+            "model Org {{\n  id      Int      @auto @unique\n  region  String   @default(\"eu\")\n  \
+             members Member[]\n  @@id([id, region])\n}}\n\n{member}"
+        ));
+        p.prax(&["migrate", "dev", "--name", "composite", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(
+            primary_keys(&p).await,
+            vec![
+                (
+                    "Member".to_string(),
+                    "Member_pkey".to_string(),
+                    "id".to_string()
+                ),
+                (
+                    "Org".to_string(),
+                    "Org_pkey".to_string(),
+                    "id, region".to_string()
+                ),
+            ]
+        );
+        assert_eq!(
+            unique_defs(&p).await,
+            vec![("Org_id_key".to_string(), "UNIQUE (id)".to_string())]
+        );
+        assert_eq!(foreign_key_defs(&p).await, fk);
+        dev_no_op(&p);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(primary_keys(&p).await, before);
+        assert_eq!(foreign_key_defs(&p).await, fk);
+        assert!(unique_defs(&p).await.is_empty());
+        p.teardown().await;
+    }
+
     /// A relation and the `@unique` it references removed together: the
     /// foreign key drop is not destructive (nor is the unique's), so `dev`
     /// without `--allow-destructive` drops both, foreign key first; the

@@ -514,34 +514,35 @@ impl SchemaBuilder {
             model.add_field(self.build_field(column, &pk_columns, &unique_columns)?);
         }
 
-        // On PostgreSQL the primary key's own name is read too: `@@id`
-        // over its columns, in key order, with `map:` naming it, so a key
-        // the schema names differently is renamed.
-        if self.postgres_native_types
-            && let Some(key) = constraints
-                .iter()
-                .find(|c| c.constraint_type == "PRIMARY KEY" && !c.columns.is_empty())
+        // A composite primary key is `@@id` over its columns, in key order
+        // (its fields are not `@id`: a field's `@id` is a key of its own
+        // column alone). On PostgreSQL the key's own name is read too, as
+        // `map:`, so a key the schema names differently is renamed; there
+        // a single-column key is an `@@id` as well as its field's `@id`.
+        if let Some(key) = constraints
+            .iter()
+            .find(|c| c.constraint_type == "PRIMARY KEY" && !c.columns.is_empty())
+            && (self.postgres_native_types || key.columns.len() > 1)
         {
-            model.attributes.push(Attribute::new(
-                Ident::new("id", span),
-                vec![
-                    AttributeArg::positional(
-                        AttributeValue::FieldRefList(
-                            key.columns
-                                .iter()
-                                .map(|c| field_name_for_column(c).into())
-                                .collect(),
-                        ),
-                        span,
-                    ),
-                    AttributeArg::named(
-                        Ident::new("map", span),
-                        AttributeValue::String(key.name.clone()),
-                        span,
-                    ),
-                ],
+            let mut args = vec![AttributeArg::positional(
+                AttributeValue::FieldRefList(
+                    key.columns
+                        .iter()
+                        .map(|c| field_name_for_column(c).into())
+                        .collect(),
+                ),
                 span,
-            ));
+            )];
+            if self.postgres_native_types {
+                args.push(AttributeArg::named(
+                    Ident::new("map", span),
+                    AttributeValue::String(key.name.clone()),
+                    span,
+                ));
+            }
+            model
+                .attributes
+                .push(Attribute::new(Ident::new("id", span), args, span));
         }
 
         // Synthesize relation fields from foreign key constraints.
@@ -890,9 +891,12 @@ impl SchemaBuilder {
 
         let mut attributes = Vec::new();
 
-        // Add @id if this is a primary key
+        // Add @id if this column alone is the primary key (a composite key
+        // is the model's `@@id`), and `@auto` if a key column is a serial.
         if pk_columns.contains(&column.name.as_str()) {
-            attributes.push(Attribute::simple(Ident::new("id", span), span));
+            if pk_columns.len() == 1 {
+                attributes.push(Attribute::simple(Ident::new("id", span), span));
+            }
 
             // Check for auto-increment
             if let Some(default) = &column.column_default
@@ -2074,6 +2078,83 @@ mod tests {
             model_unique("docs_pair").get_arg("constraint"),
             Some(AttributeValue::Boolean(true))
         ));
+    }
+
+    /// A composite primary key is the model's `@@id` (its fields are not
+    /// `@id`, with or without PostgreSQL's native types), and a unique on
+    /// one of its columns is that field's `@unique`; a single-column key
+    /// stays its field's `@id`, and a unique on it the field's `@unique`.
+    #[test]
+    fn composite_primary_keys_are_model_ids_and_uniques_their_own() {
+        for native in [false, true] {
+            let mut builder = SchemaBuilder::new(IntrospectionConfig::default())
+                .with_tables(vec![table("t", "BASE TABLE"), table("u", "BASE TABLE")])
+                .with_columns(
+                    "t",
+                    vec![
+                        column("a", "int4", "integer", false),
+                        column("b", "int4", "integer", false),
+                    ],
+                )
+                .with_columns("u", vec![column("id", "int4", "integer", false)])
+                .with_constraints("t", vec![primary_key("t", &["a", "b"])])
+                .with_constraints("u", vec![primary_key("u", &["id"])])
+                .with_indexes(
+                    "t",
+                    vec![IndexInfo {
+                        name: "t_a_key".to_string(),
+                        table_name: "t".to_string(),
+                        columns: vec!["a".to_string()],
+                        is_unique: true,
+                        is_constraint: true,
+                        index_method: "btree".to_string(),
+                        ..Default::default()
+                    }],
+                )
+                .with_indexes(
+                    "u",
+                    vec![IndexInfo {
+                        name: "uq_u_id".to_string(),
+                        table_name: "u".to_string(),
+                        columns: vec!["id".to_string()],
+                        is_unique: true,
+                        is_constraint: true,
+                        index_method: "btree".to_string(),
+                        ..Default::default()
+                    }],
+                );
+            if native {
+                builder = builder.with_postgres_native_types();
+            }
+            let schema = builder.build().unwrap().schema;
+            let t = schema.get_model("T").unwrap();
+            assert!(!t.get_field("a").unwrap().has_attribute("id"), "{native}");
+            assert!(!t.get_field("b").unwrap().has_attribute("id"), "{native}");
+            assert!(
+                t.get_field("a").unwrap().has_attribute("unique"),
+                "{native}"
+            );
+            assert!(
+                !t.get_field("b").unwrap().has_attribute("unique"),
+                "{native}"
+            );
+            assert_eq!(
+                crate::diff::primary_key_columns(t),
+                vec!["a".to_string(), "b".to_string()],
+                "{native}"
+            );
+            let u = schema.get_model("U").unwrap();
+            let id = u.get_field("id").unwrap();
+            assert!(id.has_attribute("id"), "{native}");
+            assert_eq!(
+                id.get_attribute("unique")
+                    .and_then(|a| a.get_arg("map"))
+                    .and_then(|v| v.as_string()),
+                Some("uq_u_id"),
+                "{native}"
+            );
+            assert_eq!(u.get_attribute("id").is_some(), native);
+        }
     }
 
     /// The warnings about indexes a schema cannot declare come out sorted
