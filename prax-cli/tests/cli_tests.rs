@@ -4781,6 +4781,65 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A `@@unique` without `where:` is a UNIQUE constraint whether its
+    /// table is created or altered (`NULLS NOT DISTINCT` too), and a
+    /// database that has it as a plain unique index does not change.
+    #[tokio::test]
+    async fn a_plain_unique_is_always_a_constraint() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let unique_constraints = || async {
+            p.client()
+                .await
+                .query(
+                    "SELECT conname::text FROM pg_constraint \
+                     WHERE connamespace = $1::text::regnamespace AND contype = 'u' ORDER BY 1",
+                    &[&p.schema],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.get::<_, String>(0))
+                .collect::<Vec<_>>()
+        };
+        let schema = |t: &str, u: &str| {
+            format!(
+                "model T {{\n  id Int @id @auto\n  a  Int\n  b  Int?\n{t}}}\n\n\
+                 model U {{\n  id Int @id @auto\n  a  Int\n  b  Int?\n{u}}}\n"
+            )
+        };
+        let nnd = "  @@unique([a, b], nulls: NotDistinct)\n";
+        p.schema_file(&schema(nnd, ""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(unique_constraints().await, vec!["uq_T_a_b"]);
+        // Added to an existing table: a constraint too.
+        p.schema_file(&schema(nnd, "  @@unique([a, b])\n"));
+        p.prax(&["migrate", "dev", "--name", "add", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(unique_constraints().await, vec!["uq_T_a_b", "uq_U_a_b"]);
+        dev_no_op(&p);
+        let defs = index_defs(&p).await;
+        assert!(defs["uq_T_a_b"].contains("NULLS NOT DISTINCT"), "{defs:#?}");
+
+        // The database has it as a unique index made by hand: left alone.
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "SET search_path = \"{s}\"; \
+                 ALTER TABLE \"U\" DROP CONSTRAINT \"uq_U_a_b\"; \
+                 CREATE UNIQUE INDEX \"uq_U_a_b\" ON \"U\" (a, b);",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        dev_no_op(&p);
+        assert_eq!(unique_constraints().await, vec!["uq_T_a_b"]);
+        p.teardown().await;
+    }
+
     /// Indexes a schema cannot declare (a key that is an expression,
     /// INCLUDE columns, DESC) are never read as an index on their plain
     /// columns: undeclared, they survive `dev` untouched, with a warning

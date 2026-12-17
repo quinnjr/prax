@@ -652,6 +652,20 @@ impl IndexDiff {
             || self.ivfflat_lists.is_some()
     }
 
+    /// Whether the index can be a UNIQUE constraint's: unique, with no
+    /// method other than B-tree, operator class, predicate or parameters
+    /// (`NULLS NOT DISTINCT` is allowed). A schema's `@unique` and
+    /// `@@unique` that can be are always created as constraints, so a
+    /// table gets the same form whether it is created or altered.
+    #[must_use]
+    pub fn fits_a_constraint(&self) -> bool {
+        let plain = IndexDiff {
+            nulls_not_distinct: false,
+            ..self.clone()
+        };
+        self.unique && !plain.has_options()
+    }
+
     /// Make this a UNIQUE constraint's index (implies unique).
     pub fn as_constraint(mut self) -> Self {
         self.unique = true;
@@ -736,6 +750,8 @@ pub struct UniqueConstraint {
     pub name: Option<String>,
     /// Columns.
     pub columns: Vec<String>,
+    /// `NULLS NOT DISTINCT` (PostgreSQL 15+; `nulls: NotDistinct`).
+    pub nulls_not_distinct: bool,
 }
 
 /// Diff for creating or altering a view.
@@ -1787,17 +1803,20 @@ fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
 
     let foreign_keys = extract_foreign_keys(model, schema);
 
-    // Extract indexes from @@index/@@unique attributes; a plain @@unique
-    // becomes a unique constraint in CREATE TABLE rather than a separate
-    // index (one with options, e.g. a predicate, stays an index).
+    // Extract indexes from @@index/@@unique attributes; a @@unique that
+    // fits a constraint ([`IndexDiff::fits_a_constraint`]) becomes a unique
+    // constraint in CREATE TABLE rather than a separate index, as it is
+    // added to an existing table (one with options, e.g. a predicate,
+    // stays an index).
     let mut indexes = Vec::new();
     let mut unique_constraints = Vec::new();
 
     for index in extract_index_diffs(model)? {
-        if index.unique && !index.has_options() {
+        if index.fits_a_constraint() {
             unique_constraints.push(UniqueConstraint {
                 name: Some(index.name),
                 columns: index.columns,
+                nulls_not_distinct: index.nulls_not_distinct,
             });
         } else {
             indexes.push(index);
@@ -3322,7 +3341,18 @@ fn diff_models(
         ));
         true
     };
-    let mut target_indexes = extract_index_diffs(target)?;
+    // A schema's `@@unique` that fits a constraint is created as one, as
+    // CREATE TABLE creates it (the database's form is read, not assumed).
+    let mut target_indexes: Vec<IndexDiff> = extract_index_diffs(target)?
+        .into_iter()
+        .map(|i| {
+            if i.fits_a_constraint() {
+                i.as_constraint()
+            } else {
+                i
+            }
+        })
+        .collect();
     target_indexes.retain(|i| match unmanaged_index_column(target, i) {
         None => true,
         Some((column, sql_type)) => {
@@ -5941,6 +5971,71 @@ mod tests {
                 "@@index([emb], type: Hnsw, ops: Cosine)\n @@unique([email], where: \"active\")",
             )
             .unwrap();
+        }
+
+        /// A `@@unique` without `where:` (and without a method, operator
+        /// class or parameters) is a UNIQUE constraint whether its table
+        /// is created or altered, `NULLS NOT DISTINCT` included; a database
+        /// that has it either way (constraint or unique index) does not
+        /// change.
+        #[test]
+        fn a_plain_unique_is_a_constraint_when_created_and_when_added() {
+            use crate::sql::PostgresSqlGenerator;
+            let g = PostgresSqlGenerator;
+            for (attrs, nulls) in [
+                ("@@unique([email, active])", ""),
+                (
+                    "@@unique([email, active], nulls: NotDistinct)",
+                    " NULLS NOT DISTINCT",
+                ),
+            ] {
+                let diff = SchemaDiffer::new(model(attrs)).diff().unwrap();
+                assert!(diff.create_indexes.is_empty(), "{attrs}");
+                let sql = g.generate(&diff).up;
+                assert!(
+                    sql.contains(&format!(
+                        "CONSTRAINT \"uq_T_email_active\" UNIQUE{nulls} (\"email\", \"active\")"
+                    )),
+                    "{sql}"
+                );
+
+                let diff = SchemaDiffer::new(model(attrs))
+                    .with_source(model(""))
+                    .diff()
+                    .unwrap();
+                let add = &diff.alter_models[0].add_indexes;
+                assert!(add.len() == 1 && add[0].constraint, "{add:?}");
+                let sql = g.generate(&diff).up;
+                assert_eq!(
+                    sql,
+                    format!(
+                        "ALTER TABLE \"T\" ADD CONSTRAINT \"uq_T_email_active\" UNIQUE{nulls} \
+                         (\"email\", \"active\");"
+                    )
+                );
+
+                // Read back as a constraint, or as a unique index made by
+                // hand: nothing to do.
+                for source in [attrs.replace(')', ", constraint: true)"), attrs.to_string()] {
+                    let diff = SchemaDiffer::new(model(attrs))
+                        .with_source(model(&source))
+                        .diff()
+                        .unwrap();
+                    assert!(diff.alter_models.is_empty(), "{source}: {diff:?}");
+                }
+            }
+            // One with a method stays an index.
+            let diff = SchemaDiffer::new(model("@@unique([email], type: Hash)"))
+                .with_source(model(""))
+                .diff();
+            if let Ok(diff) = diff {
+                assert!(
+                    diff.alter_models[0]
+                        .add_indexes
+                        .iter()
+                        .all(|i| !i.constraint)
+                );
+            }
         }
 
         #[test]

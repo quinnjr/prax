@@ -524,10 +524,19 @@ impl PostgresSqlGenerator {
         // Add unique constraints
         for uc in &model.unique_constraints {
             let cols: Vec<String> = uc.columns.iter().map(|c| format!("\"{}\"", c)).collect();
-            let constraint = if let Some(name) = &uc.name {
-                format!("CONSTRAINT \"{}\" UNIQUE ({})", name, cols.join(", "))
+            let nulls = if uc.nulls_not_distinct {
+                " NULLS NOT DISTINCT"
             } else {
-                format!("UNIQUE ({})", cols.join(", "))
+                ""
+            };
+            let constraint = if let Some(name) = &uc.name {
+                format!(
+                    "CONSTRAINT \"{}\" UNIQUE{nulls} ({})",
+                    name,
+                    cols.join(", ")
+                )
+            } else {
+                format!("UNIQUE{nulls} ({})", cols.join(", "))
             };
             columns.push(constraint);
         }
