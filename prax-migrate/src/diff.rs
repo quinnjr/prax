@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use prax_schema::Schema;
 use prax_schema::ast::{Field, FieldType, GeneratedAttribute, IndexType, Model, VectorOps, View};
 
+use crate::canonical::{CanonicalForms, CanonicalKind, CanonicalRequest};
 use crate::dialect::SqlBackend;
 use crate::error::{MigrateResult, MigrationError};
 use crate::procedure::{
@@ -615,6 +616,8 @@ pub struct SchemaDiffer {
     timescale_catalog: Option<TimescaleCatalog>,
     /// The backend the diff is generated for, if known.
     backend: Option<SqlBackend>,
+    /// PostgreSQL's form of the target's expressions, when read.
+    canonical: CanonicalForms,
 }
 
 impl SchemaDiffer {
@@ -626,7 +629,19 @@ impl SchemaDiffer {
             installed_extensions: None,
             timescale_catalog: None,
             backend: None,
+            canonical: CanonicalForms::new(),
         }
+    }
+
+    /// Compare the target's SQL expressions (column defaults) in
+    /// PostgreSQL's form: `forms` holds PostgreSQL's rendering of the
+    /// expressions [`crate::canonical_requests`] listed (see
+    /// [`crate::canonical`]). An expression without one is compared as
+    /// written. The generated DDL still uses the schema's text.
+    #[must_use]
+    pub fn with_canonical_forms(mut self, forms: CanonicalForms) -> Self {
+        self.canonical = forms;
+        self
     }
 
     /// Set the backend the diff will be generated for. Columns to create
@@ -803,6 +818,7 @@ impl SchemaDiffer {
                     source_schema,
                     &self.target,
                     &checks,
+                    &self.canonical,
                     &mut result.warnings,
                 )?
             {
@@ -1990,6 +2006,7 @@ fn diff_models(
     source_schema: &Schema,
     target_schema: &Schema,
     checks: &CreateChecks<'_>,
+    canonical: &CanonicalForms,
     warnings: &mut Vec<String>,
 ) -> MigrateResult<Option<ModelAlterDiff>> {
     // Fields are keyed by their mapped *column* name (respecting `@map`), not
@@ -2039,6 +2056,7 @@ fn diff_models(
                 target.table_name(),
                 (source_field, source_schema),
                 (target_field, target_schema),
+                canonical,
                 warnings,
             )
         {
@@ -2254,6 +2272,86 @@ fn canonical_sql_type(sql_type: &str) -> String {
     out
 }
 
+/// The source's default as compared with `target`'s: a sequence default
+/// on the database side is the target's auto-increment (a serial column),
+/// not a default to drop.
+fn comparable_source_default(source: &Field, target: &Field) -> Option<String> {
+    field_default_sql(source)
+        .filter(|d| !(is_auto_increment(target) && d.trim_start().starts_with("nextval(")))
+}
+
+/// The default `target` renders when PostgreSQL prints its default as
+/// `pg`: `pg` read back the way introspection reads a database default,
+/// so the two compare canonical form to canonical form.
+fn reparsed_default(target: &Field, pg: &str) -> Option<String> {
+    use prax_schema::ast::{Attribute, AttributeArg, Ident, Span};
+    let value = crate::introspect::parse_postgres_default(pg)?;
+    let span = Span::new(0, 0);
+    let mut field = target.clone();
+    field.attributes.retain(|a| a.name() != "default");
+    field.attributes.push(Attribute::new(
+        Ident::new("default", span),
+        vec![AttributeArg::positional(value, span)],
+        span,
+    ));
+    field_default_sql(&field)
+}
+
+/// See [`crate::canonical_requests`].
+pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<CanonicalRequest> {
+    let source_models: HashMap<&str, &Model> = source
+        .models
+        .values()
+        .map(|m| (m.table_name(), m))
+        .collect();
+    let mut requests = Vec::new();
+    let mut targets: Vec<&Model> = target.models.values().collect();
+    targets.sort_by_key(|m| m.table_name());
+    for target_model in targets {
+        let Some(source_model) = source_models.get(target_model.table_name()) else {
+            continue;
+        };
+        let table = target_model.table_name();
+        for target_field in target_model.fields.values().filter(|f| !f.is_relation()) {
+            let column = field_column_name(target_field);
+            let Some(source_field) = source_model
+                .fields
+                .values()
+                .find(|f| !f.is_relation() && field_column_name(f) == column)
+            else {
+                continue;
+            };
+            if target_field.generated().is_some() || is_auto_increment(target_field) {
+                continue;
+            }
+            let (Some(target_default), Some(source_default)) = (
+                field_default_sql(target_field),
+                comparable_source_default(source_field, target_field),
+            ) else {
+                continue;
+            };
+            if canonical_default(&target_default) == canonical_default(&source_default) {
+                continue;
+            }
+            let sql_type = match enum_column_type(target_field, target)
+                .unwrap_or_else(|| column_type(target_field))
+            {
+                ColumnType::Sql(sql) => sql,
+                ColumnType::Unsupported(_) => continue,
+            };
+            requests.push(CanonicalRequest {
+                kind: CanonicalKind::Default {
+                    table: table.to_string(),
+                    column: column.to_string(),
+                    sql_type,
+                },
+                expression: target_default,
+            });
+        }
+    }
+    requests
+}
+
 /// The column type of an enum field: its enum's quoted database name
 /// (`"role"`, `"role"[]` for a list), or `None` for a field of another type.
 fn enum_column_type(field: &Field, schema: &Schema) -> Option<ColumnType> {
@@ -2292,6 +2390,7 @@ fn diff_fields(
     table: &str,
     (source, source_schema): (&Field, &Schema),
     (target, target_schema): (&Field, &Schema),
+    canonical: &CanonicalForms,
     warnings: &mut Vec<String>,
 ) -> Option<FieldAlterDiff> {
     // Honor `@db.*` native types on both sides (e.g. `String @db.Uuid` is a
@@ -2360,14 +2459,20 @@ fn diff_fields(
 
     // A sequence default on the database side is the target's
     // auto-increment (a serial column), not a default to drop.
-    let source_default = field_default_sql(source)
-        .filter(|d| !(is_auto_increment(target) && d.trim_start().starts_with("nextval(")));
+    let source_default = comparable_source_default(source, target);
     let target_default = field_default_sql(target);
+    // The target's default in PostgreSQL's form, read back as introspection
+    // reads the database's, when it was rendered (see `crate::canonical`).
+    let target_compared = target_default
+        .as_deref()
+        .and_then(|d| canonical.default_of(table, field_column_name(target), d))
+        .and_then(|pg| reparsed_default(target, pg))
+        .or_else(|| target_default.clone());
 
     let type_changed = canonical_sql_type(&source_type) != canonical_sql_type(&target_type);
     let nullable_changed = source_nullable != target_nullable;
     let default_changed = source_default.as_deref().map(canonical_default)
-        != target_default.as_deref().map(canonical_default);
+        != target_compared.as_deref().map(canonical_default);
 
     if !type_changed && !nullable_changed && !default_changed {
         return None;
@@ -4144,6 +4249,94 @@ datasource db {
                     alters[0].new_default.as_deref()
                 ),
                 (None, None)
+            );
+        }
+
+        /// Expression defaults compare in PostgreSQL's form when it was
+        /// read: the request lists the expression with the column's type,
+        /// the answer makes it equal, and a real change is still one.
+        #[test]
+        fn expression_defaults_compare_in_postgres_form() {
+            let source = schema(
+                "model T {\n id Int @id\n x DateTime \
+                 @default(dbgenerated(\"(now() + '1 day'::interval)\"))\n}\n",
+            );
+            let written = "now() + interval '1 day'";
+            let target = schema(&format!(
+                "model T {{\n id Int @id\n x DateTime @default(dbgenerated(\"{written}\"))\n}}\n"
+            ));
+            let requests = canonical_requests(&source, &target);
+            assert_eq!(
+                requests,
+                vec![CanonicalRequest {
+                    kind: CanonicalKind::Default {
+                        table: "T".into(),
+                        column: "x".into(),
+                        sql_type: "TIMESTAMP WITH TIME ZONE".into(),
+                    },
+                    expression: written.into(),
+                }]
+            );
+            // As written, it differs.
+            let diff = SchemaDiffer::new(target.clone())
+                .with_source(source.clone())
+                .diff()
+                .unwrap();
+            assert_eq!(diff.alter_models.len(), 1);
+            // In PostgreSQL's form, it does not.
+            let forms =
+                CanonicalForms::from_rows(&requests, [(0, "(now() + '1 day'::interval)".into())]);
+            let diff = SchemaDiffer::new(target)
+                .with_source(source.clone())
+                .with_canonical_forms(forms)
+                .diff()
+                .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+
+            // A real change is still a change, and keeps the schema's text.
+            let changed = "now() + interval '2 days'";
+            let target = schema(&format!(
+                "model T {{\n id Int @id\n x DateTime @default(dbgenerated(\"{changed}\"))\n}}\n"
+            ));
+            let requests = canonical_requests(&source, &target);
+            let forms =
+                CanonicalForms::from_rows(&requests, [(0, "(now() + '2 days'::interval)".into())]);
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .with_canonical_forms(forms)
+                .diff()
+                .unwrap();
+            let alters: Vec<_> = diff
+                .alter_models
+                .into_iter()
+                .flat_map(|a| a.alter_fields)
+                .collect();
+            assert_eq!(alters.len(), 1);
+            assert_eq!(alters[0].new_default.as_deref(), Some(changed));
+        }
+
+        /// Equal defaults, and columns or tables the database lacks, need no
+        /// rendering; an enum column's type is its enum's.
+        #[test]
+        fn only_differing_defaults_of_existing_columns_are_requested() {
+            let source = schema(
+                "enum Role {\n a\n b\n}\nmodel T {\n id Int @id\n same Int @default(1)\n \
+                 role Role @default(a)\n}\n",
+            );
+            let target = schema(
+                "enum Role {\n a\n b\n}\nmodel T {\n id Int @id\n same Int @default(1)\n \
+                 role Role @default(b)\n fresh Int @default(2)\n}\n\
+                 model U {\n id Int @id\n y Int @default(3)\n}\n",
+            );
+            let requests = canonical_requests(&source, &target);
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert_eq!(
+                requests[0].kind,
+                CanonicalKind::Default {
+                    table: "T".into(),
+                    column: "role".into(),
+                    sql_type: "\"Role\"".into(),
+                }
             );
         }
 

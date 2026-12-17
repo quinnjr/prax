@@ -2656,6 +2656,78 @@ model Native {
         p.teardown().await;
     }
 
+    /// `dbgenerated` defaults PostgreSQL prints in its own form, and list
+    /// defaults whose literals it normalises (timestamps, bytes), converge:
+    /// they are compared in PostgreSQL's form, so a second `dev` has
+    /// nothing to do. A real change to an expression is still one.
+    #[tokio::test]
+    async fn dev_twice_with_expression_defaults_is_a_no_op() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |n: &str| {
+            format!(
+                "model Expr {{
+    id    Int        @id @auto
+    later DateTime   @default(dbgenerated(\"now() + interval '1 day'\"))
+    dice  Int        @default(dbgenerated(\"(random() * 100)::int\"))
+    six   Int        @default(dbgenerated(\"2 * {n}\"))
+    two   Int        @default(dbgenerated(\"1+1\"))
+    week  DateTime   @db.Date @default(dbgenerated(\"current_date + 7\"))
+    word  String     @default(dbgenerated(\"upper('a' || 'b')\"))
+    flags Boolean[]  @default([true, false])
+    times DateTime[] @default([\"2024-01-01T00:00:00Z\"])
+    blobs Bytes[]    @default([\"\"])
+    docs  Json[]     @default([\"{{}}\", \"[]\"])
+}}
+"
+            )
+        };
+        p.schema_file(&schema("3"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        for _ in 0..2 {
+            p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(
+                    "No changes: the database already matches the schema",
+                ));
+        }
+        assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+
+        p.schema_file(&schema("4"));
+        p.prax(&["migrate", "dev", "--name", "eight", "--skip-seed"])
+            .assert()
+            .success();
+        let dirs = p.migration_dirs();
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        let up = fs::read_to_string(dirs[1].join("up.sql")).unwrap();
+        assert!(
+            up.contains("ALTER COLUMN \"six\" SET DEFAULT 2 * 4;"),
+            "{up}"
+        );
+        assert_eq!(up.matches("ALTER TABLE").count(), 1, "{up}");
+        p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "No changes: the database already matches the schema",
+            ));
+        // The canonicalisation left nothing behind.
+        let c = p.client().await;
+        let leftovers: i64 = c
+            .query_one(
+                "SELECT count(*) FROM pg_class WHERE relname LIKE '\\_prax\\_canon%'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(leftovers, 0);
+        p.teardown().await;
+    }
+
     /// A text column with a default retyped to an enum with a default:
     /// the default is dropped before the type change and set after, so the
     /// migration applies (PostgreSQL cannot cast the old default), and a

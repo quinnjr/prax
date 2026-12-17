@@ -1398,12 +1398,37 @@ async fn resolve_source_schema(
         return Ok(None);
     };
 
-    introspect_source_schema(
+    let Some(mut source) = introspect_source_schema(
         config,
         &database_url,
         prax_migrate::timescale::opts_into_timescale(target),
     )
-    .await
+    .await?
+    else {
+        return Ok(None);
+    };
+
+    // Compare the schema's SQL expressions in PostgreSQL's form: rendered
+    // through the database in one round trip (rolled back). Offline, or if
+    // that fails, they are compared as written.
+    let requests = prax_migrate::canonical_requests(&source.schema, target);
+    if !requests.is_empty() {
+        match crate::commands::introspect::canonicalize_postgres(
+            &config.database.provider,
+            &database_url,
+            &migrate_schema(config),
+            &requests,
+        )
+        .await
+        {
+            Ok(forms) => source.canonical = forms,
+            Err(e) => output::warn(&format!(
+                "Could not read PostgreSQL's form of the schema's SQL expressions ({e}); \
+                 comparing them as written."
+            )),
+        }
+    }
+    Ok(Some(source))
 }
 
 /// The introspected diff source: the database structure plus, for Postgres,
@@ -1418,6 +1443,9 @@ pub struct DiffSource {
     pub schema: prax_schema::ast::Schema,
     /// Postgres extension and TimescaleDB state (`None` for other providers).
     pub catalog: Option<crate::commands::introspect::PostgresCatalog>,
+    /// PostgreSQL's form of the target's SQL expressions (`None` when not
+    /// read: they are compared as written).
+    pub canonical: Option<prax_migrate::CanonicalForms>,
 }
 
 impl From<prax_schema::ast::Schema> for DiffSource {
@@ -1425,6 +1453,7 @@ impl From<prax_schema::ast::Schema> for DiffSource {
         Self {
             schema,
             catalog: None,
+            canonical: None,
         }
     }
 }
@@ -1475,6 +1504,7 @@ async fn introspect_source_schema(
             Ok(Some(DiffSource {
                 schema: result.schema,
                 catalog,
+                canonical: None,
             }))
         }
         // Only "no database reachable", or a backend whose introspection
@@ -1861,6 +1891,9 @@ pub fn generate_migration_sql(
     let mut differ = SchemaDiffer::new(schema.clone()).with_backend(backend);
     if let Some(src) = source {
         differ = differ.with_source(src.schema);
+        if let Some(forms) = src.canonical {
+            differ = differ.with_canonical_forms(forms);
+        }
         if let Some(catalog) = src.catalog {
             differ = differ.with_installed_extensions(catalog.extensions);
             if let Some(ts) = catalog.timescale {
@@ -2507,6 +2540,7 @@ mod tests {
         let source = DiffSource {
             schema: parse(""),
             catalog: Some(ts_catalog("2.17.2")),
+            canonical: None,
         };
         let err = generate_migration_sql(&target, Some(source), &pg_config(), false).unwrap_err();
         let msg = err.to_string();
@@ -2535,6 +2569,7 @@ mod tests {
         let source = DiffSource {
             schema: parse(""),
             catalog: Some(ts_catalog("2.17.2")),
+            canonical: None,
         };
         let msg = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_err()
@@ -2548,6 +2583,7 @@ mod tests {
         let source = DiffSource {
             schema: parse(PLAIN_METRIC),
             catalog: Some(ts_catalog("2.17.2")),
+            canonical: None,
         };
         let generated = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -2634,6 +2670,7 @@ mod tests {
         let source = DiffSource {
             schema: parse(PLAIN_METRIC),
             catalog: Some(hypertable_catalog()),
+            canonical: None,
         };
         let generated = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -2653,6 +2690,7 @@ mod tests {
         let source = DiffSource {
             schema: parse(PLAIN_METRIC),
             catalog: Some(hypertable_catalog()),
+            canonical: None,
         };
         let msg = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_err()
@@ -2681,6 +2719,7 @@ mod tests {
                 extensions: vec!["timescaledb".to_string()],
                 timescale: None,
             }),
+            canonical: None,
         };
         let sql = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap()
@@ -2813,6 +2852,7 @@ mod tests {
         let source = DiffSource {
             schema: parse(source_prax),
             catalog: Some(catalog),
+            canonical: None,
         };
         let generated =
             generate_migration_sql(&parse(target_prax), Some(source), &pg_config(), false).unwrap();
@@ -2931,6 +2971,7 @@ mod tests {
         let source = DiffSource {
             schema: source_schema,
             catalog: Some(catalog),
+            canonical: None,
         };
         let generated = generate_migration_sql(&target, Some(source), &pg_config(), false).unwrap();
         assert!(!generated.has_statements, "sql: {}", generated.sql);

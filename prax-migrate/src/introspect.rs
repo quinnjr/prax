@@ -1161,7 +1161,7 @@ fn db_generated(expr: &str) -> AttributeValue {
 /// and friends their function. Anything else (`'a'::text || 'b'::text`,
 /// `nextval('s'::regclass)`, `lower('X'::text)`, `CURRENT_USER`) is kept
 /// whole as `dbgenerated("<expr>")`, which renders back verbatim.
-fn parse_postgres_default(default: &str) -> Option<AttributeValue> {
+pub(crate) fn parse_postgres_default(default: &str) -> Option<AttributeValue> {
     let trimmed = default.trim();
 
     if let Some((value, rest)) = split_quoted_literal(trimmed) {

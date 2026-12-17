@@ -140,6 +140,35 @@ pub async fn introspect_postgres_catalog(
     }
 }
 
+/// PostgreSQL's form of the schema expressions `requests` (see
+/// [`prax_migrate::canonical`]), read over a new connection to
+/// `database_url`; `schema` is the schema the introspected tables live in.
+///
+/// Returns `Ok(None)` for non-Postgres providers (and when the `postgres`
+/// feature is not compiled in).
+pub async fn canonicalize_postgres(
+    provider: &str,
+    database_url: &str,
+    schema: &str,
+    requests: &[prax_migrate::CanonicalRequest],
+) -> CliResult<Option<prax_migrate::CanonicalForms>> {
+    if !matches!(get_database_type(provider)?, DatabaseType::PostgreSQL) {
+        return Ok(None);
+    }
+    #[cfg(feature = "postgres")]
+    {
+        postgres::PostgresIntrospector::new(database_url.to_string())
+            .canonicalize(schema, requests)
+            .await
+            .map(Some)
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (database_url, schema, requests);
+        Ok(None)
+    }
+}
+
 /// Introspect a database, dispatching to the backend matching `provider`.
 ///
 /// This is the single entry point shared by `db pull` and the migration
@@ -661,6 +690,25 @@ pub mod postgres {
         ) -> CliResult<PostgresCatalog> {
             let mut client = self.connect().await?;
             Self::read_catalog_with(&mut client, schema, with_timescale).await
+        }
+
+        /// PostgreSQL's form of `requests` (see
+        /// [`prax_migrate::canonical`]), in one round trip over a new
+        /// connection; nothing is left behind (the batch rolls back).
+        ///
+        /// # Errors
+        ///
+        /// Returns the connection error, or `CliError::Database` when the
+        /// batch fails as a whole.
+        pub async fn canonicalize(
+            &self,
+            schema: &str,
+            requests: &[prax_migrate::CanonicalRequest],
+        ) -> CliResult<prax_migrate::CanonicalForms> {
+            let client = self.connect().await?;
+            prax_migrate::canonical::canonicalize(&client, schema, requests)
+                .await
+                .map_err(|e| CliError::Database(e.to_string()))
         }
 
         /// Introspect the database structure (as

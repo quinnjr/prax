@@ -296,6 +296,7 @@ impl Ts {
         let source = DiffSource {
             schema,
             catalog: Some(catalog),
+            canonical: None,
         };
         let config = Config::default_for_provider(PROVIDER);
         let migration = generate_migration_sql(&target, Some(source), &config, allow_destructive)
