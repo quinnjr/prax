@@ -985,6 +985,14 @@ fn model_index_signatures(model: &prax_schema::Model) -> std::collections::HashS
         .attributes
         .iter()
         .filter(|a| a.is("index") || a.is("unique"))
+        // An index a schema cannot declare (introspection's `unmanaged:
+        // true`) is not compared.
+        .filter(|a| {
+            !matches!(
+                a.get_arg("unmanaged"),
+                Some(prax_schema::ast::AttributeValue::Boolean(true))
+            )
+        })
         .filter_map(|attr| {
             let fields: Vec<String> = match attr.first_arg()? {
                 prax_schema::ast::AttributeValue::FieldRef(col) => vec![col.to_string()],

@@ -270,6 +270,37 @@ pub struct IndexInfo {
     /// `DROP INDEX` cannot drop.
     #[serde(default)]
     pub is_constraint: bool,
+    /// Whether any key of the index is an expression (`lower(name)`,
+    /// PostgreSQL), which `columns` does not list.
+    #[serde(default)]
+    pub has_expressions: bool,
+    /// The non-key columns the index carries (`INCLUDE (...)`, PostgreSQL),
+    /// not listed in `columns`.
+    #[serde(default)]
+    pub include: Vec<String>,
+}
+
+impl IndexInfo {
+    /// Why a Prax schema cannot declare this index as it is, when it
+    /// cannot: a key that is an expression, `INCLUDE` columns, or a column
+    /// sorted other than ascending with NULLs last. `None` when its
+    /// columns, method and options say all there is.
+    #[must_use]
+    pub fn unsupported_reason(&self) -> Option<&'static str> {
+        if self.has_expressions {
+            Some("a key that is an expression")
+        } else if !self.include.is_empty() {
+            Some("INCLUDE columns")
+        } else if self
+            .columns
+            .iter()
+            .any(|c| c.order == SortOrder::Desc || c.nulls == NullsOrder::First)
+        {
+            Some("a column sorted DESC or NULLS FIRST")
+        } else {
+            None
+        }
+    }
 }
 
 /// A column in an index.
@@ -1307,8 +1338,17 @@ fn generate_model_attributes(table: &TableInfo) -> String {
         output.push_str(&format!("    @@id([{}])\n", fields.join(", ")));
     }
 
-    // Indexes
+    // Indexes. One a schema cannot declare (an expression key, INCLUDE
+    // columns, DESC) is left out with a comment, rather than written as a
+    // different index on its plain columns.
     for idx in &table.indexes {
+        if let Some(reason) = idx.unsupported_reason().filter(|_| !idx.is_primary) {
+            output.push_str(&format!(
+                "    // index \"{}\" has {reason}, which a schema cannot declare: left out\n",
+                idx.name.replace(['\n', '\r'], " ")
+            ));
+            continue;
+        }
         if !idx.is_primary {
             let cols: Vec<_> = idx.columns.iter().map(|c| camel_case(&c.name)).collect();
             if idx.is_unique {
@@ -1627,6 +1667,57 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    fn index(name: &str, columns: &[&str]) -> IndexInfo {
+        IndexInfo {
+            name: name.into(),
+            columns: columns
+                .iter()
+                .map(|c| IndexColumn {
+                    name: (*c).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// An expression key, INCLUDE columns and a DESC or NULLS FIRST column
+    /// are what a schema cannot declare; `db pull` leaves such an index
+    /// out with a comment instead of writing another index.
+    #[test]
+    fn indexes_a_schema_cannot_declare() {
+        assert_eq!(index("plain", &["a", "b"]).unsupported_reason(), None);
+        let mut expression = index("expr", &["tenant_id"]);
+        expression.has_expressions = true;
+        assert_eq!(
+            expression.unsupported_reason(),
+            Some("a key that is an expression")
+        );
+        let mut include = index("inc", &["a"]);
+        include.include = vec!["c".into()];
+        assert_eq!(include.unsupported_reason(), Some("INCLUDE columns"));
+        let mut desc = index("desc", &["a", "c"]);
+        desc.columns[0].order = SortOrder::Desc;
+        assert!(desc.unsupported_reason().is_some());
+        let mut nulls_first = index("nf", &["a"]);
+        nulls_first.columns[0].nulls = NullsOrder::First;
+        assert!(nulls_first.unsupported_reason().is_some());
+
+        let mut db = extras_fixture();
+        db.tables[0].columns.push(ColumnInfo {
+            name: "tenant_id".into(),
+            db_type: "int4".into(),
+            ..Default::default()
+        });
+        db.tables[0].indexes = vec![expression, index("metrics_tenant", &["tenant_id"])];
+        let out = generate_prax_schema(&db);
+        assert!(
+            out.contains("// index \"expr\" has a key that is an expression"),
+            "{out}"
+        );
+        assert_eq!(out.matches("@@index([tenantId])").count(), 1, "{out}");
     }
 
     #[test]

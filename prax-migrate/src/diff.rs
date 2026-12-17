@@ -551,6 +551,12 @@ pub struct IndexDiff {
     /// differs from the database's on an otherwise identical index renames
     /// it; a derived one leaves the database's name alone.
     pub explicit_name: bool,
+    /// Whether the index is one the database has but a schema cannot
+    /// declare as it is (a key that is an expression, `INCLUDE` columns, a
+    /// DESC column, an unknown method): introspection marks it
+    /// `unmanaged: true`, with no columns. It is never compared, dropped or
+    /// recreated, and a schema index of the same name is taken to be it.
+    pub unmanaged: bool,
 }
 
 impl IndexDiff {
@@ -576,6 +582,7 @@ impl IndexDiff {
             nulls_not_distinct: false,
             constraint: false,
             explicit_name: false,
+            unmanaged: false,
         }
     }
 
@@ -1605,6 +1612,16 @@ fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
                 prax_schema::ast::AttributeValue::FieldRefList(cols) => {
                     cols.iter().map(|c| c.to_string()).collect()
                 }
+                // `[]`, as an unmanaged index is written.
+                prax_schema::ast::AttributeValue::Array(items)
+                    if items.is_empty()
+                        && matches!(
+                            attr.get_arg("unmanaged"),
+                            Some(prax_schema::ast::AttributeValue::Boolean(true))
+                        ) =>
+                {
+                    Vec::new()
+                }
                 _ => {
                     eprintln!(
                         "Warning: unexpected @@{} argument type - skipping",
@@ -1675,7 +1692,9 @@ fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
 /// - `defaultOps:` the default operator classes an introspected index uses,
 ///   one or one per column (written by introspection, not by schemas);
 /// - `constraint: true` on `@@unique`: the index is a UNIQUE constraint's
-///   (written by introspection, not by schemas).
+///   (written by introspection, not by schemas);
+/// - `unmanaged: true`: an index a schema cannot declare (written by
+///   introspection, not by schemas; see [`IndexDiff::unmanaged`]).
 fn read_index_options(
     attr: &prax_schema::ast::Attribute,
     index: &mut IndexDiff,
@@ -1792,6 +1811,11 @@ fn read_index_options(
             return Err("`constraint: true` applies to @@unique only".to_string());
         }
         Some(_) => return Err("`constraint:` must be true or false".to_string()),
+    }
+    match attr.get_arg("unmanaged") {
+        None => {}
+        Some(AttributeValue::Boolean(b)) => index.unmanaged = *b,
+        Some(_) => return Err("`unmanaged:` must be true or false".to_string()),
     }
     let hnsw = index.index_type == Some(IndexType::Hnsw);
     let ivfflat = index.index_type == Some(IndexType::IvfFlat);
@@ -2993,6 +3017,27 @@ fn diff_models(
     // database's out, and the schema's is reported, not created.
     let mut source_indexes = extract_index_diffs(source)?;
     source_indexes.retain(|i| unmanaged_index_column(source, i).is_none());
+    // An index the database has that a schema cannot declare (see
+    // [`IndexDiff::unmanaged`]) is left alone, and a schema index of its
+    // name is taken to be it: comparing would misread it.
+    let unmanaged: HashSet<String> = source_indexes
+        .iter()
+        .filter(|i| i.unmanaged)
+        .map(|i| i.name.clone())
+        .collect();
+    source_indexes.retain(|i| !i.unmanaged);
+    let declared_unmanaged = |i: &IndexDiff, warnings: &mut Vec<String>| {
+        if !unmanaged.contains(&i.name) {
+            return false;
+        }
+        warnings.push(format!(
+            "index \"{}\" on \"{}\" is declared, but the database's has a definition a \
+             prax schema cannot express, so the two are not compared: the index is left as it is",
+            i.name,
+            target.table_name(),
+        ));
+        true
+    };
     let mut target_indexes = extract_index_diffs(target)?;
     target_indexes.retain(|i| match unmanaged_index_column(target, i) {
         None => true,
@@ -3016,6 +3061,7 @@ fn diff_models(
     let added: Vec<String> = add_fields.iter().map(|f| f.column_name.clone()).collect();
     source_indexes.extend(field_unique_indexes(source, &drop_fields));
     target_indexes.extend(field_unique_indexes(target, &added));
+    target_indexes.retain(|i| !declared_unmanaged(i, warnings));
 
     let (add_indexes, drop_indexes, change_indexes, rename_indexes) =
         pair_indexes(&source_indexes, &target_indexes, canonical);
@@ -5143,6 +5189,50 @@ mod tests {
             .diff()
             .unwrap();
             assert_eq!(diff.alter_models[0].add_indexes.len(), 1);
+        }
+
+        /// An index the database has that a schema cannot declare
+        /// (`unmanaged: true`) is never dropped, changed or recreated, and
+        /// a schema index of its name is taken to be it, with a warning.
+        #[test]
+        fn unmanaged_indexes_are_left_alone() {
+            let schema = |attrs: &str| {
+                prax_schema::validate_schema(&format!(
+                    "model T {{\n id Int @id\n tenant Int\n name String\n{attrs}}}\n"
+                ))
+                .unwrap()
+            };
+            let source = schema(
+                " @@index([], map: \"t_tenant_lower_name\", unmanaged: true)\n \
+                 @@index([tenant], map: \"t_tenant\")\n",
+            );
+            // Undeclared: not dropped (the plain index on tenant is).
+            let diff = SchemaDiffer::new(schema(""))
+                .with_source(source.clone())
+                .diff()
+                .unwrap();
+            let names: Vec<&str> = diff.alter_models[0]
+                .drop_indexes
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["t_tenant"]);
+            // Declared by name: nothing to do, with a warning.
+            let diff = SchemaDiffer::new(schema(
+                " @@index([tenant], map: \"t_tenant_lower_name\")\n \
+                 @@index([tenant], map: \"t_tenant\")\n",
+            ))
+            .with_source(source)
+            .diff()
+            .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert!(
+                diff.warnings
+                    .iter()
+                    .any(|w| w.contains("\"t_tenant_lower_name\"") && w.contains("not compared")),
+                "{:?}",
+                diff.warnings
+            );
         }
 
         /// A composite foreign key is matched on its full column set (in

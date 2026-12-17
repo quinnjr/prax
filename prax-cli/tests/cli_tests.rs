@@ -4731,6 +4731,77 @@ model Thing {
         p.teardown().await;
     }
 
+    /// Indexes a schema cannot declare (a key that is an expression,
+    /// INCLUDE columns, DESC) are never read as an index on their plain
+    /// columns: undeclared, they survive `dev` untouched, with a warning
+    /// naming each; declared by name, they converge.
+    #[tokio::test]
+    async fn indexes_a_schema_cannot_declare_are_left_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |attrs: &str| {
+            format!(
+                "model Doc {{\n  id       Int    @id @auto\n  tenantId Int\n  \
+                 name     String\n  extra    Int\n{attrs}}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "SET search_path = \"{s}\"; \
+                 CREATE INDEX doc_expr ON \"Doc\" (\"tenantId\", lower(name)); \
+                 CREATE INDEX doc_lower ON \"Doc\" (lower(name)); \
+                 CREATE INDEX doc_include ON \"Doc\" (\"tenantId\") INCLUDE (extra); \
+                 CREATE UNIQUE INDEX doc_desc ON \"Doc\" (\"tenantId\" DESC, name);",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        let doc_indexes = || async {
+            let mut defs = index_defs(&p).await;
+            defs.retain(|_, def| def.contains(".\"Doc\" "));
+            defs
+        };
+        let before = doc_indexes().await;
+        assert_eq!(before.len(), 5, "{before:#?}");
+        let warned = || {
+            predicate::str::contains(
+                "index \"doc_expr\" on \"Doc\" has a key that is an expression",
+            )
+            .and(predicate::str::contains("\"doc_lower\""))
+            .and(predicate::str::contains(
+                "index \"doc_include\" on \"Doc\" has INCLUDE columns",
+            ))
+            .and(predicate::str::contains(
+                "index \"doc_desc\" on \"Doc\" has a column sorted DESC or NULLS FIRST",
+            ))
+        };
+        for _ in 0..2 {
+            p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains("No changes").and(warned()))
+                // The event log's own DESC indexes are not the schema's.
+                .stdout(predicate::str::contains("_prax_migrations").not());
+            assert_eq!(doc_indexes().await, before);
+        }
+        assert_eq!(p.migration_dirs().len(), 1);
+
+        // Declared by name (as its plain column, which a schema can say):
+        // the database's is taken to be it.
+        p.schema_file(&schema(
+            "  @@index([tenantId], map: \"doc_expr\")\n  @@index([tenantId], map: \"doc_include\")\n",
+        ));
+        dev_no_op(&p);
+        assert_eq!(doc_indexes().await, before);
+        assert_eq!(p.migration_dirs().len(), 1);
+        p.teardown().await;
+    }
+
     /// The unique a composite foreign key references (`@@unique([id,
     /// slug])`) is not recreated either: `dev` fails before writing
     /// anything, naming the foreign key.

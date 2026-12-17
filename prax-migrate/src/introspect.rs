@@ -233,6 +233,12 @@ pub struct IndexInfo {
     /// Whether the index is a UNIQUE constraint's (PostgreSQL), which
     /// `DROP INDEX` cannot drop.
     pub is_constraint: bool,
+    /// Why a schema cannot declare the index as it is (a key that is an
+    /// expression, `INCLUDE` columns, a DESC column), when it cannot:
+    /// `columns` then does not describe it, so it is not compared at all.
+    /// The schema built from it marks it `unmanaged`, and the differ never
+    /// drops, changes or recreates it.
+    pub unsupported: Option<String>,
 }
 
 /// Trait for database introspection.
@@ -515,15 +521,42 @@ impl SchemaBuilder {
                 continue;
             }
 
-            // An index whose method prax does not know (an extension's
-            // `bloom`, ...) cannot be declared: leave it out, as an index on
-            // a column prax cannot manage is.
+            // An index a schema cannot declare as it is (an expression key,
+            // INCLUDE columns, DESC, or a method prax does not know, such as
+            // an extension's `bloom`) is kept as `unmanaged`: read as its
+            // plain columns it would be a different index, so it is never
+            // compared, and the differ neither drops nor recreates it (nor
+            // creates a schema index of the same name).
             let method = index.index_method.to_ascii_lowercase();
-            if prax_schema::ast::IndexType::from_str(&method).is_none() {
+            let unmanaged = match &index.unsupported {
+                Some(reason) => Some(reason.clone()),
+                None if prax_schema::ast::IndexType::from_str(&method).is_none() => {
+                    Some(format!("method `{method}`"))
+                }
+                None => None,
+            };
+            if let Some(reason) = unmanaged {
                 warnings.push(format!(
-                    "index \"{}\" on \"{}\" uses method `{method}`, which prax does not \
-                     manage; it is left as is",
+                    "index \"{}\" on \"{}\" has {reason}, which a prax schema cannot \
+                     declare: migrations leave it as it is",
                     index.name, table.name
+                ));
+                model.attributes.push(Attribute::new(
+                    Ident::new("index", span),
+                    vec![
+                        AttributeArg::positional(AttributeValue::FieldRefList(Vec::new()), span),
+                        AttributeArg::named(
+                            Ident::new("map", span),
+                            AttributeValue::String(index.name.clone()),
+                            span,
+                        ),
+                        AttributeArg::named(
+                            Ident::new("unmanaged", span),
+                            AttributeValue::Boolean(true),
+                            span,
+                        ),
+                    ],
+                    span,
                 ));
                 continue;
             }
@@ -2019,6 +2052,11 @@ mod tests {
                         default_opclasses: vec!["text_ops".into()],
                         ..index("docs_code_key", "code", "btree")
                     },
+                    // `(code, lower(email))`, read as its plain column.
+                    IndexInfo {
+                        unsupported: Some("a key that is an expression".into()),
+                        ..index("docs_code_lower_email", "code", "btree")
+                    },
                 ],
             );
         let result = builder.build().unwrap();
@@ -2066,7 +2104,33 @@ mod tests {
         assert!(
             matches!(email.get_arg("nulls"), Some(AttributeValue::Ident(n)) if n.as_str() == "NotDistinct")
         );
-        assert!(docs.attributes.iter().all(|a| !named(a, "docs_bloom")));
+        // One a schema cannot declare is kept, unmanaged and without
+        // columns (never as an index on `code`), with a warning naming it.
+        for (name, reason) in [
+            ("docs_bloom", "`bloom`"),
+            ("docs_code_lower_email", "a key that is an expression"),
+        ] {
+            let kept = attr("index", name);
+            assert!(
+                matches!(
+                    kept.get_arg("unmanaged"),
+                    Some(AttributeValue::Boolean(true))
+                ),
+                "{kept:?}"
+            );
+            assert!(
+                matches!(kept.first_arg(), Some(AttributeValue::FieldRefList(c)) if c.is_empty()),
+                "{kept:?}"
+            );
+            assert!(
+                result
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains(&format!("\"{name}\"")) && w.contains(reason)),
+                "{:?}",
+                result.warnings
+            );
+        }
         // A plain single-column unique (its operator class the default)
         // stays a field-level @unique.
         assert!(docs.attributes.iter().all(|a| !named(a, "docs_code_key")));

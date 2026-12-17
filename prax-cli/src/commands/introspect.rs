@@ -26,7 +26,7 @@ use prax_query::introspection::EnumInfo;
 #[cfg(feature = "mysql")]
 use prax_query::introspection::NormalizedType;
 #[cfg(feature = "postgres")]
-use prax_query::introspection::ViewInfo;
+use prax_query::introspection::{NullsOrder, ViewInfo};
 use prax_query::sql::DatabaseType;
 
 use crate::config::Config;
@@ -1018,9 +1018,12 @@ pub mod postgres {
 
             // Each key column's operator class (`indclass` is indexed like
             // `indkey`) and whether it is its type's default; the storage
-            // parameters; whether a UNIQUE constraint owns the index; and
+            // parameters; whether a UNIQUE constraint owns the index;
             // `NULLS NOT DISTINCT` (PostgreSQL 15+: read through `to_jsonb`
-            // so older servers report false).
+            // so older servers report false); whether a key is an
+            // expression (an index of expressions only has one row, with no
+            // column); whether each column is a key or an INCLUDE one; and
+            // its sort options (`indoption`: 1 DESC, 2 NULLS FIRST).
             let idx_sql = "SELECT \
                     i.relname as index_name, \
                     a.attname as column_name, \
@@ -1036,13 +1039,19 @@ pub mod postgres {
                         as nulls_not_distinct, \
                     EXISTS (SELECT 1 FROM pg_constraint co \
                         WHERE co.conindid = ix.indexrelid AND co.conrelid = ix.indrelid \
-                          AND co.contype = 'u') as is_constraint \
+                          AND co.contype = 'u') as is_constraint, \
+                    ix.indexprs IS NOT NULL as has_expressions, \
+                    COALESCE(array_position(ix.indkey, a.attnum) < ix.indnkeyatts, true) \
+                        as is_key, \
+                    COALESCE(ix.indoption[array_position(ix.indkey, a.attnum)], 0)::int4 \
+                        as sort_option \
                  FROM pg_index ix \
                  JOIN pg_class t ON t.oid = ix.indrelid \
                  JOIN pg_class i ON i.oid = ix.indexrelid \
                  JOIN pg_namespace n ON n.oid = t.relnamespace \
                  JOIN pg_am am ON i.relam = am.oid \
-                 JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) \
+                 LEFT JOIN pg_attribute a \
+                    ON a.attrelid = t.oid AND a.attnum > 0 AND a.attnum = ANY(ix.indkey) \
                  LEFT JOIN pg_opclass oc \
                     ON oc.oid = ix.indclass[array_position(ix.indkey, a.attnum)] \
                  WHERE n.nspname = $1 \
@@ -1159,7 +1168,7 @@ pub mod postgres {
                 let mut idx_map: HashMap<String, IndexInfo> = HashMap::new();
                 for idx_row in indexes_by_table.remove(&table.name).unwrap_or_default() {
                     let idx_name: String = idx_row.get(0);
-                    let col_name: String = idx_row.get(1);
+                    let col_name: Option<String> = idx_row.get(1);
                     let is_unique: bool = idx_row.get(2);
                     let is_primary: bool = idx_row.get(3);
                     let idx_type: Option<String> = idx_row.try_get(4).ok();
@@ -1169,6 +1178,9 @@ pub mod postgres {
                     let options: String = idx_row.try_get(9).unwrap_or_default();
                     let nulls_not_distinct: bool = idx_row.try_get(10).unwrap_or(false);
                     let is_constraint: bool = idx_row.try_get(11).unwrap_or(false);
+                    let has_expressions: bool = idx_row.try_get(12).unwrap_or(false);
+                    let is_key: bool = idx_row.try_get(13).unwrap_or(true);
+                    let sort_option: i32 = idx_row.try_get(14).unwrap_or(0);
 
                     let idx = idx_map
                         .entry(idx_name.clone())
@@ -1186,14 +1198,31 @@ pub mod postgres {
                                 .filter(|o| !o.is_empty())
                                 .map(str::to_string)
                                 .collect(),
+                            has_expressions,
+                            include: Vec::new(),
                         });
 
+                    let Some(col_name) = col_name else {
+                        continue;
+                    };
+                    if !is_key {
+                        idx.include.push(col_name);
+                        continue;
+                    }
                     idx.columns.push(IndexColumn {
                         name: col_name,
-                        order: SortOrder::Asc,
+                        order: if sort_option & 1 != 0 {
+                            SortOrder::Desc
+                        } else {
+                            SortOrder::Asc
+                        },
+                        nulls: if sort_option & 2 != 0 {
+                            NullsOrder::First
+                        } else {
+                            NullsOrder::Last
+                        },
                         opclass,
                         opclass_is_default,
-                        ..Default::default()
                     });
                 }
 

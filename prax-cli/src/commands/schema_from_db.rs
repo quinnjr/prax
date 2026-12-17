@@ -314,6 +314,7 @@ fn map_indexes(indexes: &[IndexInfo], table_name: &str) -> Vec<MigrateIndex> {
                 nulls_not_distinct: idx.nulls_not_distinct,
                 options: idx.options.clone(),
                 is_constraint: idx.is_constraint,
+                unsupported: idx.unsupported_reason().map(str::to_string),
             }
         })
         .collect()

@@ -1333,7 +1333,11 @@ const vectorOpsTable = [
           key references is not recreated: <code>dev</code> stops, naming the foreign key).
           Removing an <code>@@index</code>, <code>@@unique</code> or <code>@unique</code> drops it
           without <code>--allow-destructive</code> (an index holds no data), and the rollback
-          recreates it from the database's definition. Two
+          recreates it from the database's definition. An index the database has that a schema
+          cannot declare (a key that is an expression such as <code>lower(name)</code>,
+          <code>INCLUDE</code> columns, a <code>DESC</code> or <code>NULLS FIRST</code> column, a
+          method prax does not know) is never compared: <code>dev</code> leaves it as it is and
+          warns, naming it; a schema index of the same name is taken to be it. Two
           indexes on the same columns are two indexes, each with a name of its own: two
           declarations whose names clash (<code>@@index([name])</code> and
           <code>@@index([name], type: Gin, ops: gin_trgm_ops)</code> both derive
