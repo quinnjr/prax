@@ -947,21 +947,36 @@ pub mod postgres {
                 pks_by_table.entry(table_name).or_default().push(pk_row);
             }
 
+            // One row per column pair of each foreign key, in key order,
+            // read from `pg_constraint`: `information_schema`'s
+            // `constraint_column_usage` has no column order, so joining it
+            // to `key_column_usage` paired every column of a composite key
+            // with every referenced one (and matched constraint names across
+            // schemas).
             let fk_sql = "SELECT \
-                    tc.constraint_name, \
-                    kcu.column_name, \
-                    ccu.table_name as referenced_table, \
-                    ccu.table_schema as referenced_schema, \
-                    ccu.column_name as referenced_column, \
-                    rc.delete_rule, \
-                    rc.update_rule, \
-                    tc.table_name \
-                 FROM information_schema.table_constraints tc \
-                 JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name \
-                 JOIN information_schema.constraint_column_usage ccu ON ccu.constraint_name = tc.constraint_name \
-                 JOIN information_schema.referential_constraints rc ON rc.constraint_name = tc.constraint_name \
-                 WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1 \
-                 ORDER BY tc.table_name, tc.constraint_name, kcu.ordinal_position";
+                    c.conname::text AS constraint_name, \
+                    a.attname::text AS column_name, \
+                    rt.relname::text AS referenced_table, \
+                    rn.nspname::text AS referenced_schema, \
+                    ra.attname::text AS referenced_column, \
+                    CASE c.confdeltype WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE' \
+                        WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' \
+                        ELSE 'NO ACTION' END AS delete_rule, \
+                    CASE c.confupdtype WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE' \
+                        WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' \
+                        ELSE 'NO ACTION' END AS update_rule, \
+                    t.relname::text AS table_name \
+                 FROM pg_constraint c \
+                 JOIN pg_class t ON t.oid = c.conrelid \
+                 JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 JOIN pg_class rt ON rt.oid = c.confrelid \
+                 JOIN pg_namespace rn ON rn.oid = rt.relnamespace \
+                 CROSS JOIN LATERAL unnest(c.conkey, c.confkey) \
+                    WITH ORDINALITY AS k(attnum, refattnum, ord) \
+                 JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum \
+                 JOIN pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = k.refattnum \
+                 WHERE c.contype = 'f' AND n.nspname = $1 \
+                 ORDER BY t.relname, c.conname, k.ord";
             let fk_rows = client
                 .query(fk_sql, &[&schema_name])
                 .await

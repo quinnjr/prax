@@ -4714,6 +4714,40 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The unique a composite foreign key references (`@@unique([id,
+    /// slug])`) is not recreated either: `dev` fails before writing
+    /// anything, naming the foreign key.
+    #[tokio::test]
+    async fn a_unique_a_composite_foreign_key_references_is_not_recreated() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |nulls: &str| {
+            format!(
+                "model Org {{\n  id      Int      @id @auto\n  slug    String\n  \
+                 members Member[]\n  @@unique([id, slug]{nulls})\n}}\n\n\
+                 model Member {{\n  id      Int    @id @auto\n  orgId   Int\n  \
+                 orgSlug String\n  \
+                 org     Org    @relation(fields: [orgId, orgSlug], references: [id, slug], \
+                 map: \"member_org_fk\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        dev_no_op(&p);
+        p.schema_file(&schema(", nulls: NotDistinct"));
+        p.prax(&["migrate", "dev", "--name", "nulls", "--skip-seed"])
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("\"uq_Org_id_slug\"")
+                    .and(predicate::str::contains("foreign key \"member_org_fk\"")),
+            );
+        assert_eq!(p.migration_dirs().len(), 1);
+        p.teardown().await;
+    }
+
     /// When `dev` cannot apply the migration it just generated, it removes
     /// that directory (only that one) and shows the SQL; `status` and
     /// `deploy` then do not report the failed id as missing on disk.

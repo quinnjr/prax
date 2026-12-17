@@ -5145,6 +5145,31 @@ mod tests {
             assert_eq!(diff.alter_models[0].add_indexes.len(), 1);
         }
 
+        /// A composite foreign key is matched on its full column set (in
+        /// any order) against the unique it references.
+        #[test]
+        fn a_unique_a_composite_foreign_key_references_is_not_recreated() {
+            let schema = |unique: &str| {
+                prax_schema::validate_schema(&format!(
+                    "model Org {{\n id Int @id\n slug String\n {unique}\n members Member[]\n}}\n\
+                     model Member {{\n id Int @id\n orgId Int\n orgSlug String\n \
+                     org Org @relation(fields: [orgSlug, orgId], references: [slug, id], \
+                     map: \"member_org_fk\")\n}}\n"
+                ))
+                .unwrap()
+            };
+            let error = SchemaDiffer::new(schema(
+                "@@unique([id, slug], map: \"org_key\", nulls: NotDistinct)",
+            ))
+            .with_source(schema(
+                "@@unique([id, slug], map: \"org_key\", constraint: true)",
+            ))
+            .diff()
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("foreign key \"member_org_fk\""), "{error}");
+        }
+
         /// A field-level `@unique` and a single-column `@@unique` are the
         /// same UNIQUE constraint; adding or removing `@unique` on an
         /// existing column is a change of the table.
