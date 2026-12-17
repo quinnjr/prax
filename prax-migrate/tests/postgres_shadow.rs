@@ -165,8 +165,11 @@ async fn cleanup_all_drops_every_shadow() {
         ShadowDatabaseManager::new(ShadowConfig::new(url).with_prefix(prefix.clone()));
 
     let mut shadows = vec![manager.create_shadow(), manager.create_shadow()];
-    // Same prefix but never registered with the manager: still a shadow.
-    let orphan = format!("{prefix}orphan");
+    // Same prefix and generated shape (`{prefix}{hex}_{hex}`), but never
+    // registered with the manager: still a shadow.
+    let orphan = format!("{prefix}19b2c3d4e5f_a1b2c3");
+    // Carries the prefix but not the generated shape: not a shadow.
+    let prefixed = format!("{prefix}production");
     // Does not match the prefix, but would match it if `_` were a LIKE
     // wildcard (`_prax...` vs `xprax...`); plus an unrelated database.
     let lookalike = format!("x{}lookalike", &prefix[1..]);
@@ -179,7 +182,7 @@ async fn cleanup_all_drops_every_shadow() {
         for shadow in &mut shadows {
             shadow.create().await.expect("create shadow");
         }
-        for extra in [&orphan, &lookalike, &unrelated] {
+        for extra in [&orphan, &prefixed, &lookalike, &unrelated] {
             admin
                 .batch_execute(&format!("CREATE DATABASE \"{extra}\""))
                 .await
@@ -192,6 +195,10 @@ async fn cleanup_all_drops_every_shadow() {
             assert!(!db_exists(&admin, shadow.name()).await, "{}", shadow.name());
         }
         assert!(!db_exists(&admin, &orphan).await);
+        assert!(
+            db_exists(&admin, &prefixed).await,
+            "a prefixed database without the generated shape must survive"
+        );
         assert!(
             db_exists(&admin, &lookalike).await,
             "lookalike must survive"
@@ -206,7 +213,7 @@ async fn cleanup_all_drops_every_shadow() {
     for shadow in &shadows {
         force_drop(&admin, shadow.name()).await;
     }
-    for extra in [&orphan, &lookalike, &unrelated] {
+    for extra in [&orphan, &prefixed, &lookalike, &unrelated] {
         force_drop(&admin, extra).await;
     }
     result

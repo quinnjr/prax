@@ -162,7 +162,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   as the connect timeout, set no statement timeout unless
   `ShadowConfig::with_statement_timeout` (`statement_timeout_seconds`) asks
   for one, as deploy does, and mark the shadows `cleanup_all` drops as
-  `Dropped`. `ShadowConfig::validate_base_url`.
+  `Dropped`. `cleanup_all` (and `ShadowDatabaseManager::is_shadow_database`)
+  match only names of the generated shape, `{prefix}{hex}_{hex}`, so a
+  prefix such as `app` never matches `app_production`. `ShadowConfig::validate_base_url`.
 - **postgres**: `PgEngine::batch_execute`, `connect_standalone`, and
   SQLSTATE on `QueryError` via `QueryError::sqlstate()`.
   `connect_standalone` logs a driver error that ends the connection.

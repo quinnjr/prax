@@ -33,7 +33,8 @@
 //! Database names are interpolated into DDL, so every name is validated
 //! (ASCII letters, digits and `_`, at most 63 bytes) and double-quoted.
 //! `cleanup_all` drops only databases whose name starts with the
-//! configured prefix, compared literally (not as a `LIKE` pattern).
+//! configured prefix, compared literally (not as a `LIKE` pattern), and
+//! continues in the generated shape (`{prefix}{hex}_{hex}`).
 //!
 //! Without the `postgres` feature the lifecycle operations return
 //! [`MigrationError::ExecutionUnavailable`] instead of reporting success.
@@ -747,13 +748,15 @@ impl ShadowDatabaseManager {
         shadow
     }
 
-    /// Drop every database on the server whose name starts with this
-    /// config's prefix.
+    /// Drop every database on the server whose name has the shape of a
+    /// generated shadow name: this config's prefix, then `{hex}_{hex}` (see
+    /// [`is_shadow_database`](Self::is_shadow_database)).
     ///
     /// The prefix is validated and compared literally, never as a `LIKE`
     /// pattern; the admin database and template databases are never dropped.
-    /// Databases the manager did not create but that carry the prefix (left
-    /// over from a crashed run) are dropped too.
+    /// Databases the manager did not create but that carry the prefix and
+    /// shape (left over from a crashed run) are dropped too; one with the
+    /// prefix but another shape (`app_production` for prefix `app`) is not.
     ///
     /// A [`ShadowDatabase`] from this manager's
     /// [`create_shadow`](Self::create_shadow) reports `Dropped` afterwards.
@@ -782,8 +785,8 @@ impl ShadowDatabaseManager {
             let mut first_error = None;
             for row in rows {
                 let name: String = row.get(0);
-                // Defence in depth: never interpolate or drop a name that
-                // does not match the prefix or fails validation.
+                // Only generated shadow names (prefix plus `{hex}_{hex}`),
+                // and never a name that fails validation.
                 if !self.is_shadow_database(&name) || pg::validate_name(&name).is_err() {
                     continue;
                 }
@@ -829,9 +832,25 @@ impl ShadowDatabaseManager {
         &self.active_shadows
     }
 
-    /// Check if a database name looks like a shadow database.
+    /// Whether `name` has the shape of a name
+    /// [`ShadowConfig::generate_name`] produces: the prefix, then lowercase
+    /// hex digits, `_`, and lowercase hex digits (`{prefix}{hex}_{hex}`).
+    ///
+    /// The prefix alone is not enough, so a prefix such as `app` never
+    /// matches a database such as `app_production`.
     pub fn is_shadow_database(&self, name: &str) -> bool {
-        name.starts_with(&self.config.prefix)
+        let Some(rest) = name.strip_prefix(&self.config.prefix) else {
+            return false;
+        };
+        let is_hex = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        match rest.split_once('_') {
+            Some((timestamp, random)) => is_hex(timestamp) && is_hex(random),
+            None => false,
+        }
     }
 }
 
@@ -1357,6 +1376,30 @@ mod tests {
         assert!(manager.is_shadow_database(shadow1.name()));
         assert!(manager.is_shadow_database(shadow2.name()));
         assert!(!manager.is_shadow_database("regular_db"));
+    }
+
+    #[test]
+    fn shadow_names_need_the_generated_shape() {
+        let config = ShadowConfig::new("postgresql://localhost").with_prefix("app");
+        let generated = config.generate_name();
+        let manager = ShadowDatabaseManager::new(config);
+        assert!(manager.is_shadow_database(&generated), "{generated}");
+        assert!(manager.is_shadow_database("app19b2c3d4e5f_a1b2c3"));
+        // The prefix alone is not enough.
+        for lookalike in [
+            "app",
+            "app_production",
+            "appproduction",
+            "app19b2c3d4e5f",
+            "app19b2c3d4e5f_",
+            "app_19b2c3d4e5f_a1",
+            "app19b2c3d4e5f_a1_b2",
+            "app19B2C3_a1",
+            "app19b2c3_a1x",
+            "xapp19b2c3_a1",
+        ] {
+            assert!(!manager.is_shadow_database(lookalike), "{lookalike}");
+        }
     }
 
     #[test]
