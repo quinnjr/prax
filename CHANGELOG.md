@@ -172,6 +172,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (unique, foreign key and check violations) the server reports, so a
   failed `migrate dev` apply reads "Invalid input for email: ERROR 23502:
   column \"email\" of relation ... contains null values".
+- **query**: `prax_query::tenant::UnverifiedJwtClaimExtractor` is now
+  exported (only its `JwtClaimExtractor` alias was reachable), and the
+  crate's docs build with `RUSTDOCFLAGS="-D warnings"` (broken intra-doc
+  links and unescaped generics in doc comments fixed).
 - **cli**: colored output honours `NO_COLOR` (and `FORCE_COLOR` /
   `CLICOLOR_FORCE`), and is plain when stdout/stderr is not a terminal.
 - **docs**: the `prax-migrate` README lists the real `prax migrate`

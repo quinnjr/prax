@@ -50,9 +50,9 @@ pub struct JsonPath {
 pub enum PathSegment {
     /// Field access (e.g., .name).
     Field(String),
-    /// Array index access (e.g., [0]).
+    /// Array index access (e.g., `[0]`).
     Index(i64),
-    /// Array wildcard (e.g., [*]).
+    /// Array wildcard (e.g., `[*]`).
     Wildcard,
     /// Recursive descent (e.g., ..).
     RecursiveDescent,

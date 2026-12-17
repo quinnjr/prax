@@ -798,7 +798,7 @@ pub fn in_str<const N: usize>(field: &'static str, values: [&'static str; N]) ->
 /// # Performance
 ///
 /// - `DirectSql::write_sql`: ~10ns for any size (only SQL generation, no value allocation)
-/// - `TypedFilter::into_filter`: O(n) allocation (creates Vec<FilterValue>)
+/// - `TypedFilter::into_filter`: O(n) allocation (creates `Vec<FilterValue>`)
 ///
 /// # Example
 ///
