@@ -2064,7 +2064,7 @@ mod migrate_e2e {
 
     /// `migrate status` names migrations by directory, and an applied
     /// migration whose directory is gone is warned about and fails status
-    /// (exit code 5), as deploy warns about it.
+    /// (exit code 5); deploy warns about it and exits 0.
     #[tokio::test]
     async fn status_names_directories_and_fails_on_a_missing_one() {
         let Some(url) = e2e_url() else { return };
@@ -2097,6 +2097,14 @@ mod migrate_e2e {
             .unwrap();
         assert!(line.contains("migration directory is missing"), "{line}");
         assert!(!line.contains("20260101000000_"), "{line}");
+        // deploy applies what is pending and exits 0, warning about the
+        // missing directory: status is the gate.
+        p.prax(&["migrate", "deploy"]).assert().success().stdout(
+            predicate::str::contains("Applied 20260103000000").and(predicate::str::contains(
+                "applied migration '20260101000000' has no migration directory",
+            )),
+        );
+        p.prax(&["migrate", "status"]).assert().code(5);
         p.teardown().await;
     }
 

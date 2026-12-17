@@ -313,8 +313,10 @@ sql = "up.sql"
             directory, and on each existing database run
             <code>prax migrate resolve &lt;squashed&gt; --applied</code> so it is recorded without
             running. New databases run it.</li>
-          <li>Delete the old directories. <code>status</code> then fails and <code>deploy</code> and
-            <code>dev</code> warn that applied migrations have no directory.</li>
+          <li>Delete the old directories. <code>status</code> then fails (exit code 5) and
+            <code>deploy</code> and <code>dev</code> warn that applied migrations have no
+            directory, but still exit 0: <code>status</code> is the check a pipeline should
+            gate on.</li>
           <li>For each deleted migration, run <code>prax migrate resolve &lt;id&gt; --removed
             --reason "squashed"</code> once, against a database that applied it. This adds a
             <code>removed</code> entry to <code>resolutions.toml</code>. Commit that file: with it,
@@ -371,7 +373,7 @@ sql = "up.sql"
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate deploy</code></td>
-                <td class="py-3 px-4">Apply pending migrations; <code>--dry-run</code> shows what would run. Rust data steps must be applied from the application</td>
+                <td class="py-3 px-4">Apply pending migrations; <code>--dry-run</code> shows what would run. Rust data steps must be applied from the application. An applied migration whose directory is missing only draws a warning: deploy still exits 0 (<code>status</code> exits 5 for it, so gate on <code>status</code>)</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate status</code></td>
