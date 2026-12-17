@@ -377,8 +377,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   prax-query, `introspection::IndexInfo` gains `nulls_not_distinct`,
   `options` and `is_constraint`, and `IndexColumn` gains `opclass` and
   `opclass_is_default`. Code building these by hand needs the fields.
+- **migrate**: `ModelAlterDiff` gains `rename_indexes: Vec<IndexChange>`
+  and now derives `Default`; `IndexDiff` gains `explicit_name` and
+  `unmanaged`; `introspect::IndexInfo` gains `unsupported`;
+  `MigrationStatus` gains `pending_adoption`. In prax-query,
+  `introspection::IndexInfo` gains `has_expressions` and `include`. Code
+  building these by hand needs the fields.
+- **migrate**: dropping an `@@index`, `@@unique` or `@unique` is no longer
+  held back for `--allow-destructive` (an index holds no data), and every
+  dialect's down migration recreates it from the database's definition
+  instead of marking the migration irreversible.
+- **migrate**: two indexes of a table whose names clash (two
+  `@@index([name])` with different options derive `idx_<Model>_name`; also
+  `@@unique`, `@unique` and explicit names) are an error from `migrate dev`,
+  `migrate diff` and `prax validate`, naming both declarations; set `map:`
+  on one of them. Such a schema used to keep only one of the indexes.
 
 ### Added
+
+- **migrate**: an explicit `map:`/`name:` (or `@unique(map:)`) that differs
+  from the database's name on an otherwise identical index renames it
+  (`ALTER INDEX ... RENAME TO`, or `RENAME CONSTRAINT` for a UNIQUE
+  constraint's), undone by the down; a name it frees can be taken by
+  another index in the same migration. `extensions_created_by` and
+  `index_name_conflicts` are public.
 
 - **migrate**: `@@index` / `@@unique` options on PostgreSQL, end to end
   (generated, introspected, compared, recreated when changed): `type:`
@@ -513,6 +535,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   event log's schema it drops.
 
 ### Fixed
+
+- **migrate**: declared datasource extensions are written into a migration
+  unless an existing migration file creates them, even when the development
+  database already has them installed, so `migrate reset` and a fresh
+  database rebuild from the files (they failed with `type "vector" does not
+  exist`).
+- **migrate**: within a migration, PostgreSQL drops foreign keys and
+  indexes (across every table) before changing columns, and creates them
+  after: a type change whose old index's operator class does not fit the
+  new type, and a relation dropped with the unique it referenced, apply.
+- **migrate**: introspection no longer reads an index as a different one: a
+  key that is an expression, `INCLUDE` columns and DESC/NULLS FIRST columns
+  are read, and such an index (or one of an unknown method) is left as it
+  is with a warning naming it, never compared, dropped or recreated; a
+  schema index of its name is taken to be it. `db pull` leaves it out with
+  a comment.
+- **cli**: composite foreign keys are introspected column by column (they
+  read as every column paired with every referenced one), so a unique a
+  composite foreign key references is not recreated: `dev` stops, naming
+  the foreign key, instead of failing at apply with 2BP01.
+- **cli**: `migrate status` shows the baseline of a legacy table not yet
+  adopted as "Adopt pending (baseline)", not "Applied".
+- **cli**: only a read that gave up waiting for a lock (SQLSTATE 55P03) is
+  reported as a locked table; other failures (a `statement_timeout`, ...)
+  surface with PostgreSQL's message. It exits with 1, as the README now
+  says.
 
 - **migrate**: a single-column `@@unique` converges (the second `dev`
   failed with 42P07: the database's constraint reads back as a field-level
