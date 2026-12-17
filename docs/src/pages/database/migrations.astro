@@ -76,6 +76,13 @@ baseline = "20261216000000_baseline"                  # id or directory name; it
                                                       # migration.toml needs baseline = true
 legacy_objects = [{ trigger = "users_credential_epoch", table = "users" }]`;
 
+const removedExample = `# prax/migrations/resolutions.toml (written by \`prax migrate resolve <id> --removed\`)
+[resolutions.20240101000000]
+migration_id = "20240101000000"
+action = { type = "removed" }
+reason = "squashed into 20260301000000_baseline"
+created_at = "2026-03-01T00:00:00Z"`;
+
 const migrationFiles = `prax/
 ├── schema.prax          # Your schema definition
 └── migrations/          # Migration directory
@@ -217,7 +224,7 @@ sql = "up.sql"
           <code>PRAX_MIGRATE_LOCK_RETRIES</code> override <code>lock_timeout_ms</code> and
           <code>lock_retries</code> (an invalid value is ignored with a warning). A
           <code>resolutions.toml</code> in the migrations directory is honoured by every command
-          (skip, baseline, rename, accept-checksum and force-apply entries). A force-apply entry
+          (skip, baseline, rename, accept-checksum, force-apply and removed entries). A force-apply entry
           re-runs a changed applied migration from its first step; if that re-run fails part-way,
           the next deploy resumes after the steps it completed. A rename entry's
           <code>migration_id</code> is the id the history records the migration under; its
@@ -253,6 +260,28 @@ sql = "up.sql"
             an empty SQL step (only whitespace or comments) is refused.</li>
         </ul>
         <CodeBlock code={manifestExample} lang="toml" />
+      </section>
+
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Squashing migrations</h2>
+        <p class="text-muted mb-4">
+          To replace old migrations with one that creates the same schema:
+        </p>
+        <ol class="list-decimal pl-6 text-muted mb-4 space-y-2">
+          <li>Deploy the old migrations to every database first.</li>
+          <li>Add the squashed migration (for example the DDL <code>prax migrate diff</code> prints)
+            in a new directory, and on each existing database run
+            <code>prax migrate resolve &lt;squashed&gt; --applied</code> so it is recorded without
+            running. New databases run it.</li>
+          <li>Delete the old directories. <code>status</code> then fails and <code>deploy</code> and
+            <code>dev</code> warn that applied migrations have no directory.</li>
+          <li>For each deleted migration, run <code>prax migrate resolve &lt;id&gt; --removed
+            --reason "squashed"</code> once, against a database that applied it. This adds a
+            <code>removed</code> entry to <code>resolutions.toml</code>. Commit that file: with it,
+            <code>status</code> exits 0 and <code>deploy</code> stops warning. A removed migration
+            cannot be rolled back.</li>
+        </ol>
+        <CodeBlock code={removedExample} lang="toml" />
       </section>
 
       <section>
@@ -293,7 +322,7 @@ sql = "up.sql"
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate resolve</code></td>
-                <td class="py-3 px-4">Mark a migration applied (<code>--applied</code>) or rolled back (<code>--rolled-back</code>) without running it, or accept a changed migration's checksum (<code>--checksum</code>); records <code>--reason</code></td>
+                <td class="py-3 px-4">Mark a migration applied (<code>--applied</code>) or rolled back (<code>--rolled-back</code>) without running it, accept a changed migration's checksum (<code>--checksum</code>), or acknowledge that an applied migration's directory was removed on purpose (<code>--removed</code>, see Squashing migrations); records <code>--reason</code></td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate history</code></td>

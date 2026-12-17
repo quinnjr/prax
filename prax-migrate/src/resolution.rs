@@ -7,6 +7,8 @@
 //! - Renamed migrations (a migration directory whose id differs from the id
 //!   the history recorded it under)
 //! - Skipped migrations (intentionally skip certain migrations)
+//! - Removed migrations (applied migrations whose directories were deleted
+//!   on purpose, e.g. squashed into a baseline)
 //!
 //! # Example
 //!
@@ -330,6 +332,17 @@ impl ResolutionConfig {
             .unwrap_or(false)
     }
 
+    /// Check if an applied migration's directory was removed on purpose
+    /// (a [`ResolutionAction::Removed`] entry), so its absence on disk is
+    /// not reported.
+    ///
+    /// Expired resolutions are not honored.
+    pub fn is_removed(&self, migration_id: &str) -> bool {
+        self.get(migration_id)
+            .map(|r| !r.is_expired() && matches!(r.action, ResolutionAction::Removed))
+            .unwrap_or(false)
+    }
+
     /// Check if a migration is force-applied.
     ///
     /// Expired resolutions are not honored and do not force apply.
@@ -483,6 +496,7 @@ impl ResolutionConfig {
                 ResolutionAction::Rename { .. } => counts.renamed += 1,
                 ResolutionAction::ResolveConflict { .. } => counts.conflicts_resolved += 1,
                 ResolutionAction::ForceApply => counts.force_applied += 1,
+                ResolutionAction::Removed => counts.removed += 1,
             }
         }
 
@@ -635,6 +649,23 @@ impl Resolution {
         }
     }
 
+    /// Create a resolution acknowledging that applied migration
+    /// `migration_id` has no directory any more on purpose: it was squashed
+    /// into another migration (a baseline), or deleted once every database
+    /// had applied it. Status no longer reports it as missing, and deploy no
+    /// longer warns about it; it cannot be rolled back.
+    pub fn removed(migration_id: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            migration_id: migration_id.into(),
+            action: ResolutionAction::Removed,
+            reason: reason.into(),
+            created_at: OffsetDateTime::now_utc(),
+            created_by: None,
+            expires_at: None,
+            metadata: HashMap::new(),
+        }
+    }
+
     /// Set who created this resolution.
     pub fn with_author(mut self, author: impl Into<String>) -> Self {
         self.created_by = Some(author.into());
@@ -701,6 +732,11 @@ pub enum ResolutionAction {
     /// succeeds, the new checksum is recorded and the migration is not
     /// re-run again.
     ForceApply,
+    /// The applied migration's directory was removed on purpose (squashed
+    /// into a baseline, or deleted once every database applied it): its
+    /// absence is not reported by status or deploy. Written as
+    /// `action = { type = "removed" }` in `resolutions.toml`.
+    Removed,
 }
 
 /// Strategy for resolving migration conflicts.
@@ -774,6 +810,8 @@ pub struct ResolutionCounts {
     pub conflicts_resolved: usize,
     /// Number of force-applied migrations.
     pub force_applied: usize,
+    /// Number of migrations acknowledged as removed.
+    pub removed: usize,
 }
 
 impl ResolutionCounts {
@@ -785,6 +823,7 @@ impl ResolutionCounts {
             + self.renamed
             + self.conflicts_resolved
             + self.force_applied
+            + self.removed
     }
 }
 
@@ -858,6 +897,12 @@ impl ResolutionBuilder {
     /// Set the action to force apply.
     pub fn force_apply(mut self) -> Self {
         self.action = Some(ResolutionAction::ForceApply);
+        self
+    }
+
+    /// Set the action to `Removed` (see [`Resolution::removed`]).
+    pub fn removed(mut self) -> Self {
+        self.action = Some(ResolutionAction::Removed);
         self
     }
 
@@ -1517,5 +1562,28 @@ mod tests {
         let err = ResolutionConfig::load(&path).await.unwrap_err();
         assert!(matches!(err, MigrationError::ResolutionFile(_)), "{err:?}");
         assert!(err.to_string().contains("m1"), "{err}");
+    }
+
+    /// A `removed` entry reads from TOML as written by hand, and marks the
+    /// migration as removed.
+    #[test]
+    fn a_removed_entry_reads_from_toml() {
+        let config: ResolutionConfig = toml::from_str(
+            "[resolutions.20240101000000]\n\
+             migration_id = \"20240101000000\"\n\
+             action = { type = \"removed\" }\n\
+             reason = \"squashed into 20240301000000_baseline\"\n\
+             created_at = \"2026-12-17T00:00:00Z\"\n",
+        )
+        .unwrap();
+        assert!(config.is_removed("20240101000000"));
+        assert!(!config.is_removed("20240102000000"));
+        assert_eq!(config.count_by_type().removed, 1);
+        let mut written = ResolutionConfig::new();
+        written
+            .add(Resolution::removed("20240101000000", "squashed"))
+            .unwrap();
+        let text = toml::to_string(&written).unwrap();
+        assert!(text.contains("type = \"removed\""), "{text}");
     }
 }

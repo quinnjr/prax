@@ -1185,7 +1185,8 @@ impl MigrationStatus {
 }
 
 /// The applied ids (sorted) with no migration file on disk, a file
-/// counting under its own id and under its recorded id.
+/// counting under its own id and under its recorded id. An id a `Removed`
+/// resolution acknowledges is not missing.
 pub(crate) fn missing_on_disk(
     applied: &[MigrationRecord],
     files: &[MigrationFile],
@@ -1198,7 +1199,7 @@ pub(crate) fn missing_on_disk(
     }
     let mut missing: Vec<String> = applied
         .iter()
-        .filter(|r| !on_disk.contains(r.id.as_str()))
+        .filter(|r| !on_disk.contains(r.id.as_str()) && !resolutions.is_removed(&r.id))
         .map(|r| r.id.clone())
         .collect();
     missing.sort();
@@ -1391,6 +1392,16 @@ mod tests {
             Some("20240103000000_plain")
         );
         assert!(!dirs.contains_key("20240104000000"), "{dirs:?}");
+
+        // A migration whose directory was removed on purpose (squashed) is
+        // not missing.
+        resolutions
+            .add(Resolution::removed("20230101000000", "squashed"))
+            .unwrap();
+        assert_eq!(
+            missing_on_disk(&applied, &files, &resolutions),
+            ["20231231000000"]
+        );
     }
 
     #[test]

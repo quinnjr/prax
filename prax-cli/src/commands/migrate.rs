@@ -229,6 +229,11 @@ async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool
     }
     let pending = status.pending;
     if pending.is_empty() {
+        // As status and deploy do (deploy, when it runs below, warns
+        // itself): an applied migration without its directory.
+        if !status.missing.is_empty() {
+            warn(&missing_status_warning(&status.missing, &dir));
+        }
         return Ok(());
     }
     output::list(&pending_header(pending.len()));
@@ -630,7 +635,8 @@ fn missing_status_warning(missing: &[String], dir: &Path) -> String {
         "applied migrations have"
     };
     format!(
-        "{n} {what} no migration directory in '{}': {}",
+        "{n} {what} no migration directory in '{}': {}. If that is on purpose (squashed \
+         into a baseline), acknowledge it with `prax migrate resolve <id> --removed`",
         dir.display(),
         missing.join(", ")
     )
@@ -646,8 +652,9 @@ fn missing_status_error(missing: &[String]) -> String {
     };
     format!(
         "{n} {what} no migration directory ({}), so {pronoun} cannot be rolled back; \
-         restore the directory, or point [migrations].directory at the directory holding \
-         your migrations",
+         restore the directory, point [migrations].directory at the directory holding \
+         your migrations, or, if it was removed on purpose (squashed into a baseline), \
+         acknowledge it with `prax migrate resolve <id> --removed`",
         missing.join(", ")
     )
 }
@@ -712,13 +719,14 @@ fn status_rows(status: &prax_migrate::MigrationStatus) -> Vec<(String, String)> 
 async fn run_resolve(args: crate::cli::MigrateResolveArgs) -> CliResult<()> {
     output::header("Migrate Resolve");
 
-    let chosen = [args.applied, args.rolled_back, args.checksum]
+    let chosen = [args.applied, args.rolled_back, args.checksum, args.removed]
         .into_iter()
         .filter(|flag| *flag)
         .count();
     if chosen != 1 {
         return Err(CliError::Command(
-            "Must specify exactly one of --applied, --rolled-back or --checksum".to_string(),
+            "Must specify exactly one of --applied, --rolled-back, --checksum or --removed"
+                .to_string(),
         ));
     }
 
@@ -731,6 +739,17 @@ async fn run_resolve(args: crate::cli::MigrateResolveArgs) -> CliResult<()> {
         .reason
         .as_deref()
         .unwrap_or("resolved with `prax migrate resolve`");
+
+    if args.removed {
+        let dir = migrations_dir(&cwd, &config);
+        let id = acknowledge_removed(&migrator, &dir, &args.migration, reason).await?;
+        output::newline();
+        success(&format!(
+            "Recorded in {} that migration '{id}' was removed on purpose.",
+            dir.join(RESOLUTIONS_FILE).display()
+        ));
+        return Ok(());
+    }
 
     let outcome = if args.checksum {
         migrator
@@ -754,6 +773,42 @@ async fn run_resolve(args: crate::cli::MigrateResolveArgs) -> CliResult<()> {
     output::newline();
     success(&format!("{done} migration '{}'.", args.migration));
     Ok(())
+}
+
+/// The resolutions file in the migrations directory.
+const RESOLUTIONS_FILE: &str = "resolutions.toml";
+
+/// Add a `removed` entry for applied migration `migration` (an id or
+/// directory name) to `dir`'s resolutions.toml, and return its id. Refused
+/// unless status reports it applied with no directory.
+async fn acknowledge_removed(
+    migrator: &pg::PgMigrator,
+    dir: &Path,
+    migration: &str,
+    reason: &str,
+) -> CliResult<String> {
+    let id = prax_migrate::normalize_migration_id(migration);
+    let status = migrator.status().await.map_err(cli_migrate_error)?;
+    if !status.missing.contains(&id) {
+        let why = if status.applied.iter().any(|r| r.id == id) {
+            "its directory is still there"
+        } else {
+            "it is not an applied migration"
+        };
+        return Err(CliError::Migration(format!(
+            "cannot mark migration '{id}' as removed: {why}. `--removed` acknowledges an \
+             applied migration whose directory was deleted on purpose"
+        )));
+    }
+    let path = dir.join(RESOLUTIONS_FILE);
+    let mut resolutions = prax_migrate::ResolutionConfig::load(&path)
+        .await
+        .map_err(cli_migrate_error)?;
+    resolutions
+        .add(prax_migrate::Resolution::removed(id.clone(), reason))
+        .map_err(cli_migrate_error)?;
+    resolutions.save(&path).await.map_err(cli_migrate_error)?;
+    Ok(id)
 }
 
 /// Run `prax migrate diff` - generate schema DDL without applying
@@ -1049,7 +1104,7 @@ fn migrations_dir(cwd: &Path, config: &Config) -> PathBuf {
 mod pg {
     use super::*;
     use prax_migrate::AdoptionConfig;
-    use prax_migrate::postgres::PgMigrator;
+    pub use prax_migrate::postgres::PgMigrator;
     pub use prax_migrate::postgres::RollbackOptions;
 
     /// The ids applied in the configured schema's event log, sorted, read
@@ -1155,6 +1210,8 @@ mod pg {
     use super::*;
 
     pub struct Unsupported;
+
+    pub type PgMigrator = Unsupported;
 
     pub async fn applied_ids(_: &Config, _: &str) -> prax_migrate::MigrateResult<Vec<String>> {
         unreachable!("require_postgres refuses a build without the `postgres` feature")
@@ -3070,22 +3127,26 @@ mod tests {
 
     #[tokio::test]
     async fn test_run_resolve_requires_exactly_one_flag() {
-        for (applied, rolled_back, checksum) in [
-            (false, false, false),
-            (true, true, false),
-            (true, false, true),
-            (false, true, true),
+        for (applied, rolled_back, checksum, removed) in [
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+            (false, true, true, false),
+            (false, false, true, true),
         ] {
             let args = crate::cli::MigrateResolveArgs {
                 migration: "m".to_string(),
                 applied,
                 rolled_back,
                 checksum,
+                removed,
                 reason: None,
             };
             match run_resolve(args).await {
                 Err(CliError::Command(msg)) => assert!(
-                    msg.contains("exactly one of --applied, --rolled-back or --checksum"),
+                    msg.contains(
+                        "exactly one of --applied, --rolled-back, --checksum or --removed"
+                    ),
                     "{msg}"
                 ),
                 other => panic!("expected CliError::Command, got {other:?}"),

@@ -130,8 +130,8 @@ only: migration SQL runs under the connection's `search_path`. `reset`
 drops and recreates that schema (under the advisory lock) and redeploys.
 
 A `resolutions.toml` in the migrations directory is loaded by `build()`, as
-by `MigrationEngine`: skip, baseline, rename, accept-checksum and
-force-apply entries apply to deploy, dry run and status. A force-apply
+by `MigrationEngine`: skip, baseline, rename, accept-checksum,
+force-apply and removed entries apply to deploy, dry run and status. A force-apply
 entry re-runs a changed applied migration from its first step; if that
 re-run fails part-way, the next deploy resumes it after the steps it
 completed. A `Rename` entry
@@ -155,6 +155,24 @@ from rollback. `rollback_last` and `rollback_to` (dry runs too) refuse a
 migration whose file changed since it was applied until the change is
 accepted that way, since its `down.sql` may not undo what was applied. The
 checksum covers the up SQL and manifest steps, not `down.sql`.
+
+### Removed and squashed migrations
+
+An applied migration whose directory is gone is reported by status
+(`MigrationStatus::missing`) and warned about by deploy. When it was removed
+on purpose (squashed into a baseline that existing databases record with
+`resolve(id, true, reason)` and new ones run), acknowledge it with a
+`Removed` entry in `resolutions.toml` (`Resolution::removed(id, reason)`;
+CLI: `prax migrate resolve <id> --removed`), and it is no longer reported.
+A removed migration cannot be rolled back.
+
+```toml
+[resolutions.20240101000000]
+migration_id = "20240101000000"
+action = { type = "removed" }
+reason = "squashed into 20260301000000_baseline"
+created_at = "2026-03-01T00:00:00Z"
+```
 
 ### Migration directories and `migration.toml`
 

@@ -268,7 +268,15 @@ pub struct MigrateResolveArgs {
     #[arg(long)]
     pub checksum: bool,
 
-    /// Why, recorded in the migration's history
+    /// Acknowledge that an applied migration's directory was removed on
+    /// purpose (squashed into a baseline): adds a `removed` entry to the
+    /// migrations directory's resolutions.toml, so status and deploy stop
+    /// reporting it as missing
+    #[arg(long)]
+    pub removed: bool,
+
+    /// Why, recorded in the migration's history (or, with --removed, in
+    /// resolutions.toml)
     #[arg(long)]
     pub reason: Option<String>,
 }

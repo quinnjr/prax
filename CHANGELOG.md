@@ -467,6 +467,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: an applied migration whose directory was removed on purpose
+  (squashed into a baseline) can be acknowledged with a `removed` entry in
+  `resolutions.toml` (`ResolutionAction::Removed`, `Resolution::removed`;
+  CLI: `prax migrate resolve <id> --removed`), after which `migrate status`
+  exits 0 and deploy no longer warns about it. `ResolutionCounts` gains
+  `removed`. The migrations docs describe squashing.
+- **cli**: `migrate dev` warns about applied migrations whose directory is
+  missing, as `status` and `deploy` do.
+
 - **migrate**: `migrate dev` no longer drops or re-adds columns whose type
   prax cannot map (`interval`, `point`, ...): they stay as they are, a
   field declaring the same native type (`String @db.Interval`) compares

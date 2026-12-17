@@ -1872,6 +1872,75 @@ mod migrate_e2e {
         p.teardown().await;
     }
 
+    /// Applied migrations whose directories were removed on purpose (squashed
+    /// into a baseline): `migrate dev` warns as status and deploy do, and
+    /// `resolve --removed` acknowledges each one in resolutions.toml, after
+    /// which status exits 0 and neither deploy nor dev warns. It refuses a
+    /// migration whose directory is still there.
+    #[tokio::test]
+    async fn removed_migrations_are_acknowledged_with_resolve_removed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(MODEL_A);
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.migration("20990101000000_second", &[("up.sql", "SELECT 2;")]);
+        p.prax(&["migrate", "deploy"]).assert().success();
+        let first = p.migration_dirs()[0].clone();
+        let first_id = first.file_name().unwrap().to_str().unwrap()[..14].to_string();
+        fs::remove_dir_all(&first).unwrap();
+
+        // dev warns, as status (exit 5) and deploy do.
+        p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "1 applied migration has no migration directory in",
+            ));
+        p.prax(&["migrate", "status"]).assert().code(5);
+
+        p.prax(&["migrate", "resolve", "20990101000000", "--removed"])
+            .assert()
+            .code(5)
+            .stderr(predicate::str::contains("its directory is still there"));
+        p.prax(&[
+            "migrate",
+            "resolve",
+            &first_id,
+            "--removed",
+            "--reason",
+            "squashed into a baseline",
+        ])
+        .assert()
+        .success();
+        let toml =
+            fs::read_to_string(p.dir.path().join("prax/migrations/resolutions.toml")).unwrap();
+        assert!(toml.contains("type = \"removed\""), "{toml}");
+        assert!(toml.contains("squashed into a baseline"), "{toml}");
+        // The squashed migration, recorded on this database without running
+        // (it would fail), as the docs describe.
+        p.migration("20990201000000_squashed", &[("up.sql", "SELECT 1/0;")]);
+        p.prax(&["migrate", "resolve", "20990201000000", "--applied"])
+            .assert()
+            .success();
+
+        p.prax(&["migrate", "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("no migration directory").not());
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("no migration directory").not())
+            .stderr(predicate::str::contains("no migration directory").not());
+        p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("no migration directory").not());
+        p.teardown().await;
+    }
+
     /// `migrate dev` whose only changes need --allow-destructive creates
     /// nothing and exits with the migration-error code (5).
     #[tokio::test]
