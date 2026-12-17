@@ -213,6 +213,14 @@ sql = "up.sql"
           of the comparison, so <code>dev</code> never proposes to drop them.
         </p>
         <p class="text-muted mb-4">
+          SQL expressions (column defaults, partial index predicates) are compared in
+          PostgreSQL's own form: <code>dev</code> renders the schema's through the database in a
+          transaction it rolls back, resolving unqualified names in <code>[migrate].schema</code>
+          first. That transaction waits at most 5 seconds for a lock (a table locked by another
+          session) and runs no statement longer than 10 seconds; past that, <code>dev</code> warns
+          and compares the expressions as written.
+        </p>
+        <p class="text-muted mb-4">
           <code>reset</code> drops <code>[migrate].schema</code> (with CASCADE, so the event log and
           every object, extension and grant in it go too), recreates it and redeploys, holding the
           advisory lock throughout. Objects migrations created in other schemas are not dropped. It

@@ -181,6 +181,16 @@ fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// The `statement_timeout` of the batch [`canonicalization_sql`] renders,
+/// in milliseconds: no statement of it runs longer.
+pub const CANONICAL_STATEMENT_TIMEOUT_MS: u32 = 10_000;
+
+/// The `lock_timeout` of the batch [`canonicalization_sql`] renders, in
+/// milliseconds: copying a table's columns (`LIKE`) for a predicate waits
+/// no longer behind a lock on it (an `ACCESS EXCLUSIVE` one held by a
+/// long migration or `VACUUM FULL`).
+pub const CANONICAL_LOCK_TIMEOUT_MS: u32 = 5_000;
+
 /// One batch (for a simple-query round trip) rendering every request
 /// through PostgreSQL and rolling back: each request's statements run in
 /// a `DO` block whose failure is caught (an expression PostgreSQL rejects,
@@ -192,9 +202,37 @@ fn quote_ident(name: &str) -> String {
 /// request's SQL type; a predicate as the predicate of an index on a
 /// temporary copy of `db_schema`'s table (`LIKE`). The schema's text only
 /// ever reaches the server as a dollar-quoted literal run by `EXECUTE`.
+///
+/// The batch waits at most [`CANONICAL_LOCK_TIMEOUT_MS`] for a lock and
+/// runs no statement longer than [`CANONICAL_STATEMENT_TIMEOUT_MS`]; a
+/// timeout fails the whole batch (it is not taken for a rejected
+/// expression), so the caller can warn and compare as written.
+///
+/// Expressions are resolved with `db_schema`, then the session's
+/// `search_path`, then `public` searched, so the schema's unqualified
+/// enums, types and functions resolve even when `db_schema` is not on the
+/// session's path; they are printed back under the session's own path,
+/// as introspection prints the database's (on the same connection
+/// settings), so both read alike.
 pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> String {
-    let mut sql =
-        String::from("BEGIN;\nCREATE TEMP TABLE _prax_canon_out (n integer, canonical text);\n");
+    let mut sql = format!(
+        "BEGIN;\n\
+         SET LOCAL statement_timeout = {CANONICAL_STATEMENT_TIMEOUT_MS};\n\
+         SET LOCAL lock_timeout = {CANONICAL_LOCK_TIMEOUT_MS};\n"
+    );
+    let path_body = format!(
+        "BEGIN\n  PERFORM set_config('prax.canon_print_path', current_setting('search_path'), true);\n  \
+         PERFORM set_config('prax.canon_resolve_path', concat_ws(', ', quote_ident({}), \
+         nullif(current_setting('search_path'), ''), 'public'), true);\n  \
+         PERFORM set_config('search_path', current_setting('prax.canon_resolve_path'), true);\n\
+         END",
+        dollar_quote(db_schema, "prax_canon_schema")
+    );
+    sql.push_str(&format!(
+        "DO {};\n",
+        dollar_quote(&path_body, "prax_canon_path")
+    ));
+    sql.push_str("CREATE TEMP TABLE _prax_canon_out (n integer, canonical text);\n");
     for (n, request) in requests.iter().enumerate() {
         let temp = format!("_prax_canon_{n}");
         let (create, read) = match &request.kind {
@@ -233,8 +271,21 @@ pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> S
                 dollar_quote(statement, "prax_canon_expr")
             ));
         }
+        // Printed under the session's own path; resolved under the
+        // extended one again for the next request.
+        body.push_str(
+            "  PERFORM set_config('search_path', current_setting('prax.canon_print_path'), true);\n",
+        );
         body.push_str(&format!("  INSERT INTO _prax_canon_out {read};\n"));
-        body.push_str("EXCEPTION WHEN OTHERS THEN NULL;\nEND");
+        body.push_str(
+            "  PERFORM set_config('search_path', current_setting('prax.canon_resolve_path'), true);\n",
+        );
+        // A timeout fails the batch; any other error is a rejected
+        // expression, compared as written.
+        body.push_str(
+            "EXCEPTION WHEN lock_not_available OR query_canceled THEN RAISE;\n\
+             WHEN OTHERS THEN NULL;\nEND",
+        );
         sql.push_str(&format!("DO {};\n", dollar_quote(&body, "prax_canon_do")));
     }
     sql.push_str("SELECT n::text, canonical FROM _prax_canon_out ORDER BY n;\nROLLBACK;\n");
@@ -263,8 +314,19 @@ pub async fn canonicalize(
         .simple_query(&canonicalization_sql(db_schema, requests))
         .await
         .map_err(|e| {
+            let detail = e
+                .as_db_error()
+                .map(|db| match db.code() {
+                    &tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE => format!(
+                        "{} (a table is locked by another session; waited {} ms)",
+                        db.message(),
+                        CANONICAL_LOCK_TIMEOUT_MS
+                    ),
+                    _ => db.message().to_string(),
+                })
+                .unwrap_or_else(|| e.to_string());
             crate::MigrationError::Database(format!(
-                "failed to read PostgreSQL's form of the schema's expressions: {e}"
+                "failed to read PostgreSQL's form of the schema's expressions: {detail}"
             ))
         })?;
     let rows = messages.into_iter().filter_map(|m| match m {
@@ -322,7 +384,57 @@ mod tests {
             sql.contains("CREATE INDEX ON pg_temp._prax_canon_1 ((1)) WHERE active = true"),
             "{sql}"
         );
-        assert_eq!(sql.matches("EXCEPTION WHEN OTHERS THEN NULL;").count(), 2);
+        assert_eq!(sql.matches("WHEN OTHERS THEN NULL;").count(), 2);
+    }
+
+    /// The batch cannot wait on a lock or run without bound: it sets a
+    /// lock and a statement timeout, and a timeout is re-raised (failing
+    /// the batch) rather than taken for a rejected expression.
+    #[test]
+    fn the_batch_has_timeouts_that_fail_it() {
+        let sql = canonicalization_sql("app", &[default_request("1")]);
+        assert!(
+            sql.contains(&format!(
+                "SET LOCAL statement_timeout = {CANONICAL_STATEMENT_TIMEOUT_MS};"
+            )),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(&format!(
+                "SET LOCAL lock_timeout = {CANONICAL_LOCK_TIMEOUT_MS};"
+            )),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("EXCEPTION WHEN lock_not_available OR query_canceled THEN RAISE;"),
+            "{sql}"
+        );
+        // Both are set before any expression is rendered.
+        let first_request = sql.find("_prax_canon_0").unwrap();
+        assert!(sql.find("lock_timeout").unwrap() < first_request, "{sql}");
+    }
+
+    /// Expressions resolve with the migrate schema (quoted) first on the
+    /// path, then the session's, then `public`; they print under the
+    /// session's own path.
+    #[test]
+    fn expressions_resolve_in_the_migrate_schema() {
+        let sql = canonicalization_sql("my\"app", &[default_request("1")]);
+        assert!(
+            sql.contains(
+                "concat_ws(', ', quote_ident($prax_canon_schema_0$my\"app$prax_canon_schema_0$), \
+                 nullif(current_setting('search_path'), ''), 'public')"
+            ),
+            "{sql}"
+        );
+        let create = sql
+            .find("EXECUTE $prax_canon_expr_0$CREATE TEMP TABLE _prax_canon_0")
+            .unwrap();
+        let print = sql
+            .find("set_config('search_path', current_setting('prax.canon_print_path'), true)")
+            .unwrap();
+        let insert = sql.find("INSERT INTO _prax_canon_out").unwrap();
+        assert!(create < print && print < insert, "{sql}");
     }
 
     /// An expression holding a dollar-quote tag cannot end its literal: a

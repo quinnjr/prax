@@ -4076,4 +4076,119 @@ model Place {
         assert_eq!(index_defs(&p).await, defs);
         p.teardown().await;
     }
+
+    /// The canonicaliser waits at most its lock timeout behind an `ACCESS
+    /// EXCLUSIVE` lock on a table (copying its columns for a predicate):
+    /// `dev` completes, warning that it compares the expressions as
+    /// written.
+    #[tokio::test]
+    async fn dev_does_not_hang_behind_a_locked_table() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        // No column default and no partial index in the database: reading
+        // the table does not lock it, rendering the new predicate does.
+        let schema = |index: &str| {
+            format!(
+                "model Doc {{\n    id     Int     @id\n    title  String\n    active Boolean\n{index}}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file(&schema(
+            "    @@index([title], where: \"active = true\", map: \"doc_active_title\")\n",
+        ));
+
+        let locker = p.client().await;
+        locker
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE \"{}\".\"Doc\" IN ACCESS EXCLUSIVE MODE",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let output = p
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "partial",
+                "--skip-seed",
+                "--create-only",
+            ])
+            .timeout(std::time::Duration::from_secs(60))
+            .output()
+            .unwrap();
+        let elapsed = started.elapsed();
+        // Release the lock before asserting: the teardown must not wait on
+        // it.
+        locker.batch_execute("ROLLBACK").await.unwrap();
+        drop(locker);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            stdout.contains("comparing them as written") && stdout.contains("lock timeout"),
+            "{stdout}"
+        );
+        assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+        p.teardown().await;
+    }
+
+    /// With `[migrate].schema` not on the connection's `search_path`, the
+    /// schema's unqualified enum and function in SQL-expression defaults
+    /// resolve in it: `dev` reports no changes, rather than setting the
+    /// defaults again on every run.
+    #[tokio::test]
+    async fn expression_defaults_resolve_in_the_migrate_schema() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let s = &p.schema;
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE SCHEMA \"{s}\";
+                 CREATE TYPE \"{s}\".\"Status\" AS ENUM ('ACTIVE', 'GONE');
+                 CREATE FUNCTION \"{s}\".next_code() RETURNS text LANGUAGE sql AS $$ SELECT 'c' $$;
+                 CREATE TABLE \"{s}\".things (
+                     id integer PRIMARY KEY,
+                     status \"{s}\".\"Status\" NOT NULL DEFAULT 'GONE',
+                     code text NOT NULL DEFAULT \"{s}\".next_code()
+                 );"
+            ))
+            .await
+            .unwrap();
+        p.schema_file(
+            "enum Status {
+    ACTIVE
+    GONE
+}
+
+model Thing {
+    id     Int    @id
+    status Status @default(dbgenerated(\"'GONE'::\\\"Status\\\"\"))
+    code   String @default(dbgenerated(\"next_code()\"))
+
+    @@map(\"things\")
+}
+",
+        );
+        for _ in 0..2 {
+            p.prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "again",
+                "--skip-seed",
+                "--create-only",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "No changes: the database already matches the schema",
+            ));
+        }
+        p.teardown().await;
+    }
 }

@@ -708,7 +708,10 @@ pub mod postgres {
             let client = self.connect().await?;
             prax_migrate::canonical::canonicalize(&client, schema, requests)
                 .await
-                .map_err(|e| CliError::Database(e.to_string()))
+                .map_err(|e| match e {
+                    prax_migrate::MigrationError::Database(message) => CliError::Database(message),
+                    other => CliError::Database(other.to_string()),
+                })
         }
 
         /// Introspect the database structure (as
