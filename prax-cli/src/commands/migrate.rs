@@ -159,8 +159,11 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 ///
 /// and the diff then falls back as usual (a new database). Any other error
 /// (an invalid migration, a refused adoption, an ambiguous `Rename`, a build
-/// without the `postgres` feature, or an unreachable database while
-/// migrations exist, whose DDL the new migration would repeat) stops `dev`.
+/// without the `postgres` feature, a server that refuses the connection, or
+/// an unreachable database while migrations exist, whose DDL the new
+/// migration would repeat) stops `dev`, as does an applied migration whose
+/// file changed (the checksum mismatch deploy reports) and a missing
+/// migrations directory while the database has applied migrations.
 ///
 /// [`MigrationError::ConnectionFailed`]: prax_migrate::MigrationError::ConnectionFailed
 async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool) -> CliResult<()> {
