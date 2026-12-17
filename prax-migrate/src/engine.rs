@@ -874,16 +874,15 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
             applied.iter().map(|r| r.id.as_str()).collect();
 
         // As in `migrate`: skipped migrations are never pending, and a
-        // renamed migration is applied under its recorded id.
-        let pending: Vec<_> = files
+        // renamed migration is applied, and so listed, under its recorded
+        // id.
+        let mut pending: Vec<_> = files
             .iter()
             .filter(|f| !self.resolutions.should_skip(&f.id))
-            .filter(|f| {
-                let effective = self.resolutions.get_renamed(&f.id).unwrap_or(&f.id);
-                !applied_ids.contains(effective)
-            })
-            .map(|f| f.id.clone())
+            .map(|f| recorded_id(&self.resolutions, f).to_string())
+            .filter(|effective| !applied_ids.contains(effective.as_str()))
             .collect();
+        pending.sort();
 
         // As in `migrate`: a changed file is refused unless the change was
         // accepted or a ForceApply makes it pending again.
@@ -1140,7 +1139,9 @@ fn check_completed_steps(
 pub struct MigrationStatus {
     /// Applied migrations, sorted by id.
     pub applied: Vec<MigrationRecord>,
-    /// Pending migration IDs, sorted by id.
+    /// Pending migrations, sorted, by the id deploy records each under: its
+    /// recorded id when a `Rename` resolution renames it, as in
+    /// [`applied`](Self::applied), else its directory's id.
     pub pending: Vec<String>,
     /// Total number of applied migrations.
     pub total_applied: usize,

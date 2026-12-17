@@ -692,20 +692,24 @@ impl PgMigrator {
         };
         let files = self.files.list_migrations().await?;
         check_rename_ambiguity(&files, self.resolutions())?;
-        let pending: Vec<String> = files
-            .into_iter()
+        // Pending migrations by the id deploy records them under, as the
+        // engine lists them.
+        let mut pending: Vec<String> = files
+            .iter()
             .filter(|f| !self.resolutions().should_skip(&f.id))
-            .filter(|f| {
-                let effective = self.effective_id(f);
-                !applied.iter().any(|r| r.id == effective)
-            })
-            .map(|f| f.id)
+            .map(|f| self.effective_id(f).to_string())
+            .filter(|effective| !applied.iter().any(|r| &r.id == effective))
             .collect();
+        pending.sort();
         Ok(MigrationStatus {
             total_applied: applied.len(),
             applied,
             total_pending: pending.len(),
             pending,
+            // Nothing applied can have changed here: without an event log
+            // nothing is applied, and a pending adoption's only applied
+            // migration is the baseline, whose checksum is its file's
+            // current checksum (adoption records exactly that).
             modified: Vec::new(),
         })
     }

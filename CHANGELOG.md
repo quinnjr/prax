@@ -32,7 +32,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (applied migrations whose file changed without an accepted checksum
   change); code building a `MigrationStatus` by hand needs the field.
   `MigrationStatus::applied` and `MigrationState::get_applied` are sorted
-  by id.
+  by id. `MigrationStatus::pending` lists a migration a `Rename` resolution
+  renames under its recorded id (the id deploy records it under and its
+  dry run reports), sorted, in `MigrationEngine::status` and in
+  `PgMigrator::status` alike, with or without an event log and while a
+  legacy table awaits adoption; it used to list the directory id.
 - **migrate**: `EventType::StepApplied` and `EventData::StepApplied` are new
   variants; exhaustive matches on `EventType` / `EventData` must handle them.
 - **migrate**: `MigrationFile` gains the fields `steps`, `baseline`,

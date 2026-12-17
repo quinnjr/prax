@@ -2149,3 +2149,54 @@ async fn force_apply_rerun_resumes_after_a_failure() {
     );
     env.teardown().await;
 }
+
+/// `status` lists a pending migration a `Rename` resolution renames under
+/// the id deploy will record it as (its recorded id, as `applied` and the
+/// dry run's `applied_migrations` show), both before the event log exists
+/// and after; nothing is modified.
+#[tokio::test(flavor = "multi_thread")]
+async fn status_lists_pending_migrations_by_recorded_id() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_simple(env.dir.path(), "20240101000000_a", "SELECT 1;");
+    write_simple(env.dir.path(), "20250101000000_b", "SELECT 2;");
+    save_resolutions(
+        env.dir.path(),
+        vec![
+            prax_migrate::Resolution::rename("20230101000000", "20240101000000", "a"),
+            prax_migrate::Resolution::rename("20250202000000", "20250101000000", "b"),
+        ],
+    );
+    let migrator = env.migrator().build().await.unwrap();
+    // No event log yet.
+    let status = migrator.status().await.unwrap();
+    assert_eq!(status.pending, ["20230101000000", "20250202000000"]);
+    assert!(status.modified.is_empty());
+    let dry = env.migrator().dry_run(true).build().await.unwrap();
+    assert_eq!(
+        dry.deploy().await.unwrap().applied_migrations,
+        status.pending
+    );
+
+    // With an event log: `a` applied, `b` pending.
+    let parked = TempDir::new().unwrap();
+    std::fs::rename(
+        env.dir.path().join("20250101000000_b"),
+        parked.path().join("b"),
+    )
+    .unwrap();
+    assert_eq!(migrator.deploy().await.unwrap().applied_count, 1);
+    std::fs::rename(
+        parked.path().join("b"),
+        env.dir.path().join("20250101000000_b"),
+    )
+    .unwrap();
+    let status = migrator.status().await.unwrap();
+    let applied: Vec<&str> = status.applied.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(applied, ["20230101000000"]);
+    assert_eq!(status.pending, ["20250202000000"]);
+    assert!(status.modified.is_empty());
+    env.teardown().await;
+}
