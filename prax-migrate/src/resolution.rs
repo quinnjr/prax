@@ -112,17 +112,16 @@ impl ResolutionConfig {
                 )));
             }
         }
-        // A resolution keyed by another entry's Rename source names the
-        // same migration twice.
-        for resolution in config.resolutions.values() {
-            if let ResolutionAction::Rename { from_id } = &resolution.action
-                && *from_id != resolution.migration_id
-                && config.resolutions.contains_key(from_id)
-            {
+        // The cross-entry conflicts `add` refuses (a resolution keyed by a
+        // Rename's source, two Renames from one directory) are refused
+        // here too, so a loaded config never holds them.
+        let mut keys: Vec<&String> = config.resolutions.keys().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(message) = config.overlap_with(&config.resolutions[key]) {
                 return Err(MigrationError::ResolutionConflict(format!(
-                    "{}: {}",
-                    path.display(),
-                    rename_overlap(&resolution.migration_id, from_id)
+                    "{}: {message}",
+                    path.display()
                 )));
             }
         }
@@ -178,7 +177,11 @@ impl ResolutionConfig {
     ///   [`MigrationError::ResolutionConflict`];
     /// - so is a resolution that names, by its directory id, a migration a
     ///   `Rename` already covers: a `Rename` whose `from_id` is another
-    ///   entry's key, or an entry keyed by an existing `Rename`'s `from_id`.
+    ///   entry's key, or an entry keyed by an existing `Rename`'s `from_id`;
+    /// - and so is a second `Rename` from a directory id another `Rename`
+    ///   already maps.
+    ///
+    /// [`load`](Self::load) refuses the same conflicts in a file.
     ///
     /// [`remove`](Self::remove) the existing entry first to change it.
     pub fn add(&mut self, resolution: Resolution) -> MigrateResult<()> {
@@ -200,11 +203,24 @@ impl ResolutionConfig {
         Ok(())
     }
 
-    /// Why `resolution` (not yet stored) and an existing entry name the
-    /// same migration across keys, if they do: a `Rename` is keyed by the
-    /// recorded id, so another entry keyed by its `from_id` (the
-    /// directory's id) resolves the same migration.
+    /// Why `resolution` and an entry under another key conflict, if they
+    /// do. A `Rename` is keyed by the recorded id, so another entry keyed by
+    /// its `from_id` (the directory's id) resolves the same migration; and
+    /// two `Rename`s from one directory id would leave
+    /// [`get_renamed`](Self::get_renamed) to pick one arbitrarily.
     fn overlap_with(&self, resolution: &Resolution) -> Option<String> {
+        if let ResolutionAction::Rename { from_id } = &resolution.action
+            && let Some(other) = self.resolutions.values().find(|r| {
+                r.migration_id != resolution.migration_id
+                    && matches!(&r.action, ResolutionAction::Rename { from_id: f } if f == from_id)
+            })
+        {
+            return Some(format!(
+                "the Rename resolutions for '{}' and '{}' both map migration directory \
+                 '{from_id}': a directory is recorded under one id, so keep one of them",
+                other.migration_id, resolution.migration_id
+            ));
+        }
         if let ResolutionAction::Rename { from_id } = &resolution.action
             && *from_id != resolution.migration_id
             && self.resolutions.contains_key(from_id)
@@ -344,6 +360,12 @@ impl ResolutionConfig {
     }
 
     /// Validate all resolutions.
+    ///
+    /// [`add`](Self::add) and [`load`](Self::load) already refuse two
+    /// `Rename`s from one directory id, so `DuplicateRename` only shows up
+    /// when the public `resolutions` map was edited directly. `Expired`
+    /// depends on the time it is checked, so it stays a warning: expired
+    /// resolutions are loaded and then ignored.
     pub fn validate(&self) -> MigrateResult<Vec<ResolutionWarning>> {
         let mut warnings = Vec::new();
 
@@ -1152,6 +1174,66 @@ mod tests {
             ))
             .unwrap();
         config.add(Resolution::skip("PLACEHOLDER", "r")).unwrap();
+        config.save(&path).await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("PLACEHOLDER", "20230101000000")).unwrap();
+
+        let err = ResolutionConfig::load(&path).await.unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("20230101000000"), "{err}");
+    }
+
+    /// Two Renames from the same directory id (under different recorded
+    /// ids) would make `get_renamed` pick one arbitrarily: refused.
+    #[test]
+    fn add_refuses_a_second_rename_from_the_same_directory() {
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        let err = config
+            .add(Resolution::rename(
+                "20240202000000",
+                "20230101000000",
+                "again",
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("20230101000000"), "{msg}");
+        assert!(msg.contains("20240101000000"), "{msg}");
+        assert!(msg.contains("20240202000000"), "{msg}");
+        assert_eq!(config.get_renamed("20230101000000"), Some("20240101000000"));
+        assert!(config.validate().unwrap().is_empty());
+    }
+
+    /// The loader refuses two Renames from the same directory id in a
+    /// hand-edited file.
+    #[tokio::test]
+    async fn load_refuses_a_second_rename_from_the_same_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolutions.toml");
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        config
+            .add(Resolution::rename("20240202000000", "PLACEHOLDER", "again"))
+            .unwrap();
         config.save(&path).await.unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, text.replace("PLACEHOLDER", "20230101000000")).unwrap();
