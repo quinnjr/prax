@@ -324,10 +324,15 @@ const databaseTypes = `model DatabaseSpecific {
     inet     String   @db.Inet            // IP address
     cidr     String   @db.Cidr            // Network address
     macaddr  String   @db.MacAddr         // MAC address
+    macaddr8 String   @db.MacAddr8        // EUI-64 MAC address
+    json     Json     @db.Json            // JSON (text, not JSONB)
+    timetz   DateTime @db.Timetz(3)       // TIME(3) WITH TIME ZONE
+    citext   String   @db.Citext          // Needs the citext extension
     money    Decimal  @db.Money           // Currency
     tsVector String   @db.TsVector        // Full-text search vector
+    tags     String[] @default([])        // TEXT[]
 
-    // MySQL-specific types
+    // MySQL-specific types (an error on PostgreSQL)
     tinyText    String @db.TinyText       // 255 bytes
     mediumText  String @db.MediumText     // 16MB
     longText    String @db.LongText       // 4GB
@@ -581,7 +586,10 @@ const databaseTypes = `model DatabaseSpecific {
         <h2 class="text-2xl font-semibold mb-4">Database-Specific Types</h2>
         <p class="text-muted mb-4">
           Use <code class="px-2 py-1 bg-surface-elevated rounded">&#64;db.TypeName</code> to specify
-          native database types for advanced use cases:
+          native database types for advanced use cases. <code>prax migrate dev</code> generates
+          each PostgreSQL type natively, and refuses (naming the field, writing nothing) a type the
+          database does not have, such as a MySQL type on PostgreSQL. <code>&#64;db.Citext</code>
+          needs <code>extensions = [citext]</code> in the datasource:
         </p>
         <CodeBlock code={databaseTypes} lang="prax" filename="prax/schema.prax" />
       </section>

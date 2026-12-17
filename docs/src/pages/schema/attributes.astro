@@ -369,8 +369,11 @@ const dbSpecific = `model Document {
     inet        String   @db.Inet            // INET type
     cidr        String   @db.Cidr            // CIDR type
     macaddr     String   @db.MacAddr         // MACADDR type
+    doc         Json     @db.Json            // JSON (not JSONB)
+    at          DateTime @db.Timetz(3)       // TIME(3) WITH TIME ZONE
+    tags        String[]                     // TEXT[]
 
-    // MySQL types
+    // MySQL types (an error on PostgreSQL)
     tinyText    String   @db.TinyText
     mediumText  String   @db.MediumText
     longText    String   @db.LongText
@@ -509,7 +512,7 @@ model Document {
     id        Int          @id @auto
     title     String
     content   String
-    embedding Vector(1536)  // OpenAI embedding dimension
+    embedding Vector @dim(1536)  // OpenAI embedding dimension
 
     // HNSW index - best recall, recommended for most use cases
     @@index([embedding], type: Hnsw, ops: Cosine)
@@ -517,7 +520,7 @@ model Document {
 
 model ImageSearch {
     id       Int        @id @auto
-    features Vector(512)
+    features Vector @dim(512)
 
     // IVFFlat index - faster builds for large datasets
     @@index([features], type: IvfFlat, ops: L2, lists: 100)
@@ -525,7 +528,7 @@ model ImageSearch {
 
 model AdvancedSearch {
     id        Int          @id @auto
-    embedding Vector(768)
+    embedding Vector @dim(768)
 
     // HNSW with custom parameters
     @@index([embedding], type: Hnsw, ops: Cosine, m: 32, ef_construction: 128)
@@ -1190,7 +1193,11 @@ const vectorOpsTable = [
               <li><code>&#64;db.Xml</code> - XML type</li>
               <li><code>&#64;db.Inet</code> - IP address</li>
               <li><code>&#64;db.Cidr</code> - Network address</li>
-              <li><code>&#64;db.MacAddr</code> - MAC address</li>
+              <li><code>&#64;db.MacAddr</code> / <code>&#64;db.MacAddr8</code> - MAC address</li>
+              <li><code>&#64;db.Json</code> - JSON (text); <code>&#64;db.JsonB</code> is binary</li>
+              <li><code>&#64;db.Time(p)</code> / <code>&#64;db.Timetz(p)</code> - Time without / with time zone</li>
+              <li><code>&#64;db.Money</code>, <code>&#64;db.TsVector</code>, <code>&#64;db.Bit(n)</code></li>
+              <li><code>&#64;db.Citext</code> - Case-insensitive text (needs the <code>citext</code> extension)</li>
               <li><code>&#64;db.Decimal(p, s)</code> - Precise decimal</li>
             </ul>
           </div>
@@ -1208,6 +1215,15 @@ const vectorOpsTable = [
             </ul>
           </div>
         </div>
+
+        <p class="text-muted mb-4">
+          <code>prax migrate dev</code> generates every PostgreSQL type above natively, and scalar
+          lists (<code>String[]</code>, <code>Int[]</code>, enum lists) as arrays. A type the target
+          database does not have (a MySQL type on PostgreSQL, an unknown <code>&#64;db</code> name)
+          is an error naming the field, and no migration is written. A column of a type prax cannot
+          create (<code>interval</code>, <code>point</code>, ...) is left as it is; declare it with
+          its native type (<code>String &#64;db.Interval</code>) to say so.
+        </p>
 
         <CodeBlock code={dbSpecific} lang="prax" filename="prax/schema.prax" />
       </section>
