@@ -1314,9 +1314,13 @@ const vectorOpsTable = [
 
         <p class="text-muted mb-4">
           Options of <code>@@index</code> (and <code>@@unique</code>), names case-insensitive:
-          <code>type:</code> the method above; <code>ops:</code> the operator class of every
-          column (a pgvector distance for <code>Hnsw</code>/<code>IvfFlat</code>, or any operator
-          class name such as <code>jsonb_path_ops</code>); <code>where:</code> a partial index's
+          <code>type:</code> the method above; <code>ops:</code> the operator class: one for every
+          column, or a list of one per column (<code>ops: [int4_ops, gin_trgm_ops]</code> on
+          <code>[tenantId, title]</code>, with the <code>btree_gin</code> extension), each a pgvector
+          distance for <code>Hnsw</code>/<code>IvfFlat</code> or any operator class name such as
+          <code>jsonb_path_ops</code> (a well-known one on a column of another type, such as
+          <code>gin_trgm_ops</code> on an <code>Int</code>, is an error naming the column);
+          <code>where:</code> a partial index's
           predicate, in SQL; <code>nulls: NotDistinct</code> (<code>@@unique</code> only);
           <code>m:</code>, <code>ef_construction:</code> and <code>lists:</code> for vector
           indexes; <code>map:</code> the index name. <code>prax migrate dev</code> compares them

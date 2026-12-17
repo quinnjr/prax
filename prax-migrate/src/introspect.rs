@@ -216,12 +216,13 @@ pub struct IndexInfo {
     pub is_primary: bool,
     /// Index method (btree, hash, etc.).
     pub index_method: String,
-    /// Operator class of the columns when it is not their type's default
-    /// (several, differing, are listed comma-separated).
-    pub opclass: Option<String>,
-    /// The operator class every column uses when it is their type's
-    /// default (and the same for all).
-    pub default_opclass: Option<String>,
+    /// The columns' operator classes when one is not its type's default:
+    /// one, when every column has the same, else one per column (default
+    /// ones included). Empty when all are defaults.
+    pub opclasses: Vec<String>,
+    /// The columns' operator classes when every one is its type's default:
+    /// one, when every column has the same, else one per column.
+    pub default_opclasses: Vec<String>,
     /// Partial index predicate, as PostgreSQL prints it
     /// (`pg_get_expr(indpred, indrelid)`).
     pub predicate: Option<String>,
@@ -1052,10 +1053,21 @@ fn index_option_args(index: &IndexInfo, method: &str, span: Span) -> Vec<Attribu
     if method != "btree" {
         args.push(named("type", AttributeValue::Ident(method.into())));
     }
-    if let Some(opclass) = &index.opclass {
-        args.push(named("ops", AttributeValue::String(opclass.clone())));
-    } else if let Some(opclass) = &index.default_opclass {
-        args.push(named("defaultOps", AttributeValue::String(opclass.clone())));
+    // One operator class for every column is a name, one per column a
+    // list.
+    let names = |opclasses: &[String]| match opclasses {
+        [one] => AttributeValue::String(one.clone()),
+        per_column => AttributeValue::Array(
+            per_column
+                .iter()
+                .map(|o| AttributeValue::String(o.clone()))
+                .collect(),
+        ),
+    };
+    if !index.opclasses.is_empty() {
+        args.push(named("ops", names(&index.opclasses)));
+    } else if !index.default_opclasses.is_empty() {
+        args.push(named("defaultOps", names(&index.default_opclasses)));
     }
     if let Some(predicate) = &index.predicate {
         args.push(named("where", AttributeValue::String(predicate.clone())));
@@ -1900,11 +1912,11 @@ mod tests {
                 "docs",
                 vec![
                     IndexInfo {
-                        default_opclass: Some("jsonb_ops".into()),
+                        default_opclasses: vec!["jsonb_ops".into()],
                         ..index("docs_meta", "meta", "gin")
                     },
                     IndexInfo {
-                        opclass: Some("vector_cosine_ops".into()),
+                        opclasses: vec!["vector_cosine_ops".into()],
                         options: vec!["m=16".into(), "fillfactor=90".into()],
                         ..index("docs_emb", "code", "hnsw")
                     },
@@ -1917,7 +1929,7 @@ mod tests {
                     index("docs_bloom", "code", "bloom"),
                     IndexInfo {
                         is_unique: true,
-                        default_opclass: Some("text_ops".into()),
+                        default_opclasses: vec!["text_ops".into()],
                         ..index("docs_code_key", "code", "btree")
                     },
                 ],

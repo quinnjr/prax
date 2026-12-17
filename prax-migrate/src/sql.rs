@@ -768,14 +768,15 @@ impl PostgresSqlGenerator {
             Some(method) => format!(" USING {}", method.as_sql()),
             None => String::new(),
         };
-        let opclass = index
-            .effective_opclass()
-            .map(|o| format!(" {o}"))
-            .unwrap_or_default();
+        let opclasses = index.column_opclasses();
         let cols: Vec<String> = index
             .columns
             .iter()
-            .map(|c| format!("\"{c}\"{opclass}"))
+            .zip(opclasses)
+            .map(|(c, opclass)| match opclass {
+                Some(o) => format!("\"{c}\" {o}"),
+                None => format!("\"{c}\""),
+            })
             .collect();
         let nulls = if index.nulls_not_distinct {
             " NULLS NOT DISTINCT"
@@ -3238,6 +3239,37 @@ mod tests {
             PostgresSqlGenerator.drop_index_of(&unique),
             "ALTER TABLE \"t\" DROP CONSTRAINT IF EXISTS \"t_u\";\nDROP INDEX IF EXISTS \"t_u\";"
         );
+    }
+
+    /// An index with one operator class per column is created, and
+    /// recreated by a down, with each column's own.
+    #[test]
+    fn test_postgres_per_column_operator_classes() {
+        use crate::diff::IndexChange;
+        let mixed = IndexDiff::new("t_search", "t", vec!["tenant".into(), "title".into()])
+            .with_type(prax_schema::ast::IndexType::Gin)
+            .with_opclasses(vec!["int4_ops".into(), "gin_trgm_ops".into()]);
+        let create = "CREATE INDEX \"t_search\" ON \"t\" USING GIN(\"tenant\" int4_ops, \
+                      \"title\" gin_trgm_ops);";
+        assert_eq!(PostgresSqlGenerator.create_index(&mixed), create);
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "T".into(),
+            table_name: "t".into(),
+            add_fields: Vec::new(),
+            drop_fields: Vec::new(),
+            alter_fields: Vec::new(),
+            add_indexes: Vec::new(),
+            drop_indexes: Vec::new(),
+            change_indexes: vec![IndexChange {
+                old: mixed.clone(),
+                new: IndexDiff::new("t_search", "t", vec!["tenant".into(), "title".into()]),
+            }],
+            add_foreign_keys: Vec::new(),
+            drop_foreign_keys: Vec::new(),
+        });
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert!(sql.down.ends_with(create), "{}", sql.down);
     }
 
     /// A type change on a column with a default drops the default first

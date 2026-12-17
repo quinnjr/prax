@@ -523,14 +523,15 @@ pub struct IndexDiff {
     pub hnsw_ef_construction: Option<u32>,
     /// IVFFlat lists parameter.
     pub ivfflat_lists: Option<u32>,
-    /// Operator class applied to every column (`ops:`): a pgvector
-    /// distance (`Cosine` is `vector_cosine_ops`) or any operator class
-    /// name (`jsonb_path_ops`, `gin_trgm_ops`).
-    pub opclass: Option<String>,
-    /// The operator class an introspected index uses when it is its
-    /// column type's default (no `ops:` needed); an explicit `ops:` naming
-    /// it matches. Set by introspection only.
-    pub default_opclass: Option<String>,
+    /// Operator classes (`ops:`): none; one, applied to every column; or
+    /// one per column. A pgvector distance is stored as its operator class
+    /// (`Cosine` is `vector_cosine_ops`, see `vector_ops`).
+    pub opclasses: Vec<String>,
+    /// The operator classes an introspected index uses when they are their
+    /// column types' defaults (no `ops:` needed): one for every column, or
+    /// one per column; an explicit `ops:` naming them matches. Set by
+    /// introspection only.
+    pub default_opclasses: Vec<String>,
     /// Partial index predicate (`where:`), SQL.
     pub predicate: Option<String>,
     /// `NULLS NOT DISTINCT` (`nulls: NotDistinct`, unique indexes only).
@@ -554,8 +555,8 @@ impl IndexDiff {
             hnsw_m: None,
             hnsw_ef_construction: None,
             ivfflat_lists: None,
-            opclass: None,
-            default_opclass: None,
+            opclasses: Vec::new(),
+            default_opclasses: Vec::new(),
             predicate: None,
             nulls_not_distinct: false,
         }
@@ -563,7 +564,13 @@ impl IndexDiff {
 
     /// Set the operator class applied to every column.
     pub fn with_opclass(mut self, opclass: impl Into<String>) -> Self {
-        self.opclass = Some(opclass.into());
+        self.opclasses = vec![opclass.into()];
+        self
+    }
+
+    /// Set one operator class per column.
+    pub fn with_opclasses(mut self, opclasses: Vec<String>) -> Self {
+        self.opclasses = opclasses;
         self
     }
 
@@ -579,17 +586,33 @@ impl IndexDiff {
         self
     }
 
-    /// The operator class every column gets: `opclass`, else the pgvector
-    /// distance's (`vector_ops`), else, for a vector index (HNSW,
-    /// IVFFlat), `vector_cosine_ops`.
-    pub fn effective_opclass(&self) -> Option<String> {
-        self.opclass
-            .clone()
-            .or_else(|| self.vector_ops.map(|o| o.as_ops_class().to_string()))
-            .or_else(|| {
-                self.is_vector_index()
-                    .then(|| VectorOps::Cosine.as_ops_class().to_string())
-            })
+    /// The operator class of each column: `opclasses` (one for all, or
+    /// one per column), else the pgvector distance's (`vector_ops`), else,
+    /// for a vector index (HNSW, IVFFlat), `vector_cosine_ops`; `None` for
+    /// a column without one.
+    pub fn column_opclasses(&self) -> Vec<Option<String>> {
+        let all = match self.opclasses.as_slice() {
+            [] => self
+                .vector_ops
+                .map(|o| o.as_ops_class().to_string())
+                .or_else(|| {
+                    self.is_vector_index()
+                        .then(|| VectorOps::Cosine.as_ops_class().to_string())
+                }),
+            [one] => Some(one.clone()),
+            per_column => return per_column.iter().cloned().map(Some).collect(),
+        };
+        vec![all; self.columns.len()]
+    }
+
+    /// The default operator class of each column, as introspection read
+    /// it (`default_opclasses`: one for all, or one per column).
+    fn column_default_opclasses(&self) -> Vec<Option<String>> {
+        match self.default_opclasses.as_slice() {
+            [] => vec![None; self.columns.len()],
+            [one] => vec![Some(one.clone()); self.columns.len()],
+            per_column => per_column.iter().cloned().map(Some).collect(),
+        }
     }
 
     /// Whether the index has an option beyond its columns and uniqueness:
@@ -597,7 +620,7 @@ impl IndexDiff {
     /// `NULLS NOT DISTINCT` or a storage parameter.
     pub fn has_options(&self) -> bool {
         !matches!(self.index_type, None | Some(IndexType::BTree))
-            || self.effective_opclass().is_some()
+            || self.column_opclasses().iter().any(Option::is_some)
             || self.predicate.is_some()
             || self.nulls_not_distinct
             || self.hnsw_m.is_some()
@@ -1337,13 +1360,15 @@ fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
 
         let mut index = IndexDiff::new(index_name, model.table_name(), column_names);
         index.unique = attr_name == "unique";
-        read_index_options(attr, &mut index).map_err(|problem| {
-            MigrationError::InvalidMigration(format!(
-                "@@{attr_name} \"{}\" on model {}: {problem}",
-                index.name,
-                model.name()
-            ))
-        })?;
+        read_index_options(attr, &mut index)
+            .and_then(|()| check_opclass_types(model, &index))
+            .map_err(|problem| {
+                MigrationError::InvalidMigration(format!(
+                    "@@{attr_name} \"{}\" on model {}: {problem}",
+                    index.name,
+                    model.name()
+                ))
+            })?;
         indexes.push(index);
     }
 
@@ -1354,15 +1379,18 @@ fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
 ///
 /// - `type:` the method (`BTree`, `Hash`, `Gin`, `Gist`, `SpGist`, `Brin`,
 ///   `Hnsw`, `IvfFlat`; `FullText` for MySQL);
-/// - `ops:` the operator class of every column: a pgvector distance
+/// - `ops:` the operator classes: one for every column, or a list of one
+///   per column (`ops: [int4_ops, gin_trgm_ops]`); a pgvector distance
 ///   (`Cosine`, `L2`, `InnerProduct`) for an HNSW or IVFFlat index, or any
 ///   operator class name (`jsonb_path_ops`, `gin_trgm_ops`); a vector index
-///   without one uses `Cosine`, as the generator does;
+///   without one uses `Cosine`, as the generator does. A well-known
+///   operator class on a column of another type is an error (see
+///   [`check_opclass_types`]);
 /// - `where:` a partial index's predicate (SQL, a string);
 /// - `nulls:` `NotDistinct` (or `Distinct`, the default), `@@unique` only;
 /// - `m:` and `ef_construction:` (HNSW) and `lists:` (IVFFlat);
-/// - `defaultOps:` the default operator class an introspected index uses
-///   (written by introspection, not by schemas).
+/// - `defaultOps:` the default operator classes an introspected index uses,
+///   one or one per column (written by introspection, not by schemas).
 fn read_index_options(
     attr: &prax_schema::ast::Attribute,
     index: &mut IndexDiff,
@@ -1394,19 +1422,63 @@ fn read_index_options(
             )
         })?);
     }
-    if let Some(ops) = word("ops")? {
-        match VectorOps::from_str(&ops) {
-            Some(distance) if index.is_vector_index() => index.vector_ops = Some(distance),
-            Some(_) if ops.ends_with("_ops") => index.opclass = Some(ops),
+    // `ops:` and `defaultOps:`: one name, or a list of one per column.
+    let names = |name: &str| -> Result<Vec<String>, String> {
+        let items: Vec<String> = match attr.get_arg(name) {
+            None => return Ok(Vec::new()),
+            Some(AttributeValue::Ident(s)) => vec![s.to_string()],
+            Some(AttributeValue::String(s)) => vec![s.clone()],
+            Some(AttributeValue::FieldRefList(items)) => {
+                items.iter().map(|i| i.to_string()).collect()
+            }
+            Some(AttributeValue::Array(items)) => items
+                .iter()
+                .map(|item| match item {
+                    AttributeValue::Ident(s) | AttributeValue::FieldRef(s) => Ok(s.to_string()),
+                    AttributeValue::String(s) => Ok(s.clone()),
+                    _ => Err(format!("`{name}:` lists operator class names")),
+                })
+                .collect::<Result<_, _>>()?,
             Some(_) => {
                 return Err(format!(
-                    "`ops: {ops}` is a vector distance: it needs `type: Hnsw` or `type: IvfFlat`"
+                    "`{name}:` must be an operator class name, or a list of one per column"
                 ));
             }
-            None => index.opclass = Some(ops),
+        };
+        if items.len() > 1 && items.len() != index.columns.len() {
+            return Err(format!(
+                "`{name}:` lists {} operator classes for {} columns: give one for every column, \
+                 or one per column",
+                items.len(),
+                index.columns.len()
+            ));
         }
+        if items.iter().any(|i| i.trim().is_empty()) {
+            return Err(format!("`{name}:` has an empty operator class name"));
+        }
+        Ok(items)
+    };
+    let ops = names("ops")?;
+    if let [one] = ops.as_slice()
+        && let Some(distance) = VectorOps::from_str(one)
+        && !one.ends_with("_ops")
+    {
+        if !index.is_vector_index() {
+            return Err(format!(
+                "`ops: {one}` is a vector distance: it needs `type: Hnsw` or `type: IvfFlat`"
+            ));
+        }
+        index.vector_ops = Some(distance);
+    } else {
+        index.opclasses = ops
+            .into_iter()
+            .map(|op| match VectorOps::from_str(&op) {
+                Some(distance) if !op.ends_with("_ops") => distance.as_ops_class().to_string(),
+                _ => op,
+            })
+            .collect();
     }
-    index.default_opclass = word("defaultOps")?;
+    index.default_opclasses = names("defaultOps")?;
     match attr.get_arg("where") {
         None => {}
         Some(AttributeValue::String(predicate)) if !predicate.trim().is_empty() => {
@@ -1447,11 +1519,95 @@ fn read_index_options(
     // `vector_cosine_ops`; say so, so it compares as created. (An
     // introspected one names its operator class, default or not.)
     if index.is_vector_index()
-        && index.opclass.is_none()
+        && index.opclasses.is_empty()
         && index.vector_ops.is_none()
-        && index.default_opclass.is_none()
+        && index.default_opclasses.is_empty()
     {
         index.vector_ops = Some(VectorOps::Cosine);
+    }
+    Ok(())
+}
+
+/// The column types (lowercased, without arguments) a well-known operator
+/// class indexes: `None` for one prax does not know, which PostgreSQL
+/// checks when the index is created.
+fn opclass_column_types(opclass: &str) -> Option<&'static [&'static str]> {
+    const TEXT: &[&str] = &[
+        "text",
+        "varchar",
+        "character varying",
+        "char",
+        "character",
+        "bpchar",
+        "citext",
+    ];
+    Some(match opclass {
+        "gin_trgm_ops"
+        | "gist_trgm_ops"
+        | "text_pattern_ops"
+        | "varchar_pattern_ops"
+        | "bpchar_pattern_ops" => TEXT,
+        "jsonb_ops" | "jsonb_path_ops" => &["jsonb"],
+        "tsvector_ops" => &["tsvector"],
+        "vector_l2_ops" | "vector_ip_ops" | "vector_cosine_ops" | "vector_l1_ops" => &["vector"],
+        _ => return None,
+    })
+}
+
+/// Check that each well-known operator class of `index` (see
+/// [`opclass_column_types`]) applies to its column's type, so `ops:
+/// gin_trgm_ops` on `[tenant, title]` (an `Int` and a `String`) is an
+/// error here, naming the column, rather than when the migration runs.
+fn check_opclass_types(model: &Model, index: &IndexDiff) -> Result<(), String> {
+    let opclasses = index.column_opclasses();
+    for (column, opclass) in index.columns.iter().zip(&opclasses) {
+        let Some(opclass) = opclass else {
+            continue;
+        };
+        let Some(accepted) = opclass_column_types(opclass) else {
+            continue;
+        };
+        let Some(field) = model
+            .fields
+            .values()
+            .find(|f| !f.is_relation() && field_column_name(f) == column)
+        else {
+            continue;
+        };
+        let ColumnType::Sql(sql_type) = column_type(field) else {
+            continue;
+        };
+        let base = sql_type
+            .split('(')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !sql_type.ends_with("[]") && accepted.contains(&base.as_str()) {
+            continue;
+        }
+        let hint = if index.opclasses.len() == 1 && index.columns.len() > 1 {
+            format!(
+                ": `ops: {opclass}` applies to every column; give one per column instead, \
+                 e.g. `ops: [{}]`",
+                index
+                    .columns
+                    .iter()
+                    .zip(&opclasses)
+                    .map(|(c, o)| match o {
+                        Some(o) if c != column => o.clone(),
+                        _ => format!("<{c}'s>"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "operator class `{opclass}` does not apply to column \"{column}\" of type \
+             `{sql_type}`{hint}"
+        ));
     }
     Ok(())
 }
@@ -1523,13 +1679,26 @@ fn unmanaged_index_column(model: &Model, index: &IndexDiff) -> Option<(String, S
 /// out is pgvector's default, so `m: 16` matches none).
 fn index_matches(source: &IndexDiff, target: &IndexDiff, canonical: &CanonicalForms) -> bool {
     let method = |i: &IndexDiff| i.index_type.unwrap_or(IndexType::BTree);
-    let opclass = match target.effective_opclass() {
-        None => source.effective_opclass().is_none(),
-        Some(wanted) => {
-            source.effective_opclass().as_deref() == Some(wanted.as_str())
-                || source.default_opclass.as_deref() == Some(wanted.as_str())
-        }
-    };
+    // Column by column: none wanted matches none set (a default one, as
+    // introspection reads it, is none); one wanted matches the same one,
+    // set or default.
+    let have = source.column_opclasses();
+    let defaults = source.column_default_opclasses();
+    let opclass = target.columns.len() == source.columns.len()
+        && target
+            .column_opclasses()
+            .iter()
+            .enumerate()
+            .all(|(i, wanted)| match wanted {
+                None => have.get(i).is_some_and(Option::is_none),
+                Some(wanted) => {
+                    have.get(i)
+                        .is_some_and(|h| h.as_deref() == Some(wanted.as_str()))
+                        || defaults
+                            .get(i)
+                            .is_some_and(|d| d.as_deref() == Some(wanted.as_str()))
+                }
+            });
     let predicate = match (&source.predicate, &target.predicate) {
         (None, None) => true,
         (Some(have), Some(wanted)) => {
@@ -4507,25 +4676,104 @@ mod tests {
                 .to_string()
         }
 
+        /// `ops:` names one operator class for every column, or one per
+        /// column; a list of another length is an error.
+        #[test]
+        fn ops_is_one_for_every_column_or_one_per_column() {
+            let i = &indexes("@@index([id, email], type: Gin, ops: [int4_ops, gin_trgm_ops])")[0];
+            assert_eq!(
+                i.column_opclasses(),
+                vec![
+                    Some("int4_ops".to_string()),
+                    Some("gin_trgm_ops".to_string())
+                ]
+            );
+            let e = error("@@index([email, doc], ops: \"text_pattern_ops\")");
+            assert!(e.contains("column \"doc\""), "{e}");
+            let i = &indexes("@@index([email, active], ops: [\"text_pattern_ops\", bool_ops])")[0];
+            assert_eq!(
+                i.column_opclasses(),
+                vec![
+                    Some("text_pattern_ops".to_string()),
+                    Some("bool_ops".to_string())
+                ]
+            );
+            let e = error("@@index([id, email, active], ops: [int4_ops, text_ops])");
+            assert!(e.contains("lists 2 operator classes for 3 columns"), "{e}");
+        }
+
+        /// A well-known operator class on a column of another type is an
+        /// error at generation, naming the column and, for one operator
+        /// class on several columns, the per-column form.
+        #[test]
+        fn an_operator_class_for_another_type_is_an_error() {
+            let e = error("@@index([id, email], type: Gin, ops: gin_trgm_ops)");
+            assert!(
+                e.contains("model T")
+                    && e.contains("`gin_trgm_ops` does not apply to column \"id\"")
+                    && e.contains("ops: [<id's>, gin_trgm_ops]"),
+                "{e}"
+            );
+            let e = error("@@index([doc], type: Gin, ops: gin_trgm_ops)");
+            assert!(e.contains("column \"doc\" of type `JSONB`"), "{e}");
+            let e = error("@@index([email], type: Gin, ops: jsonb_path_ops)");
+            assert!(e.contains("`jsonb_path_ops` does not apply"), "{e}");
+            // One unknown to prax is left to PostgreSQL.
+            assert_eq!(indexes("@@index([id], ops: my_int_ops)").len(), 1);
+        }
+
+        /// Operator classes compare column by column: an introspected index
+        /// with per-column defaults matches none declared, or the same
+        /// ones named; a mixed one matches the same per-column list.
+        #[test]
+        fn operator_classes_compare_per_column() {
+            let matches = |db: &str, schema: &str| {
+                index_matches(&indexes(db)[0], &indexes(schema)[0], &CanonicalForms::new())
+            };
+            let defaults =
+                "@@index([email, id], map: \"i\", defaultOps: [\"text_ops\", \"int4_ops\"])";
+            assert!(matches(defaults, "@@index([email, id], map: \"i\")"));
+            assert!(matches(
+                defaults,
+                "@@index([email, id], map: \"i\", ops: [text_ops, int4_ops])"
+            ));
+            assert!(!matches(
+                defaults,
+                "@@index([email, id], map: \"i\", ops: [text_pattern_ops, int4_ops])"
+            ));
+            let mixed = "@@index([id, email], type: Gin, map: \"i\", ops: [\"int4_ops\", \"gin_trgm_ops\"])";
+            assert!(matches(
+                mixed,
+                "@@index([id, email], type: Gin, map: \"i\", ops: [int4_ops, gin_trgm_ops])"
+            ));
+            assert!(!matches(
+                mixed,
+                "@@index([id, email], type: Gin, map: \"i\")"
+            ));
+        }
+
         #[test]
         fn every_documented_option_is_read() {
             let i = &indexes("@@index([email], type: Hash)")[0];
             assert_eq!(i.index_type, Some(IndexType::Hash));
             let i = &indexes("@@index([doc], type: Gin, ops: jsonb_path_ops)")[0];
             assert_eq!(i.index_type, Some(IndexType::Gin));
-            assert_eq!(i.effective_opclass().as_deref(), Some("jsonb_path_ops"));
+            assert_eq!(i.column_opclasses()[0].as_deref(), Some("jsonb_path_ops"));
             let i = &indexes("@@index([tags], type: GIN)")[0];
             assert_eq!(i.index_type, Some(IndexType::Gin));
-            assert_eq!(i.effective_opclass(), None);
+            assert_eq!(i.column_opclasses()[0], None);
             let i = &indexes("@@index([emb], type: Hnsw, ops: L2, m: 32, ef_construction: 128)")[0];
-            assert_eq!(i.effective_opclass().as_deref(), Some("vector_l2_ops"));
+            assert_eq!(i.column_opclasses()[0].as_deref(), Some("vector_l2_ops"));
             assert_eq!((i.hnsw_m, i.hnsw_ef_construction), (Some(32), Some(128)));
             let i = &indexes("@@index([emb], type: IvfFlat, ops: InnerProduct, lists: 100)")[0];
-            assert_eq!(i.effective_opclass().as_deref(), Some("vector_ip_ops"));
+            assert_eq!(i.column_opclasses()[0].as_deref(), Some("vector_ip_ops"));
             assert_eq!(i.ivfflat_lists, Some(100));
             // A vector index without `ops:` is created with Cosine.
             let i = &indexes("@@index([emb], type: Hnsw)")[0];
-            assert_eq!(i.effective_opclass().as_deref(), Some("vector_cosine_ops"));
+            assert_eq!(
+                i.column_opclasses()[0].as_deref(),
+                Some("vector_cosine_ops")
+            );
             let i = &indexes("@@index([email], where: \"active = true\")")[0];
             assert_eq!(i.predicate.as_deref(), Some("active = true"));
             let i = &indexes("@@unique([email], where: \"active\", nulls: NotDistinct)")[0];

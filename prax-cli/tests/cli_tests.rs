@@ -3960,4 +3960,65 @@ model Doc {{
         dev_no_op(&p);
         p.teardown().await;
     }
+
+    /// `ops:` on a multi-column index: one per column (`[int4_ops,
+    /// gin_trgm_ops]` on `[tenant, title]`, with btree_gin) is created and
+    /// converges, a recreate's down restores it, and one for every column
+    /// that does not apply to `tenant` (an `Int`) is an error naming the
+    /// column before anything is written.
+    #[tokio::test]
+    async fn per_column_operator_classes() {
+        let Some(url) = e2e_url() else { return };
+        let _serial = EXTENSION_TESTS.lock().await;
+        let p = Project::with_search_path_and_public(&url);
+        let schema = |options: &str| {
+            format!(
+                "datasource db {{\n    provider   = \"postgresql\"\n    \
+                 extensions = [pg_trgm, btree_gin]\n}}\n\n\
+                 model Doc {{\n    id     Int    @id @auto\n    tenant Int\n    title  String\n\n    \
+                 @@index([tenant, title], type: Gin, {options}, map: \"doc_search\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema("ops: [int4_ops, gin_trgm_ops]"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let created = index_defs(&p).await;
+        assert!(
+            created["doc_search"].contains("USING gin (tenant, title")
+                && created["doc_search"].contains("gin_trgm_ops)"),
+            "{created:#?}"
+        );
+        dev_no_op(&p);
+
+        // Recreated with a predicate; rolling back restores the per-column
+        // definition.
+        p.schema_file(&schema(
+            "ops: [int4_ops, gin_trgm_ops], where: \"tenant > 0\"",
+        ));
+        p.prax(&["migrate", "dev", "--name", "partial", "--skip-seed"])
+            .assert()
+            .success();
+        let down = fs::read_to_string(p.migration_dirs()[1].join("down.sql")).unwrap();
+        assert!(
+            down.contains("(\"tenant\" int4_ops, \"title\" gin_trgm_ops)"),
+            "{down}"
+        );
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(index_defs(&p).await, created);
+        fs::remove_dir_all(&p.migration_dirs()[1]).unwrap();
+
+        p.schema_file(&schema("ops: gin_trgm_ops"));
+        p.prax(&["migrate", "dev", "--name", "bad", "--skip-seed"])
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains(
+                    "operator class `gin_trgm_ops` does not apply to column \"tenant\"",
+                )
+                .and(predicate::str::contains("ops: [<tenant's>, gin_trgm_ops]")),
+            );
+        assert_eq!(p.migration_dirs().len(), 1);
+        p.teardown().await;
+    }
 }

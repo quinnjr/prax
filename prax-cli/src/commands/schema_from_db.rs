@@ -297,7 +297,7 @@ fn map_indexes(indexes: &[IndexInfo], table_name: &str) -> Vec<MigrateIndex> {
     indexes
         .iter()
         .map(|idx| {
-            let (opclass, default_opclass) = index_opclasses(&idx.columns);
+            let (opclasses, default_opclasses) = index_opclasses(&idx.columns);
             MigrateIndex {
                 name: idx.name.clone(),
                 table_name: table_name.to_string(),
@@ -308,8 +308,8 @@ fn map_indexes(indexes: &[IndexInfo], table_name: &str) -> Vec<MigrateIndex> {
                     .index_type
                     .clone()
                     .unwrap_or_else(|| "btree".to_string()),
-                opclass,
-                default_opclass,
+                opclasses,
+                default_opclasses,
                 predicate: idx.filter.clone(),
                 nulls_not_distinct: idx.nulls_not_distinct,
                 options: idx.options.clone(),
@@ -318,33 +318,28 @@ fn map_indexes(indexes: &[IndexInfo], table_name: &str) -> Vec<MigrateIndex> {
         .collect()
 }
 
-/// An index's operator classes as `(opclass, default_opclass)`: the
-/// non-default ones (comma-separated when the columns differ), else the
-/// default one every column uses, when it is the same for all. Columns
-/// without a known operator class (other backends) yield neither.
-fn index_opclasses(columns: &[IndexColumn]) -> (Option<String>, Option<String>) {
+/// An index's operator classes as `(opclasses, default_opclasses)`: when
+/// any column's is not its type's default, every column's (one, when they
+/// are all the same) as `opclasses`; else the defaults, the same way, as
+/// `default_opclasses`. Columns without a known operator class (other
+/// backends) yield neither.
+fn index_opclasses(columns: &[IndexColumn]) -> (Vec<String>, Vec<String>) {
     let named: Vec<(&str, bool)> = columns
         .iter()
         .filter_map(|c| c.opclass.as_deref().map(|o| (o, c.opclass_is_default)))
         .collect();
     if named.len() != columns.len() || named.is_empty() {
-        return (None, None);
+        return (Vec::new(), Vec::new());
     }
-    let uniform = |names: &[&str]| -> String {
-        let mut distinct = names.to_vec();
-        distinct.dedup();
-        distinct.join(", ")
+    let names: Vec<String> = if named.iter().all(|(n, _)| *n == named[0].0) {
+        vec![named[0].0.to_string()]
+    } else {
+        named.iter().map(|(n, _)| (*n).to_string()).collect()
     };
     if named.iter().any(|(_, default)| !default) {
-        let names: Vec<&str> = named.iter().map(|(n, _)| *n).collect();
-        return (Some(uniform(&names)), None);
-    }
-    let names: Vec<&str> = named.iter().map(|(n, _)| *n).collect();
-    let all = uniform(&names);
-    if all.contains(", ") {
-        (None, None)
+        (names, Vec::new())
     } else {
-        (None, Some(all))
+        (Vec::new(), names)
     }
 }
 
@@ -1329,25 +1324,35 @@ mod tests {
             opclass_is_default: default,
             ..Default::default()
         };
+        let v = |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
         assert_eq!(
             index_opclasses(&[col(Some("jsonb_ops"), true)]),
-            (None, Some("jsonb_ops".into()))
+            (v(&[]), v(&["jsonb_ops"]))
         );
         assert_eq!(
             index_opclasses(&[col(Some("jsonb_path_ops"), false)]),
-            (Some("jsonb_path_ops".into()), None)
+            (v(&["jsonb_path_ops"]), v(&[]))
         );
+        // Per column: defaults that differ, and a mix (every column named,
+        // never a joined "a, b" string).
         assert_eq!(
             index_opclasses(&[col(Some("text_ops"), true), col(Some("int4_ops"), true)]),
-            (None, None)
+            (v(&[]), v(&["text_ops", "int4_ops"]))
+        );
+        assert_eq!(
+            index_opclasses(&[
+                col(Some("int4_ops"), true),
+                col(Some("gin_trgm_ops"), false)
+            ]),
+            (v(&["int4_ops", "gin_trgm_ops"]), v(&[]))
         );
         assert_eq!(
             index_opclasses(&[
                 col(Some("gin_trgm_ops"), false),
                 col(Some("gin_trgm_ops"), false)
             ]),
-            (Some("gin_trgm_ops".into()), None)
+            (v(&["gin_trgm_ops"]), v(&[]))
         );
-        assert_eq!(index_opclasses(&[col(None, true)]), (None, None));
+        assert_eq!(index_opclasses(&[col(None, true)]), (v(&[]), v(&[])));
     }
 }
