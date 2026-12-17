@@ -920,6 +920,8 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
 
         let total_applied = applied.len();
         let total_pending = pending.len();
+        let missing = missing_on_disk(&applied, &files, &self.resolutions);
+        let directories = directories_by_id(&files, &self.resolutions);
 
         Ok(MigrationStatus {
             applied,
@@ -927,6 +929,8 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
             total_applied,
             total_pending,
             modified,
+            missing,
+            directories,
         })
     }
 
@@ -1162,6 +1166,56 @@ pub struct MigrationStatus {
     /// whose change was not accepted: deploy refuses to run while any is
     /// listed ([`MigrationError::ChecksumMismatch`]).
     pub modified: Vec<ModifiedMigration>,
+    /// Applied migrations (by recorded id) with no migration directory on
+    /// disk, sorted: they cannot be rolled back, and usually mean the wrong
+    /// checkout or migrations directory.
+    pub missing: Vec<String>,
+    /// The directory name (`{id}_{name}`) of each migration on disk, by the
+    /// id [`applied`](Self::applied) and [`pending`](Self::pending) list it
+    /// under.
+    pub directories: std::collections::BTreeMap<String, String>,
+}
+
+impl MigrationStatus {
+    /// What to show for migration `id`: its directory name when it has one
+    /// on disk, else the id.
+    pub fn display_name<'a>(&'a self, id: &'a str) -> &'a str {
+        self.directories.get(id).map_or(id, String::as_str)
+    }
+}
+
+/// The applied ids (sorted) with no migration file on disk, a file
+/// counting under its own id and under its recorded id.
+pub(crate) fn missing_on_disk(
+    applied: &[MigrationRecord],
+    files: &[MigrationFile],
+    resolutions: &ResolutionConfig,
+) -> Vec<String> {
+    let mut on_disk = std::collections::HashSet::new();
+    for file in files {
+        on_disk.insert(file.id.as_str());
+        on_disk.insert(recorded_id(resolutions, file));
+    }
+    let mut missing: Vec<String> = applied
+        .iter()
+        .filter(|r| !on_disk.contains(r.id.as_str()))
+        .map(|r| r.id.clone())
+        .collect();
+    missing.sort();
+    missing
+}
+
+/// The directory name of each migration file not skipped by a resolution,
+/// by its recorded id.
+pub(crate) fn directories_by_id(
+    files: &[MigrationFile],
+    resolutions: &ResolutionConfig,
+) -> std::collections::BTreeMap<String, String> {
+    files
+        .iter()
+        .filter(|f| !resolutions.should_skip(&f.id))
+        .map(|f| (recorded_id(resolutions, f).to_string(), directory_name(f)))
+        .collect()
 }
 
 /// An applied migration whose file changed since it was applied, without
@@ -1243,7 +1297,7 @@ fn data_loss_warnings(diff: &crate::diff::SchemaDiff) -> Vec<String> {
 pub(crate) fn refuse_rollback_of_unrun(events: &[MigrationEvent], id: &str) -> MigrateResult<()> {
     match crate::state::applied_without_running(events, id) {
         Some(resolution) => Err(MigrationError::InvalidMigration(format!(
-            "migration '{id}' is applied by a '{resolution}' resolution, not by running it; \
+            "migration '{id}' was marked applied (resolution: {resolution}), not run; \
              prax never ran it, so it refuses to roll it back"
         ))),
         None => Ok(()),
@@ -1252,6 +1306,93 @@ pub(crate) fn refuse_rollback_of_unrun(events: &[MigrationEvent], id: &str) -> M
 
 #[cfg(test)]
 mod tests {
+    /// The refusal names the resolution without an article that would not
+    /// fit both "baseline" and "adopted".
+    #[test]
+    fn rollback_refusal_names_the_resolution() {
+        use crate::event::{EventData, EventType, MigrationEvent};
+        for resolution in ["adopted", "baseline"] {
+            let events = vec![MigrationEvent {
+                event_id: 1,
+                migration_id: "m1".to_string(),
+                event_type: EventType::Resolved,
+                event_data: EventData::Resolved {
+                    resolution_type: resolution.to_string(),
+                    old_checksum: None,
+                    new_checksum: None,
+                    reason: "r".to_string(),
+                    resolved_by: None,
+                },
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
+            }];
+            let msg = super::refuse_rollback_of_unrun(&events, "m1")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                msg.contains(&format!(
+                    "migration 'm1' was marked applied (resolution: {resolution}), not run"
+                )),
+                "{msg}"
+            );
+            assert!(!msg.contains("by a '"), "{msg}");
+        }
+    }
+
+    /// `missing_on_disk` lists applied ids no file has (under its own or its
+    /// recorded id); `directories_by_id` names each file's directory by its
+    /// recorded id, leaving out skipped ones.
+    #[test]
+    fn missing_and_directories_follow_recorded_ids() {
+        use super::*;
+        use crate::resolution::{Resolution, ResolutionConfig};
+        let file = |id: &str, name: &str| {
+            MigrationFile::new(id, name, crate::sql::MigrationSql::default())
+        };
+        let record = |id: &str| MigrationRecord {
+            id: id.to_string(),
+            checksum: String::new(),
+            applied_at: time::OffsetDateTime::UNIX_EPOCH,
+            duration_ms: 0,
+            rolled_back: false,
+        };
+        let mut resolutions = ResolutionConfig::new();
+        resolutions
+            .add(Resolution::rename(
+                "20240101000000",
+                "20240102000000",
+                "renumbered",
+            ))
+            .unwrap();
+        resolutions
+            .add(Resolution::skip("20240104000000", "not here"))
+            .unwrap();
+        let files = vec![
+            file("20240102000000", "renamed"),
+            file("20240103000000", "plain"),
+            file("20240104000000", "skipped"),
+        ];
+        let applied = vec![
+            record("20240103000000"),
+            record("20240101000000"),
+            record("20231231000000"),
+            record("20230101000000"),
+        ];
+        assert_eq!(
+            missing_on_disk(&applied, &files, &resolutions),
+            ["20230101000000", "20231231000000"]
+        );
+        let dirs = directories_by_id(&files, &resolutions);
+        assert_eq!(
+            dirs.get("20240101000000").map(String::as_str),
+            Some("20240102000000_renamed")
+        );
+        assert_eq!(
+            dirs.get("20240103000000").map(String::as_str),
+            Some("20240103000000_plain")
+        );
+        assert!(!dirs.contains_key("20240104000000"), "{dirs:?}");
+    }
+
     #[test]
     fn summaries_are_pluralised() {
         let mut plan = MigrationPlan::empty();

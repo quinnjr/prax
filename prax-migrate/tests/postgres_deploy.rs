@@ -1166,7 +1166,7 @@ async fn accept_checksum_keeps_baseline_rollback_protection() {
         .unwrap();
     migrator.deploy().await.unwrap();
     let err = migrator.rollback_last().await.unwrap_err();
-    assert!(err.to_string().contains("'baseline' resolution"), "{err}");
+    assert!(err.to_string().contains("(resolution: baseline)"), "{err}");
     env.teardown().await;
 }
 

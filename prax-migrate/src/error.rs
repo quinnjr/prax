@@ -26,6 +26,20 @@ pub enum MigrationError {
     #[error("Could not connect to the database: {0}")]
     ConnectionFailed(String),
 
+    /// The server answered a new connection and refused it with a SQLSTATE:
+    /// a wrong password or missing role (class `28`), a missing database
+    /// (`3D000`), too many connections (`53300`), a server starting up or
+    /// shutting down (`57P03`, class `08`, ...). Nothing was changed.
+    /// [`is_recoverable`](Self::is_recoverable) tells the transient refusals
+    /// apart.
+    #[error("The database refused the connection: {message}")]
+    ConnectionRefused {
+        /// The server's message.
+        message: String,
+        /// The server's SQLSTATE, e.g. `28P01`.
+        sqlstate: String,
+    },
+
     /// The database became unreachable part-way through an operation that
     /// had already connected (it holds the migration advisory lock). Each
     /// transactional step commits together with its event, so the event log
@@ -271,6 +285,7 @@ impl MigrationError {
     pub fn sqlstate(&self) -> Option<&str> {
         match self {
             Self::Sql { sqlstate, .. } => sqlstate.as_deref(),
+            Self::ConnectionRefused { sqlstate, .. } => Some(sqlstate),
             Self::StepFailed { cause, .. } => cause.sqlstate(),
             _ => None,
         }
@@ -278,7 +293,11 @@ impl MigrationError {
 
     /// Check if this is a recoverable error: retrying later can succeed (a
     /// lock that was busy, a database that could not be reached or whose
-    /// connection was lost).
+    /// connection was lost, or a server that refused or ended the session
+    /// for a transient reason; see [`is_transient_sqlstate`]).
+    ///
+    /// This is advice for the caller; the migrator's own step retries cover
+    /// lock timeouts (`55P03`) and deadlocks (`40P01`) only.
     pub fn is_recoverable(&self) -> bool {
         matches!(
             self,
@@ -287,8 +306,22 @@ impl MigrationError {
                 | Self::NoChanges
                 | Self::ConnectionFailed(_)
                 | Self::ConnectionLost(_)
-        )
+        ) || self.sqlstate().is_some_and(is_transient_sqlstate)
     }
+}
+
+/// Whether a SQLSTATE says the server refused or ended a session for a
+/// reason that can pass: class `08` (connection exception), `53300` (too
+/// many connections), `57P01` (admin shutdown), `57P02` (crash shutdown)
+/// and `57P03` (cannot connect now, e.g. starting up).
+pub fn is_transient_sqlstate(code: &str) -> bool {
+    code.starts_with("08") || matches!(code, "53300" | "57P01" | "57P02" | "57P03")
+}
+
+/// Whether a SQLSTATE says the server ended an established session
+/// (`57P01` admin shutdown, `57P02` crash shutdown).
+pub fn is_session_ended_sqlstate(code: &str) -> bool {
+    matches!(code, "57P01" | "57P02")
 }
 
 #[cfg(test)]
@@ -372,6 +405,46 @@ mod tests {
     fn connection_failures_are_recoverable() {
         assert!(MigrationError::ConnectionFailed("refused".to_string()).is_recoverable());
         assert!(MigrationError::ConnectionLost("reset".to_string()).is_recoverable());
+    }
+
+    /// Transient server refusals are recoverable, whichever variant carries
+    /// their SQLSTATE; permanent ones (wrong password, missing database,
+    /// a failed statement) are not.
+    #[test]
+    fn transient_server_refusals_are_recoverable() {
+        for code in [
+            "08000", "08001", "08004", "08006", "53300", "57P01", "57P02", "57P03",
+        ] {
+            let refused = MigrationError::ConnectionRefused {
+                message: format!("FATAL {code}"),
+                sqlstate: code.to_string(),
+            };
+            assert!(refused.is_recoverable(), "{code}");
+            let sql = MigrationError::Sql {
+                message: format!("FATAL {code}"),
+                sqlstate: Some(code.to_string()),
+            };
+            assert!(sql.is_recoverable(), "{code}");
+            let step = MigrationError::StepFailed {
+                migration_id: "m".to_string(),
+                step_index: 0,
+                step_name: "up.sql".to_string(),
+                cause: Box::new(sql),
+            };
+            assert!(step.is_recoverable(), "{code}");
+        }
+        for code in [
+            "28P01", "28000", "3D000", "42P01", "23505", "55P03", "40P01",
+        ] {
+            let refused = MigrationError::ConnectionRefused {
+                message: format!("FATAL {code}"),
+                sqlstate: code.to_string(),
+            };
+            assert!(!refused.is_recoverable(), "{code}");
+        }
+        assert!(is_session_ended_sqlstate("57P01"));
+        assert!(is_session_ended_sqlstate("57P02"));
+        assert!(!is_session_ended_sqlstate("57P03"));
     }
 
     /// A lost connection does not promise that every migration committed

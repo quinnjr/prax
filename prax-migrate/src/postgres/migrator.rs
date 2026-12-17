@@ -66,11 +66,30 @@ fn check_migrations_dir(dir: &Path) -> MigrateResult<()> {
 /// lock): a database that can no longer be reached was lost part-way, which
 /// is [`MigrationError::ConnectionLost`], not
 /// [`MigrationError::ConnectionFailed`] (which says nothing was changed).
+/// So is a session the server ended (`57P01` admin shutdown, `57P02` crash
+/// shutdown), wherever it surfaced, e.g. inside a failed step, whose text
+/// is kept.
 fn lost_after_connect(e: MigrationError) -> MigrationError {
     match e {
         MigrationError::ConnectionFailed(msg) => MigrationError::ConnectionLost(msg),
+        MigrationError::ConnectionLost(msg) => MigrationError::ConnectionLost(msg),
+        other
+            if other
+                .sqlstate()
+                .is_some_and(crate::error::is_session_ended_sqlstate) =>
+        {
+            MigrationError::ConnectionLost(other.to_string())
+        }
         other => other,
     }
+}
+
+/// The warning for applied migration `id` with no directory in `dir`.
+fn missing_dir_warning(id: &str, dir: &Path) -> String {
+    format!(
+        "applied migration '{id}' has no migration directory in '{}'",
+        dir.display()
+    )
 }
 
 /// Who rolled a migration back and why, recorded in its `RolledBack` event.
@@ -509,29 +528,19 @@ impl PgMigrator {
     /// absence usually means a deploy from the wrong checkout or directory.
     async fn missing_on_disk(&self, applied: &[MigrationRecord]) -> MigrateResult<Vec<String>> {
         let files = self.files.list_migrations().await?;
-        let mut on_disk = std::collections::HashSet::new();
-        for file in &files {
-            on_disk.insert(file.id.as_str());
-            on_disk.insert(self.effective_id(file));
-        }
-        let mut warnings = Vec::new();
-        for record in applied {
-            if on_disk.contains(record.id.as_str()) {
-                continue;
-            }
-            #[cfg(feature = "tracing")]
-            tracing::warn!(
-                migration = %record.id,
-                dir = %self.files.migrations_dir().display(),
-                "applied migration has no migration directory on disk"
-            );
-            warnings.push(format!(
-                "applied migration '{}' has no migration directory in '{}'",
-                record.id,
-                self.files.migrations_dir().display()
-            ));
-        }
-        Ok(warnings)
+        let missing = crate::engine::missing_on_disk(applied, &files, self.resolutions());
+        Ok(missing
+            .into_iter()
+            .map(|id| {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    migration = %id,
+                    dir = %self.files.migrations_dir().display(),
+                    "applied migration has no migration directory on disk"
+                );
+                missing_dir_warning(&id, self.files.migrations_dir())
+            })
+            .collect())
     }
 
     async fn dry_run_locked(&self) -> MigrateResult<MigrationResult> {
@@ -647,7 +656,7 @@ impl PgMigrator {
     async fn recreate_schema_locked(&self) -> MigrateResult<()> {
         let client = prax_postgres::connect_standalone(&self.config)
             .await
-            .map_err(|e| super::store::connect_err("connect for reset", e))?;
+            .map_err(super::store::connect_err)?;
         let schema = super::store::quote_ident(self.store.schema());
         client
             .batch_execute(&format!(
@@ -674,8 +683,8 @@ impl PgMigrator {
         let adoption = self.plan_adoption().await?;
         if matches!(adoption, AdoptionPlan::Nothing) && self.store.event_log_exists().await? {
             let status = self.engine.status().await?;
-            // Logged only: `MigrationStatus` has no warnings to report.
-            let _missing = self.missing_on_disk(&status.applied).await?;
+            // Logged with the `tracing` feature; listed in `missing`.
+            let _warnings = self.missing_on_disk(&status.applied).await?;
             return Ok(status);
         }
         let applied: Vec<MigrationRecord> = match adoption {
@@ -701,11 +710,15 @@ impl PgMigrator {
             .filter(|effective| !applied.iter().any(|r| &r.id == effective))
             .collect();
         pending.sort();
+        let missing = crate::engine::missing_on_disk(&applied, &files, self.resolutions());
+        let directories = crate::engine::directories_by_id(&files, self.resolutions());
         Ok(MigrationStatus {
             total_applied: applied.len(),
             applied,
             total_pending: pending.len(),
             pending,
+            missing,
+            directories,
             // Nothing applied can have changed here: without an event log
             // nothing is applied, and a pending adoption's only applied
             // migration is the baseline, whose checksum is its file's
@@ -1143,5 +1156,49 @@ mod tests {
         assert!(!msg.contains("nothing"), "{msg}");
         let other = lost_after_connect(MigrationError::Database("x".into()));
         assert!(matches!(other, MigrationError::Database(_)), "{other:?}");
+    }
+
+    /// A session the server ended mid-run (57P01 admin shutdown, 57P02
+    /// crash shutdown) is a lost connection, so the warning about
+    /// non-transactional steps shows; the failed step's text is kept. A
+    /// step that failed for another reason, even a transient one, passes
+    /// through.
+    #[test]
+    fn a_session_ended_mid_run_is_connection_lost() {
+        let step = |code: &str| MigrationError::StepFailed {
+            migration_id: "20240101000000".into(),
+            step_index: 1,
+            step_name: "index".into(),
+            cause: Box::new(MigrationError::Sql {
+                message: format!("FATAL {code}: terminating connection"),
+                sqlstate: Some(code.into()),
+            }),
+        };
+        for code in ["57P01", "57P02"] {
+            let lost = lost_after_connect(step(code));
+            assert!(
+                matches!(lost, MigrationError::ConnectionLost(_)),
+                "{lost:?}"
+            );
+            let msg = lost.to_string();
+            assert!(msg.contains("transactional = false"), "{msg}");
+            assert!(msg.contains("step 1 ('index')"), "{msg}");
+            assert!(msg.contains(code), "{msg}");
+            let refused = lost_after_connect(MigrationError::ConnectionRefused {
+                message: format!("FATAL {code}"),
+                sqlstate: code.into(),
+            });
+            assert!(
+                matches!(refused, MigrationError::ConnectionLost(_)),
+                "{refused:?}"
+            );
+        }
+        for code in ["53300", "55P03"] {
+            let other = lost_after_connect(step(code));
+            assert!(
+                matches!(other, MigrationError::StepFailed { .. }),
+                "{other:?}"
+            );
+        }
     }
 }
