@@ -14,10 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `legacy_checksum`; migrations recorded with a legacy checksum still match,
   and legacy `AcceptChecksum` resolutions are still honoured.
 - **migrate**: `MigrationError` is not `#[non_exhaustive]`, and gains the
-  variants `Sql`, `StepFailed`, `RustStepNeedsApplication` and
-  `ConnectionFailed` (the Postgres store's reads and writes report a
-  database that cannot be reached with it, instead of `Database`). Exhaustive
-  matches must handle them.
+  variants `Sql`, `StepFailed`, `RustStepNeedsApplication`,
+  `ConnectionFailed` and `ConnectionLost`. `ConnectionFailed` means no
+  connection could be established when the operation started (refused,
+  unreachable, timed out, TLS), including the advisory-lock session that
+  used to report this as `LockFailed`; a server that answered and refused
+  (wrong password, missing database) or an exhausted pool is `Database`
+  with the server's message. A connection lost after a `PgMigrator`
+  operation took the advisory lock is `ConnectionLost`. Exhaustive matches
+  must handle them.
 - **migrate**: `MigrationStatus` gains `modified: Vec<ModifiedMigration>`
   (applied migrations whose file changed without an accepted checksum
   change); code building a `MigrationStatus` by hand needs the field.
@@ -105,6 +110,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reports), and when the migrations directory is missing while the
   database has applied migrations (it used to report "No changes").
 - **migrate**: `PgMigrationStore::event_log_exists` is public.
+- **postgres**: `PgError` renders the server's message for driver and
+  pool errors (`FATAL 28P01: password authentication failed for user
+  "app"`) instead of tokio-postgres' bare "db error", via the new public
+  `describe_pg_error`; a pool checkout refused with SQLSTATE class 28 maps
+  to `ErrorCode::AuthenticationFailed` instead of `ConnectionFailed`.
+- **cli**: `prax migrate` reports a wrong password (or another refusal by
+  the server) with the server's message, never as "Database unreachable".
 - **migrate**: ids an operator types (`PgMigrator::resolve`,
   `accept_checksum`, `rollback_to`, `history_of`; `prax migrate resolve`,
   `rollback --to`, `history --migration`) are matched by full directory

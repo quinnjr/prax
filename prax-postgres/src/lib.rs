@@ -67,7 +67,7 @@ pub use config::{PgConfig, PgConfigBuilder};
 pub use connection::PgConnection;
 pub use connector::connect_standalone;
 pub use engine::PgEngine;
-pub use error::{PgError, PgResult};
+pub use error::{PgError, PgResult, describe_pg_error};
 pub use listener::{
     PgListener, PgListenerBuilder, PgListenerEvent, PgListenerOptions, PgNotification,
 };

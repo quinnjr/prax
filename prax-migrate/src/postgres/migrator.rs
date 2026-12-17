@@ -62,6 +62,17 @@ fn check_migrations_dir(dir: &Path) -> MigrateResult<()> {
     }
 }
 
+/// For an error after the operation connected (it holds the advisory
+/// lock): a database that can no longer be reached was lost part-way, which
+/// is [`MigrationError::ConnectionLost`], not
+/// [`MigrationError::ConnectionFailed`] (which says nothing was changed).
+fn lost_after_connect(e: MigrationError) -> MigrationError {
+    match e {
+        MigrationError::ConnectionFailed(msg) => MigrationError::ConnectionLost(msg),
+        other => other,
+    }
+}
+
 /// Who rolled a migration back and why, recorded in its `RolledBack` event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RollbackOptions {
@@ -466,10 +477,12 @@ impl PgMigrator {
     pub async fn deploy(&self) -> MigrateResult<MigrationResult> {
         check_migrations_dir(self.files.migrations_dir())?;
         let lock = self.lock().await?;
-        if self.dry_run {
-            return self.dry_run_locked().await;
-        }
-        self.deploy_locked(&lock).await
+        let result = if self.dry_run {
+            self.dry_run_locked().await
+        } else {
+            self.deploy_locked(&lock).await
+        };
+        result.map_err(lost_after_connect)
     }
 
     async fn deploy_locked(&self, lock: &PgLockSession) -> MigrateResult<MigrationResult> {
@@ -602,8 +615,12 @@ impl PgMigrator {
         check_migrations_dir(self.files.migrations_dir())?;
         self.check_data_steps(&HashMap::new()).await?;
         let lock = self.lock().await?;
-        self.recreate_schema_locked().await?;
-        self.deploy_locked(&lock).await
+        async {
+            self.recreate_schema_locked().await?;
+            self.deploy_locked(&lock).await
+        }
+        .await
+        .map_err(lost_after_connect)
     }
 
     /// [`reset`](Self::reset) without the deploy: drop and recreate the
@@ -611,7 +628,9 @@ impl PgMigrator {
     pub async fn reset_schema(&self) -> MigrateResult<()> {
         self.refuse_in_dry_run("reset")?;
         let _lock = self.lock().await?;
-        self.recreate_schema_locked().await
+        self.recreate_schema_locked()
+            .await
+            .map_err(lost_after_connect)
     }
 
     fn refuse_in_dry_run(&self, what: &str) -> MigrateResult<()> {
@@ -628,7 +647,7 @@ impl PgMigrator {
     async fn recreate_schema_locked(&self) -> MigrateResult<()> {
         let client = prax_postgres::connect_standalone(&self.config)
             .await
-            .map_err(|e| MigrationError::Database(format!("connect for reset: {e}")))?;
+            .map_err(|e| super::store::connect_err("connect for reset", e))?;
         let schema = super::store::quote_ident(self.store.schema());
         client
             .batch_execute(&format!(
@@ -737,8 +756,13 @@ impl PgMigrator {
     pub async fn resolve(&self, id: &str, as_applied: bool, reason: &str) -> MigrateResult<()> {
         self.refuse_in_dry_run("resolve")?;
         let id = self.recorded_id_for_input(id).await?;
-        let id = id.as_str();
         let _lock = self.lock().await?;
+        self.resolve_locked(&id, as_applied, reason)
+            .await
+            .map_err(lost_after_connect)
+    }
+
+    async fn resolve_locked(&self, id: &str, as_applied: bool, reason: &str) -> MigrateResult<()> {
         self.prepare_locked_without_adoption(true).await?;
 
         let state = MigrationState::from_events(self.store.get_events(id).await?);
@@ -797,8 +821,13 @@ impl PgMigrator {
     pub async fn accept_checksum(&self, id: &str, reason: &str) -> MigrateResult<()> {
         self.refuse_in_dry_run("accept_checksum")?;
         let id = self.recorded_id_for_input(id).await?;
-        let id = id.as_str();
         let _lock = self.lock().await?;
+        self.accept_checksum_locked(&id, reason)
+            .await
+            .map_err(lost_after_connect)
+    }
+
+    async fn accept_checksum_locked(&self, id: &str, reason: &str) -> MigrateResult<()> {
         self.prepare_locked_without_adoption(true).await?;
 
         let state = MigrationState::from_events(self.store.get_events(id).await?);
@@ -895,6 +924,16 @@ impl PgMigrator {
         options: RollbackOptions,
     ) -> MigrateResult<Option<String>> {
         let lock = self.lock().await?;
+        self.rollback_last_locked(&lock, &options)
+            .await
+            .map_err(lost_after_connect)
+    }
+
+    async fn rollback_last_locked(
+        &self,
+        lock: &PgLockSession,
+        options: &RollbackOptions,
+    ) -> MigrateResult<Option<String>> {
         self.prepare_locked_without_adoption(!self.dry_run).await?;
         if self.dry_run && !self.store.event_log_exists().await? {
             return Ok(None);
@@ -908,7 +947,7 @@ impl PgMigrator {
         }
         // Stop, rather than run without the lock, if its session died.
         lock.check_alive()?;
-        self.run_rollback(&file, &last.checksum, &options).await?;
+        self.run_rollback(&file, &last.checksum, options).await?;
         Ok(Some(last.id))
     }
 
@@ -941,6 +980,23 @@ impl PgMigrator {
         target: &str,
         options: RollbackOptions,
     ) -> Result<Vec<String>, RollbackToError> {
+        let mut connected = false;
+        self.rollback_to_steps(target, options, &mut connected)
+            .await
+            .map_err(|mut e| {
+                if connected {
+                    e.source = lost_after_connect(e.source);
+                }
+                e
+            })
+    }
+
+    async fn rollback_to_steps(
+        &self,
+        target: &str,
+        options: RollbackOptions,
+        connected: &mut bool,
+    ) -> Result<Vec<String>, RollbackToError> {
         let early = |source: MigrationError| RollbackToError {
             completed: Vec::new(),
             source,
@@ -950,6 +1006,7 @@ impl PgMigrator {
         let target = self.recorded_id_for_input(target).await.map_err(early)?;
         let target = target.as_str();
         let lock = self.lock().await.map_err(early)?;
+        *connected = true;
         self.prepare_locked_without_adoption(!self.dry_run)
             .await
             .map_err(early)?;
@@ -1048,5 +1105,28 @@ impl PgMigrator {
         self.executor
             .rollback(file, checksum, parent_event_id, options)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Once an operation holds the lock, an unreachable database was lost
+    /// part-way: `ConnectionLost`, whose message does not claim nothing
+    /// changed. Other errors pass through.
+    #[test]
+    fn connection_failures_after_connecting_are_connection_lost() {
+        let lost = lost_after_connect(MigrationError::ConnectionFailed("gone".into()));
+        assert!(
+            matches!(lost, MigrationError::ConnectionLost(_)),
+            "{lost:?}"
+        );
+        let msg = lost.to_string();
+        assert!(msg.contains("gone"), "{msg}");
+        assert!(msg.contains("event log"), "{msg}");
+        assert!(!msg.contains("nothing"), "{msg}");
+        let other = lost_after_connect(MigrationError::Database("x".into()));
+        assert!(matches!(other, MigrationError::Database(_)), "{other:?}");
     }
 }

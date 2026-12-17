@@ -16,12 +16,26 @@ pub enum MigrationError {
     #[error("Database error: {0}")]
     Database(String),
 
-    /// The database could not be reached: connecting (or authenticating)
-    /// failed, so nothing was read or changed. Distinct from
-    /// [`Database`](Self::Database), so callers can tell "no database" from
-    /// a failed query.
+    /// The database could not be reached when the operation started: no
+    /// connection could be established (refused, unreachable host, timed
+    /// out, TLS failure), so nothing was changed. A server that answered
+    /// and refused (a wrong password, a missing database) is
+    /// [`Database`](Self::Database), with the server's message; losing the
+    /// connection part-way through an operation is
+    /// [`ConnectionLost`](Self::ConnectionLost).
     #[error("Could not connect to the database: {0}")]
     ConnectionFailed(String),
+
+    /// The database became unreachable part-way through an operation that
+    /// had already connected (it holds the migration advisory lock). Work
+    /// committed before then stays committed: each migration commits
+    /// together with its event, so the event log shows where it stopped.
+    #[error(
+        "Lost the connection to the database during the operation: {0}. Anything committed \
+         before then is recorded in the event log (each migration commits with its event); \
+         check `prax migrate status` once the database is reachable"
+    )]
+    ConnectionLost(String),
 
     /// Schema parsing error.
     #[error("Schema error: {0}")]

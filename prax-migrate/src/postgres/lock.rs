@@ -30,7 +30,7 @@ impl PgLockSession {
         config.keepalives_retries.get_or_insert(KEEPALIVE_RETRIES);
         let client = prax_postgres::connect_standalone(&config)
             .await
-            .map_err(|e| MigrationError::lock_failed(format!("connect for advisory lock: {e}")))?;
+            .map_err(|e| super::store::connect_err("connect for advisory lock", e))?;
         // The session inherits `statement_timeout` / `lock_timeout` from the
         // config's options and from role/database defaults; either would
         // abort the blocking lock wait. Waiting is the point here, so clear

@@ -1259,6 +1259,42 @@ mod migrate_e2e {
         p.teardown().await;
     }
 
+    /// A wrong password is reported with the server's message, never as an
+    /// unreachable database, by status, deploy and dev (which writes
+    /// nothing).
+    #[tokio::test]
+    async fn a_wrong_password_reports_the_servers_message() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.schema_file(MODEL_A);
+        p.migration("20240101000000_one", &[("up.sql", "SELECT 1;")]);
+        let (scheme, rest) = url.split_once("://").unwrap();
+        let (userinfo, host) = rest.split_once('@').unwrap();
+        let user = userinfo.split(':').next().unwrap();
+        let wrong = format!("{scheme}://{user}:not-the-password@{host}");
+        let config = fs::read_to_string(p.dir.path().join("prax.toml")).unwrap();
+        fs::write(
+            p.dir.path().join("prax.toml"),
+            config.replace(&format!("url = \"{url}\""), &format!("url = \"{wrong}\"")),
+        )
+        .unwrap();
+        for args in [
+            &["migrate", "status"][..],
+            &["migrate", "deploy"][..],
+            &["migrate", "dev", "--name", "a", "--skip-seed"][..],
+        ] {
+            p.prax(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("28P01"))
+                .stderr(predicate::str::contains("password authentication failed"))
+                .stderr(predicate::str::contains("unreachable").not())
+                .stderr(predicate::str::contains("Could not connect").not());
+        }
+        assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+        p.teardown().await;
+    }
+
     /// `migrate dev` refuses, before generating anything, when an applied
     /// migration's file changed since it was applied.
     #[tokio::test]

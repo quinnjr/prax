@@ -851,6 +851,62 @@ async fn status_against_an_unreachable_database_is_connection_failed() {
     );
 }
 
+/// Deploy against an unreachable database fails as `ConnectionFailed`
+/// (connecting for the advisory lock), not as a lock failure.
+#[tokio::test]
+async fn deploy_against_an_unreachable_database_is_connection_failed() {
+    let temp = tempfile::tempdir().unwrap();
+    let migrator = PgMigrator::builder()
+        .url("postgres://u:p@127.0.0.1:1/db")
+        .migrations_dir(temp.path())
+        .build()
+        .await
+        .expect("build does not connect");
+    let err = migrator.deploy().await.unwrap_err();
+    assert!(
+        matches!(err, MigrationError::ConnectionFailed(_)),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("connect"), "{err}");
+}
+
+/// A wrong password is not "could not connect": the server answered, and
+/// the error carries its message (28P01) for status, deploy and history.
+#[tokio::test]
+async fn wrong_password_reports_the_servers_message() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    // `scheme://user[:password]@host...` with the password replaced.
+    let (scheme, rest) = url.split_once("://").unwrap();
+    let (userinfo, host) = rest.split_once('@').expect("POSTGRES_URL has a user");
+    let user = userinfo.split(':').next().unwrap();
+    let wrong = format!("{scheme}://{user}:not-the-password@{host}");
+    let temp = tempfile::tempdir().unwrap();
+    write_simple(temp.path(), "20240101000000_t", "SELECT 1;");
+    let migrator = PgMigrator::builder()
+        .url(wrong)
+        .migrations_dir(temp.path())
+        .schema(format!("prax_t_{}", uuid::Uuid::new_v4().simple()))
+        .build()
+        .await
+        .expect("build does not connect");
+    for err in [
+        migrator.status().await.unwrap_err(),
+        migrator.deploy().await.unwrap_err(),
+        migrator.history().await.unwrap_err(),
+    ] {
+        assert!(
+            !matches!(err, MigrationError::ConnectionFailed(_)),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("28P01"), "{msg}");
+        assert!(msg.contains("password authentication failed"), "{msg}");
+        assert!(!msg.contains("Could not connect"), "{msg}");
+    }
+}
+
 #[tokio::test]
 async fn deploy_and_status_refuse_a_vanished_migrations_dir() {
     let Some(url) = e2e_url() else {

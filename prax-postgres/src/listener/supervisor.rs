@@ -18,7 +18,7 @@ use tracing::{debug, error, info, warn};
 use super::backoff::{ReconnectBackoff, jitter};
 use super::{PgListenerEvent, PgListenerOptions, PgNotification};
 use crate::connector::Connector;
-use crate::error::{PgError, PgResult};
+use crate::error::{PgError, PgResult, describe_pg_error as describe};
 
 /// `LISTEN` statement for a validated channel name.
 fn listen_sql(channel: &str) -> String {
@@ -250,26 +250,6 @@ impl Drop for DriverGuard {
     fn drop(&mut self) {
         self.abort();
     }
-}
-
-/// Render a driver error with its cause, for logs and error messages.
-///
-/// `tokio_postgres::Error`'s own `Display` is only its kind ("db error",
-/// "error connecting to server"), which hides why the connection failed: a
-/// server error becomes `"{severity} {code}: {message}"`, any other error
-/// gets its `source()` chain appended.
-fn describe(error: &tokio_postgres::Error) -> String {
-    if let Some(db) = error.as_db_error() {
-        return format!("{} {}: {}", db.severity(), db.code().code(), db.message());
-    }
-    let mut text = error.to_string();
-    let mut source = std::error::Error::source(error);
-    while let Some(cause) = source {
-        text.push_str(": ");
-        text.push_str(&cause.to_string());
-        source = cause.source();
-    }
-    text
 }
 
 /// [`describe`] for any [`PgError`].

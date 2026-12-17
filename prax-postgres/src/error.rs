@@ -9,12 +9,14 @@ pub type PgResult<T> = Result<T, PgError>;
 /// Errors that can occur during PostgreSQL operations.
 #[derive(Error, Debug)]
 pub enum PgError {
-    /// Connection pool error.
-    #[error("pool error: {0}")]
+    /// Connection pool error. A server error behind it (a refused
+    /// connection) is rendered with its message, see [`describe_pg_error`].
+    #[error("pool error: {}", describe_pool_error(.0))]
     Pool(#[from] deadpool_postgres::PoolError),
 
-    /// PostgreSQL error.
-    #[error("postgres error: {0}")]
+    /// PostgreSQL error, rendered with the server's message or the cause
+    /// chain (see [`describe_pg_error`]).
+    #[error("postgres error: {}", describe_pg_error(.0))]
     Postgres(#[from] tokio_postgres::Error),
 
     /// Configuration error.
@@ -80,6 +82,50 @@ impl PgError {
     /// Check if this is a timeout error.
     pub fn is_timeout(&self) -> bool {
         matches!(self, Self::Timeout(_))
+    }
+}
+
+/// Render a driver error with its cause, for logs and error messages.
+///
+/// `tokio_postgres::Error`'s own `Display` is only its kind ("db error",
+/// "error connecting to server"), which hides why it failed: a server error
+/// becomes `"{severity} {code}: {message}"` (e.g. `FATAL 28P01: password
+/// authentication failed for user "app"`), any other error gets its
+/// `source()` chain appended.
+pub fn describe_pg_error(error: &tokio_postgres::Error) -> String {
+    if let Some(db) = error.as_db_error() {
+        return format!("{} {}: {}", db.severity(), db.code().code(), db.message());
+    }
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+/// [`describe_pg_error`] for a pool checkout error: the driver error when
+/// creating the connection failed, the pool's own message otherwise.
+fn describe_pool_error(error: &deadpool_postgres::PoolError) -> String {
+    use deadpool_postgres::{HookError, PoolError};
+    match error {
+        PoolError::Backend(e) | PoolError::PostCreateHook(HookError::Backend(e)) => {
+            format!("creating a connection: {}", describe_pg_error(e))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// A connection error for a failed pool checkout carrying `sqlstate` (the
+/// server's refusal, if any). Class 28 (invalid authorization: wrong
+/// password, no such role, `pg_hba.conf` rejection) is an
+/// authentication failure, not an unreachable server.
+fn checkout_query_error(message: String, sqlstate: Option<&str>) -> QueryError {
+    match sqlstate {
+        Some(code) if code.starts_with("28") => QueryError::authentication_failed(message),
+        _ => QueryError::connection(message),
     }
 }
 
@@ -158,7 +204,7 @@ pub(crate) fn checkout_error(error: impl Into<PgError>) -> QueryError {
         PgError::Pool(e) => pool_error_sqlstate(e),
         _ => None,
     };
-    let mapped = QueryError::connection(error.to_string()).with_source(error);
+    let mapped = checkout_query_error(error.to_string(), sqlstate.as_deref()).with_source(error);
     match sqlstate {
         Some(sqlstate) => mapped.with_sqlstate(sqlstate),
         None => mapped,
@@ -170,7 +216,8 @@ impl From<PgError> for QueryError {
         match err {
             PgError::Pool(e) => {
                 let sqlstate = pool_error_sqlstate(&e);
-                let mapped = QueryError::connection(e.to_string()).with_source(e);
+                let message = format!("pool error: {}", describe_pool_error(&e));
+                let mapped = checkout_query_error(message, sqlstate.as_deref()).with_source(e);
                 match sqlstate {
                     Some(sqlstate) => mapped.with_sqlstate(sqlstate),
                     None => mapped,
@@ -182,7 +229,7 @@ impl From<PgError> for QueryError {
                 // message, which lives in the DbError — `Display` renders a DB
                 // error as just "db error".
                 let code_str = e.code().map(|c| c.code().to_owned());
-                let display = e.to_string();
+                let display = describe_pg_error(&e);
                 let detail = e.as_db_error().map(|db| db.message().to_owned());
                 let mapped = classify_sqlstate(code_str.as_deref(), &display, detail.as_deref());
                 mapped.with_source(e)

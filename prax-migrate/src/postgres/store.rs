@@ -29,11 +29,37 @@ pub(crate) fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-fn db_err(e: prax_query::QueryError) -> MigrationError {
-    if e.is_connection_error() {
-        return MigrationError::ConnectionFailed(e.to_string());
+/// A store query's error. Only a connection that could not be established
+/// (refused, unreachable, timed out, TLS) is
+/// [`MigrationError::ConnectionFailed`]; a server that answered (a wrong
+/// password, a missing database) or an exhausted pool is a
+/// [`MigrationError::Database`] error carrying the server's message.
+pub(crate) fn db_err(e: prax_query::QueryError) -> MigrationError {
+    use prax_query::ErrorCode;
+    match e.code {
+        ErrorCode::ConnectionFailed | ErrorCode::ConnectionTimeout | ErrorCode::SslError => {
+            MigrationError::ConnectionFailed(e.to_string())
+        }
+        _ => MigrationError::Database(e.to_string()),
     }
-    MigrationError::Database(e.to_string())
+}
+
+/// An error opening a dedicated session (`context` says what for): only a
+/// connection that could not be established is
+/// [`MigrationError::ConnectionFailed`]; a server that answered and refused
+/// (a wrong password, a missing database) is [`MigrationError::Database`]
+/// with its message.
+pub(crate) fn connect_err(context: &str, e: prax_postgres::PgError) -> MigrationError {
+    let refused_by_server = match &e {
+        prax_postgres::PgError::Postgres(pg) => pg.as_db_error().is_some(),
+        prax_postgres::PgError::Pool(_) => false,
+        _ => true,
+    };
+    if refused_by_server {
+        MigrationError::Database(format!("{context}: {e}"))
+    } else {
+        MigrationError::ConnectionFailed(format!("{context}: {e}"))
+    }
 }
 
 /// Row shape for event reads.
@@ -560,5 +586,38 @@ impl MigrationHistoryRepository for PgMigrationStore {
         Err(MigrationError::InvalidMigration(
             "use pg_advisory_lock".to_string(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prax_query::{ErrorCode, QueryError};
+
+    /// Only a connection that could not be established is
+    /// `ConnectionFailed`; authentication failures and an exhausted pool
+    /// keep their message as `Database`.
+    #[test]
+    fn db_err_maps_only_connect_failures_to_connection_failed() {
+        for err in [
+            QueryError::connection("refused"),
+            QueryError::new(ErrorCode::ConnectionTimeout, "timed out"),
+            QueryError::new(ErrorCode::SslError, "tls"),
+        ] {
+            assert!(
+                matches!(db_err(err), MigrationError::ConnectionFailed(_)),
+                "connect failure"
+            );
+        }
+        let auth = db_err(QueryError::authentication_failed(
+            "FATAL 28P01: password authentication failed for user \"app\"",
+        ));
+        assert!(matches!(auth, MigrationError::Database(_)), "{auth:?}");
+        assert!(auth.to_string().contains("28P01"), "{auth}");
+        let exhausted = db_err(QueryError::pool_exhausted(4));
+        assert!(
+            matches!(exhausted, MigrationError::Database(_)),
+            "{exhausted:?}"
+        );
     }
 }
