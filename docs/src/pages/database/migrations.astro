@@ -269,8 +269,11 @@ sql = "up.sql"
         </p>
         <ol class="list-decimal pl-6 text-muted mb-4 space-y-2">
           <li>Deploy the old migrations to every database first.</li>
-          <li>Add the squashed migration (for example the DDL <code>prax migrate diff</code> prints)
-            in a new directory, and on each existing database run
+          <li>Generate the squashed migration's DDL with
+            <code>prax migrate diff --from-empty --output up.sql</code> (the full schema, without
+            reading any database; plain <code>migrate diff</code> compares with the configured
+            database, which already has everything, so it prints nothing). Put it in a new
+            directory, and on each existing database run
             <code>prax migrate resolve &lt;squashed&gt; --applied</code> so it is recorded without
             running. New databases run it.</li>
           <li>Delete the old directories. <code>status</code> then fails and <code>deploy</code> and
@@ -359,7 +362,7 @@ sql = "up.sql"
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate diff</code></td>
-                <td class="py-3 px-4">Print PostgreSQL-flavored DDL for the full schema (not a diff against live database state)</td>
+                <td class="py-3 px-4">Print the DDL that would bring the configured database to the schema (introspected, as <code>dev</code> compares; full DDL when no URL is configured). Writes nothing; <code>--output &lt;file&gt;</code> saves it. <code>--from-empty</code> prints the schema's full DDL without connecting; <code>--allow-destructive</code> includes drops</td>
               </tr>
             </tbody>
           </table>

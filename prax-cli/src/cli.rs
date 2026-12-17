@@ -293,8 +293,13 @@ pub struct MigrateDiffArgs {
     pub output: Option<PathBuf>,
 
     /// Compare against a specific migration
-    #[arg(long)]
+    #[arg(long, conflicts_with = "from_empty")]
     pub from_migration: Option<String>,
+
+    /// Compare against an empty database: print the full DDL of the schema
+    /// without connecting to the configured one (e.g. to squash migrations)
+    #[arg(long)]
+    pub from_empty: bool,
 
     /// Emit destructive statements (DROP TABLE/COLUMN/TYPE). Default is
     /// additive-only: drops are omitted.

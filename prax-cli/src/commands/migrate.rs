@@ -827,7 +827,7 @@ async fn run_diff(args: crate::cli::MigrateDiffArgs) -> CliResult<()> {
             "--from-migration '{}' is not supported: diffing against a specific \
              migration requires a migration snapshot store, which is not yet \
              wired into the CLI. Omit --from-migration to diff against the live \
-             database (or an empty schema when no database is reachable).",
+             database, or pass --from-empty for the schema's full DDL.",
             from_migration
         )));
     }
@@ -839,8 +839,14 @@ async fn run_diff(args: crate::cli::MigrateDiffArgs) -> CliResult<()> {
 
     // Resolve the current database structure as the diff source (introspected),
     // or None when no database is reachable (greenfield → full-creation DDL).
-    output::step(2, 2, "Comparing schema to database...");
-    let source = resolve_source_schema(&config, &schema).await?;
+    // `--from-empty` compares against an empty database without connecting.
+    let source = if args.from_empty {
+        output::step(2, 2, "Comparing schema to an empty database...");
+        None
+    } else {
+        output::step(2, 2, "Comparing schema to database...");
+        resolve_source_schema(&config, &schema).await?
+    };
     let generated = generate_migration_sql(&schema, source, &config, args.allow_destructive)?;
     let ddl_sql = generated.statements_sql().unwrap_or_default();
 
@@ -3304,6 +3310,7 @@ mod tests {
             schema: None,
             output: None,
             from_migration: Some("20240101000000_init".to_string()),
+            from_empty: false,
             allow_destructive: false,
         };
 

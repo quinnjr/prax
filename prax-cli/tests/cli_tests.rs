@@ -1092,6 +1092,25 @@ fn an_unset_url_reference_is_a_configuration_error_and_writes_nothing() {
     }
 }
 
+/// `migrate diff --from-empty` prints the full DDL of the schema without
+/// reading the configured database (here unreachable), e.g. for squashing.
+#[test]
+fn diff_from_empty_prints_the_full_ddl_without_a_database() {
+    let dir = dev_project(Some("postgres://prax:nope@127.0.0.1:1/none"));
+    let out = dir.path().join("full.sql");
+    prax_cmd()
+        .current_dir(dir.path())
+        .args(["migrate", "diff", "--from-empty", "--output"])
+        .arg(&out)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("treating as a new database").not())
+        .stdout(predicate::str::contains("Could not").not());
+    let ddl = fs::read_to_string(&out).unwrap();
+    assert!(ddl.contains("CREATE TABLE \"Alpha\""), "{ddl}");
+    assert!(dev_migration_dirs(&dir).is_empty());
+}
+
 /// A fresh project with no database URL still gets its first migration.
 #[test]
 fn dev_without_a_database_url_creates_the_first_migration() {
@@ -2741,6 +2760,27 @@ model Native {
             .unwrap()
             .get(0);
         assert_eq!(leftovers, 0);
+        p.teardown().await;
+    }
+
+    /// Against a migrated database `migrate diff` prints only what differs
+    /// (nothing here); `--from-empty` prints the schema's full DDL.
+    #[tokio::test]
+    async fn diff_compares_with_the_database_unless_from_empty() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(MODEL_A);
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.prax(&["migrate", "diff"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("CREATE TABLE").not());
+        p.prax(&["migrate", "diff", "--from-empty"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("CREATE TABLE"));
         p.teardown().await;
     }
 
