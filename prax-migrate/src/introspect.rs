@@ -43,7 +43,9 @@ pub struct IntrospectionConfig {
     /// Tables to exclude. The default excludes migration tracking tables:
     /// `_prax_migrations`, `_prax_migrations_legacy` (where adoption moves
     /// a legacy tracking table, [`crate::adopt::DEFAULT_RENAME_TO`]),
-    /// `_prisma_migrations` and `schema_migrations`.
+    /// `_prax_migrations_v1_backup` (where the V1 upgrade moves a V1 table,
+    /// [`crate::v1_backup_table`]), `_prisma_migrations` and
+    /// `schema_migrations`.
     pub exclude_tables: Vec<String>,
     /// Whether to include views.
     pub include_views: bool,
@@ -59,6 +61,7 @@ impl Default for IntrospectionConfig {
             exclude_tables: vec![
                 "_prax_migrations".to_string(),
                 crate::adopt::DEFAULT_RENAME_TO.to_string(),
+                crate::bootstrap::backup_table("_prax_migrations"),
                 "_prisma_migrations".to_string(),
                 "schema_migrations".to_string(),
             ],
@@ -1579,6 +1582,8 @@ mod tests {
         assert!(!config.should_include_table("_prax_migrations"));
         // The table adoption renames a legacy tracking table to.
         assert!(!config.should_include_table("_prax_migrations_legacy"));
+        // The table the V1 upgrade renames a V1 table to.
+        assert!(!config.should_include_table("_prax_migrations_v1_backup"));
         let config = IntrospectionConfig::default().exclude_table("old_tracking");
         assert!(!config.should_include_table("old_tracking"));
         assert!(!config.should_include_table("_prax_migrations"));

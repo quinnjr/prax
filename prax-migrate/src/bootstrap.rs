@@ -149,8 +149,9 @@ SELECT
     (SELECT COUNT(*) FROM _prax_migrations) AS v2_event_count;
 "#;
 
-/// The name a V1 table is renamed to by the upgrade.
-fn backup_table(v1_table: &str) -> String {
+/// The name a V1 table is renamed to by the upgrade
+/// ([`Bootstrap::upgrade_sql`]): `<v1_table>_v1_backup`.
+pub fn backup_table(v1_table: &str) -> String {
     format!("{v1_table}_v1_backup")
 }
 

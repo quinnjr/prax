@@ -1518,18 +1518,18 @@ fn dev_introspection_options(
 
 /// Which introspected tables `migrate dev` diffs against: everything but
 /// migration tracking tables, including the table `[migrate.adopt]` renames
-/// a legacy tracking table to (`rename_to`), so `dev` never proposes to drop
-/// them.
+/// a legacy tracking table to (`rename_to`) and the backup the V1 upgrade
+/// renames a V1 table to (`<table>_v1_backup`, for the event log's table and
+/// a configured `legacy_table`), so `dev` never proposes to drop them.
 fn dev_introspection_config(config: &Config) -> prax_migrate::IntrospectionConfig {
     let mut introspection =
         prax_migrate::IntrospectionConfig::default().database_schema(migrate_schema(config));
-    if let Some(rename_to) = config
-        .migrate
-        .adopt
-        .as_ref()
-        .and_then(|a| a.rename_to.as_ref())
-    {
-        introspection = introspection.exclude_table(rename_to.clone());
+    if let Some(adopt) = config.migrate.adopt.as_ref() {
+        if let Some(rename_to) = adopt.rename_to.as_ref() {
+            introspection = introspection.exclude_table(rename_to.clone());
+        }
+        introspection =
+            introspection.exclude_table(prax_migrate::v1_backup_table(&adopt.legacy_table));
     }
     introspection
 }
@@ -3070,7 +3070,11 @@ mod tests {
     fn dev_introspection_excludes_tracking_tables_and_adoption_target() {
         let mut config = pg_config();
         let introspection = dev_introspection_config(&config);
-        for table in ["_prax_migrations", "_prax_migrations_legacy"] {
+        for table in [
+            "_prax_migrations",
+            "_prax_migrations_legacy",
+            "_prax_migrations_v1_backup",
+        ] {
             assert!(!introspection.should_include_table(table), "{table}");
         }
         assert_eq!(introspection.database_schema, "public");
@@ -3086,7 +3090,18 @@ mod tests {
         );
         let introspection = dev_introspection_config(&config);
         assert!(!introspection.should_include_table("old_tracking"));
+        assert!(!introspection.should_include_table("_prax_migrations_v1_backup"));
         assert!(!introspection.should_include_table("_prax_migrations_legacy"));
+        // A V1 table configured as the legacy table is upgraded to
+        // `<legacy_table>_v1_backup`.
+        config.migrate.adopt = Some(
+            toml::from_str(
+                "legacy_table = \"old_v1\"\nkey_column = \"filename\"\n\
+                 expected_entries_file = \"x.txt\"\nbaseline = \"20260101000000\"\n",
+            )
+            .unwrap(),
+        );
+        assert!(!dev_introspection_config(&config).should_include_table("old_v1_v1_backup"));
         assert!(introspection.should_include_table("users"));
         assert_eq!(introspection.database_schema, "app");
     }

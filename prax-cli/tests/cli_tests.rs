@@ -2622,6 +2622,49 @@ model Native {
         p.teardown().await;
     }
 
+    /// After the documented V1 upgrade, `dev` leaves the V1 backup table
+    /// alone: it is not part of the schema, like the adoption table.
+    #[tokio::test]
+    async fn dev_after_the_v1_upgrade_ignores_the_backup_table() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = p.schema.clone();
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "CREATE SCHEMA \"{schema}\"; \
+             CREATE TABLE \"{schema}\"._prax_migrations (\
+                 id VARCHAR(255) PRIMARY KEY, checksum VARCHAR(64) NOT NULL, \
+                 applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), \
+                 duration_ms BIGINT NOT NULL DEFAULT 0, \
+                 rolled_back BOOLEAN NOT NULL DEFAULT FALSE);"
+        ))
+        .await
+        .unwrap();
+        c.batch_execute(&prax_migrate::Bootstrap::upgrade_sql(
+            &schema,
+            "_prax_migrations",
+            "_prax_migrations",
+        ))
+        .await
+        .unwrap();
+        assert!(p.table_exists("_prax_migrations_v1_backup").await);
+
+        p.schema_file(MODEL_A);
+        p.prax(&["migrate", "dev", "--name", "a", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("_v1_backup").not());
+        p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "No changes: the database already matches the schema",
+            ));
+        assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+        assert!(p.table_exists("_prax_migrations_v1_backup").await);
+        p.teardown().await;
+    }
+
     /// A legacy tracking table without `[migrate.adopt]` is refused with
     /// the CLI's remedy, not the library's builder method.
     #[tokio::test]

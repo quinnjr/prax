@@ -178,7 +178,7 @@ mod txscan;
 
 // Re-exports
 pub use adopt::AdoptionConfig;
-pub use bootstrap::{Bootstrap, TrackingTableShape};
+pub use bootstrap::{Bootstrap, TrackingTableShape, backup_table as v1_backup_table};
 pub use cql::{
     ClusteringKey, ClusteringOrder, CompactionStrategy, CqlDialect, CqlFieldAlterDiff,
     CqlFieldDiff, CqlIndexDiff, CqlIndexType, CqlMigrationGenerator, CqlSchemaDiff,
