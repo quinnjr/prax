@@ -1670,6 +1670,148 @@ async fn renamed_migration_follows_the_rename_mapping() {
     env.teardown().await;
 }
 
+/// A rename chain: directory `a` (id 2023) is recorded as 2022 and
+/// directory `b` (id 2024) as 2023. Operator input never silently names the
+/// wrong migration: a full directory name names that directory exactly, a
+/// bare id that is `b`'s recorded id and `a`'s own id is refused as
+/// ambiguous, and the unambiguous bare ids still work. Covers history_of,
+/// accept_checksum, rollback_to and resolve.
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_chain_input_names_the_directory_typed_or_is_refused() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    let up_a = format!("CREATE TABLE {} (id INT);", env.t("chain_a"));
+    write_manifest(
+        env.dir.path(),
+        "20230101000000_a",
+        "[[steps]]\nsql = \"up.sql\"\n",
+        &[
+            ("up.sql", &up_a),
+            ("down.sql", &format!("DROP TABLE {};", env.t("chain_a"))),
+        ],
+    );
+    write_manifest(
+        env.dir.path(),
+        "20240101000000_b",
+        "[[steps]]\nsql = \"up.sql\"\n",
+        &[
+            (
+                "up.sql",
+                &format!("CREATE TABLE {} (id INT);", env.t("chain_b")),
+            ),
+            ("down.sql", &format!("DROP TABLE {};", env.t("chain_b"))),
+        ],
+    );
+    save_resolutions(
+        env.dir.path(),
+        vec![
+            prax_migrate::Resolution::rename("20230101000000", "20240101000000", "b as a"),
+            prax_migrate::Resolution::rename("20220101000000", "20230101000000", "a as z"),
+        ],
+    );
+    let migrator = env.migrator().build().await.unwrap();
+    assert_eq!(migrator.deploy().await.unwrap().applied_count, 2);
+
+    let ambiguous = |err: MigrationError| {
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous"), "{msg}");
+        assert!(msg.contains("20230101000000_a"), "{msg}");
+        assert!(msg.contains("20240101000000_b"), "{msg}");
+        assert!(msg.contains("full directory name"), "{msg}");
+    };
+
+    // history_of
+    let ids_of = |events: Vec<MigrationEvent>| -> Vec<String> {
+        let mut ids: Vec<String> = events.into_iter().map(|e| e.migration_id).collect();
+        ids.dedup();
+        ids
+    };
+    for (input, recorded) in [
+        ("20230101000000_a", "20220101000000"),
+        ("20220101000000", "20220101000000"),
+        ("20240101000000_b", "20230101000000"),
+        ("20240101000000", "20230101000000"),
+    ] {
+        assert_eq!(
+            ids_of(migrator.history_of(input).await.unwrap()),
+            [recorded],
+            "{input}"
+        );
+    }
+    ambiguous(migrator.history_of("20230101000000").await.unwrap_err());
+
+    // accept_checksum: a's file changed.
+    std::fs::write(
+        env.dir.path().join("20230101000000_a/up.sql"),
+        format!("{up_a} -- edited"),
+    )
+    .unwrap();
+    ambiguous(
+        migrator
+            .accept_checksum("20230101000000", "edited")
+            .await
+            .unwrap_err(),
+    );
+    migrator
+        .accept_checksum("20230101000000_a", "edited")
+        .await
+        .unwrap();
+    let resolved: Vec<String> = of_type(&migrator.history().await.unwrap(), EventType::Resolved)
+        .iter()
+        .map(|e| e.migration_id.clone())
+        .collect();
+    assert_eq!(resolved, ["20220101000000"]);
+    assert_eq!(migrator.deploy().await.unwrap().applied_count, 0);
+
+    // rollback_to: the full directory name of `a` keeps `a` and rolls `b`
+    // back; the bare id is refused before anything runs.
+    ambiguous(
+        migrator
+            .rollback_to("20230101000000", Default::default())
+            .await
+            .unwrap_err()
+            .source,
+    );
+    assert!(env.table_exists("chain_b").await);
+    assert_eq!(
+        migrator
+            .rollback_to("20230101000000_a", Default::default())
+            .await
+            .unwrap(),
+        vec!["20230101000000"]
+    );
+    assert!(!env.table_exists("chain_b").await);
+    assert!(env.table_exists("chain_a").await);
+
+    // resolve: `a` is applied, `b` is not. The bare id is refused; the
+    // directory name of `a` marks `a` (recorded as 2022) rolled back.
+    ambiguous(
+        migrator
+            .resolve("20230101000000", false, "reverted by hand")
+            .await
+            .unwrap_err(),
+    );
+    migrator
+        .resolve("20230101000000_a", false, "reverted by hand")
+        .await
+        .unwrap();
+    let events = migrator.history().await.unwrap();
+    let last = events.last().unwrap();
+    assert_eq!(last.event_type, EventType::Resolved);
+    assert_eq!(last.migration_id, "20220101000000");
+    // The unambiguous bare id of `b` (its own id, nothing recorded under
+    // it) marks `b` applied.
+    migrator
+        .resolve("20240101000000", true, "applied by hand")
+        .await
+        .unwrap();
+    let events = migrator.history().await.unwrap();
+    assert_eq!(events.last().unwrap().migration_id, "20230101000000");
+    env.teardown().await;
+}
+
 /// When the Rename resolutions map an id to more than one migration file,
 /// accept_checksum refuses: the configuration is ambiguous.
 #[tokio::test(flavor = "multi_thread")]

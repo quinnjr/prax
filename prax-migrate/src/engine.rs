@@ -978,25 +978,69 @@ pub(crate) fn recorded_id<'a>(
     resolutions.get_renamed(&file.id).unwrap_or(&file.id)
 }
 
-/// The migration files `id` names: those whose recorded id (see
-/// [`recorded_id`]) is `id`. A directory with its own `Rename` is known by
-/// its recorded id only, so a rename chain (`b` recorded as `a`, `a`
-/// recorded as `z`) is not ambiguous. When no file is recorded under `id`,
-/// a renamed directory's own id still names it. More than one match means
-/// the `Rename` resolutions make `id` ambiguous ([`ambiguous_id_error`]).
+/// The migration files the event log records under `id`: those whose
+/// recorded id (see [`recorded_id`]) is `id`. A directory with its own
+/// `Rename` is known by its recorded id only, so a rename chain (`b`
+/// recorded as `a`, `a` recorded as `z`) is not ambiguous. More than one
+/// match means the `Rename` resolutions make `id` ambiguous
+/// ([`ambiguous_id_error`]).
+///
+/// This takes a recorded id. For an id or directory name an operator typed,
+/// use [`file_for_input`].
 pub(crate) fn files_for_id<'a>(
     files: &'a [MigrationFile],
     resolutions: &ResolutionConfig,
     id: &str,
 ) -> Vec<&'a MigrationFile> {
-    let recorded: Vec<&MigrationFile> = files
+    files
         .iter()
         .filter(|f| recorded_id(resolutions, f) == id)
-        .collect();
-    if !recorded.is_empty() {
-        return recorded;
+        .collect()
+}
+
+/// A migration file's directory name (`{id}_{name}`).
+pub(crate) fn directory_name(file: &MigrationFile) -> String {
+    format!("{}_{}", file.id, file.name)
+}
+
+/// The migration file an operator means by `input`: a directory name or a
+/// bare migration id. `Ok(None)` when no file matches.
+///
+/// - A full directory name (`{id}_{name}`) names that directory exactly,
+///   whatever the `Rename` resolutions say about its id.
+/// - A bare id names the file recorded under it (see [`files_for_id`]) or,
+///   when none is, the file whose directory has that id. When one file is
+///   recorded under the id and another directory has it as its own id (a
+///   rename chain), the input is ambiguous and refused: the operator must
+///   pass the full directory name.
+pub(crate) fn file_for_input<'a>(
+    files: &'a [MigrationFile],
+    resolutions: &ResolutionConfig,
+    input: &str,
+) -> MigrateResult<Option<&'a MigrationFile>> {
+    let id = crate::file::normalize_migration_id(input);
+    if id != input {
+        // A directory name: exact match only.
+        return Ok(files.iter().find(|f| directory_name(f) == input));
     }
-    files.iter().filter(|f| f.id == id).collect()
+    let by_recorded = files_for_id(files, resolutions, &id);
+    if by_recorded.len() > 1 {
+        return Err(ambiguous_id_error(&id, &by_recorded));
+    }
+    let by_directory = files.iter().find(|f| f.id == id);
+    match (by_recorded.first(), by_directory) {
+        (Some(recorded), Some(directory)) if !std::ptr::eq(*recorded, directory) => {
+            Err(MigrationError::InvalidMigration(format!(
+                "migration id '{id}' is ambiguous: directory '{}' is recorded under it (a \
+                 Rename resolution in resolutions.toml), and directory '{}' has it as its own \
+                 id. Pass the full directory name to choose one",
+                directory_name(recorded),
+                directory_name(directory)
+            )))
+        }
+        (Some(recorded), _) => Ok(Some(*recorded)),
+        (None, directory) => Ok(directory),
+    }
 }
 
 /// The error for an `id` that several migration files map to.
@@ -1627,8 +1671,11 @@ mod tests {
     }
 
     /// A rename chain (`b` recorded as `a`, `a` recorded as `z`) is not
-    /// ambiguous: a directory with its own `Rename` is known by its
-    /// recorded id, so `a` names only directory `b`.
+    /// ambiguous for the event log: a directory with its own `Rename` is
+    /// known by its recorded id, so recorded id `a` names only directory
+    /// `b`. Operator input is matched by directory name exactly, and a bare
+    /// id that is one directory's recorded id and another's own id is
+    /// refused rather than silently re-targeted.
     #[tokio::test]
     async fn rename_chain_is_not_ambiguous() {
         let temp = tempfile::tempdir().unwrap();
@@ -1660,12 +1707,44 @@ mod tests {
                 .map(|f| f.id.clone())
                 .collect()
         };
+        // By recorded id only.
         assert_eq!(ids("20230101000000"), ["20240101000000"]);
         assert_eq!(ids("20220101000000"), ["20230101000000"]);
-        // A renamed directory's own id still finds it when nothing is
-        // recorded under that id.
-        assert_eq!(ids("20240101000000"), ["20240101000000"]);
+        assert!(ids("20240101000000").is_empty());
         assert!(ids("20210101000000").is_empty());
+
+        let input = |input: &str| -> MigrateResult<Option<String>> {
+            file_for_input(&files, &resolutions, input).map(|f| f.map(directory_name))
+        };
+        // A full directory name names that directory, never the one
+        // recorded under its id.
+        assert_eq!(
+            input("20230101000000_a").unwrap().as_deref(),
+            Some("20230101000000_a")
+        );
+        assert_eq!(
+            input("20240101000000_b").unwrap().as_deref(),
+            Some("20240101000000_b")
+        );
+        assert_eq!(input("20230101000000_zz").unwrap(), None);
+        // A bare id recorded for one directory and the own id of another:
+        // refused, naming both.
+        let err = input("20230101000000").unwrap_err().to_string();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(err.contains("20240101000000_b"), "{err}");
+        assert!(err.contains("20230101000000_a"), "{err}");
+        assert!(err.contains("full directory name"), "{err}");
+        // Unambiguous bare ids: a recorded id nobody else owns, or a
+        // directory id nothing is recorded under.
+        assert_eq!(
+            input("20220101000000").unwrap().as_deref(),
+            Some("20230101000000_a")
+        );
+        assert_eq!(
+            input("20240101000000").unwrap().as_deref(),
+            Some("20240101000000_b")
+        );
+        assert_eq!(input("20210101000000").unwrap(), None);
 
         let engine = MigrationEngine::with_resolutions(
             MigrationConfig::new().migrations_dir(temp.path()),

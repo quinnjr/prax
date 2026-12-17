@@ -663,7 +663,8 @@ async fn run_history(args: crate::cli::MigrateHistoryArgs) -> CliResult<()> {
     }
     output::newline();
 
-    // A renamed migration is found by its directory id or its recorded id.
+    // A full directory name names that directory; a bare id the migration
+    // recorded under it (refused when ambiguous in a rename chain).
     let events = match &args.migration {
         Some(id) => migrator.history_of(id).await,
         None => migrator.history().await,

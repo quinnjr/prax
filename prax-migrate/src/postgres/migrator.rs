@@ -10,7 +10,7 @@ use prax_postgres::{PgConfig, PgEngine, PgPoolBuilder, PgRecycling};
 use crate::adopt::AdoptionConfig;
 use crate::engine::{
     MigrationConfig, MigrationEngine, MigrationResult, MigrationStatus, ambiguous_id_error,
-    check_rename_ambiguity, files_for_id, refuse_rollback_of_unrun,
+    check_rename_ambiguity, file_for_input, files_for_id, refuse_rollback_of_unrun,
 };
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::{EventData, EventType, MigrationEvent};
@@ -701,12 +701,16 @@ impl PgMigrator {
         Ok(Vec::new())
     }
 
-    /// The events of migration `id`, oldest first. `id` is a migration id
-    /// or directory name and, for a migration renamed by a `Rename`
-    /// resolution, either its directory's id or the id it is recorded
-    /// under (as [`resolve`](Self::resolve) takes it). Read-only.
+    /// The events of migration `id`, oldest first. Read-only.
+    ///
+    /// `id` is taken as [`resolve`](Self::resolve) takes it: a full
+    /// directory name names that directory exactly; a bare id names the
+    /// migration recorded under it or, when none is, the directory with
+    /// that id. A bare id that is one directory's recorded id (through a
+    /// `Rename` resolution) and another directory's own id is refused as
+    /// ambiguous: pass the full directory name.
     pub async fn history_of(&self, id: &str) -> MigrateResult<Vec<MigrationEvent>> {
-        let recorded = self.recorded_id(&normalize_migration_id(id)).await?;
+        let recorded = self.recorded_id_for_input(id).await?;
         let mut events = self.history().await?;
         events.retain(|e| e.migration_id == recorded);
         Ok(events)
@@ -722,12 +726,16 @@ impl PgMigrator {
     ///   run, so the next deploy runs it from its first step. It must be
     ///   applied or partially applied.
     ///
-    /// `id` is a migration id or directory name; for a migration renamed by
-    /// a `Rename` resolution, its file's id or its recorded id. Refused on a
-    /// dry-run migrator.
+    /// `id` is a full directory name, which names that directory exactly,
+    /// or a bare migration id. A bare id names the migration recorded under
+    /// it (for a migration renamed by a `Rename` resolution, its recorded
+    /// id) or, when none is, the directory with that id. A bare id that is
+    /// one directory's recorded id and another directory's own id (a rename
+    /// chain) is refused as ambiguous: pass the full directory name.
+    /// Refused on a dry-run migrator.
     pub async fn resolve(&self, id: &str, as_applied: bool, reason: &str) -> MigrateResult<()> {
         self.refuse_in_dry_run("resolve")?;
-        let id = self.recorded_id(&normalize_migration_id(id)).await?;
+        let id = self.recorded_id_for_input(id).await?;
         let id = id.as_str();
         let _lock = self.lock().await?;
         self.prepare_locked_without_adoption(true).await?;
@@ -781,14 +789,13 @@ impl PgMigrator {
     /// from rollback. Runs under the advisory lock. Refused on a dry-run
     /// migrator.
     ///
-    /// For a migration renamed by a `Rename` resolution, `id` may be its
-    /// file's id or its recorded id: the file is found by its current name
-    /// and the event is recorded under the id the event log uses. When
-    /// more than one file maps to `id` under the resolutions, the
-    /// configuration is ambiguous and this is refused until it is fixed.
+    /// `id` is taken as [`resolve`](Self::resolve) takes it; the event is
+    /// recorded under the id the event log uses. When more than one file
+    /// maps to a recorded id under the resolutions, the configuration is
+    /// ambiguous and this is refused until it is fixed.
     pub async fn accept_checksum(&self, id: &str, reason: &str) -> MigrateResult<()> {
         self.refuse_in_dry_run("accept_checksum")?;
-        let id = self.recorded_id(&normalize_migration_id(id)).await?;
+        let id = self.recorded_id_for_input(id).await?;
         let id = id.as_str();
         let _lock = self.lock().await?;
         self.prepare_locked_without_adoption(true).await?;
@@ -826,9 +833,9 @@ impl PgMigrator {
             .map(|_| ())
     }
 
-    /// The migration file for `id`, with its `id` set to the id the event
-    /// log records it under. `id` is the file's own id or, for a migration
-    /// renamed by a `Rename` resolution, either that or the recorded id.
+    /// The migration file the event log records under `id`, with its `id`
+    /// set to that recorded id. `id` is a recorded id, never operator input
+    /// (see [`recorded_id_for_input`](Self::recorded_id_for_input)).
     ///
     /// Refused when more than one file maps to `id` under the `Rename`
     /// resolutions: the configuration is ambiguous and must be fixed.
@@ -853,14 +860,15 @@ impl PgMigrator {
         Ok((file, dir_id))
     }
 
-    /// The id the event log records migration `id` under: the recorded id
-    /// of its file (see [`find_file`](Self::find_file)), or `id` itself
-    /// when no file matches.
-    async fn recorded_id(&self, id: &str) -> MigrateResult<String> {
-        match self.find_file(id).await {
-            Ok(file) => Ok(file.id),
-            Err(MigrationError::MigrationFileNotFound(_)) => Ok(id.to_string()),
-            Err(e) => Err(e),
+    /// The id the event log records the migration an operator named by
+    /// `input` under (see [`file_for_input`]): the recorded id of its file,
+    /// or the bare id of `input` when no file matches (a migration whose
+    /// directory is gone). Refused when `input` is ambiguous.
+    async fn recorded_id_for_input(&self, input: &str) -> MigrateResult<String> {
+        let files = self.files.list_migrations().await?;
+        match file_for_input(&files, self.resolutions(), input)? {
+            Some(file) => Ok(self.effective_id(file).to_string()),
+            None => Ok(normalize_migration_id(input)),
         }
     }
 
@@ -905,8 +913,8 @@ impl PgMigrator {
 
     /// Roll back applied migrations, newest first, until `target` is the
     /// last applied migration. `target` itself stays applied. For a
-    /// migration renamed by a `Rename` resolution, `target` may be its
-    /// directory's id or its recorded id; returned ids are recorded ids.
+    /// migration renamed by a `Rename` resolution, `target` is taken as
+    /// [`resolve`](Self::resolve) takes it; returned ids are recorded ids.
     ///
     /// Everything is checked before the first rollback: `target` must be
     /// applied, and each migration in the way must have a `down.sql`, must
@@ -924,8 +932,7 @@ impl PgMigrator {
         target: &str,
         options: RollbackOptions,
     ) -> Result<Vec<String>, RollbackToError> {
-        let target = normalize_migration_id(target);
-        self.rollback_to_inner(&target, options).await
+        self.rollback_to_inner(target, options).await
     }
 
     async fn rollback_to_inner(
@@ -937,8 +944,9 @@ impl PgMigrator {
             completed: Vec::new(),
             source,
         };
-        // A migration renamed by a `Rename` resolution: either id names it.
-        let target = self.recorded_id(target).await.map_err(early)?;
+        // A directory name names that directory; a bare id its recorded
+        // migration (see `file_for_input`).
+        let target = self.recorded_id_for_input(target).await.map_err(early)?;
         let target = target.as_str();
         let lock = self.lock().await.map_err(early)?;
         self.prepare_locked_without_adoption(!self.dry_run)

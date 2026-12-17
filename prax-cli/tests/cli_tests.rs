@@ -1043,6 +1043,89 @@ mod migrate_e2e {
         p.teardown().await;
     }
 
+    /// A rename chain: `a` (2026-01-01) is recorded as 2025-01-01 and `b`
+    /// (2026-02-02) as 2026-01-01. A full directory name names that
+    /// directory; the bare id 20260101000000 (b's recorded id and a's own
+    /// id) is refused as ambiguous by history, resolve and rollback --to.
+    #[tokio::test]
+    async fn rename_chain_ids_are_never_silently_retargeted() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        for (dir, table) in [("20260101000000_a", "ta"), ("20260202000000_b", "tb")] {
+            p.migration(
+                dir,
+                &[
+                    (
+                        "up.sql",
+                        &format!("CREATE TABLE \"{}\".{table} (id INT);", p.schema),
+                    ),
+                    ("down.sql", &format!("DROP TABLE \"{}\".{table};", p.schema)),
+                ],
+            );
+        }
+        let mut resolutions = prax_migrate::ResolutionConfig::new();
+        resolutions
+            .add(prax_migrate::Resolution::rename(
+                "20260101000000",
+                "20260202000000",
+                "b as a",
+            ))
+            .unwrap();
+        resolutions
+            .add(prax_migrate::Resolution::rename(
+                "20250101000000",
+                "20260101000000",
+                "a as z",
+            ))
+            .unwrap();
+        resolutions
+            .save(&p.dir.path().join("prax/migrations/resolutions.toml"))
+            .await
+            .unwrap();
+        p.prax(&["migrate", "deploy"]).assert().success();
+
+        let ambiguous = |args: &[&str]| {
+            p.prax(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("ambiguous"))
+                .stderr(predicate::str::contains("20260101000000_a"))
+                .stderr(predicate::str::contains("20260202000000_b"))
+                .stderr(predicate::str::contains("full directory name"));
+        };
+        ambiguous(&["migrate", "history", "--migration", "20260101000000"]);
+        ambiguous(&["migrate", "rollback", "--to", "20260101000000"]);
+        ambiguous(&["migrate", "resolve", "20260101000000", "--rolled-back"]);
+        ambiguous(&["migrate", "resolve", "20260101000000", "--checksum"]);
+
+        p.prax(&["migrate", "history", "--migration", "20260101000000_a"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Applied 20250101000000"))
+            .stdout(predicate::str::contains("Applied 20260101000000").not());
+        p.prax(&["migrate", "history", "--migration", "20260202000000"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Applied 20260101000000"));
+
+        // rollback --to a's directory name keeps a and rolls b back.
+        p.prax(&["migrate", "rollback", "--to", "20260101000000_a"])
+            .assert()
+            .success();
+        assert!(p.table_exists("ta").await);
+        assert!(!p.table_exists("tb").await);
+
+        // resolve --rolled-back a's directory name marks a, not b.
+        p.prax(&["migrate", "resolve", "20260101000000_a", "--rolled-back"])
+            .assert()
+            .success();
+        p.prax(&["migrate", "history", "--migration", "20260101000000_a"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Resolved 20250101000000"));
+        p.teardown().await;
+    }
+
     #[tokio::test]
     async fn resolve_marks_applied() {
         let Some(url) = e2e_url() else { return };
