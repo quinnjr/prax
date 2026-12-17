@@ -123,7 +123,7 @@ redb = "5.0"
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 
 # ScyllaDB (high-performance Cassandra-compatible)
-scylla = "0.14"
+scylla = "0.15"
 
 # Apache Cassandra driver (pure Rust)
 cdrs-tokio = "9.0"
