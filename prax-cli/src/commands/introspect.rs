@@ -259,6 +259,62 @@ pub async fn introspect_database_with_catalog(
     }
 }
 
+/// The length, precision, scale and datetime precision of a PostgreSQL
+/// column, as `(max_length, precision, scale, datetime_precision)`:
+/// `information_schema`'s values, except for an array (`data_type` `ARRAY`)
+/// and a pgvector column (`vector`, `halfvec`, `sparsevec`), which it reports
+/// none for. Those are read from `full_type`, PostgreSQL's
+/// `format_type(atttypid, atttypmod)` (`character varying(10)[]`,
+/// `numeric(10,2)[]`, `timestamp(3) without time zone[]`, `vector(1536)`);
+/// a vector's dimensions are carried as its length.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn postgres_type_modifiers(
+    data_type: &str,
+    udt_name: &str,
+    full_type: Option<&str>,
+    reported: (Option<i32>, Option<i32>, Option<i32>, Option<i32>),
+) -> (Option<i32>, Option<i32>, Option<i32>, Option<i32>) {
+    let is_array = data_type.eq_ignore_ascii_case("ARRAY");
+    let element = if is_array {
+        udt_name.strip_prefix('_').unwrap_or(udt_name)
+    } else {
+        udt_name
+    };
+    let is_vector = matches!(element, "vector" | "halfvec" | "sparsevec");
+    if !is_array && !is_vector {
+        return reported;
+    }
+    let Some(full_type) = full_type else {
+        return reported;
+    };
+    // The first `(args)` of the formatted type.
+    let args: Vec<i32> = full_type
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(args, _)| {
+            args.split(',')
+                .filter_map(|a| a.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let first = args.first().copied();
+    match element {
+        "vector" | "halfvec" | "sparsevec" | "varchar" | "bpchar" | "bit" | "varbit" => {
+            // `character(n)[]` without `(n)` is `character(1)`.
+            let len = first.or((element == "bpchar").then_some(1));
+            (len, None, None, None)
+        }
+        "numeric" => (
+            None,
+            first,
+            first.map(|_| args.get(1).copied().unwrap_or(0)),
+            None,
+        ),
+        "time" | "timetz" | "timestamp" | "timestamptz" => (None, None, None, first),
+        _ => (None, None, None, None),
+    }
+}
+
 // ============================================================================
 // PostgreSQL Introspector
 // ============================================================================
@@ -738,7 +794,10 @@ pub mod postgres {
                     c.datetime_precision, \
                     col_description((quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass, c.ordinal_position) as comment, \
                     CASE WHEN c.column_default LIKE 'nextval%' THEN true ELSE false END as auto_increment, \
-                    c.table_name \
+                    c.table_name, \
+                    (SELECT format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_attribute a \
+                      WHERE a.attrelid = (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass \
+                        AND a.attname = c.column_name) as full_type \
                  FROM information_schema.columns c \
                  WHERE c.table_schema = $1 \
                  ORDER BY c.table_name, c.ordinal_position";
@@ -844,6 +903,17 @@ pub mod postgres {
                     let datetime_precision: Option<i32> = col_row.try_get(8).ok();
                     let comment: Option<String> = col_row.try_get(9).ok();
                     let auto_increment: bool = col_row.try_get(10).unwrap_or(false);
+                    let full_type: Option<String> = col_row.try_get(12).ok().flatten();
+                    // information_schema reports no length, precision or
+                    // vector dimensions for an array's element or a vector
+                    // column: read them from the formatted type.
+                    let (max_length, precision, scale, datetime_precision) =
+                        postgres_type_modifiers(
+                            &data_type,
+                            &udt_name,
+                            full_type.as_deref(),
+                            (max_length, precision, scale, datetime_precision),
+                        );
 
                     // An array's udt name is `_element`.
                     let normalized = normalize_type(
@@ -857,6 +927,7 @@ pub mod postgres {
                     table.columns.push(ColumnInfo {
                         name: col_name,
                         db_type: data_type,
+                        udt_name: Some(udt_name),
                         normalized_type: normalized,
                         nullable,
                         default,
@@ -2412,6 +2483,53 @@ mod format_tests {
         assert!(
             out.contains("\")\n    extensions = [timescaledb, vector]\n}\n\ngenerator client {"),
             "{out}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod type_modifier_tests {
+    use super::postgres_type_modifiers as m;
+
+    #[test]
+    fn array_and_vector_modifiers_come_from_the_formatted_type() {
+        let none = (None, None, None, None);
+        assert_eq!(
+            m("ARRAY", "_varchar", Some("character varying(10)[]"), none),
+            (Some(10), None, None, None)
+        );
+        assert_eq!(
+            m("ARRAY", "_numeric", Some("numeric(10,2)[]"), none),
+            (None, Some(10), Some(2), None)
+        );
+        assert_eq!(
+            m(
+                "ARRAY",
+                "_timestamp",
+                Some("timestamp(3) without time zone[]"),
+                none
+            ),
+            (None, None, None, Some(3))
+        );
+        assert_eq!(
+            m("ARRAY", "_bpchar", Some("character(1)[]"), none),
+            (Some(1), None, None, None)
+        );
+        assert_eq!(m("ARRAY", "_text", Some("text[]"), none), none);
+        assert_eq!(
+            m("USER-DEFINED", "vector", Some("vector(1536)"), none),
+            (Some(1536), None, None, None)
+        );
+        // Anything else keeps what information_schema reported.
+        let reported = (Some(40), None, None, None);
+        assert_eq!(
+            m(
+                "character varying",
+                "varchar",
+                Some("character varying(40)"),
+                reported
+            ),
+            reported
         );
     }
 }

@@ -11,7 +11,7 @@ use prax_schema::ast::{
     ScalarType, Span, TypeModifier, View,
 };
 
-use crate::error::{MigrateResult, MigrationError};
+use crate::error::MigrateResult;
 
 /// Result of introspecting a database.
 #[derive(Debug, Clone)]
@@ -469,26 +469,12 @@ impl SchemaBuilder {
             .flat_map(|c| c.columns.iter().map(|s| s.as_str()))
             .collect();
 
-        // Build fields from columns
+        // Build fields from columns. A column whose type prax cannot map
+        // (an `interval`, a range, PostGIS `geometry`, ...) is kept as an
+        // `Unsupported` field, so the differ neither re-adds it (the
+        // database has it) nor drops it (the schema cannot declare it).
         for column in &columns {
-            // A column whose SQL type can't be represented in the schema AST
-            // (e.g. a Postgres `tsvector` search column or a pgvector
-            // `vector` embedding that lives only in the database, not the
-            // `.prax`) must not sink the whole table: skipping the column
-            // keeps the table present in the diff source, so it is not
-            // mistaken for a brand-new table. The column is simply absent from
-            // the reverse-engineered model; since it is not in the target
-            // schema either, the differ leaves it alone.
-            match self.build_field(column, &pk_columns, &unique_columns) {
-                Ok(field) => model.add_field(field),
-                Err(e) => {
-                    eprintln!(
-                        "Warning: skipping column '{}.{}' — {} (kept out of the diff source; \
-                         the table itself is still introspected)",
-                        table.name, column.name, e
-                    );
-                }
-            }
+            model.add_field(self.build_field(column, &pk_columns, &unique_columns)?);
         }
 
         // Synthesize relation fields from foreign key constraints.
@@ -512,6 +498,15 @@ impl SchemaBuilder {
             // Index attributes reference *field* names (diff.rs maps them
             // back to column names via @map); skip columns that produced no
             // field (e.g. expression indexes) and drop empty indexes.
+            // An index on a column prax cannot manage is left alone, as the
+            // column is.
+            if index.columns.iter().any(|c| {
+                model
+                    .get_field(&field_name_for_column(c))
+                    .is_some_and(|f| matches!(f.field_type, FieldType::Unsupported(_)))
+            }) {
+                continue;
+            }
             let field_names: Vec<String> = index
                 .columns
                 .iter()
@@ -706,14 +701,16 @@ impl SchemaBuilder {
         let needs_map = field_name != column.name;
         let name = Ident::new(field_name, span);
 
-        // Map SQL type to Prax type
-        let field_type = self.sql_type_to_prax(&column.udt_name, &column.data_type)?;
+        // Map SQL type to Prax type; a PostgreSQL array (`_text`) is a list
+        // of its element type.
+        let (field_type, is_list) = self.column_field_type(column);
 
         // Determine modifier
-        let modifier = if column.is_nullable {
-            TypeModifier::Optional
-        } else {
-            TypeModifier::Required
+        let modifier = match (is_list, column.is_nullable) {
+            (true, true) => TypeModifier::OptionalList,
+            (true, false) => TypeModifier::List,
+            (false, true) => TypeModifier::Optional,
+            (false, false) => TypeModifier::Required,
         };
 
         let mut attributes = Vec::new();
@@ -777,22 +774,68 @@ impl SchemaBuilder {
         Ok(Field::new(name, field_type, modifier, attributes, span))
     }
 
-    /// Convert SQL type to Prax field type.
-    fn sql_type_to_prax(&self, udt_name: &str, data_type: &str) -> MigrateResult<FieldType> {
-        // Check if this is a known enum
-        let enum_names: Vec<&str> = self.enums.iter().map(|e| e.name.as_str()).collect();
-        if enum_names.contains(&udt_name) {
-            return Ok(FieldType::Enum(to_pascal_case(udt_name).into()));
+    /// The field type of `column` and whether it is a list: a PostgreSQL
+    /// array (`data_type` `ARRAY`, udt `_element`) is a list of its element
+    /// type, or `Unsupported("element[]")` when prax cannot map the element.
+    fn column_field_type(&self, column: &ColumnInfo) -> (FieldType, bool) {
+        if column.data_type.eq_ignore_ascii_case("ARRAY")
+            && let Some(element) = column.udt_name.strip_prefix('_')
+        {
+            return match self.known_field_type(element, "", column) {
+                Some(field_type) => (field_type, true),
+                None => (FieldType::Unsupported(format!("{element}[]").into()), false),
+            };
         }
+        let field_type = self
+            .known_field_type(&column.udt_name, &column.data_type, column)
+            .unwrap_or_else(|| FieldType::Unsupported(column.udt_name.clone().into()));
+        (field_type, false)
+    }
+
+    /// Convert SQL type to Prax type: `Unsupported(udt_name)` for a type
+    /// prax has no mapping for.
+    #[cfg(test)]
+    fn sql_type_to_prax(&self, udt_name: &str, data_type: &str) -> MigrateResult<FieldType> {
+        let column = ColumnInfo {
+            name: String::new(),
+            data_type: data_type.to_string(),
+            udt_name: udt_name.to_string(),
+            character_maximum_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            datetime_precision: None,
+            is_nullable: false,
+            column_default: None,
+            ordinal_position: 0,
+            comment: None,
+        };
+        Ok(self.column_field_type(&column).0)
+    }
+
+    /// The field type of a column of type `udt_name` (`data_type` as a
+    /// fallback), or `None` when prax has no mapping for it. Vector types
+    /// read their dimensions from the column's `character_maximum_length`.
+    fn known_field_type(
+        &self,
+        udt_name: &str,
+        data_type: &str,
+        column: &ColumnInfo,
+    ) -> Option<FieldType> {
+        // Check if this is a known enum
+        if self.enums.iter().any(|e| e.name == udt_name) {
+            return Some(FieldType::Enum(to_pascal_case(udt_name).into()));
+        }
+        let dims = column
+            .character_maximum_length
+            .and_then(|n| u32::try_from(n).ok());
 
         let scalar = match udt_name {
             "int2" | "int4" | "integer" | "smallint" => ScalarType::Int,
             "int8" | "bigint" => ScalarType::BigInt,
             "float4" | "float8" | "real" | "double precision" => ScalarType::Float,
             "numeric" | "decimal" | "money" => ScalarType::Decimal,
-            "text" | "varchar" | "char" | "character varying" | "character" | "bpchar" => {
-                ScalarType::String
-            }
+            "text" | "varchar" | "char" | "character varying" | "character" | "bpchar" | "inet"
+            | "cidr" | "macaddr" | "macaddr8" | "xml" | "tsvector" | "citext" => ScalarType::String,
             "bool" | "boolean" => ScalarType::Boolean,
             "timestamp"
             | "timestamptz"
@@ -805,6 +848,10 @@ impl SchemaBuilder {
             "json" | "jsonb" => ScalarType::Json,
             "bytea" => ScalarType::Bytes,
             "uuid" => ScalarType::Uuid,
+            "vector" => ScalarType::Vector(dims),
+            "halfvec" => ScalarType::HalfVector(dims),
+            "sparsevec" => ScalarType::SparseVector(dims),
+            "bit" => ScalarType::Bit(dims),
             _ => {
                 // Try to match by data_type as fallback
                 match data_type {
@@ -822,28 +869,12 @@ impl SchemaBuilder {
                     "json" | "jsonb" => ScalarType::Json,
                     "bytea" => ScalarType::Bytes,
                     "uuid" => ScalarType::Uuid,
-                    "ARRAY" => {
-                        // Arrays are complex - for now, treat as Json
-                        ScalarType::Json
-                    }
-                    "USER-DEFINED" => {
-                        // This might be an enum we haven't seen
-                        return Err(MigrationError::InvalidMigration(format!(
-                            "Unknown user-defined type: {}",
-                            udt_name
-                        )));
-                    }
-                    _ => {
-                        return Err(MigrationError::InvalidMigration(format!(
-                            "Unknown SQL type: {} ({})",
-                            udt_name, data_type
-                        )));
-                    }
+                    _ => return None,
                 }
             }
         };
 
-        Ok(FieldType::Scalar(scalar))
+        Some(FieldType::Scalar(scalar))
     }
 }
 
@@ -854,11 +885,17 @@ const POSTGRES_DEFAULT_DATETIME_PRECISION: i32 = 6;
 /// The `@db.*` native type (name and arguments) for a PostgreSQL column
 /// whose type its scalar does not imply; see
 /// [`SchemaBuilder::with_postgres_native_types`].
+///
+/// An array's native type is its element's (`_varchar` is `@db.VarChar`).
 fn postgres_native_type(column: &ColumnInfo) -> Option<(&'static str, Vec<i32>)> {
     let precision = column
         .datetime_precision
         .filter(|p| *p != POSTGRES_DEFAULT_DATETIME_PRECISION);
-    match column.udt_name.as_str() {
+    let udt = match column.udt_name.strip_prefix('_') {
+        Some(element) if column.data_type.eq_ignore_ascii_case("ARRAY") => element,
+        _ => column.udt_name.as_str(),
+    };
+    match udt {
         "int2" => Some(("SmallInt", Vec::new())),
         "float4" => Some(("Real", Vec::new())),
         "varchar" => Some((
@@ -875,6 +912,16 @@ fn postgres_native_type(column: &ColumnInfo) -> Option<(&'static str, Vec<i32>)>
         "timestamp" => Some(("Timestamp", precision.into_iter().collect())),
         "timestamptz" => precision.map(|p| ("Timestamptz", vec![p])),
         "time" => precision.map(|p| ("Time", vec![p])),
+        "timetz" => Some(("Timetz", precision.into_iter().collect())),
+        "json" => Some(("Json", Vec::new())),
+        "inet" => Some(("Inet", Vec::new())),
+        "cidr" => Some(("Cidr", Vec::new())),
+        "macaddr" => Some(("MacAddr", Vec::new())),
+        "macaddr8" => Some(("MacAddr8", Vec::new())),
+        "xml" => Some(("Xml", Vec::new())),
+        "money" => Some(("Money", Vec::new())),
+        "tsvector" => Some(("TsVector", Vec::new())),
+        "citext" => Some(("Citext", Vec::new())),
         _ => None,
     }
 }
@@ -1668,5 +1715,126 @@ mod tests {
             .get("UserStats")
             .expect("view emitted as View AST");
         assert_eq!(view.fields.len(), 2);
+    }
+
+    /// PostgreSQL columns of every type the generator emits read back as the
+    /// fields that declare them, lists included, and a type prax cannot map
+    /// stays in the diff source as `Unsupported`: a schema declaring all of
+    /// them diffs empty.
+    #[test]
+    fn postgres_types_read_back_as_their_declarations() {
+        let mut emb = column("emb", "vector", "USER-DEFINED", false);
+        emb.character_maximum_length = Some(3);
+        let mut vc = column("vcs", "_varchar", "ARRAY", false);
+        vc.character_maximum_length = Some(10);
+        let builder = SchemaBuilder::new(IntrospectionConfig::default())
+            .with_postgres_native_types()
+            .with_enums(vec![EnumInfo {
+                name: "flag".to_string(),
+                values: vec!["a".to_string(), "b".to_string()],
+                schema: "public".to_string(),
+            }])
+            .with_tables(vec![table("docs", "BASE TABLE")])
+            .with_columns(
+                "docs",
+                vec![
+                    column("id", "int4", "integer", false),
+                    column("span", "interval", "interval", false),
+                    column("geo", "geometry", "USER-DEFINED", true),
+                    column("spans", "_interval", "ARRAY", true),
+                    column("tags", "_text", "ARRAY", false),
+                    column("nums", "_int4", "ARRAY", true),
+                    vc,
+                    column("flags", "_flag", "ARRAY", false),
+                    column("ip", "inet", "inet", false),
+                    column("net", "cidr", "cidr", false),
+                    column("mac", "macaddr", "macaddr", false),
+                    column("mac8", "macaddr8", "macaddr8", false),
+                    column("doc", "xml", "xml", false),
+                    column("amt", "money", "money", false),
+                    column("tsv", "tsvector", "tsvector", false),
+                    column("ci", "citext", "USER-DEFINED", false),
+                    column("js", "json", "json", false),
+                    column("jb", "jsonb", "jsonb", false),
+                    column("tz", "timetz", "time with time zone", false),
+                    column("t", "time", "time without time zone", false),
+                    emb,
+                ],
+            )
+            .with_constraints("docs", vec![primary_key("docs", &["id"])]);
+        let source = builder.build().unwrap();
+        assert!(
+            source.skipped_tables.is_empty(),
+            "{:?}",
+            source.skipped_tables
+        );
+        let docs = source.schema.get_model("Docs").unwrap();
+        assert!(matches!(
+            &docs.get_field("span").unwrap().field_type,
+            FieldType::Unsupported(t) if t == "interval"
+        ));
+        assert!(matches!(
+            &docs.get_field("spans").unwrap().field_type,
+            FieldType::Unsupported(t) if t == "interval[]"
+        ));
+        let tags = docs.get_field("tags").unwrap();
+        assert!(tags.is_list() && !tags.is_optional());
+        assert!(matches!(
+            tags.field_type,
+            FieldType::Scalar(ScalarType::String)
+        ));
+        assert_eq!(
+            docs.get_field("nums").unwrap().modifier,
+            TypeModifier::OptionalList
+        );
+        assert!(matches!(
+            &docs.get_field("flags").unwrap().field_type,
+            FieldType::Enum(e) if e == "Flag"
+        ));
+
+        let target = prax_schema::validate_schema(
+            r#"
+            datasource db {
+                provider = "postgresql"
+                extensions = [citext, vector]
+            }
+            enum Flag {
+                a
+                b
+                @@map("flag")
+            }
+            model Docs {
+                id    Int      @id
+                span  String   @db.Interval
+                geo   String?  @db.Geometry
+                tags  String[]
+                nums  Int[]?
+                vcs   String[] @db.VarChar(10)
+                flags Flag[]
+                ip    String   @db.Inet
+                net   String   @db.Cidr
+                mac   String   @db.MacAddr
+                mac8  String   @db.MacAddr8
+                doc   String   @db.Xml
+                amt   Decimal  @db.Money
+                tsv   String   @db.TsVector
+                ci    String   @db.Citext
+                js    Json     @db.Json
+                jb    Json
+                tz    DateTime @db.Timetz
+                t     DateTime @db.Time
+                emb   Vector   @dim(3)
+                @@map("docs")
+            }
+            "#,
+        )
+        .unwrap();
+        let diff = crate::SchemaDiffer::new(target)
+            .with_source(source.schema)
+            .with_installed_extensions(vec!["citext".into(), "vector".into()])
+            .diff()
+            .unwrap();
+        assert!(diff.is_empty(), "{}", diff.summary());
+        assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
     }
 }

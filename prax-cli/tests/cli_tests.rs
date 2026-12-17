@@ -1827,16 +1827,53 @@ mod migrate_e2e {
         p.teardown().await;
     }
 
-    /// Every `@db.*` native type the PostgreSQL generator emits, and a
-    /// default with a quote, converge: a second `migrate dev` finds no
-    /// changes and writes nothing.
+    /// Every `@db.*` native type the PostgreSQL generator emits (each one
+    /// the docs list), scalar lists, and a default with a quote, converge: a
+    /// second `migrate dev` finds no changes and writes nothing.
     #[tokio::test]
     async fn dev_twice_with_native_types_and_quoted_defaults_is_a_no_op() {
         let Some(url) = e2e_url() else { return };
         let p = Project::with_search_path(&url);
         p.schema_file(
-            "model Native {
+            "datasource db {
+    provider   = \"postgresql\"
+    extensions = [citext]
+}
+
+enum Flag {
+    a
+    b
+}
+
+model Native {
     id    Int      @id @auto
+    cid   String   @db.Cidr
+    mac   String   @db.MacAddr
+    mac8  String   @db.MacAddr8
+    xm    String   @db.Xml
+    mo    Decimal  @db.Money
+    tsv   String   @db.TsVector
+    ci    String   @db.Citext
+    ttz   DateTime @db.Timetz
+    ttz3  DateTime @db.Timetz(3)
+    tags  String[]
+    otags String[]?
+    nums  Int[]
+    bigs  BigInt[]
+    fls   Float[]
+    bos   Boolean[]
+    decs  Decimal[]
+    dts   DateTime[]
+    jss   Json[]
+    jsn   Json[]   @db.Json
+    uus   Uuid[]
+    vcs   String[] @db.VarChar(10)
+    ips   String[] @db.Inet
+    bys   Bytes[]
+    flags Flag[]
+    dtag  String[] @default([])
+    dtag2 String[] @default([\"a\", \"b c\"])
+    dnum  Int[]    @default([1, 2])
     vc    String   @db.VarChar(40)
     vcn   String   @db.VarChar
     ch    String   @db.Char(3)
@@ -1897,6 +1934,136 @@ mod migrate_e2e {
             .await
             .unwrap();
         assert_eq!(row.get::<_, Option<i32>>(0), Some(3));
+        // Each column has the type the schema asks for.
+        let types: std::collections::HashMap<String, String> = c
+            .query(
+                "SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a \
+                 WHERE a.attrelid = (quote_ident($1) || '.\"Native\"')::regclass AND a.attnum > 0",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        for (column, ty) in [
+            ("ine", "inet"),
+            ("cid", "cidr"),
+            ("mac", "macaddr"),
+            ("mac8", "macaddr8"),
+            ("xm", "xml"),
+            ("mo", "money"),
+            ("tsv", "tsvector"),
+            ("ci", "citext"),
+            ("js", "json"),
+            ("jb", "jsonb"),
+            ("ttz", "time with time zone"),
+            ("ttz3", "time(3) with time zone"),
+            ("tags", "text[]"),
+            ("nums", "integer[]"),
+            ("jss", "jsonb[]"),
+            ("jsn", "json[]"),
+            ("vcs", "character varying(10)[]"),
+            ("ips", "inet[]"),
+            ("flags", "\"Flag\"[]"),
+        ] {
+            // Types outside the search path come schema-qualified.
+            let actual = types.get(column).and_then(|t| t.rsplit('.').next());
+            assert_eq!(actual, Some(ty), "{column}");
+        }
+        p.teardown().await;
+    }
+
+    /// The reviewer's repro: a column of a type prax cannot map (here
+    /// `interval`, `point` and `interval[]`, added outside prax) is neither
+    /// re-added nor dropped. Declared with its native type it compares equal;
+    /// declared with another type `dev` warns and emits nothing.
+    #[tokio::test]
+    async fn dev_leaves_columns_of_unmappable_types_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file("model Doc {\n    id Int @id @auto\n}\n");
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "ALTER TABLE \"{}\".\"Doc\" ADD COLUMN span interval, ADD COLUMN pos point, \
+             ADD COLUMN spans interval[]",
+            p.schema
+        ))
+        .await
+        .unwrap();
+        p.schema_file(
+            "model Doc {\n    id   Int     @id @auto\n    span String  @db.Interval\n    note String?\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "note", "--skip-seed"])
+            .assert()
+            .success();
+        let dirs = p.migration_dirs();
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        let up = fs::read_to_string(dirs[1].join("up.sql")).unwrap();
+        assert!(up.contains("ADD COLUMN \"note\""), "{up}");
+        assert!(!up.contains("span") && !up.contains("pos"), "{up}");
+        for _ in 0..2 {
+            p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(
+                    "No changes: the database already matches the schema",
+                ));
+        }
+        p.schema_file(
+            "model Doc {\n    id   Int     @id @auto\n    span String\n    note String?\n}\n",
+        );
+        let out = p
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "retype",
+                "--skip-seed",
+                "--allow-destructive",
+            ])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            text.contains("\"Doc\".\"span\"") && text.contains("interval"),
+            "{text}"
+        );
+        assert_eq!(p.migration_dirs().len(), 2, "{:?}", p.migration_dirs());
+        p.teardown().await;
+    }
+
+    /// A type prax cannot create, or one PostgreSQL lacks, is an error naming
+    /// the field and the type; nothing is written.
+    #[tokio::test]
+    async fn dev_refuses_types_it_cannot_create() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        for (decl, ty) in [
+            ("String @db.Interval", "Interval"),
+            ("String @db.TinyText", "TinyText"),
+        ] {
+            p.schema_file(&format!(
+                "model Doc {{\n    id Int @id @auto\n    x  {decl}\n}}\n"
+            ));
+            p.prax(&["migrate", "dev", "--name", "bad", "--skip-seed"])
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("Doc.x").and(predicate::str::contains(ty)));
+            assert!(
+                !p.dir.path().join("prax/migrations").exists() || p.migration_dirs().is_empty(),
+                "{decl}"
+            );
+        }
         p.teardown().await;
     }
 

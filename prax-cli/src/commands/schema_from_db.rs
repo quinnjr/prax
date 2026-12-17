@@ -57,7 +57,9 @@ pub fn schema_from_database(
     db: &DatabaseSchema,
     config: IntrospectionConfig,
 ) -> CliResult<IntrospectionResult> {
-    build_schema(db, SchemaBuilder::new(config), udt_name_for)
+    build_schema(db, SchemaBuilder::new(config), |c| {
+        udt_name_for(&c.normalized_type)
+    })
 }
 
 /// [`schema_from_database`] for a database introspected from PostgreSQL:
@@ -73,14 +75,18 @@ pub fn postgres_schema_from_database(
     build_schema(
         db,
         SchemaBuilder::new(config).with_postgres_native_types(),
-        postgres_udt_name_for,
+        |c| {
+            c.udt_name
+                .clone()
+                .unwrap_or_else(|| postgres_udt_name_for(&c.normalized_type))
+        },
     )
 }
 
 fn build_schema(
     db: &DatabaseSchema,
     builder: SchemaBuilder,
-    udt_name: fn(&NormalizedType) -> String,
+    udt_name: fn(&ColumnInfo) -> String,
 ) -> CliResult<IntrospectionResult> {
     let mut builder = builder.with_tables(map_tables(db));
 
@@ -122,17 +128,14 @@ fn map_tables(db: &DatabaseSchema) -> Vec<MigrateTable> {
 /// Map columns, deriving a canonical `udt_name` from the normalized type so
 /// the engine's `sql_type_to_prax` lands on the same `ScalarType` the target
 /// schema produces.
-fn map_columns(
-    columns: &[ColumnInfo],
-    udt_name: fn(&NormalizedType) -> String,
-) -> Vec<MigrateColumn> {
+fn map_columns(columns: &[ColumnInfo], udt_name: fn(&ColumnInfo) -> String) -> Vec<MigrateColumn> {
     columns
         .iter()
         .enumerate()
         .map(|(i, c)| MigrateColumn {
             name: c.name.clone(),
             data_type: c.db_type.clone(),
-            udt_name: udt_name(&c.normalized_type),
+            udt_name: udt_name(c),
             character_maximum_length: c.max_length,
             numeric_precision: c.precision,
             numeric_scale: c.scale,
@@ -188,8 +191,9 @@ fn udt_name_for(normalized: &NormalizedType) -> String {
     }
 }
 
-/// The PostgreSQL udt name of a normalized PostgreSQL type, which
-/// `SchemaBuilder::with_postgres_native_types` reads native types from.
+/// The PostgreSQL udt name of a normalized PostgreSQL type, for a column
+/// read without its real udt name ([`ColumnInfo::udt_name`] is preferred);
+/// `SchemaBuilder::with_postgres_native_types` reads native types from it.
 fn postgres_udt_name_for(normalized: &NormalizedType) -> String {
     match normalized {
         NormalizedType::SmallInt => "int2".to_string(),
@@ -944,12 +948,18 @@ mod tests {
             self
         }
         fn info(&self, name: &str) -> ColumnInfo {
+            let db_type = if self.udt.starts_with('_') {
+                "ARRAY"
+            } else {
+                self.udt
+            };
             ColumnInfo {
                 name: name.to_string(),
-                db_type: self.udt.to_string(),
+                db_type: db_type.to_string(),
+                udt_name: Some(self.udt.to_string()),
                 normalized_type: prax_query::introspection::normalize_type(
                     prax_query::sql::DatabaseType::PostgreSQL,
-                    self.udt,
+                    &prax_query::introspection::postgres_column_type(db_type, self.udt),
                     self.max_length,
                     self.precision,
                     self.scale,
@@ -979,8 +989,41 @@ mod tests {
             ("String @db.Char", pg("bpchar").len(1)),
             ("String @db.Text", pg("text")),
             ("String @db.Uuid", pg("uuid")),
-            // Not a native type the generator knows: a TEXT column.
-            ("String @db.Inet", pg("text")),
+            ("String @db.Inet", pg("inet")),
+            ("String @db.Cidr", pg("cidr")),
+            ("String @db.MacAddr", pg("macaddr")),
+            ("String @db.MacAddr8", pg("macaddr8")),
+            ("String @db.Xml", pg("xml")),
+            ("Decimal @db.Money", pg("money")),
+            ("String @db.TsVector", pg("tsvector")),
+            ("String @db.Citext", pg("citext")),
+            ("DateTime @db.Timetz", pg("timetz").dt(6)),
+            ("DateTime @db.Timetz(3)", pg("timetz").dt(3)),
+            ("String[]", pg("_text")),
+            ("Int[]", pg("_int4")),
+            ("BigInt[]", pg("_int8")),
+            ("Float[]", pg("_float8")),
+            ("Boolean[]", pg("_bool")),
+            ("Decimal[]", pg("_numeric")),
+            ("DateTime[]", pg("_timestamptz")),
+            ("Json[]", pg("_jsonb")),
+            ("Json[] @db.Json", pg("_json")),
+            ("Uuid[]", pg("_uuid")),
+            ("String[] @db.Uuid", pg("_uuid")),
+            ("String[] @db.VarChar(10)", pg("_varchar").len(10)),
+            ("String[] @db.Inet", pg("_inet")),
+            ("Bytes[]", pg("_bytea")),
+            ("String[] @default([])", pg("_text").default("'{}'::text[]")),
+            (
+                "String[] @default([\"a\", \"b c\"])",
+                pg("_text").default("'{a,\"b c\"}'::text[]"),
+            ),
+            (
+                "Int[] @default([1, 2])",
+                pg("_int4").default("'{1,2}'::integer[]"),
+            ),
+            // A type prax cannot create, declared with its native type.
+            ("String @db.Interval", pg("interval")),
             ("Decimal @db.Decimal(10, 2)", pg("numeric").num(10, 2)),
             ("Decimal @db.Decimal(10)", pg("numeric").num(10, 0)),
             ("Decimal @db.Numeric(12, 4)", pg("numeric").num(12, 4)),
@@ -994,8 +1037,9 @@ mod tests {
             ("BigInt @db.BigInt", pg("int8")),
             ("Boolean @db.Boolean", pg("bool")),
             ("Boolean @db.Bool", pg("bool")),
-            ("Json @db.Json", pg("jsonb")),
+            ("Json @db.Json", pg("json")),
             ("Json @db.JsonB", pg("jsonb")),
+            ("Json", pg("jsonb")),
             ("DateTime @db.Date", pg("date").dt(0)),
             ("DateTime @db.Time", pg("time").dt(6)),
             ("DateTime @db.Time(3)", pg("time").dt(3)),
@@ -1059,6 +1103,44 @@ mod tests {
         }
     }
 
+    /// A column of a type prax cannot map (the reviewer's `interval`, and
+    /// PostGIS, ranges, ...) stays in the diff source: a schema that does not
+    /// declare it neither adds nor drops it.
+    #[test]
+    fn unmappable_columns_are_neither_added_nor_dropped() {
+        use prax_migrate::SchemaDiffer;
+        let target =
+            prax_schema::parse_schema("model Item {\n    id Int @id\n    @@map(\"items\")\n}\n")
+                .unwrap();
+        let db = DatabaseSchema {
+            name: "db".to_string(),
+            schema: Some("public".to_string()),
+            tables: vec![TableInfo {
+                name: "items".to_string(),
+                schema: Some("public".to_string()),
+                columns: vec![
+                    pg("int4").info("id"),
+                    pg("interval").info("span"),
+                    pg("point").info("pos"),
+                    pg("tstzrange").info("during"),
+                    pg("geometry").info("geo"),
+                    pg("_interval").info("spans"),
+                ],
+                primary_key: vec!["id".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let source = postgres_schema_from_database(&db, IntrospectionConfig::default())
+            .unwrap()
+            .schema;
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.is_empty(), "{}\n{diff:#?}", diff.summary());
+    }
+
     /// A real change to a native type's parameters is still a change.
     #[test]
     fn postgres_native_type_parameter_changes_are_diffed() {
@@ -1070,6 +1152,13 @@ mod tests {
             ("String @db.Char(2)", pg("bpchar").len(1)),
             ("Float", pg("float4")),
             ("Int", pg("int2")),
+            ("Json @db.Json", pg("jsonb")),
+            ("Json", pg("json")),
+            ("DateTime @db.Time", pg("timetz").dt(6)),
+            ("DateTime @db.Timetz", pg("time").dt(6)),
+            ("String", pg("_text")),
+            ("String[]", pg("text")),
+            ("Int[]", pg("_int8")),
         ] {
             let target = prax_schema::parse_schema(&format!(
                 "model Item {{\n    id Int @id\n    c  {decl}\n    @@map(\"items\")\n}}\n"

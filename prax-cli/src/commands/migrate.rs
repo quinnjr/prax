@@ -1737,7 +1737,7 @@ pub fn generate_migration_sql(
 
     // The differ owns the TimescaleDB opt-in and minimum-version policy, so
     // pass it whatever the source carries.
-    let mut differ = SchemaDiffer::new(schema.clone());
+    let mut differ = SchemaDiffer::new(schema.clone()).with_backend(backend);
     if let Some(src) = source {
         differ = differ.with_source(src.schema);
         if let Some(catalog) = src.catalog {

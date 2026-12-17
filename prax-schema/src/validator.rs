@@ -386,6 +386,38 @@ impl Validator {
         model_name: &str,
         schema: &Schema,
     ) {
+        // A list's default is a list of its element type: check each element
+        // as a default of the element.
+        if field.is_list() {
+            // `[A, B]` (bare identifiers, e.g. enum variants) parses as a
+            // field reference list.
+            let idents;
+            let value = match value {
+                AttributeValue::FieldRefList(refs) => {
+                    idents = AttributeValue::Array(
+                        refs.iter().cloned().map(AttributeValue::Ident).collect(),
+                    );
+                    &idents
+                }
+                other => other,
+            };
+            if let AttributeValue::Array(items) = value {
+                let mut element = field.clone();
+                element.modifier = TypeModifier::Required;
+                for item in items {
+                    self.validate_default_value(item, &element, model_name, schema);
+                }
+                return;
+            }
+            if !matches!(value, AttributeValue::Function(_, _)) {
+                self.errors.push(SchemaError::invalid_field(
+                    model_name,
+                    field.name(),
+                    "the default of a list field must be a list, e.g. `@default([])`".to_string(),
+                ));
+                return;
+            }
+        }
         match (&field.field_type, value) {
             // Functions are generally allowed (now(), uuid(), etc.)
             (_, AttributeValue::Function(_, _)) => {}
@@ -1107,6 +1139,39 @@ mod tests {
             .get("role")
             .unwrap();
         assert_eq!(role.field_type, FieldType::Enum("Role".into()));
+    }
+
+    /// A list field's default is a list of its element type (the docs'
+    /// `tags String[] @default([])`).
+    #[test]
+    fn test_validate_list_defaults() {
+        validate_schema(
+            r#"
+            enum Role {
+                User
+                Admin
+            }
+
+            model Post {
+                id    Int      @id @auto
+                tags  String[] @default([])
+                more  String[] @default(["a", "b"])
+                nums  Int[]    @default([1, 2])
+                roles Role[]   @default([User])
+            }
+        "#,
+        )
+        .unwrap();
+        for bad in [
+            "tags String[] @default([1])",
+            "tags String[] @default(\"a\")",
+            "tags String @default([])",
+            "roles Role[] @default([Nope])",
+        ] {
+            let src =
+                format!("enum Role {{\n User\n}}\nmodel Post {{\n id Int @id @auto\n {bad}\n}}\n");
+            assert!(validate_schema(&src).is_err(), "{bad}");
+        }
     }
 
     #[test]

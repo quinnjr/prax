@@ -98,6 +98,13 @@ pub struct ColumnInfo {
     /// (PostgreSQL's `information_schema.columns.datetime_precision`).
     #[serde(default)]
     pub datetime_precision: Option<i32>,
+    /// The column's type as PostgreSQL names it (`information_schema`'s
+    /// `udt_name`: `int4`, `jsonb`, `timetz`, `_text` for a `text[]`,
+    /// `citext`, an enum's name), when the introspector read one. It keeps
+    /// distinctions [`normalized_type`](Self::normalized_type) drops, such
+    /// as `json` and `jsonb`.
+    #[serde(default)]
+    pub udt_name: Option<String>,
     /// Enum type name (if applicable).
     pub enum_name: Option<String>,
 }

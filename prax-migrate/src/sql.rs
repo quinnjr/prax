@@ -472,16 +472,22 @@ impl PostgresSqlGenerator {
         clause
     }
 
+    /// The column's SQL type: the quoted enum type for an enum (an array of
+    /// it for an enum list), else the field's SQL type.
+    fn column_sql_type(field: &FieldDiff) -> String {
+        match &field.enum_name {
+            Some(enum_name) if field.sql_type.ends_with("[]") => format!("\"{enum_name}\"[]"),
+            Some(enum_name) => format!("\"{enum_name}\""),
+            None => field.sql_type.clone(),
+        }
+    }
+
     /// Generate column definition.
     fn column_definition(&self, field: &FieldDiff) -> String {
         // Generated columns have their own DDL form; handle them first.
         if let Some(generated_col) = &field.generated {
             let col = format!("\"{}\"", field.column_name);
-            let sql_type = if let Some(enum_name) = &field.enum_name {
-                format!("\"{}\"", enum_name)
-            } else {
-                field.sql_type.clone()
-            };
+            let sql_type = Self::column_sql_type(field);
             if generated_col.stored {
                 // Postgres natively supports stored generated columns (12+).
                 return format!(
@@ -501,12 +507,7 @@ impl PostgresSqlGenerator {
 
         let mut parts = vec![format!("\"{}\"", field.column_name)];
 
-        // If this is an enum type, use the quoted enum name as the SQL type
-        let sql_type = if let Some(enum_name) = &field.enum_name {
-            format!("\"{}\"", enum_name)
-        } else {
-            field.sql_type.clone()
-        };
+        let sql_type = Self::column_sql_type(field);
 
         if field.is_auto_increment {
             // Replace type with SERIAL variants
@@ -1057,6 +1058,8 @@ impl MySqlGenerator {
             "BOOLEAN" => "TINYINT(1)".to_string(),
             "BYTEA" => "BLOB".to_string(),
             "JSONB" | "JSON" => "JSON".to_string(),
+            // MySQL has no arrays: a list is stored as a JSON array.
+            t if t.ends_with("[]") => "JSON".to_string(),
             other => other.to_string(),
         };
 
@@ -1488,6 +1491,8 @@ impl SqliteGenerator {
             "BOOLEAN" => "INTEGER".to_string(),
             "BYTEA" | "BLOB" => "BLOB".to_string(),
             "JSONB" | "JSON" => "TEXT".to_string(), // SQLite stores JSON as TEXT
+            // SQLite has no arrays: a list is stored as JSON text.
+            t if t.ends_with("[]") => "TEXT".to_string(),
             other => other.to_string(),
         };
 
@@ -1891,6 +1896,8 @@ impl MssqlGenerator {
             "JSONB" | "JSON" => "NVARCHAR(MAX)".to_string(), // MSSQL 2016+ has JSON support
             "UUID" => "UNIQUEIDENTIFIER".to_string(),
             "DECIMAL" => "DECIMAL(18,2)".to_string(),
+            // SQL Server has no arrays: a list is stored as JSON text.
+            t if t.ends_with("[]") => "NVARCHAR(MAX)".to_string(),
             other => other.to_string(),
         };
         parts.push(sql_type);
@@ -2328,6 +2335,10 @@ impl DuckDbSqlGenerator {
 
     /// Map SQL type from FieldDiff to DuckDB SQL type.
     fn map_field_type(&self, sql_type: &str) -> String {
+        // DuckDB lists use PostgreSQL's `element[]` spelling.
+        if let Some(element) = sql_type.strip_suffix("[]") {
+            return format!("{}[]", self.map_field_type(element));
+        }
         match sql_type {
             "INTEGER" => "INTEGER".to_string(),
             "BIGINT" => "BIGINT".to_string(),

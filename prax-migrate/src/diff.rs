@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use prax_schema::Schema;
 use prax_schema::ast::{Field, FieldType, GeneratedAttribute, IndexType, Model, VectorOps, View};
 
+use crate::dialect::SqlBackend;
 use crate::error::{MigrateResult, MigrationError};
 use crate::procedure::{
     ProcedureDefinition, ProcedureDiff, ProcedureDiffer, ProcedureLanguage, Volatility,
@@ -47,6 +48,11 @@ pub struct SchemaDiff {
     /// TimescaleDB changes (hypertables, columnstore, retention, continuous
     /// aggregates).
     pub timescale: TimescaleDiff,
+    /// Warnings about differences the diff leaves alone, e.g. a column of a
+    /// type prax cannot change that the schema declares with another type.
+    /// [`SqlDialect::generate_migration`](crate::SqlDialect::generate_migration)
+    /// carries them into [`MigrationSql::warnings`](crate::MigrationSql::warnings).
+    pub warnings: Vec<String>,
 }
 
 /// Diff for PostgreSQL extensions.
@@ -607,6 +613,8 @@ pub struct SchemaDiffer {
     installed_extensions: Option<Vec<String>>,
     /// The database's TimescaleDB state, if introspected.
     timescale_catalog: Option<TimescaleCatalog>,
+    /// The backend the diff is generated for, if known.
+    backend: Option<SqlBackend>,
 }
 
 impl SchemaDiffer {
@@ -617,7 +625,19 @@ impl SchemaDiffer {
             target,
             installed_extensions: None,
             timescale_catalog: None,
+            backend: None,
         }
+    }
+
+    /// Set the backend the diff will be generated for. Columns to create
+    /// are then also checked against it: on PostgreSQL a `@db.*` type
+    /// PostgreSQL does not have (`@db.TinyText`, `@db.NVarChar`, ...) is an
+    /// error naming the field, as is `@db.Citext` without the `citext`
+    /// extension declared or installed.
+    #[must_use]
+    pub fn with_backend(mut self, backend: SqlBackend) -> Self {
+        self.backend = Some(backend);
+        self
     }
 
     /// Set the source schema.
@@ -735,9 +755,24 @@ impl SchemaDiffer {
             .map(|m| (m.table_name(), m))
             .collect();
 
+        let mut available_extensions = installed.clone();
+        available_extensions.extend(
+            result
+                .create_extensions
+                .iter()
+                .map(|e| prax_schema::ast::canonical_extension_name(&e.name)),
+        );
+        let checks = CreateChecks {
+            backend: self.backend,
+            extensions: &available_extensions,
+        };
+
         // Find models to create
         for (name, model) in &target_models {
             if !source_models.contains_key(name) {
+                for field in model.fields.values().filter(|f| !f.is_relation()) {
+                    checks.check(model.name(), field)?;
+                }
                 let model_diff = model_to_diff(model, &self.target);
                 // Populate create_indexes from the model's indexes
                 result.create_indexes.extend(model_diff.indexes.clone());
@@ -762,8 +797,14 @@ impl SchemaDiffer {
         let source_schema = self.source.as_ref().unwrap_or(&self.target);
         for (name, target_model) in &target_models {
             if let Some(source_model) = source_models.get(name)
-                && let Some(alter) =
-                    diff_models(source_model, target_model, source_schema, &self.target)
+                && let Some(alter) = diff_models(
+                    source_model,
+                    target_model,
+                    source_schema,
+                    &self.target,
+                    &checks,
+                    &mut result.warnings,
+                )?
             {
                 result.alter_models.push(alter);
             }
@@ -1305,9 +1346,13 @@ fn render_default_sql_ansi(value: &prax_schema::ast::AttributeValue) -> Option<S
                 Some(format!("{}({})", name, arg_strs.join(", ")))
             }
         }
-        AttributeValue::Array(_)
-        | AttributeValue::FieldRef(_)
-        | AttributeValue::FieldRefList(_) => {
+        // A list default: a PostgreSQL array literal (`'{a,"b c"}'`), in the
+        // form PostgreSQL reports it back in.
+        AttributeValue::Array(items) => {
+            let literal = postgres_array_literal(items)?;
+            Some(format!("'{}'", literal.replace('\'', "''")))
+        }
+        AttributeValue::FieldRef(_) | AttributeValue::FieldRefList(_) => {
             // Not valid in DEFAULT clauses
             eprintln!(
                 "Warning: unsupported default value type {:?} - skipping default",
@@ -1318,12 +1363,79 @@ fn render_default_sql_ansi(value: &prax_schema::ast::AttributeValue) -> Option<S
     }
 }
 
+/// The PostgreSQL array literal (without the SQL quotes) of `items`, as
+/// PostgreSQL prints it: elements are quoted only when they must be, booleans
+/// are `t`/`f`. `None` when an element cannot be a default.
+fn postgres_array_literal(items: &[prax_schema::ast::AttributeValue]) -> Option<String> {
+    use prax_schema::ast::AttributeValue;
+    let element = |value: &AttributeValue| -> Option<String> {
+        Some(match value {
+            AttributeValue::Int(i) => i.to_string(),
+            AttributeValue::Float(f) => f.to_string(),
+            AttributeValue::Boolean(b) => if *b { "t" } else { "f" }.to_string(),
+            AttributeValue::String(text) => quote_array_element(text),
+            AttributeValue::Ident(name) => quote_array_element(name),
+            AttributeValue::Array(inner) => postgres_array_literal(inner)?,
+            _ => return None,
+        })
+    };
+    let elements: Option<Vec<String>> = items.iter().map(element).collect();
+    Some(format!("{{{}}}", elements?.join(",")))
+}
+
+/// An array element as PostgreSQL prints it: double-quoted (with `"` and
+/// `\` escaped) when empty, `NULL`, or holding whitespace or `{}",\`.
+fn quote_array_element(text: &str) -> String {
+    let needs_quotes = text.is_empty()
+        || text.eq_ignore_ascii_case("null")
+        || text
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '{' | '}' | ',' | '"' | '\\'));
+    if needs_quotes {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        text.to_string()
+    }
+}
+
 /// Render a field's `@default` attribute to its ANSI SQL form, if any.
+///
+/// A list's `[A, B]` (bare identifiers, parsed as a field reference list) is
+/// an array of those values; a non-list `Json` field's array default is JSON
+/// text (`'[1, 2]'`), not a PostgreSQL array.
 fn field_default_sql(field: &Field) -> Option<String> {
-    field
-        .get_attribute("default")
-        .and_then(|attr| attr.first_arg())
-        .and_then(render_default_sql_ansi)
+    use prax_schema::ast::{AttributeValue, ScalarType};
+    let value = field.get_attribute("default")?.first_arg()?;
+    match value {
+        AttributeValue::FieldRefList(refs) if field.is_list() => render_default_sql_ansi(
+            &AttributeValue::Array(refs.iter().cloned().map(AttributeValue::Ident).collect()),
+        ),
+        AttributeValue::Array(_)
+            if !field.is_list()
+                && matches!(field.field_type, FieldType::Scalar(ScalarType::Json)) =>
+        {
+            let json = json_text(value)?;
+            Some(format!("'{}'", json.replace('\'', "''")))
+        }
+        other => render_default_sql_ansi(other),
+    }
+}
+
+/// `value` as JSON text, for a `Json` field's array default.
+fn json_text(value: &prax_schema::ast::AttributeValue) -> Option<String> {
+    use prax_schema::ast::AttributeValue;
+    Some(match value {
+        AttributeValue::Int(i) => i.to_string(),
+        AttributeValue::Float(f) => serde_json::Number::from_f64(*f)?.to_string(),
+        AttributeValue::Boolean(b) => b.to_string(),
+        AttributeValue::String(s) => serde_json::Value::String(s.clone()).to_string(),
+        AttributeValue::Array(items) => {
+            let items: Option<Vec<String>> = items.iter().map(json_text).collect();
+            // `jsonb`'s output spacing, which is how PostgreSQL reports it.
+            format!("[{}]", items?.join(", "))
+        }
+        _ => return None,
+    })
 }
 
 /// Convert a field to a diff.
@@ -1332,8 +1444,7 @@ fn field_to_diff(field: &Field) -> FieldDiff {
     // `String @db.Uuid` is a `uuid` column, not `TEXT`. Without this, every
     // `@db.Uuid` column diffs as TEXT-vs-uuid against the real database and
     // churns on every migration.
-    let sql_type =
-        native_type_to_sql(field).unwrap_or_else(|| field_type_to_sql(&field.field_type));
+    let sql_type = column_type_display(&column_type(field)).to_string();
     let nullable = field.is_optional();
     let is_primary_key = field.has_attribute("id");
     let is_auto_increment = field.has_attribute("auto");
@@ -1468,82 +1579,247 @@ fn parse_vector_index_kind(value: &str) -> Option<VectorIndexKind> {
     }
 }
 
-/// Convert a field type to SQL.
-/// Map a field's `@db.*` native-type attribute to its SQL type, when present.
+/// A field's database column type, as the differ compares and creates it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ColumnType {
+    /// A type prax creates as this SQL (PostgreSQL spelling).
+    Sql(String),
+    /// A type prax cannot create or alter: a column read from the database
+    /// whose type it has no mapping for (`interval`, `point`, a range,
+    /// PostGIS `geometry`, ...), or a `@db.*` native type it does not know.
+    /// Such a column is never added, altered or dropped.
+    Unsupported(String),
+}
+
+/// `@db.*` attributes that modify a column rather than name its type.
+const NATIVE_MODIFIERS: &[&str] = &["Charset", "Collation", "Identity", "ObjectId"];
+
+/// A `@db.*` native type: its SQL and whether PostgreSQL has it.
+struct NativeType {
+    sql: String,
+    postgres: bool,
+}
+
+/// The field's `@db.*` native type attribute: its name and SQL, or `Err`
+/// with the name when prax does not know it. `None` when the field has none.
 ///
-/// A native type overrides the scalar default (e.g. `String @db.Uuid` is a
-/// `uuid` column, not `TEXT`). The emitted strings match what the
-/// introspection source produces for the same column, so an unchanged
-/// `@db`-typed column diffs to nothing. Returns `None` when the field carries
-/// no native type, so the caller falls back to the scalar mapping.
-fn native_type_to_sql(field: &Field) -> Option<String> {
+/// The SQL matches what the PostgreSQL introspection source produces for the
+/// same column, so an unchanged `@db`-typed column diffs to nothing.
+fn native_type(field: &Field) -> Option<(String, Result<NativeType, ()>)> {
     // `@db.Uuid` / `@db.VarChar(255)` parse as an attribute whose *name* is
     // the dotted form `db.Uuid` (the grammar folds the namespace into the
-    // name), so `extract_attributes` — which matches a bare `"db"` — never
-    // captures them. Read the dotted attribute directly: find `db.<Type>` and
-    // take `<Type>` as the native type name, with any parens as args.
-    let attr = field
-        .attributes
-        .iter()
-        .find(|a| a.name().starts_with("db."))?;
-    let type_name = attr.name().strip_prefix("db.")?;
+    // name). Modifiers such as `@db.Charset("utf8mb4")` are skipped.
+    let attr = field.attributes.iter().find(|a| {
+        a.name()
+            .strip_prefix("db.")
+            .is_some_and(|n| !NATIVE_MODIFIERS.iter().any(|m| m.eq_ignore_ascii_case(n)))
+    })?;
+    let type_name = attr.name().strip_prefix("db.")?.to_string();
     let arg_i = |i: usize| -> Option<i64> {
         attr.args.get(i).and_then(|a| match &a.value {
             prax_schema::ast::AttributeValue::Int(n) => Some(*n),
             _ => None,
         })
     };
-    let sql = match type_name {
-        n if n.eq_ignore_ascii_case("Uuid") => "UUID".to_string(),
-        n if n.eq_ignore_ascii_case("Text") => "TEXT".to_string(),
-        n if n.eq_ignore_ascii_case("VarChar") || n.eq_ignore_ascii_case("VarChar2") => {
-            match arg_i(0) {
-                Some(len) => format!("VARCHAR({len})"),
-                None => "VARCHAR".to_string(),
-            }
-        }
-        n if n.eq_ignore_ascii_case("Char") => match arg_i(0) {
-            Some(len) => format!("CHAR({len})"),
-            None => "CHAR".to_string(),
-        },
-        n if n.eq_ignore_ascii_case("Boolean") || n.eq_ignore_ascii_case("Bool") => {
-            "BOOLEAN".to_string()
-        }
-        n if n.eq_ignore_ascii_case("SmallInt") => "SMALLINT".to_string(),
-        n if n.eq_ignore_ascii_case("Integer") || n.eq_ignore_ascii_case("Int") => {
-            "INTEGER".to_string()
-        }
-        n if n.eq_ignore_ascii_case("BigInt") => "BIGINT".to_string(),
-        n if n.eq_ignore_ascii_case("Real") => "REAL".to_string(),
-        n if n.eq_ignore_ascii_case("DoublePrecision") => "DOUBLE PRECISION".to_string(),
-        n if n.eq_ignore_ascii_case("Decimal") || n.eq_ignore_ascii_case("Numeric") => {
-            match (arg_i(0), arg_i(1)) {
-                (Some(p), Some(s)) => format!("DECIMAL({p}, {s})"),
-                (Some(p), None) => format!("DECIMAL({p})"),
-                _ => "DECIMAL".to_string(),
-            }
-        }
-        n if n.eq_ignore_ascii_case("Json") || n.eq_ignore_ascii_case("JsonB") => {
-            "JSONB".to_string()
-        }
-        n if n.eq_ignore_ascii_case("Date") => "DATE".to_string(),
-        n if n.eq_ignore_ascii_case("Time") => match arg_i(0) {
-            Some(p) => format!("TIME({p})"),
-            None => "TIME".to_string(),
-        },
-        n if n.eq_ignore_ascii_case("Timestamp") => match arg_i(0) {
-            Some(p) => format!("TIMESTAMP({p})"),
-            None => "TIMESTAMP".to_string(),
-        },
-        n if n.eq_ignore_ascii_case("Timestamptz") => match arg_i(0) {
-            Some(p) => format!("TIMESTAMP({p}) WITH TIME ZONE"),
-            None => "TIMESTAMP WITH TIME ZONE".to_string(),
-        },
-        n if n.eq_ignore_ascii_case("Bytea") => "BYTEA".to_string(),
-        // Unknown native type: fall back to the scalar mapping.
-        _ => return None,
+    let with_len = |name: &str| match arg_i(0) {
+        Some(len) => format!("{name}({len})"),
+        None => name.to_string(),
     };
-    Some(sql)
+    let pg = |sql: String| {
+        Ok(NativeType {
+            sql,
+            postgres: true,
+        })
+    };
+    let other = |sql: String| {
+        Ok(NativeType {
+            sql,
+            postgres: false,
+        })
+    };
+    let is = |n: &str| type_name.eq_ignore_ascii_case(n);
+    let native = if is("Uuid") {
+        pg("UUID".into())
+    } else if is("Text") {
+        pg("TEXT".into())
+    } else if is("VarChar") || is("VarChar2") {
+        pg(with_len("VARCHAR"))
+    } else if is("Char") {
+        pg(with_len("CHAR"))
+    } else if is("Boolean") || is("Bool") {
+        pg("BOOLEAN".into())
+    } else if is("SmallInt") {
+        pg("SMALLINT".into())
+    } else if is("Integer") || is("Int") {
+        pg("INTEGER".into())
+    } else if is("BigInt") {
+        pg("BIGINT".into())
+    } else if is("Real") {
+        pg("REAL".into())
+    } else if is("DoublePrecision") {
+        pg("DOUBLE PRECISION".into())
+    } else if is("Decimal") || is("Numeric") {
+        pg(match (arg_i(0), arg_i(1)) {
+            (Some(p), Some(s)) => format!("DECIMAL({p}, {s})"),
+            (Some(p), None) => format!("DECIMAL({p})"),
+            _ => "DECIMAL".to_string(),
+        })
+    } else if is("Json") {
+        pg("JSON".into())
+    } else if is("JsonB") {
+        pg("JSONB".into())
+    } else if is("Date") {
+        pg("DATE".into())
+    } else if is("Time") {
+        pg(with_len("TIME"))
+    } else if is("Timetz") {
+        pg(format!("{} WITH TIME ZONE", with_len("TIME")))
+    } else if is("Timestamp") {
+        pg(with_len("TIMESTAMP"))
+    } else if is("Timestamptz") {
+        pg(format!("{} WITH TIME ZONE", with_len("TIMESTAMP")))
+    } else if is("Bytea") {
+        pg("BYTEA".into())
+    } else if is("Inet") {
+        pg("INET".into())
+    } else if is("Cidr") {
+        pg("CIDR".into())
+    } else if is("MacAddr") {
+        pg("MACADDR".into())
+    } else if is("MacAddr8") {
+        pg("MACADDR8".into())
+    } else if is("Xml") {
+        pg("XML".into())
+    } else if is("Money") {
+        pg("MONEY".into())
+    } else if is("TsVector") {
+        pg("TSVECTOR".into())
+    } else if is("Citext") {
+        pg("CITEXT".into())
+    } else if is("Bit") {
+        pg(with_len("BIT"))
+    // MySQL and SQL Server types, which PostgreSQL does not have.
+    } else if is("TinyText") {
+        other("TINYTEXT".into())
+    } else if is("MediumText") {
+        other("MEDIUMTEXT".into())
+    } else if is("LongText") {
+        other("LONGTEXT".into())
+    } else if is("TinyInt") {
+        other("TINYINT".into())
+    } else if is("MediumInt") {
+        other("MEDIUMINT".into())
+    } else if is("Year") {
+        other("YEAR".into())
+    } else if is("Binary") {
+        other(with_len("BINARY"))
+    } else if is("VarBinary") {
+        other(with_len("VARBINARY"))
+    } else if is("NVarChar") {
+        other(match arg_i(0) {
+            Some(len) => format!("NVARCHAR({len})"),
+            None => "NVARCHAR(MAX)".to_string(),
+        })
+    } else if is("DateTime2") {
+        other("DATETIME2".into())
+    } else {
+        Err(())
+    };
+    Some((type_name, native))
+}
+
+/// The column type of a field: its `@db.*` native type, else its scalar
+/// type's; a list (`String[]`) is an array of it (`TEXT[]`).
+pub(crate) fn column_type(field: &Field) -> ColumnType {
+    let base = match native_type(field) {
+        Some((_, Ok(native))) => ColumnType::Sql(native.sql),
+        Some((name, Err(()))) => ColumnType::Unsupported(name),
+        None => match &field.field_type {
+            FieldType::Unsupported(name) => ColumnType::Unsupported(name.to_string()),
+            // A vector type's dimensions: `Vector @dim(1536)` is `vector(1536)`.
+            FieldType::Scalar(scalar) if scalar.requires_vector_extension() => {
+                let dim = scalar.dimension().or_else(|| {
+                    field
+                        .get_attribute("dim")
+                        .and_then(|attr| attr.first_arg())
+                        .and_then(|v| v.as_int())
+                        .and_then(|i| u32::try_from(i).ok())
+                });
+                let scalar = prax_schema::ast::ScalarType::parse_with_param(scalar.as_str(), dim)
+                    .unwrap_or_else(|| scalar.clone());
+                ColumnType::Sql(field_type_to_sql(&FieldType::Scalar(scalar)))
+            }
+            other => ColumnType::Sql(field_type_to_sql(other)),
+        },
+    };
+    match base {
+        ColumnType::Sql(sql) if field.is_list() => ColumnType::Sql(format!("{sql}[]")),
+        other => other,
+    }
+}
+
+/// The SQL type of a field for display: its SQL, or the unsupported type's
+/// name.
+fn column_type_display(column: &ColumnType) -> &str {
+    match column {
+        ColumnType::Sql(s) | ColumnType::Unsupported(s) => s,
+    }
+}
+
+/// Fail unless prax can create the column of `field` (of model `model`):
+/// its type must be one prax knows and, for `backend`, one that backend has
+/// (and, for `@db.Citext` on PostgreSQL, the `citext` extension must be
+/// declared or installed).
+///
+/// Bundles what [`check_creatable`] needs for the differ's passes.
+struct CreateChecks<'a> {
+    backend: Option<SqlBackend>,
+    extensions: &'a HashSet<String>,
+}
+
+impl CreateChecks<'_> {
+    fn check(&self, model: &str, field: &Field) -> MigrateResult<()> {
+        check_creatable(model, field, self.backend, self.extensions)
+    }
+}
+
+fn check_creatable(
+    model: &str,
+    field: &Field,
+    backend: Option<SqlBackend>,
+    extensions: &HashSet<String>,
+) -> MigrateResult<()> {
+    let column = column_type(field);
+    if let ColumnType::Unsupported(name) = &column {
+        return Err(MigrationError::Schema(format!(
+            "{model}.{}: prax cannot create a column of type `{name}`; use a supported \
+             type, or create the column outside prax (an existing column of that type is \
+             left as is)",
+            field.name()
+        )));
+    }
+    if backend == Some(SqlBackend::Postgres) {
+        match native_type(field) {
+            Some((name, Ok(native))) if !native.postgres => {
+                return Err(MigrationError::Schema(format!(
+                    "{model}.{}: `@db.{name}` ({}) is not a PostgreSQL type",
+                    field.name(),
+                    native.sql
+                )));
+            }
+            Some((name, Ok(_)))
+                if name.eq_ignore_ascii_case("Citext") && !extensions.contains("citext") =>
+            {
+                return Err(MigrationError::Schema(format!(
+                    "{model}.{}: `@db.Citext` needs the citext extension; add `citext` to \
+                     the datasource's `extensions`",
+                    field.name()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn field_type_to_sql(field_type: &prax_schema::ast::FieldType) -> String {
@@ -1628,7 +1904,9 @@ fn diff_models(
     target: &Model,
     source_schema: &Schema,
     target_schema: &Schema,
-) -> Option<ModelAlterDiff> {
+    checks: &CreateChecks<'_>,
+    warnings: &mut Vec<String>,
+) -> MigrateResult<Option<ModelAlterDiff>> {
     // Fields are keyed by their mapped *column* name (respecting `@map`), not
     // the Rust field name, so a `@map`'d field and its introspected
     // column-named counterpart are recognized as the same column rather than a
@@ -1654,13 +1932,17 @@ fn diff_models(
     // Find fields to add
     for (name, field) in &target_fields {
         if !source_fields.contains_key(name) {
+            checks.check(target.name(), field)?;
             add_fields.push(field_to_diff(field));
         }
     }
 
-    // Find fields to drop
-    for name in source_fields.keys() {
-        if !target_fields.contains_key(name) {
+    // Find fields to drop. A column of a type prax cannot manage is never
+    // dropped: the schema cannot declare it to keep it.
+    for (name, field) in &source_fields {
+        if !target_fields.contains_key(name)
+            && !matches!(column_type(field), ColumnType::Unsupported(_))
+        {
             drop_fields.push((*name).to_string());
         }
     }
@@ -1668,7 +1950,8 @@ fn diff_models(
     // Find fields to alter
     for (name, target_field) in &target_fields {
         if let Some(source_field) = source_fields.get(name)
-            && let Some(alter) = diff_fields(source_field, target_field)
+            && let Some(alter) =
+                diff_fields(target.table_name(), source_field, target_field, warnings)
         {
             alter_fields.push(alter);
         }
@@ -1752,9 +2035,9 @@ fn diff_models(
         && add_foreign_keys.is_empty()
         && drop_foreign_keys.is_empty()
     {
-        None
+        Ok(None)
     } else {
-        Some(ModelAlterDiff {
+        Ok(Some(ModelAlterDiff {
             name: target.name().to_string(),
             table_name: target.table_name().to_string(),
             add_fields,
@@ -1764,7 +2047,7 @@ fn diff_models(
             drop_indexes,
             add_foreign_keys,
             drop_foreign_keys,
-        })
+        }))
     }
 }
 
@@ -1808,6 +2091,10 @@ fn view_to_diff(view: &View, schema: &Schema) -> Option<ViewDiff> {
 /// `DECIMAL(p)` / `DECIMAL(p, 0)`, `CHAR` / `CHAR(1)`, a time or timestamp
 /// with the default precision 6 written or not) compare equal.
 fn canonical_sql_type(sql_type: &str) -> String {
+    // An array is its element's canonical type plus `[]`.
+    if let Some(element) = sql_type.trim().strip_suffix("[]") {
+        return format!("{}[]", canonical_sql_type(element));
+    }
     let upper = sql_type
         .trim()
         .to_ascii_uppercase()
@@ -1833,6 +2120,7 @@ fn canonical_sql_type(sql_type: &str) -> String {
     let (name, rest) = match name.as_str() {
         "NUMERIC" => ("DECIMAL".to_string(), rest),
         "TIMESTAMPTZ" => ("TIMESTAMP".to_string(), "WITH TIME ZONE".to_string()),
+        "TIMETZ" => ("TIME".to_string(), "WITH TIME ZONE".to_string()),
         "CHARACTER" | "BPCHAR" => ("CHAR".to_string(), rest),
         "CHARACTER VARYING" => ("VARCHAR".to_string(), rest),
         _ => (name, rest),
@@ -1856,17 +2144,62 @@ fn canonical_sql_type(sql_type: &str) -> String {
     out
 }
 
+/// A database type name as a `@db.*` attribute name: `interval` is
+/// `Interval`, `tstzrange` `Tstzrange`, `geometry[]` `Geometry`.
+fn pascal_type_name(name: &str) -> String {
+    let base = name.trim_end_matches("[]");
+    let mut chars = base.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
 /// Diff two fields and return alterations if any.
-fn diff_fields(source: &Field, target: &Field) -> Option<FieldAlterDiff> {
+///
+/// A column of a type prax cannot manage ([`ColumnType::Unsupported`] on
+/// either side) is never altered: when the target declares it with the same
+/// native type (`String @db.Interval` for an `interval` column) the two
+/// compare equal; otherwise a warning naming `table`, the column and both
+/// types is pushed to `warnings` and no alteration is returned.
+fn diff_fields(
+    table: &str,
+    source: &Field,
+    target: &Field,
+    warnings: &mut Vec<String>,
+) -> Option<FieldAlterDiff> {
     // Honor `@db.*` native types on both sides (e.g. `String @db.Uuid` is a
     // `uuid` column, not `TEXT`) so an unchanged native-typed column does not
     // churn. The introspected source expresses the type as a scalar
     // (`Scalar(Uuid)` → `UUID`); the hand-written target expresses it as
     // `String @db.Uuid` — both must resolve to the same SQL type here.
-    let source_type =
-        native_type_to_sql(source).unwrap_or_else(|| field_type_to_sql(&source.field_type));
-    let target_type =
-        native_type_to_sql(target).unwrap_or_else(|| field_type_to_sql(&target.field_type));
+    let source_column = column_type(source);
+    let target_column = column_type(target);
+    let (source_type, target_type) = match (&source_column, &target_column) {
+        (ColumnType::Sql(s), ColumnType::Sql(t)) => (s.clone(), t.clone()),
+        (ColumnType::Unsupported(s), ColumnType::Unsupported(t)) if s.eq_ignore_ascii_case(t) => {
+            return None;
+        }
+        _ => {
+            warnings.push(format!(
+                "column \"{table}\".\"{}\" is {} in the database but the schema declares {}; \
+                 prax cannot change a column of type `{}`, so it is left as is (declare it \
+                 with that native type, e.g. `@db.{}`, to silence this warning)",
+                field_column_name(target),
+                column_type_display(&source_column),
+                column_type_display(&target_column),
+                match (&source_column, &target_column) {
+                    (ColumnType::Unsupported(u), _) | (_, ColumnType::Unsupported(u)) => u.as_str(),
+                    _ => "",
+                },
+                match &source_column {
+                    ColumnType::Unsupported(u) => pascal_type_name(u),
+                    ColumnType::Sql(s) => s.clone(),
+                },
+            ));
+            return None;
+        }
+    };
 
     let source_nullable = source.is_optional();
     let target_nullable = target.is_optional();
@@ -3219,5 +3552,238 @@ mod tests {
             alter.add_indexes[0].columns,
             vec!["title".to_string(), "slug".to_string()]
         );
+    }
+
+    /// Column types: introspected types prax has no mapping for, native
+    /// `@db.*` types, scalar lists and the PostgreSQL-only checks.
+    mod column_types {
+        use super::*;
+        use prax_schema::ast::{Ident, Span, TypeModifier};
+
+        fn schema(src: &str) -> Schema {
+            prax_schema::validate_schema(src).unwrap()
+        }
+
+        /// `src` with a column of introspected type `udt` prax cannot map
+        /// added to model `model`.
+        fn with_unsupported(src: &str, model: &str, column: &str, udt: &str) -> Schema {
+            let mut s = schema(src);
+            let m = s.models.get_mut(model).unwrap();
+            let span = Span::new(0, 0);
+            m.add_field(Field::new(
+                Ident::new(column, span),
+                FieldType::Unsupported(udt.into()),
+                TypeModifier::Required,
+                vec![],
+                span,
+            ));
+            s
+        }
+
+        const BASE: &str = "model Doc {\n id Int @id\n}\n";
+
+        #[test]
+        fn an_unsupported_column_missing_from_the_target_is_never_dropped() {
+            let source = with_unsupported(BASE, "Doc", "span", "interval");
+            let diff = SchemaDiffer::new(schema(BASE))
+                .with_source(source)
+                .diff()
+                .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+        }
+
+        #[test]
+        fn an_unsupported_column_declared_with_its_native_type_compares_equal() {
+            let source = with_unsupported(BASE, "Doc", "span", "interval");
+            let target = schema("model Doc {\n id Int @id\n span String @db.Interval\n}\n");
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+        }
+
+        #[test]
+        fn an_unsupported_column_declared_with_another_type_warns_without_ddl() {
+            let source = with_unsupported(BASE, "Doc", "span", "interval");
+            let target = schema("model Doc {\n id Int @id\n span String\n}\n");
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert_eq!(diff.warnings.len(), 1, "{:?}", diff.warnings);
+            let w = &diff.warnings[0];
+            assert!(
+                w.contains("\"Doc\".\"span\"") && w.contains("interval"),
+                "{w}"
+            );
+            assert!(w.contains("TEXT"), "{w}");
+        }
+
+        #[test]
+        fn creating_a_column_of_an_unknown_native_type_is_an_error() {
+            let target = schema("model Doc {\n id Int @id\n span String @db.Interval\n}\n");
+            let err = SchemaDiffer::new(target).diff().unwrap_err().to_string();
+            assert!(
+                err.contains("Doc.span") && err.contains("Interval"),
+                "{err}"
+            );
+
+            let source = schema(BASE);
+            let target = schema("model Doc {\n id Int @id\n span String @db.Interval\n}\n");
+            let err = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Doc.span") && err.contains("Interval"),
+                "{err}"
+            );
+        }
+
+        fn created_type(src: &str, field: &str) -> String {
+            let diff = SchemaDiffer::new(schema(src)).diff().unwrap();
+            diff.create_models[0]
+                .fields
+                .iter()
+                .find(|f| f.name == field)
+                .unwrap()
+                .sql_type
+                .clone()
+        }
+
+        #[test]
+        fn postgres_native_types_render_natively() {
+            let src = "model T {
+ id  Int @id
+ a   String  @db.Inet
+ b   String  @db.Cidr
+ c   String  @db.MacAddr
+ d   String  @db.MacAddr8
+ e   String  @db.Xml
+ f   Decimal @db.Money
+ g   String  @db.TsVector
+ h   Json    @db.Json
+ i   Json    @db.JsonB
+ j   Json
+ k   DateTime @db.Timetz
+ l   DateTime @db.Timetz(3)
+ m   String  @db.Citext
+}
+datasource db {
+ provider = \"postgresql\"
+ extensions = [citext]
+}
+";
+            for (field, sql) in [
+                ("a", "INET"),
+                ("b", "CIDR"),
+                ("c", "MACADDR"),
+                ("d", "MACADDR8"),
+                ("e", "XML"),
+                ("f", "MONEY"),
+                ("g", "TSVECTOR"),
+                ("h", "JSON"),
+                ("i", "JSONB"),
+                ("j", "JSONB"),
+                ("k", "TIME WITH TIME ZONE"),
+                ("l", "TIME(3) WITH TIME ZONE"),
+                ("m", "CITEXT"),
+            ] {
+                assert_eq!(created_type(src, field), sql, "{field}");
+            }
+        }
+
+        #[test]
+        fn scalar_lists_render_as_arrays() {
+            let src = "enum Flag {\n A\n B\n}\nmodel T {
+ id Int @id
+ a  String[]
+ b  Int[]
+ c  BigInt[]
+ d  Boolean[]
+ e  String[] @db.VarChar(10)
+ f  Flag[]
+ g  DateTime[]
+}
+";
+            for (field, sql) in [
+                ("a", "TEXT[]"),
+                ("b", "INTEGER[]"),
+                ("c", "BIGINT[]"),
+                ("d", "BOOLEAN[]"),
+                ("e", "VARCHAR(10)[]"),
+                ("f", "TEXT[]"),
+                ("g", "TIMESTAMP WITH TIME ZONE[]"),
+            ] {
+                assert_eq!(created_type(src, field), sql, "{field}");
+            }
+        }
+
+        #[test]
+        fn json_and_jsonb_and_time_and_timetz_differ() {
+            for (a, b) in [
+                ("Json @db.Json", "Json"),
+                ("DateTime @db.Time", "DateTime @db.Timetz"),
+                ("String[]", "String"),
+            ] {
+                let source = schema(&format!("model T {{\n id Int @id\n x {a}\n}}\n"));
+                let target = schema(&format!("model T {{\n id Int @id\n x {b}\n}}\n"));
+                let diff = SchemaDiffer::new(target)
+                    .with_source(source)
+                    .diff()
+                    .unwrap();
+                assert_eq!(diff.alter_models.len(), 1, "{a} vs {b}");
+                assert!(diff.alter_models[0].alter_fields[0].new_type.is_some());
+            }
+        }
+
+        #[test]
+        fn a_postgres_diff_refuses_types_postgres_lacks() {
+            for ty in [
+                "String @db.TinyText",
+                "Int @db.MediumInt",
+                "String @db.NVarChar(20)",
+            ] {
+                let target = schema(&format!("model T {{\n id Int @id\n x {ty}\n}}\n"));
+                let err = SchemaDiffer::new(target)
+                    .with_backend(crate::dialect::SqlBackend::Postgres)
+                    .diff()
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("T.x"), "{ty}: {err}");
+            }
+            // Without a backend (or for MySQL) they are left to the generator.
+            let target = schema("model T {\n id Int @id\n x String @db.TinyText\n}\n");
+            let diff = SchemaDiffer::new(target)
+                .with_backend(crate::dialect::SqlBackend::MySql)
+                .diff()
+                .unwrap();
+            assert_eq!(diff.create_models[0].fields[1].sql_type, "TINYTEXT");
+        }
+
+        #[test]
+        fn citext_needs_the_extension() {
+            let target = schema("model T {\n id Int @id\n x String @db.Citext\n}\n");
+            let err = SchemaDiffer::new(target)
+                .with_backend(crate::dialect::SqlBackend::Postgres)
+                .diff()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("T.x") && err.contains("citext"), "{err}");
+        }
+
+        #[test]
+        fn array_types_canonicalize_their_element() {
+            assert_eq!(
+                canonical_sql_type("CHAR[]"),
+                canonical_sql_type("character(1)[]")
+            );
+            assert_ne!(canonical_sql_type("TEXT[]"), canonical_sql_type("TEXT"));
+        }
     }
 }
