@@ -4021,4 +4021,59 @@ model Doc {{
         assert_eq!(p.migration_dirs().len(), 1);
         p.teardown().await;
     }
+
+    /// GiST and SP-GiST, as the docs list them, with real operator classes:
+    /// GiST on a tsvector, on text with pg_trgm's `gist_trgm_ops` and on an
+    /// integer with btree_gist; SP-GiST on text and on inet. They are
+    /// created as declared and converge.
+    #[tokio::test]
+    async fn gist_and_spgist_indexes_converge() {
+        let Some(url) = e2e_url() else { return };
+        let _serial = EXTENSION_TESTS.lock().await;
+        let p = Project::with_search_path_and_public(&url);
+        p.schema_file(
+            "datasource db {
+    provider   = \"postgresql\"
+    extensions = [pg_trgm, btree_gist]
+}
+
+model Place {
+    id     Int    @id @auto
+    tenant Int
+    name   String
+    doc    String @db.TsVector
+    ip     String @db.Inet
+
+    @@index([doc], type: Gist)
+    @@index([name], type: Gist, ops: gist_trgm_ops)
+    @@index([tenant], type: Gist, map: \"place_tenant_gist\")
+    @@index([name], type: SpGist, map: \"place_name_spgist\")
+    @@index([ip], type: SpGist)
+}
+",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let defs = index_defs(&p).await;
+        for (name, using) in [
+            ("idx_Place_doc", "USING gist (doc)"),
+            ("idx_Place_name", "USING gist (name "),
+            ("place_tenant_gist", "USING gist (tenant)"),
+            ("place_name_spgist", "USING spgist (name)"),
+            ("idx_Place_ip", "USING spgist (ip)"),
+        ] {
+            assert!(
+                defs.get(name).is_some_and(|d| d.contains(using)),
+                "{name}: {defs:#?}"
+            );
+        }
+        assert!(
+            defs["idx_Place_name"].contains("gist_trgm_ops"),
+            "{defs:#?}"
+        );
+        dev_no_op(&p);
+        assert_eq!(index_defs(&p).await, defs);
+        p.teardown().await;
+    }
 }
