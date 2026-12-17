@@ -2540,7 +2540,8 @@ model Native {
         p.prax(&["migrate", "rollback", "--to", "20260101000000"])
             .assert()
             .failure()
-            .stdout(predicate::str::contains("Rolled back 20260103000000"))
+            // Directory names, as `status` lists them.
+            .stdout(predicate::str::contains("Rolled back 20260103000000_c"))
             .stdout(predicate::str::contains("Rolled back 20260102000000").not());
         assert!(!p.table_exists("c").await);
         assert!(p.table_exists("b").await);

@@ -895,9 +895,12 @@ async fn run_rollback(args: crate::cli::MigrateRollbackArgs) -> CliResult<()> {
         output::info("Nothing to roll back.");
     }
     // Each rollback commits on its own: report the ones that went through
-    // before the error that stopped the rest.
+    // before the error that stopped the rest, by directory name as
+    // `status` lists them.
+    let dir = migrations_dir(&cwd, &config);
     for id in &rolled_back {
-        success(&format!("Rolled back {id}"));
+        let name = directory_name_of(&dir, id).unwrap_or_else(|| id.clone());
+        success(&format!("Rolled back {name}"));
     }
     match error {
         Some(e) => Err(cli_migrate_error(e)),
