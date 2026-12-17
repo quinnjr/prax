@@ -1014,10 +1014,12 @@ impl PostgresSqlGenerator {
     }
 
     /// Drop `index`: a UNIQUE constraint's with DROP CONSTRAINT (DROP
-    /// INDEX cannot drop it); another unique one, which may back a
-    /// constraint all the same (a `@@unique` created in CREATE TABLE, read
-    /// from a schema rather than the database), both ways; any other with
-    /// DROP INDEX.
+    /// INDEX cannot drop it); another unique one that could be a
+    /// constraint's (no predicate, method, operator class or parameter),
+    /// which may back a constraint all the same (a `@@unique` created in
+    /// CREATE TABLE, read from a schema rather than the database), both
+    /// ways; any other (a partial unique index included, which is never a
+    /// constraint's) with DROP INDEX.
     fn drop_index_of(&self, index: &IndexDiff) -> String {
         let drop = self.drop_index(&index.name, &index.table_name);
         let drop_constraint = format!(
@@ -1026,7 +1028,7 @@ impl PostgresSqlGenerator {
         );
         if index.constraint {
             drop_constraint
-        } else if index.unique {
+        } else if index.fits_a_constraint() {
             format!("{drop_constraint}\n{drop}")
         } else {
             drop
@@ -3585,6 +3587,37 @@ mod tests {
             sql.down,
             "CREATE INDEX \"t_title_active\" ON \"t\"(\"title\") WHERE (active = true);\n\n\
              ALTER TABLE \"t\" ADD CONSTRAINT \"t_email_key\" UNIQUE (\"email\");"
+        );
+    }
+
+    /// A unique index with a predicate (or a method, operator class or
+    /// storage parameter) is never a UNIQUE constraint's: it is dropped
+    /// with DROP INDEX alone. A plain unique index whose form is not known
+    /// is dropped both ways; a constraint's with DROP CONSTRAINT.
+    #[test]
+    fn a_partial_unique_index_is_dropped_as_an_index() {
+        use prax_schema::ast::IndexType;
+        let g = PostgresSqlGenerator;
+        let partial = IndexDiff::new("t_email_live", "t", vec!["email".into()])
+            .unique()
+            .with_predicate("(deleted_at IS NULL)");
+        assert_eq!(
+            g.drop_index_of(&partial),
+            "DROP INDEX IF EXISTS \"t_email_live\";"
+        );
+        let gin = IndexDiff::new("t_tags_u", "t", vec!["tags".into()])
+            .unique()
+            .with_type(IndexType::Hash);
+        assert_eq!(g.drop_index_of(&gin), "DROP INDEX IF EXISTS \"t_tags_u\";");
+        let plain = IndexDiff::new("t_email_u", "t", vec!["email".into()]).unique();
+        assert_eq!(
+            g.drop_index_of(&plain),
+            "ALTER TABLE \"t\" DROP CONSTRAINT IF EXISTS \"t_email_u\";\n\
+             DROP INDEX IF EXISTS \"t_email_u\";"
+        );
+        assert_eq!(
+            g.drop_index_of(&plain.clone().as_constraint()),
+            "ALTER TABLE \"t\" DROP CONSTRAINT IF EXISTS \"t_email_u\";"
         );
     }
 
