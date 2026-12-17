@@ -173,6 +173,13 @@ sql = "up.sql"
       <section>
         <h2 class="text-2xl font-semibold mb-4">Development Workflow</h2>
         <CodeBlock code={devWorkflow} lang="bash" />
+        <p class="text-muted mt-4">
+          Implicit many-to-many relations (<code>Post.tags Tag[]</code> with
+          <code>Tag.posts Post[]</code> and no foreign key) are not supported yet: no join table is
+          generated and the client cannot load them. <code>migrate dev</code> warns about each one
+          (and about any list relation whose target has no field pointing back) and shows the
+          explicit join model to write instead.
+        </p>
       </section>
 
       <section>

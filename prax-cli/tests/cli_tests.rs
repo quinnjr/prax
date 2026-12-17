@@ -880,6 +880,31 @@ fn dev_cmd(dir: &TempDir, args: &[&str]) -> Command {
     cmd
 }
 
+/// `prax init`'s example schema has an implicit many-to-many relation
+/// (`Post.tags` / `Tag.posts`), which prax does not support yet: `migrate
+/// dev` says no join table is created and how to model it explicitly.
+#[test]
+fn dev_warns_about_implicit_many_to_many_relations() {
+    let tmp = TempDir::new().unwrap();
+    prax_cmd()
+        .current_dir(tmp.path())
+        .args(["init", "example", "--yes", "--provider", "postgresql"])
+        .assert()
+        .success();
+    let schema = fs::read_to_string(tmp.path().join("example/prax/schema.prax")).unwrap();
+    let dir = dev_project(None);
+    fs::write(dir.path().join("prax/schema.prax"), schema).unwrap();
+    dev_cmd(&dir, &["--name", "init", "--create-only"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "Post.tags and Tag.posts form an implicit many-to-many relation",
+        ))
+        .stdout(predicate::str::contains("no join table"));
+    let up = fs::read_to_string(dev_migration_dirs(&dir)[0].join("up.sql")).unwrap();
+    assert!(!up.contains("_Post_to_Tag"), "{up}");
+}
+
 /// A fresh project with no database URL still gets its first migration.
 #[test]
 fn dev_without_a_database_url_creates_the_first_migration() {

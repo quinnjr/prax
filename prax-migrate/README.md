@@ -302,6 +302,12 @@ prax migrate history --migration 20260101000000_add_posts_table
 prax migrate reset
 ```
 
+`migrate dev` warns about list relations no foreign key backs: implicit
+many-to-many relations (`Post.tags Tag[]` with `Tag.posts Post[]`), which
+are not supported yet (no join table is generated), and lists whose target
+has no field pointing back. The warning shows the explicit join model to
+write instead.
+
 Commands that take a migration accept its directory name, which always
 names that directory, or its bare id. In a rename chain a bare id can be one
 directory's recorded id and another directory's own id; it is then refused

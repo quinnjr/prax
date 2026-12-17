@@ -186,6 +186,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fallback (the process environment wins over `.env`); a `${VAR}` set in
   neither is an error naming it, instead of silently falling back to
   DATABASE_URL. `${env('VAR')}` is accepted as a spelling of `${VAR}`.
+- **cli**: `prax migrate dev` warns about list relations no foreign key
+  backs: implicit many-to-many relations such as `Post.tags Tag[]` /
+  `Tag.posts Post[]` in the `prax init` example schema (not supported yet:
+  no join table is generated and the generated client cannot load them;
+  the warning shows the explicit join model to write) and list fields whose
+  target has no field pointing back.
 - **cli**: colored output honours `NO_COLOR` (and `FORCE_COLOR` /
   `CLICOLOR_FORCE`), and is plain when stdout/stderr is not a terminal.
 - **docs**: the `prax-migrate` README lists the real `prax migrate`

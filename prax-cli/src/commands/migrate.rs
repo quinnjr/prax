@@ -55,6 +55,9 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
     output::step(1, total_steps, "Parsing schema...");
     let loaded = crate::schema_loader::load_schema(args.schema.as_deref())?;
     let schema = loaded.schema;
+    for relation in unbacked_list_relations(&schema) {
+        warn(&unbacked_relation_warning(&relation));
+    }
 
     // 2. Apply pending migrations first, so the diff below is taken against
     //    a database that has them and the new migration does not repeat
@@ -1423,6 +1426,122 @@ fn print_notes(generated: &GeneratedMigration) {
     }
 }
 
+/// A list relation field no column or table backs.
+#[derive(Debug, PartialEq, Eq)]
+enum UnbackedRelation {
+    /// `a` and `b` (`Model.field`) are lists of each other: an implicit
+    /// many-to-many relation, which needs a join table.
+    ManyToMany { a: String, b: String },
+    /// `field` lists `target`, which has no field pointing back.
+    NoBackPointer { field: String, target: String },
+}
+
+/// List relation fields with no foreign key behind them: implicit
+/// many-to-many relations (`Post.tags Tag[]` / `Tag.posts Post[]`) and lists
+/// whose target has no field pointing back. prax does not support these yet:
+/// the migration generator creates no join table for them and the generated
+/// client cannot load or write them.
+fn unbacked_list_relations(schema: &prax_schema::Schema) -> Vec<UnbackedRelation> {
+    use prax_schema::ast::FieldType;
+
+    let relation_name =
+        |field: &prax_schema::ast::Field| field.extract_attributes().relation.and_then(|r| r.name);
+    // The fields of `target` of type `owner` matching `field`'s relation
+    // name (any, when it has none): (field name, is a list).
+    let pointers_back = |field: &prax_schema::ast::Field, owner: &str, target: &str| {
+        let name = relation_name(field);
+        let mut found = Vec::new();
+        if let Some(model) = schema.models.get(target) {
+            for other in model.fields.values() {
+                let FieldType::Model(ref t) = other.field_type else {
+                    continue;
+                };
+                if t.as_str() != owner || std::ptr::eq(other, field) {
+                    continue;
+                }
+                if name.is_some() && relation_name(other) != name {
+                    continue;
+                }
+                found.push((other.name().to_string(), other.is_list()));
+            }
+        }
+        found
+    };
+
+    let mut result = Vec::new();
+    for model in schema.models.values() {
+        for field in model.fields.values() {
+            let FieldType::Model(ref target) = field.field_type else {
+                continue;
+            };
+            if !field.is_list() || !schema.models.contains_key(target.as_str()) {
+                continue;
+            }
+            let back = pointers_back(field, model.name(), target.as_str());
+            if back.iter().any(|(_, is_list)| !is_list) {
+                continue;
+            }
+            let here = format!("{}.{}", model.name(), field.name());
+            match back.first() {
+                Some((other, _)) => {
+                    let there = format!("{target}.{other}");
+                    // Report each pair once, from its first side.
+                    if here < there {
+                        result.push(UnbackedRelation::ManyToMany { a: here, b: there });
+                    }
+                }
+                None => {
+                    result.push(UnbackedRelation::NoBackPointer {
+                        field: here,
+                        target: target.to_string(),
+                    });
+                }
+            }
+        }
+    }
+    result
+}
+
+/// The `migrate dev` warning for an [`UnbackedRelation`].
+fn unbacked_relation_warning(relation: &UnbackedRelation) -> String {
+    match relation {
+        UnbackedRelation::ManyToMany { a, b } => {
+            let model_a = a.split('.').next().unwrap_or(a);
+            let model_b = b.split('.').next().unwrap_or(b);
+            let key_a = format!("{}Id", lower_first(model_a));
+            let key_b = format!("{}Id", lower_first(model_b));
+            format!(
+                "{a} and {b} form an implicit many-to-many relation, which prax does not \
+                 support yet: no join table is created for it and the generated client cannot \
+                 load or write it. Model it with an explicit join model instead, e.g.\n\n\
+                 model {model_a}{model_b} {{\n    \
+                 {pa} {model_a} @relation(fields: [{key_a}], references: [id])\n    \
+                 {key_a} Int\n    \
+                 {pb} {model_b} @relation(fields: [{key_b}], references: [id])\n    \
+                 {key_b} Int\n\n    \
+                 @@id([{key_a}, {key_b}])\n}}\n\n\
+                 with {a} and {b} listing {model_a}{model_b}[] (adjust the key types to match).",
+                pa = lower_first(model_a),
+                pb = lower_first(model_b),
+            )
+        }
+        UnbackedRelation::NoBackPointer { field, target } => format!(
+            "{field} lists {target}, but {target} has no field pointing back with a foreign \
+             key (@relation(fields: [...], references: [...])), so no column backs the \
+             relation and the generated client cannot load it. Add the back-pointer to {target}."
+        ),
+    }
+}
+
+/// `s` with its first character lower-cased.
+fn lower_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// How many changes were skipped for lacking `--allow-destructive`.
 fn skipped_summary(n: usize) -> String {
     let pronoun = if n == 1 { "it" } else { "them" };
@@ -1678,6 +1797,61 @@ async fn apply_migration(migration_path: &Path, _config: &Config) -> CliResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- relations with no table behind them -------------------------------
+
+    fn validated(src: &str) -> prax_schema::Schema {
+        prax_schema::validate_schema(src).unwrap()
+    }
+
+    #[test]
+    fn implicit_many_to_many_relations_are_found() {
+        let schema = validated(
+            "model Post {\n  id Int @id\n  tags Tag[]\n  author User @relation(fields: \
+             [authorId], references: [id])\n  authorId Int\n}\n\
+             model Tag {\n  id Int @id\n  posts Post[]\n}\n\
+             model User {\n  id Int @id\n  posts Post[]\n}\n",
+        );
+        // User.posts is backed by Post.authorId; Post.tags/Tag.posts by nothing.
+        assert_eq!(
+            unbacked_list_relations(&schema),
+            vec![UnbackedRelation::ManyToMany {
+                a: "Post.tags".to_string(),
+                b: "Tag.posts".to_string(),
+            }]
+        );
+        let warning = unbacked_relation_warning(&unbacked_list_relations(&schema)[0]);
+        assert!(warning.contains("Post.tags"), "{warning}");
+        assert!(warning.contains("implicit many-to-many"), "{warning}");
+        assert!(warning.contains("no join table"), "{warning}");
+        assert!(warning.contains("@@id([postId, tagId])"), "{warning}");
+    }
+
+    #[test]
+    fn a_list_relation_without_a_back_pointer_is_found() {
+        let schema = validated(
+            "model Post {\n  id Int @id\n  tags Tag[]\n}\nmodel Tag {\n  id Int @id\n}\n",
+        );
+        assert_eq!(
+            unbacked_list_relations(&schema),
+            vec![UnbackedRelation::NoBackPointer {
+                field: "Post.tags".to_string(),
+                target: "Tag".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn one_to_many_and_self_relations_are_backed() {
+        let schema = validated(
+            "model User {\n  id Int @id\n  posts Post[]\n  manager User? \
+             @relation(\"mgr\", fields: [managerId], references: [id])\n  managerId Int?\n  \
+             reports User[] @relation(\"mgr\")\n}\n\
+             model Post {\n  id Int @id\n  author User @relation(fields: [authorId], \
+             references: [id])\n  authorId Int\n}\n",
+        );
+        assert_eq!(unbacked_list_relations(&schema), vec![]);
+    }
 
     // -- counted output ----------------------------------------------------
 
