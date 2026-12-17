@@ -56,6 +56,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`pg_index.indisvalid`). A retry used to build on the failed attempt's
   partial effects (`CREATE INDEX CONCURRENTLY IF NOT EXISTS` "succeeded"
   and kept the invalid index). Transactional steps are retried as before.
+- **migrate**: `PgMigratorBuilder::build` fails when the migrations
+  directory does not exist or is not a directory (it used to succeed and
+  every operation then saw no migrations), and `PgMigrator::deploy`,
+  `status` and `reset` check it again. `ShadowDatabase::migrator` (default
+  `./migrations`) fails the same way. Applied migrations with no directory
+  on disk add a warning to `deploy`'s result and are logged with the
+  `tracing` feature (by `status` too).
 - **migrate**: a `<timestamp>_<name>` migration directory with none of
   `up.sql`, `migration.sql` or `migration.toml` is an `InvalidMigration`
   error naming the directory instead of being skipped (directories without

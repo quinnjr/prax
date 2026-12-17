@@ -792,6 +792,96 @@ async fn rollback_last_runs_down_sql() {
     env.teardown().await;
 }
 
+/// Needs no database: the directory is checked before connecting.
+#[tokio::test]
+async fn build_refuses_a_missing_or_non_directory_migrations_dir() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("no_such_dir");
+    let err = match PgMigrator::builder()
+        .url("postgres://u:p@127.0.0.1:1/db")
+        .migrations_dir(&missing)
+        .build()
+        .await
+    {
+        Ok(_) => panic!("build must refuse a missing migrations directory"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("no_such_dir") && msg.contains("does not exist"), "{msg}");
+
+    let file = temp.path().join("a_file");
+    std::fs::write(&file, "").unwrap();
+    let err = match PgMigrator::builder()
+        .url("postgres://u:p@127.0.0.1:1/db")
+        .migrations_dir(&file)
+        .build()
+        .await
+    {
+        Ok(_) => panic!("build must refuse a file as migrations directory"),
+        Err(e) => e,
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("a_file") && msg.contains("not a directory"), "{msg}");
+}
+
+#[tokio::test]
+async fn deploy_and_status_refuse_a_vanished_migrations_dir() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    let dir = env.dir.path().join("migrations");
+    write_simple(&dir, "20240101000000_t", &format!("CREATE TABLE {} (id INT);", env.t("t")));
+    let migrator = env.migrator().migrations_dir(&dir).build().await.unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let err = migrator.deploy().await.unwrap_err();
+    assert!(err.to_string().contains("does not exist"), "{err}");
+    let err = migrator.status().await.unwrap_err();
+    assert!(err.to_string().contains("does not exist"), "{err}");
+    assert!(!env.table_exists("t").await);
+
+    env.teardown().await;
+}
+
+#[tokio::test]
+async fn deploy_warns_about_applied_migrations_missing_on_disk() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_simple(env.dir.path(), "20240101000000_a", &format!("CREATE TABLE {} (id INT);", env.t("a")));
+    let migrator = env.migrator().build().await.unwrap();
+    migrator.deploy().await.unwrap();
+
+    std::fs::remove_dir_all(env.dir.path().join("20240101000000_a")).unwrap();
+    write_simple(env.dir.path(), "20240102000000_b", &format!("CREATE TABLE {} (id INT);", env.t("b")));
+    let result = migrator.deploy().await.unwrap();
+    assert_eq!(result.applied_migrations, vec!["20240102000000"]);
+    assert!(
+        result
+            .warnings
+            .iter()
+            .any(|w| w.contains("20240101000000") && w.contains("no migration directory")),
+        "{:?}",
+        result.warnings
+    );
+    // Nothing new to apply: the warning still shows.
+    let result = migrator.deploy().await.unwrap();
+    assert_eq!(result.applied_count, 0);
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+    // So does a dry run.
+    let dry = env.migrator().dry_run(true).build().await.unwrap();
+    let result = dry.deploy().await.unwrap();
+    assert!(
+        result.warnings.iter().any(|w| w.contains("20240101000000")),
+        "{:?}",
+        result.warnings
+    );
+
+    env.teardown().await;
+}
+
 #[tokio::test]
 async fn session_settings_do_not_leak_between_steps() {
     let Some(url) = e2e_url() else {

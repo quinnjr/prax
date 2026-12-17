@@ -115,6 +115,12 @@ migrator.rollback_last().await?;
 
 (The same example is compiled as a doctest in `src/postgres/mod.rs`.)
 
+`build()` fails when the migrations directory does not exist or is not a
+directory, and `deploy`, `status` and `reset` check it again, so a wrong
+path never looks like "nothing to do". An applied migration whose directory
+is missing from disk adds a warning to the deploy result (and is logged with
+the `tracing` feature, by `status` too).
+
 `PgMigrator` also provides dry-run (`.dry_run(true)`), `history`, `resolve`,
 `accept_checksum`, `reset` / `reset_schema`, `rollback_last_with` and
 `rollback_to`.

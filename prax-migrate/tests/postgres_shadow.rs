@@ -263,7 +263,12 @@ async fn migrator_points_at_the_shadow_database() {
             .await
             .unwrap();
         assert!(admin_rows.is_empty());
-        shadow.migrator().await.expect("default migrator");
+        // The default directory (`./migrations`) does not exist here, and
+        // a missing migrations directory is refused.
+        match shadow.migrator().await {
+            Ok(_) => panic!("a missing ./migrations must be refused"),
+            Err(e) => assert!(e.to_string().contains("does not exist"), "{e}"),
+        }
     }
     .await;
     force_drop(&admin, &name).await;

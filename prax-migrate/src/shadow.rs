@@ -373,8 +373,9 @@ impl ShadowDatabase {
     }
 
     /// A [`PgMigrator`](crate::postgres::PgMigrator) connected to this shadow
-    /// database, reading migrations from the builder's default directory.
-    /// Use [`Self::migrator_builder`] to choose the directory.
+    /// database, reading migrations from the builder's default directory
+    /// (`./migrations`, which must exist). Use [`Self::migrator_builder`] to
+    /// choose the directory.
     #[cfg(feature = "postgres")]
     pub async fn migrator(&self) -> MigrateResult<crate::postgres::PgMigrator> {
         self.require_ready("build a migrator for")?;

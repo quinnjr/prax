@@ -1,7 +1,7 @@
 //! [`PgMigrator`]: deploy, inspect and resolve migrations on PostgreSQL.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -37,6 +37,31 @@ const DEFAULT_MIGRATIONS_DIR: &str = "./migrations";
 /// Resolutions file read from the migrations directory, as by
 /// [`MigrationEngine`].
 const RESOLUTIONS_FILE: &str = "resolutions.toml";
+
+/// Fail unless `dir` exists and is a directory. A missing migrations
+/// directory (a wrong path, a deploy from the wrong working directory) would
+/// otherwise look like "no migrations" and make deploy and status succeed
+/// without doing anything.
+fn check_migrations_dir(dir: &Path) -> MigrateResult<()> {
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(MigrationError::other(format!(
+            "migrations directory '{}' is not a directory",
+            dir.display()
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(MigrationError::other(format!(
+                "migrations directory '{}' does not exist; create it, or point \
+                 migrations_dir at the directory holding your migrations",
+                dir.display()
+            )))
+        }
+        Err(e) => Err(MigrationError::other(format!(
+            "cannot read migrations directory '{}': {e}",
+            dir.display()
+        ))),
+    }
+}
 
 /// Who rolled a migration back and why, recorded in its `RolledBack` event.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -191,6 +216,9 @@ impl PgMigratorBuilder {
 
     /// Build the migrator and its connection pool.
     ///
+    /// Fails when the migrations directory does not exist or is not a
+    /// directory (checked before connecting).
+    ///
     /// Reads `<migrations_dir>/resolutions.toml` when present, as
     /// [`MigrationEngine`] does; its resolutions apply to every operation
     /// (deploy, dry run, status, and the check for unregistered `Rust`
@@ -207,6 +235,7 @@ impl PgMigratorBuilder {
             ));
         }
         self.lock_retry.validate()?;
+        check_migrations_dir(&self.migrations_dir)?;
         let mut adoption_verifiers: Vec<Arc<dyn AdoptionVerifier>> =
             vec![Arc::new(EntrySetVerifier)];
         adoption_verifiers.extend(self.adoption_verifiers);
@@ -427,11 +456,16 @@ impl PgMigrator {
     /// In dry-run mode nothing is written: the result lists the migrations
     /// that would be applied (`applied_count` is 0).
     ///
+    /// Fails when the migrations directory no longer exists. Every applied
+    /// migration with no directory on disk adds a warning to the result
+    /// (and is logged with the `tracing` feature).
+    ///
     /// Before each migration it checks that the advisory-lock session is
     /// still open; if it closed (connection lost, backend terminated), the
     /// lock is gone and deploy stops with [`MigrationError::LockFailed`]
     /// instead of running unprotected.
     pub async fn deploy(&self) -> MigrateResult<MigrationResult> {
+        check_migrations_dir(self.files.migrations_dir())?;
         let lock = self.lock().await?;
         if self.dry_run {
             return self.dry_run_locked().await;
@@ -450,7 +484,40 @@ impl PgMigrator {
         if let Some(id) = adopted {
             result.baselined_migrations.insert(0, id);
         }
+        let applied = self.store.get_applied().await?;
+        result.warnings.extend(self.missing_on_disk(&applied).await?);
         Ok(result)
+    }
+
+    /// A warning for each applied migration (by recorded id) that has no
+    /// migration directory on disk, also logged with `tracing` when that
+    /// feature is on. Such a migration cannot be rolled back, and its
+    /// absence usually means a deploy from the wrong checkout or directory.
+    async fn missing_on_disk(&self, applied: &[MigrationRecord]) -> MigrateResult<Vec<String>> {
+        let files = self.files.list_migrations().await?;
+        let mut on_disk = std::collections::HashSet::new();
+        for file in &files {
+            on_disk.insert(file.id.as_str());
+            on_disk.insert(self.effective_id(file));
+        }
+        let mut warnings = Vec::new();
+        for record in applied {
+            if on_disk.contains(record.id.as_str()) {
+                continue;
+            }
+            #[cfg(feature = "tracing")]
+            tracing::warn!(
+                migration = %record.id,
+                dir = %self.files.migrations_dir().display(),
+                "applied migration has no migration directory on disk"
+            );
+            warnings.push(format!(
+                "applied migration '{}' has no migration directory in '{}'",
+                record.id,
+                self.files.migrations_dir().display()
+            ));
+        }
+        Ok(warnings)
     }
 
     async fn dry_run_locked(&self) -> MigrateResult<MigrationResult> {
@@ -459,7 +526,10 @@ impl PgMigrator {
             self.check_data_steps(&self.applied_checksums().await?)
                 .await?;
             // The engine is in dry-run mode: it only reads.
-            return self.engine.migrate_with_lock_held().await;
+            let mut result = self.engine.migrate_with_lock_held().await?;
+            let applied = self.store.get_applied().await?;
+            result.warnings.extend(self.missing_on_disk(&applied).await?);
+            return Ok(result);
         }
         // No event log yet: every migration is pending, except a baseline
         // that would be adopted and those resolutions skip or baseline.
@@ -524,6 +594,7 @@ impl PgMigrator {
     /// [`PgMigratorBuilder::build`].
     pub async fn reset(&self) -> MigrateResult<MigrationResult> {
         self.refuse_in_dry_run("reset")?;
+        check_migrations_dir(self.files.migrations_dir())?;
         self.check_data_steps(&HashMap::new()).await?;
         let lock = self.lock().await?;
         self.recreate_schema_locked().await?;
@@ -568,14 +639,20 @@ impl PgMigrator {
             })
     }
 
-    /// Applied and pending migrations. Read-only: a database without an
+    /// Applied and pending migrations. Fails when the migrations directory
+    /// no longer exists; applied migrations with no directory on disk are
+    /// logged (`tracing` feature). Read-only: a database without an
     /// event log reports every migration as pending, except that a legacy
     /// table [`adoption`](PgMigratorBuilder::adoption) would take over
     /// reports its baseline as applied (after verifying it, read-only).
     pub async fn status(&self) -> MigrateResult<MigrationStatus> {
+        check_migrations_dir(self.files.migrations_dir())?;
         let adoption = self.plan_adoption().await?;
         if matches!(adoption, AdoptionPlan::Nothing) && self.store.event_log_exists().await? {
-            return self.engine.status().await;
+            let status = self.engine.status().await?;
+            // Logged only: `MigrationStatus` has no warnings to report.
+            let _missing = self.missing_on_disk(&status.applied).await?;
+            return Ok(status);
         }
         let applied: Vec<MigrationRecord> = match adoption {
             // `applied_at`: the legacy table's latest `applied_at`, else the
