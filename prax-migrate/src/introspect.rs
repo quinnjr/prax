@@ -152,6 +152,10 @@ pub struct ColumnInfo {
     pub character_maximum_length: Option<i32>,
     /// Numeric precision.
     pub numeric_precision: Option<i32>,
+    /// Numeric scale (`numeric(p, s)`).
+    pub numeric_scale: Option<i32>,
+    /// Fractional-seconds precision of a time or timestamp column.
+    pub datetime_precision: Option<i32>,
     /// Whether the column is nullable.
     pub is_nullable: bool,
     /// Default value expression.
@@ -242,6 +246,7 @@ pub struct SchemaBuilder {
     constraints: HashMap<String, Vec<ConstraintInfo>>,
     indexes: HashMap<String, Vec<IndexInfo>>,
     enums: Vec<EnumInfo>,
+    postgres_native_types: bool,
 }
 
 impl SchemaBuilder {
@@ -254,7 +259,23 @@ impl SchemaBuilder {
             constraints: HashMap::new(),
             indexes: HashMap::new(),
             enums: Vec::new(),
+            postgres_native_types: false,
         }
+    }
+
+    /// Express PostgreSQL column types the field's scalar type does not
+    /// already imply as `@db.*` native types, from the column's udt name and
+    /// its length, precision and scale: `varchar(n)` is `@db.VarChar(n)`,
+    /// `bpchar(n)` `@db.Char(n)`, `numeric(p, s)` `@db.Decimal(p, s)`,
+    /// `float4` `@db.Real`, `int2` `@db.SmallInt`, `timestamp`
+    /// `@db.Timestamp`, and a time or timestamp precision other than the
+    /// default 6 is carried as `(p)`. A target schema declaring those types
+    /// then diffs empty against the database it created.
+    ///
+    /// Only for columns read from PostgreSQL with their real udt names.
+    pub fn with_postgres_native_types(mut self) -> Self {
+        self.postgres_native_types = true;
+        self
     }
 
     /// Add table information.
@@ -714,6 +735,20 @@ impl SchemaBuilder {
             attributes.push(Attribute::simple(Ident::new("unique", span), span));
         }
 
+        // Add @db.<Type>(args) when the column's type is not the one its
+        // scalar implies.
+        if self.postgres_native_types
+            && let Some((name, args)) = postgres_native_type(column)
+        {
+            attributes.push(Attribute::new(
+                Ident::new(format!("db.{name}"), span),
+                args.into_iter()
+                    .map(|n| AttributeArg::positional(AttributeValue::Int(i64::from(n)), span))
+                    .collect(),
+                span,
+            ));
+        }
+
         // Add @default if there's a default value (skip auto-increment defaults)
         if let Some(default) = &column.column_default
             && !default.contains("nextval")
@@ -812,9 +847,114 @@ impl SchemaBuilder {
     }
 }
 
+/// The PostgreSQL default precision of `time`, `timestamp` and
+/// `timestamptz` columns.
+const POSTGRES_DEFAULT_DATETIME_PRECISION: i32 = 6;
+
+/// The `@db.*` native type (name and arguments) for a PostgreSQL column
+/// whose type its scalar does not imply; see
+/// [`SchemaBuilder::with_postgres_native_types`].
+fn postgres_native_type(column: &ColumnInfo) -> Option<(&'static str, Vec<i32>)> {
+    let precision = column
+        .datetime_precision
+        .filter(|p| *p != POSTGRES_DEFAULT_DATETIME_PRECISION);
+    match column.udt_name.as_str() {
+        "int2" => Some(("SmallInt", Vec::new())),
+        "float4" => Some(("Real", Vec::new())),
+        "varchar" => Some((
+            "VarChar",
+            column.character_maximum_length.into_iter().collect(),
+        )),
+        "bpchar" => Some((
+            "Char",
+            column.character_maximum_length.into_iter().collect(),
+        )),
+        "numeric" => column
+            .numeric_precision
+            .map(|p| ("Decimal", vec![p, column.numeric_scale.unwrap_or(0)])),
+        "timestamp" => Some(("Timestamp", precision.into_iter().collect())),
+        "timestamptz" => precision.map(|p| ("Timestamptz", vec![p])),
+        "time" => precision.map(|p| ("Time", vec![p])),
+        _ => None,
+    }
+}
+
+/// The value of a single-quoted SQL literal at the start of `s` (`''` is
+/// one quote) and the text after its closing quote, or `None` when `s` does
+/// not start with a complete one.
+fn split_quoted_literal(s: &str) -> Option<(String, &str)> {
+    let rest = s.strip_prefix('\'')?;
+    let mut value = String::new();
+    let mut chars = rest.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '\'' {
+            if let Some((_, '\'')) = chars.peek() {
+                value.push('\'');
+                chars.next();
+                continue;
+            }
+            return Some((value, &rest[i + 1..]));
+        }
+        value.push(c);
+    }
+    None
+}
+
+/// Whether `cast` (the text after `::`, e.g. `integer` or `numeric(10,2)`)
+/// names a numeric type.
+fn is_numeric_cast(cast: &str) -> bool {
+    let base = cast
+        .split('(')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "smallint"
+            | "integer"
+            | "bigint"
+            | "int2"
+            | "int4"
+            | "int8"
+            | "numeric"
+            | "decimal"
+            | "real"
+            | "double precision"
+            | "float4"
+            | "float8"
+    )
+}
+
 /// Parse a default value expression into an AttributeValue.
+///
+/// PostgreSQL reports a string default as a quoted literal with its quotes
+/// doubled and a cast (`'it''s'::text`), and a negative number as a quoted
+/// literal cast to its type (`'-1'::integer`); both are read back to the
+/// value a schema writes (`"it's"`, `-1`).
 fn parse_default_value(default: &str) -> Option<AttributeValue> {
     let trimmed = default.trim();
+
+    // A quoted literal, optionally cast (`'x'::text`, `'-1'::integer`).
+    if let Some((value, rest)) = split_quoted_literal(trimmed) {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Some(AttributeValue::String(value));
+        }
+        if let Some(cast) = rest.strip_prefix("::")
+            && !cast.contains("::")
+        {
+            if is_numeric_cast(cast) {
+                if let Ok(int) = value.trim().parse::<i64>() {
+                    return Some(AttributeValue::Int(int));
+                }
+                if let Ok(float) = value.trim().parse::<f64>() {
+                    return Some(AttributeValue::Float(float));
+                }
+            }
+            return Some(AttributeValue::String(value));
+        }
+    }
 
     // Handle booleans
     if trimmed == "true" || trimmed == "TRUE" {
@@ -1052,6 +1192,8 @@ pub mod postgres_queries {
             udt_name,
             character_maximum_length,
             numeric_precision,
+            numeric_scale,
+            datetime_precision,
             is_nullable = 'YES' as is_nullable,
             column_default,
             ordinal_position
@@ -1194,6 +1336,35 @@ mod tests {
         }
     }
 
+    /// PostgreSQL's renderings of string and negative-number defaults are
+    /// read back to the schema's values.
+    #[test]
+    fn test_parse_default_value_reads_postgres_literals() {
+        let string = |s: &str| Some(AttributeValue::String(s.to_string()));
+        assert_eq!(parse_default_value("'it''s'::text"), string("it's"));
+        assert_eq!(parse_default_value("'a::b'::text"), string("a::b"));
+        assert_eq!(
+            parse_default_value("'o''k'::character varying"),
+            string("o'k")
+        );
+        assert_eq!(parse_default_value("''''"), string("'"));
+        assert_eq!(parse_default_value("''::text"), string(""));
+        assert_eq!(
+            parse_default_value("'-1'::integer"),
+            Some(AttributeValue::Int(-1))
+        );
+        assert_eq!(
+            parse_default_value("'-1.5'::double precision"),
+            Some(AttributeValue::Float(-1.5))
+        );
+        assert_eq!(
+            parse_default_value("'-3.25'::numeric(10,2)"),
+            Some(AttributeValue::Float(-3.25))
+        );
+        // A string that looks like a number stays a string.
+        assert_eq!(parse_default_value("'42'::text"), string("42"));
+    }
+
     #[test]
     fn test_parse_default_value_with_cast() {
         if let Some(AttributeValue::String(s)) = parse_default_value("'active'::status_type") {
@@ -1260,6 +1431,8 @@ mod tests {
             udt_name: udt_name.to_string(),
             character_maximum_length: None,
             numeric_precision: None,
+            numeric_scale: None,
+            datetime_precision: None,
             is_nullable,
             column_default: None,
             ordinal_position: 0,

@@ -57,11 +57,36 @@ pub fn schema_from_database(
     db: &DatabaseSchema,
     config: IntrospectionConfig,
 ) -> CliResult<IntrospectionResult> {
-    let mut builder = SchemaBuilder::new(config).with_tables(map_tables(db));
+    build_schema(db, SchemaBuilder::new(config), udt_name_for)
+}
+
+/// [`schema_from_database`] for a database introspected from PostgreSQL:
+/// column types the field's scalar does not imply (`varchar(n)`,
+/// `char(n)`, `numeric(p, s)`, `real`, `smallint`, `timestamp`, a time
+/// precision other than 6, ...) become the `@db.*` native types the
+/// PostgreSQL generator emits for them, so a schema declaring them diffs
+/// empty against the database it created.
+pub fn postgres_schema_from_database(
+    db: &DatabaseSchema,
+    config: IntrospectionConfig,
+) -> CliResult<IntrospectionResult> {
+    build_schema(
+        db,
+        SchemaBuilder::new(config).with_postgres_native_types(),
+        postgres_udt_name_for,
+    )
+}
+
+fn build_schema(
+    db: &DatabaseSchema,
+    builder: SchemaBuilder,
+    udt_name: fn(&NormalizedType) -> String,
+) -> CliResult<IntrospectionResult> {
+    let mut builder = builder.with_tables(map_tables(db));
 
     for table in &db.tables {
         builder = builder
-            .with_columns(&table.name, map_columns(&table.columns))
+            .with_columns(&table.name, map_columns(&table.columns, udt_name))
             .with_constraints(&table.name, map_constraints(table))
             .with_indexes(&table.name, map_indexes(&table.indexes, &table.name));
     }
@@ -97,16 +122,21 @@ fn map_tables(db: &DatabaseSchema) -> Vec<MigrateTable> {
 /// Map columns, deriving a canonical `udt_name` from the normalized type so
 /// the engine's `sql_type_to_prax` lands on the same `ScalarType` the target
 /// schema produces.
-fn map_columns(columns: &[ColumnInfo]) -> Vec<MigrateColumn> {
+fn map_columns(
+    columns: &[ColumnInfo],
+    udt_name: fn(&NormalizedType) -> String,
+) -> Vec<MigrateColumn> {
     columns
         .iter()
         .enumerate()
         .map(|(i, c)| MigrateColumn {
             name: c.name.clone(),
             data_type: c.db_type.clone(),
-            udt_name: udt_name_for(&c.normalized_type, &c.db_type),
+            udt_name: udt_name(&c.normalized_type),
             character_maximum_length: c.max_length,
             numeric_precision: c.precision,
+            numeric_scale: c.scale,
+            datetime_precision: c.datetime_precision,
             is_nullable: c.nullable,
             column_default: c.default.clone(),
             ordinal_position: i as i32,
@@ -121,7 +151,7 @@ fn map_columns(columns: &[ColumnInfo]) -> Vec<MigrateColumn> {
 /// first (falling back to `data_type`). Mapping the normalized type to the
 /// canonical short udt string it recognizes keeps type resolution robust
 /// even when `db_type` carries a display form (e.g. "character varying").
-fn udt_name_for(normalized: &NormalizedType, _db_type: &str) -> String {
+fn udt_name_for(normalized: &NormalizedType) -> String {
     match normalized {
         NormalizedType::Int | NormalizedType::SmallInt => "int4".to_string(),
         NormalizedType::BigInt => "int8".to_string(),
@@ -155,6 +185,20 @@ fn udt_name_for(normalized: &NormalizedType, _db_type: &str) -> String {
         // skip every enum-bearing table (appearing as spurious new tables in
         // the diff).
         NormalizedType::Unknown(udt) => udt.clone(),
+    }
+}
+
+/// The PostgreSQL udt name of a normalized PostgreSQL type, which
+/// `SchemaBuilder::with_postgres_native_types` reads native types from.
+fn postgres_udt_name_for(normalized: &NormalizedType) -> String {
+    match normalized {
+        NormalizedType::SmallInt => "int2".to_string(),
+        NormalizedType::Float => "float4".to_string(),
+        NormalizedType::Double => "float8".to_string(),
+        NormalizedType::VarChar { .. } => "varchar".to_string(),
+        NormalizedType::Char { .. } => "bpchar".to_string(),
+        NormalizedType::Timestamp => "timestamp".to_string(),
+        other => udt_name_for(other),
     }
 }
 
@@ -350,26 +394,23 @@ mod tests {
 
     #[test]
     fn udt_name_maps_normalized_types_to_recognized_short_names() {
-        assert_eq!(udt_name_for(&NormalizedType::Int, ""), "int4");
-        assert_eq!(udt_name_for(&NormalizedType::BigInt, ""), "int8");
-        assert_eq!(udt_name_for(&NormalizedType::Boolean, ""), "bool");
-        assert_eq!(udt_name_for(&NormalizedType::DateTime, ""), "timestamptz");
-        assert_eq!(udt_name_for(&NormalizedType::Uuid, ""), "uuid");
-        assert_eq!(udt_name_for(&NormalizedType::Json, ""), "jsonb");
+        assert_eq!(udt_name_for(&NormalizedType::Int), "int4");
+        assert_eq!(udt_name_for(&NormalizedType::BigInt), "int8");
+        assert_eq!(udt_name_for(&NormalizedType::Boolean), "bool");
+        assert_eq!(udt_name_for(&NormalizedType::DateTime), "timestamptz");
+        assert_eq!(udt_name_for(&NormalizedType::Uuid), "uuid");
+        assert_eq!(udt_name_for(&NormalizedType::Json), "jsonb");
         assert_eq!(
-            udt_name_for(&NormalizedType::VarChar { length: Some(255) }, ""),
+            udt_name_for(&NormalizedType::VarChar { length: Some(255) }),
             "text"
         );
         assert_eq!(
-            udt_name_for(&NormalizedType::Enum("Role".to_string()), ""),
+            udt_name_for(&NormalizedType::Enum("Role".to_string())),
             "Role"
         );
         // Unknown falls back to the raw db_type so the engine's data_type path applies.
         assert_eq!(
-            udt_name_for(
-                &NormalizedType::Unknown("geography".to_string()),
-                "geography"
-            ),
+            udt_name_for(&NormalizedType::Unknown("geography".to_string())),
             "geography"
         );
     }
@@ -859,6 +900,203 @@ mod tests {
             "defaulted columns should round-trip clean, got: {}",
             diff.summary()
         );
+    }
+
+    /// A column as the PostgreSQL introspector reports it: the udt name and
+    /// information_schema's length, precision and scale, normalized the way
+    /// `introspect` normalizes them.
+    struct PgColumn {
+        udt: &'static str,
+        max_length: Option<i32>,
+        precision: Option<i32>,
+        scale: Option<i32>,
+        datetime_precision: Option<i32>,
+        default: Option<&'static str>,
+    }
+
+    fn pg(udt: &'static str) -> PgColumn {
+        PgColumn {
+            udt,
+            max_length: None,
+            precision: None,
+            scale: None,
+            datetime_precision: None,
+            default: None,
+        }
+    }
+
+    impl PgColumn {
+        fn len(mut self, n: i32) -> Self {
+            self.max_length = Some(n);
+            self
+        }
+        fn num(mut self, precision: i32, scale: i32) -> Self {
+            self.precision = Some(precision);
+            self.scale = Some(scale);
+            self
+        }
+        fn dt(mut self, p: i32) -> Self {
+            self.datetime_precision = Some(p);
+            self
+        }
+        fn default(mut self, d: &'static str) -> Self {
+            self.default = Some(d);
+            self
+        }
+        fn info(&self, name: &str) -> ColumnInfo {
+            ColumnInfo {
+                name: name.to_string(),
+                db_type: self.udt.to_string(),
+                normalized_type: prax_query::introspection::normalize_type(
+                    prax_query::sql::DatabaseType::PostgreSQL,
+                    self.udt,
+                    self.max_length,
+                    self.precision,
+                    self.scale,
+                ),
+                nullable: false,
+                default: self.default.map(str::to_string),
+                max_length: self.max_length,
+                precision: self.precision,
+                scale: self.scale,
+                datetime_precision: self.datetime_precision,
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Every `@db.*` native type the PostgreSQL generator emits (and the
+    /// column PostgreSQL then reports for it), plus defaults PostgreSQL
+    /// rewrites (quoted, cast, negative numbers): a target declaring them
+    /// against the database it created diffs empty.
+    #[test]
+    fn postgres_native_types_and_defaults_converge() {
+        use prax_migrate::SchemaDiffer;
+        let cases: Vec<(&str, PgColumn)> = vec![
+            ("String @db.VarChar(40)", pg("varchar").len(40)),
+            ("String @db.VarChar", pg("varchar")),
+            ("String @db.Char(3)", pg("bpchar").len(3)),
+            ("String @db.Char", pg("bpchar").len(1)),
+            ("String @db.Text", pg("text")),
+            ("String @db.Uuid", pg("uuid")),
+            // Not a native type the generator knows: a TEXT column.
+            ("String @db.Inet", pg("text")),
+            ("Decimal @db.Decimal(10, 2)", pg("numeric").num(10, 2)),
+            ("Decimal @db.Decimal(10)", pg("numeric").num(10, 0)),
+            ("Decimal @db.Numeric(12, 4)", pg("numeric").num(12, 4)),
+            ("Decimal @db.Decimal", pg("numeric")),
+            ("Decimal @db.Numeric", pg("numeric")),
+            ("Float @db.Real", pg("float4")),
+            ("Float @db.DoublePrecision", pg("float8")),
+            ("Int @db.SmallInt", pg("int2")),
+            ("Int @db.Integer", pg("int4")),
+            ("Int @db.Int", pg("int4")),
+            ("BigInt @db.BigInt", pg("int8")),
+            ("Boolean @db.Boolean", pg("bool")),
+            ("Boolean @db.Bool", pg("bool")),
+            ("Json @db.Json", pg("jsonb")),
+            ("Json @db.JsonB", pg("jsonb")),
+            ("DateTime @db.Date", pg("date").dt(0)),
+            ("DateTime @db.Time", pg("time").dt(6)),
+            ("DateTime @db.Time(3)", pg("time").dt(3)),
+            ("DateTime @db.Timestamp", pg("timestamp").dt(6)),
+            ("DateTime @db.Timestamp(6)", pg("timestamp").dt(6)),
+            ("DateTime @db.Timestamp(3)", pg("timestamp").dt(3)),
+            ("DateTime @db.Timestamptz", pg("timestamptz").dt(6)),
+            ("DateTime @db.Timestamptz(3)", pg("timestamptz").dt(3)),
+            ("DateTime", pg("timestamptz").dt(6)),
+            ("Bytes @db.Bytea", pg("bytea")),
+            (
+                "String @default(\"it's\")",
+                pg("text").default("'it''s'::text"),
+            ),
+            (
+                "String @default(\"a::b\")",
+                pg("text").default("'a::b'::text"),
+            ),
+            (
+                "String @db.VarChar(20) @default(\"o'k\")",
+                pg("varchar").len(20).default("'o''k'::character varying"),
+            ),
+            ("Int @default(-1)", pg("int4").default("'-1'::integer")),
+            ("BigInt @default(-7)", pg("int8").default("'-7'::bigint")),
+            ("Float @default(1.5)", pg("float8").default("1.5")),
+            (
+                "Float @default(-1.5)",
+                pg("float8").default("'-1.5'::double precision"),
+            ),
+            ("Float @db.Real @default(2.5)", pg("float4").default("2.5")),
+            (
+                "Decimal @db.Decimal(10, 2) @default(3.25)",
+                pg("numeric").num(10, 2).default("3.25"),
+            ),
+        ];
+        for (decl, column) in cases {
+            let target = prax_schema::parse_schema(&format!(
+                "model Item {{\n    id Int @id\n    c  {decl}\n    @@map(\"items\")\n}}\n"
+            ))
+            .unwrap_or_else(|e| panic!("{decl}: {e}"));
+            let db = DatabaseSchema {
+                name: "db".to_string(),
+                schema: Some("public".to_string()),
+                tables: vec![TableInfo {
+                    name: "items".to_string(),
+                    schema: Some("public".to_string()),
+                    columns: vec![pg("int4").info("id"), column.info("c")],
+                    primary_key: vec!["id".to_string()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let source = postgres_schema_from_database(&db, IntrospectionConfig::default())
+                .unwrap()
+                .schema;
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            assert!(diff.is_empty(), "{decl}: {}\n{diff:#?}", diff.summary());
+        }
+    }
+
+    /// A real change to a native type's parameters is still a change.
+    #[test]
+    fn postgres_native_type_parameter_changes_are_diffed() {
+        use prax_migrate::SchemaDiffer;
+        for (decl, column) in [
+            ("String @db.VarChar(80)", pg("varchar").len(40)),
+            ("Decimal @db.Decimal(12, 2)", pg("numeric").num(10, 2)),
+            ("DateTime @db.Timestamp(3)", pg("timestamp").dt(6)),
+            ("String @db.Char(2)", pg("bpchar").len(1)),
+            ("Float", pg("float4")),
+            ("Int", pg("int2")),
+        ] {
+            let target = prax_schema::parse_schema(&format!(
+                "model Item {{\n    id Int @id\n    c  {decl}\n    @@map(\"items\")\n}}\n"
+            ))
+            .unwrap();
+            let db = DatabaseSchema {
+                name: "db".to_string(),
+                schema: Some("public".to_string()),
+                tables: vec![TableInfo {
+                    name: "items".to_string(),
+                    schema: Some("public".to_string()),
+                    columns: vec![pg("int4").info("id"), column.info("c")],
+                    primary_key: vec!["id".to_string()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let source = postgres_schema_from_database(&db, IntrospectionConfig::default())
+                .unwrap()
+                .schema;
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            assert_eq!(diff.alter_models.len(), 1, "{decl}: {}", diff.summary());
+            assert_eq!(diff.alter_models[0].alter_fields.len(), 1, "{decl}");
+        }
     }
 
     #[test]

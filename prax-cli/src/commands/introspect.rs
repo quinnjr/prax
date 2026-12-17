@@ -370,18 +370,15 @@ pub mod postgres {
     /// A failed connect, by the rule the migration runtime uses: a server
     /// that answered and refused (a SQLSTATE: wrong password, missing
     /// database, too many connections, starting up) is
-    /// [`CliError::Database`] with its message; no server response at all is
-    /// [`CliError::Unreachable`], which `migrate dev` may treat as a new
-    /// database.
+    /// [`CliError::ConnectionRefused`] with its message; no server response
+    /// at all is [`CliError::Unreachable`], which `migrate dev` may treat as
+    /// a new database.
     pub(super) fn connect_err(e: tokio_postgres::Error) -> CliError {
-        let message = format!(
-            "Failed to connect: {}",
-            prax_postgres::describe_pg_error(&e)
-        );
+        let detail = prax_postgres::describe_pg_error(&e);
         if e.as_db_error().is_some() {
-            CliError::Database(message)
+            CliError::ConnectionRefused(detail)
         } else {
-            CliError::Unreachable(message)
+            CliError::Unreachable(format!("Failed to connect: {detail}"))
         }
     }
 
@@ -738,6 +735,7 @@ pub mod postgres {
                     c.character_maximum_length, \
                     c.numeric_precision, \
                     c.numeric_scale, \
+                    c.datetime_precision, \
                     col_description((quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass, c.ordinal_position) as comment, \
                     CASE WHEN c.column_default LIKE 'nextval%' THEN true ELSE false END as auto_increment, \
                     c.table_name \
@@ -751,7 +749,7 @@ pub mod postgres {
 
             let mut columns_by_table: HashMap<String, Vec<Row>> = HashMap::new();
             for col_row in col_rows {
-                let table_name: String = col_row.get(10);
+                let table_name: String = col_row.get(11);
                 columns_by_table
                     .entry(table_name)
                     .or_default()
@@ -843,8 +841,9 @@ pub mod postgres {
                     let max_length: Option<i32> = col_row.try_get(5).ok();
                     let precision: Option<i32> = col_row.try_get(6).ok();
                     let scale: Option<i32> = col_row.try_get(7).ok();
-                    let comment: Option<String> = col_row.try_get(8).ok();
-                    let auto_increment: bool = col_row.try_get(9).unwrap_or(false);
+                    let datetime_precision: Option<i32> = col_row.try_get(8).ok();
+                    let comment: Option<String> = col_row.try_get(9).ok();
+                    let auto_increment: bool = col_row.try_get(10).unwrap_or(false);
 
                     // An array's udt name is `_element`.
                     let normalized = normalize_type(
@@ -865,6 +864,7 @@ pub mod postgres {
                         max_length,
                         precision,
                         scale,
+                        datetime_precision,
                         comment: if options.include_comments {
                             comment
                         } else {

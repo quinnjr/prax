@@ -1519,6 +1519,7 @@ fn native_type_to_sql(field: &Field) -> Option<String> {
         n if n.eq_ignore_ascii_case("Decimal") || n.eq_ignore_ascii_case("Numeric") => {
             match (arg_i(0), arg_i(1)) {
                 (Some(p), Some(s)) => format!("DECIMAL({p}, {s})"),
+                (Some(p), None) => format!("DECIMAL({p})"),
                 _ => "DECIMAL".to_string(),
             }
         }
@@ -1526,9 +1527,18 @@ fn native_type_to_sql(field: &Field) -> Option<String> {
             "JSONB".to_string()
         }
         n if n.eq_ignore_ascii_case("Date") => "DATE".to_string(),
-        n if n.eq_ignore_ascii_case("Time") => "TIME".to_string(),
-        n if n.eq_ignore_ascii_case("Timestamp") => "TIMESTAMP".to_string(),
-        n if n.eq_ignore_ascii_case("Timestamptz") => "TIMESTAMP WITH TIME ZONE".to_string(),
+        n if n.eq_ignore_ascii_case("Time") => match arg_i(0) {
+            Some(p) => format!("TIME({p})"),
+            None => "TIME".to_string(),
+        },
+        n if n.eq_ignore_ascii_case("Timestamp") => match arg_i(0) {
+            Some(p) => format!("TIMESTAMP({p})"),
+            None => "TIMESTAMP".to_string(),
+        },
+        n if n.eq_ignore_ascii_case("Timestamptz") => match arg_i(0) {
+            Some(p) => format!("TIMESTAMP({p}) WITH TIME ZONE"),
+            None => "TIMESTAMP WITH TIME ZONE".to_string(),
+        },
         n if n.eq_ignore_ascii_case("Bytea") => "BYTEA".to_string(),
         // Unknown native type: fall back to the scalar mapping.
         _ => return None,
@@ -1793,6 +1803,59 @@ fn view_to_diff(view: &View, schema: &Schema) -> Option<ViewDiff> {
     })
 }
 
+/// `sql_type` in one form per type, for comparing a source column's type
+/// with a target's: spellings of the same type (`NUMERIC` / `DECIMAL`,
+/// `DECIMAL(p)` / `DECIMAL(p, 0)`, `CHAR` / `CHAR(1)`, a time or timestamp
+/// with the default precision 6 written or not) compare equal.
+fn canonical_sql_type(sql_type: &str) -> String {
+    let upper = sql_type
+        .trim()
+        .to_ascii_uppercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // `NAME(args) rest` as (NAME, args, rest).
+    let (name, args, rest) = match upper.split_once('(') {
+        Some((name, tail)) => match tail.split_once(')') {
+            Some((args, rest)) => (
+                name.trim().to_string(),
+                Some(
+                    args.split(',')
+                        .map(|a| a.trim().to_string())
+                        .collect::<Vec<_>>(),
+                ),
+                rest.trim().to_string(),
+            ),
+            None => return upper,
+        },
+        None => (upper.clone(), None, String::new()),
+    };
+    let (name, rest) = match name.as_str() {
+        "NUMERIC" => ("DECIMAL".to_string(), rest),
+        "TIMESTAMPTZ" => ("TIMESTAMP".to_string(), "WITH TIME ZONE".to_string()),
+        "CHARACTER" | "BPCHAR" => ("CHAR".to_string(), rest),
+        "CHARACTER VARYING" => ("VARCHAR".to_string(), rest),
+        _ => (name, rest),
+    };
+    let args = match (name.as_str(), args) {
+        ("DECIMAL", Some(a)) if a.len() == 1 => Some(vec![a[0].clone(), "0".to_string()]),
+        ("CHAR", None) => Some(vec!["1".to_string()]),
+        ("TIME" | "TIMESTAMP", Some(a)) if a == ["6"] => None,
+        (_, a) => a,
+    };
+    let mut out = name;
+    if let Some(args) = args {
+        out.push('(');
+        out.push_str(&args.join(", "));
+        out.push(')');
+    }
+    if !rest.is_empty() {
+        out.push(' ');
+        out.push_str(&rest);
+    }
+    out
+}
+
 /// Diff two fields and return alterations if any.
 fn diff_fields(source: &Field, target: &Field) -> Option<FieldAlterDiff> {
     // Honor `@db.*` native types on both sides (e.g. `String @db.Uuid` is a
@@ -1811,7 +1874,7 @@ fn diff_fields(source: &Field, target: &Field) -> Option<FieldAlterDiff> {
     let source_default = field_default_sql(source);
     let target_default = field_default_sql(target);
 
-    let type_changed = source_type != target_type;
+    let type_changed = canonical_sql_type(&source_type) != canonical_sql_type(&target_type);
     let nullable_changed = source_nullable != target_nullable;
     let default_changed = source_default != target_default;
 
@@ -1963,6 +2026,35 @@ fn ast_procedure_to_definition(p: &prax_schema::ast::Procedure) -> ProcedureDefi
 
 #[cfg(test)]
 mod tests {
+    /// Spellings of one type compare equal; different parameters do not.
+    #[test]
+    fn canonical_sql_types_identify_spellings_of_one_type() {
+        use super::canonical_sql_type as c;
+        for (a, b) in [
+            ("NUMERIC", "DECIMAL"),
+            ("DECIMAL(10)", "DECIMAL(10, 0)"),
+            ("numeric(10,2)", "DECIMAL(10, 2)"),
+            ("CHAR", "CHAR(1)"),
+            ("TIMESTAMP(6)", "TIMESTAMP"),
+            ("TIMESTAMP(6) WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE"),
+            ("TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"),
+            ("TIME(6)", "TIME"),
+            ("character varying(20)", "VARCHAR(20)"),
+        ] {
+            assert_eq!(c(a), c(b), "{a} vs {b}");
+        }
+        for (a, b) in [
+            ("DECIMAL(10, 2)", "DECIMAL(10, 3)"),
+            ("TIMESTAMP(3)", "TIMESTAMP"),
+            ("TIMESTAMP", "TIMESTAMP WITH TIME ZONE"),
+            ("VARCHAR(20)", "VARCHAR"),
+            ("CHAR(2)", "CHAR"),
+            ("REAL", "DOUBLE PRECISION"),
+        ] {
+            assert_ne!(c(a), c(b), "{a} vs {b}");
+        }
+    }
+
     use super::*;
 
     mod strip_gated {
@@ -2262,6 +2354,8 @@ mod tests {
             udt_name: "text".to_string(),
             character_maximum_length: None,
             numeric_precision: None,
+            numeric_scale: None,
+            datetime_precision: None,
             is_nullable: false,
             column_default: None,
             ordinal_position: 0,

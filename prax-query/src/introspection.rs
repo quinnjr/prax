@@ -94,6 +94,10 @@ pub struct ColumnInfo {
     pub precision: Option<i32>,
     /// Numeric scale.
     pub scale: Option<i32>,
+    /// Fractional-seconds precision of a time or timestamp column
+    /// (PostgreSQL's `information_schema.columns.datetime_precision`).
+    #[serde(default)]
+    pub datetime_precision: Option<i32>,
     /// Enum type name (if applicable).
     pub enum_name: Option<String>,
 }
