@@ -345,6 +345,11 @@ pub struct ModelAlterDiff {
     /// `NULLS NOT DISTINCT`, storage parameters) changes: dropped and
     /// created again. Not destructive (no data is lost), and reversible.
     pub change_indexes: Vec<IndexChange>,
+    /// Indexes the schema names differently (`map:`), with the same
+    /// definition: renamed (`ALTER INDEX ... RENAME TO`, or `RENAME
+    /// CONSTRAINT` for a UNIQUE constraint's), reversibly. `old` carries
+    /// the database's name, `new` the schema's.
+    pub rename_indexes: Vec<IndexChange>,
     /// Foreign keys to add.
     pub add_foreign_keys: Vec<ForeignKeyDiff>,
     /// Foreign keys to drop (by constraint name).
@@ -370,6 +375,7 @@ impl ModelAlterDiff {
             && self.add_indexes.is_empty()
             && self.drop_indexes.is_empty()
             && self.change_indexes.is_empty()
+            && self.rename_indexes.is_empty()
             && self.add_foreign_keys.is_empty()
             && self.drop_foreign_keys.is_empty()
     }
@@ -540,6 +546,11 @@ pub struct IndexDiff {
     /// or one introspection read as such: `constraint: true`): created
     /// with `ADD CONSTRAINT ... UNIQUE` and dropped with `DROP CONSTRAINT`.
     pub constraint: bool,
+    /// Whether the schema names the index itself (`map:` or `name:`)
+    /// rather than leaving it to the derived name. An explicit name that
+    /// differs from the database's on an otherwise identical index renames
+    /// it; a derived one leaves the database's name alone.
+    pub explicit_name: bool,
 }
 
 impl IndexDiff {
@@ -564,6 +575,7 @@ impl IndexDiff {
             predicate: None,
             nulls_not_distinct: false,
             constraint: false,
+            explicit_name: false,
         }
     }
 
@@ -1630,6 +1642,7 @@ fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
 
         let mut index = IndexDiff::new(index_name, model.table_name(), column_names);
         index.unique = attr_name == "unique";
+        index.explicit_name = custom_name.is_some();
         read_index_options(attr, &mut index)
             .and_then(|()| check_opclass_types(model, &index))
             .map_err(|problem| {
@@ -2014,13 +2027,17 @@ fn field_unique_indexes(model: &Model, skip: &[String]) -> Vec<IndexDiff> {
         .map(|f| (f, field_column_name(f).to_string()))
         .filter(|(_, column)| !skip.contains(column))
         .map(|(f, column)| {
-            let name = f
+            let explicit = f
                 .get_attribute("unique")
                 .and_then(|a| a.get_arg("map"))
                 .and_then(|v| v.as_string())
-                .map(str::to_string)
+                .map(str::to_string);
+            let name = explicit
+                .clone()
                 .unwrap_or_else(|| format!("{}_{column}_key", model.table_name()));
-            IndexDiff::new(name, model.table_name(), vec![column]).as_constraint()
+            let mut index = IndexDiff::new(name, model.table_name(), vec![column]).as_constraint();
+            index.explicit_name = explicit.is_some();
+            index
         })
         .collect();
     indexes.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2034,17 +2051,24 @@ fn field_unique_indexes(model: &Model, skip: &[String]) -> Vec<IndexDiff> {
 ///
 /// 1. identical definitions ([`index_matches`]: columns, uniqueness, method,
 ///    operator classes, predicate, `NULLS NOT DISTINCT`, parameters),
-///    same-named ones first: nothing to do, whatever the names;
+///    same-named ones first: nothing to do, unless the schema names the
+///    index explicitly (`map:`) and the database calls it something else:
+///    then it is renamed;
 /// 2. the same name: a changed definition, recreated;
 /// 3. the same columns and uniqueness: a changed definition, recreated;
 /// 4. the rest: the schema's are created, the database's dropped.
 ///
-/// Returns `(add, drop, change)`, each sorted by name.
+/// Returns `(add, drop, change, rename)`, each sorted by name.
 fn pair_indexes(
     source: &[IndexDiff],
     target: &[IndexDiff],
     canonical: &CanonicalForms,
-) -> (Vec<IndexDiff>, Vec<IndexDiff>, Vec<IndexChange>) {
+) -> (
+    Vec<IndexDiff>,
+    Vec<IndexDiff>,
+    Vec<IndexChange>,
+    Vec<IndexChange>,
+) {
     let by_name = |a: &&IndexDiff, b: &&IndexDiff| {
         a.name.cmp(&b.name).then_with(|| a.columns.cmp(&b.columns))
     };
@@ -2088,7 +2112,15 @@ fn pair_indexes(
     take(&mut sources, &mut targets, |s, t| {
         s.name == t.name && same(s, t)
     });
-    take(&mut sources, &mut targets, same);
+    let mut renames: Vec<IndexChange> = take(&mut sources, &mut targets, same)
+        .into_iter()
+        .filter(|(old, new)| new.explicit_name && old.name != new.name)
+        .map(|(old, new)| IndexChange {
+            old: old.clone(),
+            new: new.clone(),
+        })
+        .collect();
+    renames.sort_by(|a, b| a.new.name.cmp(&b.new.name));
     let mut changes: Vec<IndexChange> = take(&mut sources, &mut targets, |s, t| s.name == t.name)
         .into_iter()
         .chain(take(&mut sources, &mut targets, |s, t| {
@@ -2103,7 +2135,7 @@ fn pair_indexes(
 
     let adds: Vec<IndexDiff> = targets.into_iter().flatten().cloned().collect();
     let drops: Vec<IndexDiff> = sources.into_iter().flatten().cloned().collect();
-    (adds, drops, changes)
+    (adds, drops, changes, renames)
 }
 
 /// Fail when a unique index `changes` recreates is one a foreign key of
@@ -2985,7 +3017,7 @@ fn diff_models(
     source_indexes.extend(field_unique_indexes(source, &drop_fields));
     target_indexes.extend(field_unique_indexes(target, &added));
 
-    let (add_indexes, drop_indexes, change_indexes) =
+    let (add_indexes, drop_indexes, change_indexes, rename_indexes) =
         pair_indexes(&source_indexes, &target_indexes, canonical);
     check_no_foreign_key_depends(&change_indexes, source_schema)?;
 
@@ -3020,6 +3052,7 @@ fn diff_models(
         && add_indexes.is_empty()
         && drop_indexes.is_empty()
         && change_indexes.is_empty()
+        && rename_indexes.is_empty()
         && add_foreign_keys.is_empty()
         && drop_foreign_keys.is_empty()
     {
@@ -3034,6 +3067,7 @@ fn diff_models(
             add_indexes,
             drop_indexes,
             change_indexes,
+            rename_indexes,
             add_foreign_keys,
             drop_foreign_keys,
         }))
@@ -3608,6 +3642,7 @@ mod tests {
                 add_indexes: vec![],
                 drop_indexes: vec![],
                 change_indexes: Vec::new(),
+                rename_indexes: Vec::new(),
                 add_foreign_keys: vec![],
                 drop_foreign_keys: vec![],
             }
@@ -4834,7 +4869,7 @@ mod tests {
             source: &[IndexDiff],
             target: &[IndexDiff],
         ) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
-            let (add, drop, change) = pair_indexes(source, target, &CanonicalForms::new());
+            let (add, drop, change, _) = pair_indexes(source, target, &CanonicalForms::new());
             (
                 add.into_iter().map(|i| i.name).collect(),
                 drop.into_iter().map(|i| i.name).collect(),
@@ -4847,6 +4882,48 @@ mod tests {
 
         fn title(name: &str) -> IndexDiff {
             IndexDiff::new(name, "t", vec!["title".into()])
+        }
+
+        fn renames(source: &[IndexDiff], target: &[IndexDiff]) -> Vec<(String, String)> {
+            let (_, _, _, renames) = pair_indexes(source, target, &CanonicalForms::new());
+            renames
+                .into_iter()
+                .map(|r| (r.old.name, r.new.name))
+                .collect()
+        }
+
+        fn named(mut index: IndexDiff) -> IndexDiff {
+            index.explicit_name = true;
+            index
+        }
+
+        /// An explicit name that differs from the database's on an
+        /// identical index renames it; a derived one does not.
+        #[test]
+        fn an_explicit_new_name_renames_an_identical_index() {
+            assert_eq!(
+                renames(&[title("old_name")], &[named(title("new_name"))]),
+                vec![("old_name".to_string(), "new_name".to_string())]
+            );
+            assert_eq!(
+                pair(&[title("old_name")], &[named(title("new_name"))]),
+                (none(), none(), vec![])
+            );
+            assert!(renames(&[title("old_name")], &[title("idx_t_title")]).is_empty());
+        }
+
+        /// The database's `N(title)` renamed to `M` while a new `N(body)`
+        /// is added: one rename, one add, nothing dropped.
+        #[test]
+        fn a_freed_name_can_be_taken_by_a_new_index() {
+            let body = |name: &str| named(IndexDiff::new(name, "t", vec!["body".into()]));
+            let source = [title("N")];
+            let target = [named(title("M")), body("N")];
+            assert_eq!(
+                renames(&source, &target),
+                vec![("N".to_string(), "M".to_string())]
+            );
+            assert_eq!(pair(&source, &target), (vec!["N".into()], none(), vec![]));
         }
 
         fn none() -> Vec<String> {

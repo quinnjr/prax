@@ -339,20 +339,34 @@ impl PostgresSqlGenerator {
         // that would not fit a column's new type is gone before the type
         // changes, and a relation dropped with the unique it referenced (in
         // another table) is gone before the unique.
-        let phases: [fn(&Self, &ModelAlterDiff) -> Vec<Paired>; 5] = [
+        // Renames run after the drops (a name a dropped index frees can be
+        // taken) and before the creates (a name a renamed index frees can
+        // be taken by a new one).
+        type Phase = fn(&PostgresSqlGenerator, &ModelAlterDiff) -> Vec<Paired>;
+        let drops: [Phase; 2] = [
             Self::alter_table_drop_foreign_keys,
             Self::alter_table_drop_indexes,
+        ];
+        let rest: [Phase; 3] = [
             Self::alter_table_columns,
             Self::alter_table_create_indexes,
             Self::alter_table_add_foreign_keys,
         ];
-        for phase in phases {
+        let mut steps = Vec::new();
+        for phase in drops {
             for alter in &diff.alter_models {
-                for step in phase(self, alter) {
-                    down.record(&step);
-                    up.push(step.up);
-                }
+                steps.extend(phase(self, alter));
             }
+        }
+        steps.extend(self.rename_index_steps(&diff.alter_models));
+        for phase in rest {
+            for alter in &diff.alter_models {
+                steps.extend(phase(self, alter));
+            }
+        }
+        for step in steps {
+            down.record(&step);
+            up.push(step.up);
         }
 
         // Create indexes
@@ -643,6 +657,7 @@ impl PostgresSqlGenerator {
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let mut stmts = self.alter_table_drop_foreign_keys(alter);
         stmts.extend(self.alter_table_drop_indexes(alter));
+        stmts.extend(self.rename_index_steps(std::slice::from_ref(alter)));
         stmts.extend(self.alter_table_columns(alter));
         stmts.extend(self.alter_table_create_indexes(alter));
         stmts.extend(self.alter_table_add_foreign_keys(alter));
@@ -681,6 +696,57 @@ impl PostgresSqlGenerator {
                 self.drop_index_of(&change.old),
                 self.create_index_of(&change.old),
             ));
+        }
+        stmts
+    }
+
+    /// Rename every index of `alters` the schema names differently, each
+    /// undone by renaming it back: `ALTER INDEX ... RENAME TO`, or for a
+    /// UNIQUE constraint's `ALTER TABLE ... RENAME CONSTRAINT` (which
+    /// renames its index too). A rename whose new name another rename
+    /// still frees waits for it; names that swap go through a temporary
+    /// name.
+    fn rename_index_steps(&self, alters: &[ModelAlterDiff]) -> Vec<Paired> {
+        let rename = |index: &IndexDiff, from: &str, to: &str| {
+            if index.constraint {
+                format!(
+                    "ALTER TABLE \"{}\" RENAME CONSTRAINT \"{from}\" TO \"{to}\";",
+                    index.table_name
+                )
+            } else {
+                format!("ALTER INDEX \"{from}\" RENAME TO \"{to}\";")
+            }
+        };
+        // (index, current name, wanted name)
+        let mut pending: Vec<(&IndexDiff, String, String)> = alters
+            .iter()
+            .flat_map(|a| &a.rename_indexes)
+            .map(|r| (&r.old, r.old.name.clone(), r.new.name.clone()))
+            .collect();
+        let mut stmts = Vec::new();
+        while !pending.is_empty() {
+            let free = pending
+                .iter()
+                .position(|(_, _, to)| !pending.iter().any(|(_, from, _)| from == to));
+            match free {
+                Some(i) => {
+                    let (index, from, to) = pending.remove(i);
+                    stmts.push(Paired::reversible(
+                        rename(index, &from, &to),
+                        rename(index, &to, &from),
+                    ));
+                }
+                None => {
+                    // A cycle: move the first out of the way.
+                    let (index, from, _) = &mut pending[0];
+                    let temporary = format!("{from}_prax_rename");
+                    stmts.push(Paired::reversible(
+                        rename(index, from, &temporary),
+                        rename(index, &temporary, from),
+                    ));
+                    *from = temporary;
+                }
+            }
         }
         stmts
     }
@@ -1264,7 +1330,8 @@ impl MySqlGenerator {
         }
 
         // Indexes: added ones are dropped by the down, dropped ones
-        // recreated from their definition; changed ones are recreated.
+        // recreated from their definition; changed and renamed ones are
+        // recreated.
         for index in &alter.add_indexes {
             stmts.push(Paired::reversible(
                 self.create_index(index),
@@ -1277,7 +1344,7 @@ impl MySqlGenerator {
                 self.create_index(index),
             ));
         }
-        for change in &alter.change_indexes {
+        for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
             stmts.push(Paired::reversible(
                 self.drop_index(&change.old.name, &change.old.table_name),
                 self.create_index(&change.old),
@@ -1773,7 +1840,8 @@ impl SqliteGenerator {
         }
 
         // Indexes: added ones are dropped by the down, dropped ones
-        // recreated from their definition; changed ones are recreated.
+        // recreated from their definition; changed and renamed ones are
+        // recreated.
         for index in &alter.add_indexes {
             stmts.push(Paired::reversible(
                 self.create_index(index),
@@ -1786,7 +1854,7 @@ impl SqliteGenerator {
                 self.create_index(index),
             ));
         }
-        for change in &alter.change_indexes {
+        for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
             stmts.push(Paired::reversible(
                 self.drop_index(&change.old.name),
                 self.create_index(&change.old),
@@ -2178,7 +2246,8 @@ impl MssqlGenerator {
         }
 
         // Indexes: added ones are dropped by the down, dropped ones
-        // recreated from their definition; changed ones are recreated.
+        // recreated from their definition; changed and renamed ones are
+        // recreated.
         for index in &alter.add_indexes {
             stmts.push(Paired::reversible(
                 self.create_index(index),
@@ -2191,7 +2260,7 @@ impl MssqlGenerator {
                 self.create_index(index),
             ));
         }
-        for change in &alter.change_indexes {
+        for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
             stmts.push(Paired::reversible(
                 self.drop_index(&change.old.name, &change.old.table_name),
                 self.create_index(&change.old),
@@ -2725,8 +2794,8 @@ impl DuckDbSqlGenerator {
             ));
         }
 
-        // Changed indexes: recreated.
-        for change in &alter.change_indexes {
+        // Changed and renamed indexes: recreated.
+        for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
             stmts.push(Paired::reversible(
                 self.drop_index(&change.old.name),
                 self.create_index(&change.old),
@@ -2893,6 +2962,7 @@ mod tests {
                 add_indexes: vec![],
                 drop_indexes: vec![],
                 change_indexes: Vec::new(),
+                rename_indexes: Vec::new(),
                 add_foreign_keys: vec![],
                 drop_foreign_keys: vec![],
             });
@@ -3239,6 +3309,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         };
@@ -3308,6 +3379,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: vec![IndexChange { old, new }],
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -3334,6 +3406,80 @@ mod tests {
     /// A UNIQUE constraint's index is created, dropped and recreated (by
     /// a down) as the constraint, never with CREATE/DROP INDEX, which
     /// cannot drop it.
+    /// A renamed index is renamed back by the down; a UNIQUE constraint's
+    /// is renamed as a constraint; it is renamed before a new index takes
+    /// its old name, and two that swap names go through a temporary one.
+    #[test]
+    fn renamed_indexes_are_renamed_reversibly() {
+        use crate::diff::IndexChange;
+        let g = PostgresSqlGenerator;
+        let statements = |sql: &str, separator: &str| -> Vec<String> {
+            sql.split(separator).map(str::to_string).collect()
+        };
+        let title = |name: &str| IndexDiff::new(name, "t", vec!["title".into()]);
+        let body = |name: &str| IndexDiff::new(name, "t", vec!["body".into()]);
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "T".into(),
+            table_name: "t".into(),
+            add_indexes: vec![body("N")],
+            rename_indexes: vec![
+                IndexChange {
+                    old: title("N"),
+                    new: title("M"),
+                },
+                IndexChange {
+                    old: IndexDiff::new("t_email_key", "t", vec!["email".into()]).as_constraint(),
+                    new: IndexDiff::new("t_email_uq", "t", vec!["email".into()]).as_constraint(),
+                },
+            ],
+            ..Default::default()
+        });
+        let sql = g.generate(&diff);
+        assert_eq!(
+            statements(&sql.up, "\n\n"),
+            vec![
+                "ALTER INDEX \"N\" RENAME TO \"M\";",
+                "ALTER TABLE \"t\" RENAME CONSTRAINT \"t_email_key\" TO \"t_email_uq\";",
+                "CREATE INDEX \"N\" ON \"t\"(\"body\");",
+            ]
+        );
+        assert_eq!(
+            statements(&sql.down, "\n\n"),
+            vec![
+                "DROP INDEX IF EXISTS \"N\";",
+                "ALTER TABLE \"t\" RENAME CONSTRAINT \"t_email_uq\" TO \"t_email_key\";",
+                "ALTER INDEX \"M\" RENAME TO \"N\";",
+            ]
+        );
+
+        // `a` and `b` swap names.
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "T".into(),
+            table_name: "t".into(),
+            rename_indexes: vec![
+                IndexChange {
+                    old: title("a"),
+                    new: title("b"),
+                },
+                IndexChange {
+                    old: body("b"),
+                    new: body("a"),
+                },
+            ],
+            ..Default::default()
+        });
+        assert_eq!(
+            statements(&g.generate(&diff).up, "\n\n"),
+            vec![
+                "ALTER INDEX \"a\" RENAME TO \"a_prax_rename\";",
+                "ALTER INDEX \"b\" RENAME TO \"a\";",
+                "ALTER INDEX \"a_prax_rename\" RENAME TO \"b\";",
+            ]
+        );
+    }
+
     /// A dropped index (a UNIQUE constraint's as a constraint) is restored
     /// by the down, from the database's definition: dropping an index is
     /// reversible.
@@ -3462,6 +3608,7 @@ mod tests {
                 old: constraint.clone(),
                 new: partial,
             }],
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -3514,6 +3661,7 @@ mod tests {
                 old: mixed.clone(),
                 new: IndexDiff::new("t_search", "t", vec!["tenant".into(), "title".into()]),
             }],
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -3973,6 +4121,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4020,6 +4169,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4059,6 +4209,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4085,6 +4236,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4170,6 +4322,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4623,6 +4776,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4670,6 +4824,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4710,6 +4865,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4769,6 +4925,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4816,6 +4973,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4856,6 +5014,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4903,6 +5062,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4950,6 +5110,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4990,6 +5151,7 @@ mod tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -5584,6 +5746,7 @@ mod duckdb_tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         };
@@ -5606,6 +5769,7 @@ mod duckdb_tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -5639,6 +5803,7 @@ mod duckdb_tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -5757,6 +5922,7 @@ mod duckdb_tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: vec![ForeignKeyDiff {
                 constraint_name: "fk_posts_user".to_string(),
                 columns: vec!["user_id".to_string()],
@@ -5792,6 +5958,7 @@ mod duckdb_tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: vec![ForeignKeyDiff {
                 constraint_name: "fk_posts_user".to_string(),
                 columns: vec!["user_id".to_string()],
@@ -6015,6 +6182,7 @@ mod down_inverse_tests {
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         }

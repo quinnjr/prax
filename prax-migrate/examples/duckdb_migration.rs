@@ -318,6 +318,7 @@ fn example_warnings(generator: &DuckDbSqlGenerator) {
         drop_indexes: vec![],
         change_indexes: vec![],
         // Adding a foreign key triggers the "not enforced by default" warning
+        rename_indexes: Vec::new(),
         add_foreign_keys: vec![ForeignKeyDiff {
             constraint_name: "fk_products_category".to_string(),
             columns: vec!["category_id".to_string()],

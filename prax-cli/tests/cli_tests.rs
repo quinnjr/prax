@@ -4496,6 +4496,83 @@ model Thing {
         p.teardown().await;
     }
 
+    /// An explicit `map:` that differs from the database's name on an
+    /// otherwise identical index renames it (a UNIQUE constraint's as a
+    /// constraint), reversibly; a name a renamed index frees can be taken
+    /// by a new index in the same migration.
+    #[tokio::test]
+    async fn an_explicit_new_name_renames_the_index() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |title: &str, code: &str, extra: &str| {
+            format!(
+                "model Doc {{\n  id    Int    @id @auto\n  title String\n  body  String\n  \
+                 code  String @unique{code}\n  @@index([title], map: \"{title}\")\n{extra}}}\n"
+            )
+        };
+        let names = || async {
+            let mut defs = index_defs(&p).await;
+            defs.retain(|_, def| def.contains(".\"Doc\" "));
+            defs.into_iter()
+                .map(|(name, def)| (name, def.split(" USING ").nth(1).unwrap().to_string()))
+                .collect::<Vec<_>>()
+        };
+        p.schema_file(&schema("a", "", ""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let before = names().await;
+
+        p.schema_file(&schema("b", "(map: \"doc_code_uq\")", ""));
+        p.prax(&["migrate", "dev", "--name", "rename", "--skip-seed"])
+            .assert()
+            .success();
+        let up = fs::read_to_string(p.migration_dirs()[1].join("up.sql")).unwrap();
+        assert!(up.contains("ALTER INDEX \"a\" RENAME TO \"b\";"), "{up}");
+        assert!(
+            up.contains("RENAME CONSTRAINT \"Doc_code_key\" TO \"doc_code_uq\";"),
+            "{up}"
+        );
+        let renamed = names().await;
+        assert!(
+            renamed.contains(&("b".to_string(), "btree (title)".to_string())),
+            "{renamed:?}"
+        );
+        let contype: String = p
+            .client()
+            .await
+            .query_one(
+                "SELECT contype::text FROM pg_constraint \
+                 WHERE connamespace = $1::text::regnamespace AND conname = 'doc_code_uq'",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(contype, "u");
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(names().await, before);
+        fs::remove_dir_all(&p.migration_dirs()[1]).unwrap();
+
+        // `a(title)` renamed to `b` while a new `a(body)` is added.
+        p.schema_file(&schema("b", "", "  @@index([body], map: \"a\")\n"));
+        p.prax(&["migrate", "dev", "--name", "swap", "--skip-seed"])
+            .assert()
+            .success();
+        let swapped = names().await;
+        assert!(
+            swapped.contains(&("a".to_string(), "btree (body)".to_string())),
+            "{swapped:?}"
+        );
+        assert!(
+            swapped.contains(&("b".to_string(), "btree (title)".to_string())),
+            "{swapped:?}"
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// Dropping `@@index`, `@unique` and `@@unique` needs no
     /// `--allow-destructive` (an index holds no data), and a rollback
     /// restores each exactly, a constraint as a constraint.

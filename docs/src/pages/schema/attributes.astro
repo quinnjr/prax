@@ -1323,7 +1323,10 @@ const vectorOpsTable = [
           <code>where:</code> a partial index's
           predicate, in SQL; <code>nulls: NotDistinct</code> (<code>@@unique</code> only);
           <code>m:</code>, <code>ef_construction:</code> and <code>lists:</code> for vector
-          indexes; <code>map:</code> the index name. <code>prax migrate dev</code> compares them
+          indexes; <code>map:</code> the index name (a new <code>map:</code> on an otherwise unchanged
+          index, or <code>@unique(map:)</code>, renames it: <code>ALTER INDEX ... RENAME TO</code>, or
+          <code>RENAME CONSTRAINT</code> for a UNIQUE constraint, undone by the rollback; a name it
+          frees can be taken by another index in the same migration). <code>prax migrate dev</code> compares them
           with the database (predicates in PostgreSQL's own form) and recreates an index whose
           method, operator class, predicate or parameters changed, reversibly (a UNIQUE
           constraint is dropped, and restored by the rollback, as a constraint; one a foreign

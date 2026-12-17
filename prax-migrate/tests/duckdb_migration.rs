@@ -120,6 +120,7 @@ fn test_duckdb_generate_drop_operations_with_warnings() {
         add_indexes: vec![],
         drop_indexes: vec![],
         change_indexes: vec![],
+        rename_indexes: Vec::new(),
         add_foreign_keys: vec![],
         drop_foreign_keys: vec![],
     });
@@ -389,6 +390,7 @@ fn test_duckdb_foreign_key_unenforced_warning() {
         add_indexes: vec![],
         drop_indexes: vec![],
         change_indexes: vec![],
+        rename_indexes: Vec::new(),
         add_foreign_keys: vec![ForeignKeyDiff {
             constraint_name: "fk_posts_user".to_string(),
             columns: vec!["user_id".to_string()],
