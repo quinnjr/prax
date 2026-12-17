@@ -9,7 +9,8 @@ use prax_postgres::{PgConfig, PgEngine, PgPoolBuilder, PgRecycling};
 
 use crate::adopt::AdoptionConfig;
 use crate::engine::{
-    MigrationConfig, MigrationEngine, MigrationResult, MigrationStatus, refuse_rollback_of_unrun,
+    MigrationConfig, MigrationEngine, MigrationResult, MigrationStatus, ambiguous_id_error,
+    check_rename_ambiguity, files_for_id, refuse_rollback_of_unrun,
 };
 use crate::error::{MigrateResult, MigrationError};
 use crate::event::{EventData, EventType, MigrationEvent};
@@ -551,7 +552,9 @@ impl PgMigrator {
         self.check_data_steps(&applied).await?;
         let mut ids = Vec::new();
         let mut skipped = Vec::new();
-        for file in self.files.list_migrations().await? {
+        let files = self.files.list_migrations().await?;
+        check_rename_ambiguity(&files, self.resolutions())?;
+        for file in files {
             if self.resolutions().should_skip(&file.id) {
                 skipped.push(file.id);
             } else if applied.contains_key(self.effective_id(&file)) {
@@ -666,10 +669,9 @@ impl PgMigrator {
             }],
             AdoptionPlan::Nothing => Vec::new(),
         };
-        let pending: Vec<String> = self
-            .files
-            .list_migrations()
-            .await?
+        let files = self.files.list_migrations().await?;
+        check_rename_ambiguity(&files, self.resolutions())?;
+        let pending: Vec<String> = files
             .into_iter()
             .filter(|f| !self.resolutions().should_skip(&f.id))
             .filter(|f| {
@@ -818,29 +820,24 @@ impl PgMigrator {
     /// Refused when more than one file maps to `id` under the `Rename`
     /// resolutions: the configuration is ambiguous and must be fixed.
     async fn find_file(&self, id: &str) -> MigrateResult<MigrationFile> {
-        let mut found = Vec::new();
-        for file in self.files.list_migrations().await? {
-            let recorded = self.effective_id(&file).to_string();
-            if file.id == id || recorded == id {
-                found.push((file, recorded));
-            }
-        }
+        Ok(self.find_file_with_dir_id(id).await?.0)
+    }
+
+    /// [`find_file`](Self::find_file), plus the id of the file's directory
+    /// (which resolutions in `resolutions.toml` are keyed by).
+    async fn find_file_with_dir_id(&self, id: &str) -> MigrateResult<(MigrationFile, String)> {
+        let files = self.files.list_migrations().await?;
+        let found = files_for_id(&files, self.resolutions(), id);
         if found.len() > 1 {
-            let files: Vec<String> = found.iter().map(|(f, _)| f.id.clone()).collect();
-            return Err(MigrationError::InvalidMigration(format!(
-                "migration id '{id}' is ambiguous: with the Rename resolutions in \
-                 resolutions.toml, more than one migration file ({}) maps to it, so their \
-                 history would be recorded under one id. The configuration is ambiguous; fix \
-                 the duplicate (correct the Rename entry or rename one of the directories) \
-                 and try again",
-                files.join(", ")
-            )));
+            return Err(ambiguous_id_error(id, &found));
         }
-        let Some((mut file, recorded)) = found.pop() else {
+        let Some(file) = found.first() else {
             return Err(MigrationError::MigrationFileNotFound(id.to_string()));
         };
-        file.id = recorded;
-        Ok(file)
+        let dir_id = file.id.clone();
+        let mut file = (*file).clone();
+        file.id = self.effective_id(&file).to_string();
+        Ok((file, dir_id))
     }
 
     /// The id the event log records migration `id` under: the recorded id

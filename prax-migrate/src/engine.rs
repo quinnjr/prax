@@ -402,6 +402,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
 
         // Get file migrations
         let files = self.file_manager.list_migrations().await?;
+        check_rename_ambiguity(&files, &self.resolutions)?;
 
         // Find pending migrations
         for file in files {
@@ -548,6 +549,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
             applied.iter().map(|r| r.id.as_str()).collect();
 
         let files = self.file_manager.list_migrations().await?;
+        check_rename_ambiguity(&files, &self.resolutions)?;
 
         /// What the run does with a migration, decided before anything runs.
         ///
@@ -839,6 +841,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
         self.resolutions.check_consistency()?;
         let events = self.event_store.get_all_events().await?;
         let files = self.file_manager.list_migrations().await?;
+        check_rename_ambiguity(&files, &self.resolutions)?;
 
         let applied: Vec<MigrationRecord> = if events.is_empty() {
             self.history.get_applied().await?
@@ -960,6 +963,56 @@ pub(crate) fn current_checksum_for(file: &MigrationFile, recorded: &str) -> Stri
     } else {
         file.checksum.clone()
     }
+}
+
+/// The id the history records `file` under: a `Rename` resolution maps its
+/// directory's id to the recorded id.
+pub(crate) fn recorded_id<'a>(resolutions: &'a ResolutionConfig, file: &'a MigrationFile) -> &'a str {
+    resolutions.get_renamed(&file.id).unwrap_or(&file.id)
+}
+
+/// The migration files `id` names: those whose own id or recorded id (see
+/// [`recorded_id`]) is `id`. More than one means the `Rename` resolutions
+/// make `id` ambiguous ([`ambiguous_id_error`]).
+pub(crate) fn files_for_id<'a>(
+    files: &'a [MigrationFile],
+    resolutions: &ResolutionConfig,
+    id: &str,
+) -> Vec<&'a MigrationFile> {
+    files
+        .iter()
+        .filter(|f| f.id == id || recorded_id(resolutions, f) == id)
+        .collect()
+}
+
+/// The error for an `id` that several migration files map to.
+pub(crate) fn ambiguous_id_error(id: &str, files: &[&MigrationFile]) -> MigrationError {
+    let ids: Vec<&str> = files.iter().map(|f| f.id.as_str()).collect();
+    MigrationError::InvalidMigration(format!(
+        "migration id '{id}' is ambiguous: with the Rename resolutions in \
+         resolutions.toml, more than one migration file ({}) maps to it, so their \
+         history would be recorded under one id. The configuration is ambiguous; fix \
+         the duplicate (correct the Rename entry or rename one of the directories) \
+         and try again",
+        ids.join(", ")
+    ))
+}
+
+/// Refuse when any migration's recorded id is ambiguous (see
+/// [`files_for_id`]), e.g. a `Rename` whose recorded id is another
+/// directory's own id: deploying would conflate the two directories' history.
+pub(crate) fn check_rename_ambiguity(
+    files: &[MigrationFile],
+    resolutions: &ResolutionConfig,
+) -> MigrateResult<()> {
+    for file in files {
+        let id = recorded_id(resolutions, file);
+        let matching = files_for_id(files, resolutions, id);
+        if matching.len() > 1 {
+            return Err(ambiguous_id_error(id, &matching));
+        }
+    }
+    Ok(())
 }
 
 /// Refuse to resume `migration` when a step recorded as applied no longer
@@ -1523,6 +1576,40 @@ mod tests {
             matches!(err, MigrationError::ResolutionConflict(_)),
             "{err:?}"
         );
+    }
+
+    /// A `Rename` whose recorded id is another directory's id would record
+    /// two directories under one id: migrate, plan and status refuse it,
+    /// as `PgMigrator`'s id lookups do.
+    #[tokio::test]
+    async fn rename_onto_an_existing_directory_id_fails_migrate_plan_and_status() {
+        let temp = tempfile::tempdir().unwrap();
+        write_migration(temp.path(), "20240101000000_kept", "SELECT 1;", "").await;
+        write_migration(temp.path(), "20230101000000_old", "SELECT 2;", "").await;
+        let mut resolutions = ResolutionConfig::new();
+        resolutions
+            .add(Resolution::rename("20240101000000", "20230101000000", "x"))
+            .unwrap();
+        let engine = MigrationEngine::with_resolutions(
+            MigrationConfig::new().migrations_dir(temp.path()),
+            StubHistory::default(),
+            InMemoryEventStore::new(),
+            resolutions,
+        );
+        let check = |err: MigrationError| {
+            let msg = err.to_string();
+            assert!(matches!(err, MigrationError::InvalidMigration(_)), "{msg}");
+            assert!(msg.contains("ambiguous"), "{msg}");
+            assert!(msg.contains("20230101000000, 20240101000000"), "{msg}");
+        };
+        check(engine.migrate_with_lock_held().await.unwrap_err());
+        check(
+            engine
+                .plan(&prax_schema::Schema::default())
+                .await
+                .unwrap_err(),
+        );
+        check(engine.status().await.unwrap_err());
     }
 
     #[tokio::test]

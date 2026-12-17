@@ -1665,3 +1665,34 @@ async fn accept_checksum_refuses_an_ambiguous_renamed_id() {
     assert!(!msg.contains("AcceptChecksum"), "{msg}");
     env.teardown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deploy_refuses_a_rename_onto_an_existing_directory_id() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_simple(env.dir.path(), "20240101000000_kept", "SELECT 1;");
+    write_simple(env.dir.path(), "20230101000000_old", &format!("CREATE TABLE {} (id INT);", env.t("old")));
+    save_resolutions(
+        env.dir.path(),
+        vec![prax_migrate::Resolution::rename(
+            "20240101000000",
+            "20230101000000",
+            "x",
+        )],
+    );
+    let migrator = env.migrator().build().await.unwrap();
+    for err in [
+        migrator.deploy().await.unwrap_err(),
+        migrator.status().await.unwrap_err(),
+        env.migrator().dry_run(true).build().await.unwrap().deploy().await.unwrap_err(),
+    ] {
+        let msg = err.to_string();
+        assert!(msg.contains("ambiguous"), "{msg}");
+        assert!(msg.contains("20230101000000, 20240101000000"), "{msg}");
+    }
+    assert!(!env.table_exists("old").await);
+    assert!(migrator.history().await.unwrap().is_empty());
+    env.teardown().await;
+}

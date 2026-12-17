@@ -63,6 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `./migrations`) fails the same way. Applied migrations with no directory
   on disk add a warning to `deploy`'s result and are logged with the
   `tracing` feature (by `status` too).
+- **migrate**: `MigrationEngine::migrate`, `plan` and `status`, and
+  `PgMigrator::deploy` (dry run included) and `status`, refuse a
+  `Rename` resolution whose recorded id is another migration directory's
+  own id (the same ambiguity check id lookups such as `accept_checksum`
+  already ran), instead of applying both directories under one id.
 - **migrate**: a `<timestamp>_<name>` migration directory with none of
   `up.sql`, `migration.sql` or `migration.toml` is an `InvalidMigration`
   error naming the directory instead of being skipped (directories without

@@ -136,7 +136,9 @@ force-apply entries apply to deploy, dry run and status. A `Rename` entry
 migration whose directory has id `from_id` is recorded in the history as
 the entry's `migration_id`: deploy records and looks it up under that id,
 and `accept_checksum`, `resolve`, `rollback_last` and `rollback_to` take
-either id.
+either id. When a recorded id names more than one directory (a `Rename`
+onto another directory's own id), every operation refuses the ambiguous
+configuration instead of recording two directories under one id.
 
 When an applied migration's file changes, deploy fails with
 `ChecksumMismatch`. If the change is intended, accept it with
