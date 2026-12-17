@@ -687,6 +687,7 @@ impl PgMigrator {
             applied,
             total_pending: pending.len(),
             pending,
+            modified: Vec::new(),
         })
     }
 

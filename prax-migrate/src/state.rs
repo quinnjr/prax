@@ -189,12 +189,15 @@ impl MigrationState {
         self.applied_migrations.get(migration_id)
     }
 
-    /// Get all currently applied migrations.
+    /// Get all currently applied migrations, sorted by id.
     pub fn get_applied(&self) -> Vec<&MigrationStatus> {
-        self.applied_migrations
+        let mut applied: Vec<&MigrationStatus> = self
+            .applied_migrations
             .values()
             .filter(|s| s.is_applied)
-            .collect()
+            .collect();
+        applied.sort_by(|a, b| a.migration_id.cmp(&b.migration_id));
+        applied
     }
 }
 

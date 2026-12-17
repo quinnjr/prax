@@ -18,6 +18,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ConnectionFailed` (the Postgres store's reads and writes report a
   database that cannot be reached with it, instead of `Database`). Exhaustive
   matches must handle them.
+- **migrate**: `MigrationStatus` gains `modified: Vec<ModifiedMigration>`
+  (applied migrations whose file changed without an accepted checksum
+  change); code building a `MigrationStatus` by hand needs the field.
+  `MigrationStatus::applied` and `MigrationState::get_applied` are sorted
+  by id.
 - **migrate**: `EventType::StepApplied` and `EventData::StepApplied` are new
   variants; exhaustive matches on `EventType` / `EventData` must handle them.
 - **migrate**: `MigrationFile` gains the fields `steps`, `baseline`,
@@ -91,6 +96,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   other objects depend on it"); MySQL and SQL Server dropped indexes after
   their tables, and DuckDB dropped referenced tables before their
   dependents.
+- **cli**: `prax migrate status` lists applied and pending migrations
+  together, sorted by id (they used to come out in hash order), and marks
+  an applied migration whose file changed since it was applied ("✗
+  Modified since applied — run `prax migrate resolve --checksum <dir>`").
+- **cli**: `prax migrate dev` refuses, before generating anything, when an
+  applied migration's file changed (the checksum mismatch `deploy`
+  reports), and when the migrations directory is missing while the
+  database has applied migrations (it used to report "No changes").
+- **migrate**: `PgMigrationStore::event_log_exists` is public.
 - **migrate**: ids an operator types (`PgMigrator::resolve`,
   `accept_checksum`, `rollback_to`, `history_of`; `prax migrate resolve`,
   `rollback --to`, `history --migration`) are matched by full directory

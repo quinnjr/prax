@@ -60,7 +60,7 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
     //    a database that has them and the new migration does not repeat
     //    their DDL.
     output::step(2, total_steps, "Checking migration status...");
-    if is_postgres_provider(&config.database.provider) && migrations_dir.is_dir() {
+    if is_postgres_provider(&config.database.provider) {
         apply_pending_before_dev(&cwd, &config, args.create_only).await?;
     }
 
@@ -168,9 +168,13 @@ async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool
         output::info("No DATABASE_URL configured; not checking for pending migrations.");
         return Ok(());
     };
+    let dir = migrations_dir(cwd, config);
+    if !dir.is_dir() {
+        return check_no_applied_without_dir(config, &url, &dir).await;
+    }
     let migrator = pg::build(cwd, config, &url, false).await?;
-    let pending = match migrator.status().await {
-        Ok(status) => status.pending,
+    let status = match migrator.status().await {
+        Ok(status) => status,
         Err(prax_migrate::MigrationError::ConnectionFailed(msg)) => {
             let dir = migrations_dir(cwd, config);
             let files = prax_migrate::MigrationFileManager::new(&dir)
@@ -194,6 +198,18 @@ async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool
         }
         Err(e) => return Err(cli_migrate_error(e)),
     };
+    // As deploy would: an applied migration that changed stops `dev` before
+    // anything is generated.
+    if let Some(m) = status.modified.first() {
+        return Err(cli_migrate_error(
+            prax_migrate::MigrationError::ChecksumMismatch {
+                id: m.directory.clone(),
+                expected: m.expected.clone(),
+                actual: m.actual.clone(),
+            },
+        ));
+    }
+    let pending = status.pending;
     if pending.is_empty() {
         return Ok(());
     }
@@ -225,6 +241,34 @@ async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool
     }
     output::newline();
     Ok(())
+}
+
+/// `migrate dev` with no migrations directory: fine for a database with no
+/// migration history (the first migration creates the directory), an error
+/// when migrations are applied, as `status` and `deploy` report it: their
+/// files are gone, so a new migration could not be diffed against them.
+async fn check_no_applied_without_dir(config: &Config, url: &str, dir: &Path) -> CliResult<()> {
+    require_postgres("dev", config)?;
+    let applied = match pg::applied_ids(config, url).await {
+        Ok(applied) => applied,
+        Err(prax_migrate::MigrationError::ConnectionFailed(msg)) => {
+            output::info(&format!(
+                "Database not reachable ({msg}); no migrations yet, so none can be pending."
+            ));
+            return Ok(());
+        }
+        Err(e) => return Err(cli_migrate_error(e)),
+    };
+    let Some(first) = applied.first() else {
+        return Ok(());
+    };
+    Err(CliError::Migration(format!(
+        "migrations directory '{}' does not exist, but the database has {} applied \
+         migration(s) (first: {first}); nothing was written. Restore the directory, or \
+         point [migrations].directory at the directory holding your migrations",
+        dir.display(),
+        applied.len(),
+    )))
 }
 
 /// Run `prax migrate deploy` - production deployment
@@ -482,16 +526,8 @@ async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
     }
 
     output::section("Migrations");
-    let applied = output::style_success("✓ Applied");
-    let pending = output::style_pending("○ Pending");
-    let mut n = 0;
-    for record in &status.applied {
-        n += 1;
-        output::numbered_item(n, &format!("{} - {}", record.id, applied));
-    }
-    for id in &status.pending {
-        n += 1;
-        output::numbered_item(n, &format!("{id} - {pending}"));
+    for (n, (id, state)) in status_rows(&status).into_iter().enumerate() {
+        output::numbered_item(n + 1, &format!("{id} - {state}"));
     }
     output::newline();
     output::kv(
@@ -500,7 +536,43 @@ async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
     );
     output::kv("Applied", &status.total_applied.to_string());
     output::kv("Pending", &status.total_pending.to_string());
+    if !status.modified.is_empty() {
+        output::kv("Modified", &status.modified.len().to_string());
+        output::newline();
+        warn(
+            "Modified migrations changed since they were applied; deploy refuses to run \
+             until each change is reverted or accepted.",
+        );
+    }
     Ok(())
+}
+
+/// The rows of `migrate status`: every applied and pending migration,
+/// sorted by id, with its styled state. An applied migration whose file
+/// changed since it was applied says so and how to accept the change.
+fn status_rows(status: &prax_migrate::MigrationStatus) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = status
+        .applied
+        .iter()
+        .map(|record| {
+            let state = match status.modified.iter().find(|m| m.id == record.id) {
+                Some(m) => output::style_error(&format!(
+                    "✗ Modified since applied — run `prax migrate resolve --checksum {}`",
+                    m.directory
+                )),
+                None => output::style_success("✓ Applied"),
+            };
+            (record.id.clone(), state)
+        })
+        .chain(
+            status
+                .pending
+                .iter()
+                .map(|id| (id.clone(), output::style_pending("○ Pending"))),
+        )
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
 }
 
 /// Run `prax migrate resolve` - resolve migration issues
@@ -777,6 +849,37 @@ mod pg {
     use prax_migrate::postgres::PgMigrator;
     pub use prax_migrate::postgres::RollbackOptions;
 
+    /// The ids applied in the configured schema's event log, sorted, read
+    /// without the migrations directory (empty when there is no log).
+    pub async fn applied_ids(
+        config: &Config,
+        url: &str,
+    ) -> prax_migrate::MigrateResult<Vec<String>> {
+        use prax_migrate::MigrationHistoryRepository;
+        use prax_migrate::postgres::PgMigrationStore;
+        let pg_config = prax_postgres::PgConfig::from_url(url).map_err(|e| {
+            prax_migrate::MigrationError::Database(format!("invalid database url: {e}"))
+        })?;
+        let pool = prax_postgres::PgPoolBuilder::new()
+            .config(pg_config)
+            .build()
+            .await
+            .map_err(|e| prax_migrate::MigrationError::ConnectionFailed(e.to_string()))?;
+        let store = PgMigrationStore::new(prax_postgres::PgEngine::new(pool))
+            .with_schema(migrate_schema(config));
+        if !store.event_log_exists().await? {
+            return Ok(Vec::new());
+        }
+        let mut ids: Vec<String> = store
+            .get_applied()
+            .await?
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
     /// Roll back (see `PgMigrator::rollback_last_with` and `rollback_to`).
     /// Returns the ids rolled back, newest first, and the error that
     /// stopped the rollback, if any.
@@ -849,6 +952,10 @@ mod pg {
     use super::*;
 
     pub struct Unsupported;
+
+    pub async fn applied_ids(_: &Config, _: &str) -> prax_migrate::MigrateResult<Vec<String>> {
+        unreachable!("require_postgres refuses a build without the `postgres` feature")
+    }
 
     impl Unsupported {
         pub async fn status(&self) -> prax_migrate::MigrateResult<prax_migrate::MigrationStatus> {

@@ -545,6 +545,8 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
 
         // Get pending migrations
         let applied = self.history.get_applied().await?;
+        let mut applied = applied;
+        applied.sort_by(|a, b| a.id.cmp(&b.id));
         let applied_ids: std::collections::HashSet<_> =
             applied.iter().map(|r| r.id.as_str()).collect();
 
@@ -866,6 +868,8 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
                 .collect()
         };
 
+        let mut applied = applied;
+        applied.sort_by(|a, b| a.id.cmp(&b.id));
         let applied_ids: std::collections::HashSet<_> =
             applied.iter().map(|r| r.id.as_str()).collect();
 
@@ -881,6 +885,29 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
             .map(|f| f.id.clone())
             .collect();
 
+        // As in `migrate`: a changed file is refused unless the change was
+        // accepted or a ForceApply makes it pending again.
+        let modified = files
+            .iter()
+            .filter(|f| !self.resolutions.should_skip(&f.id))
+            .filter_map(|f| {
+                let id = recorded_id(&self.resolutions, f);
+                let record = applied.iter().find(|r| r.id == id)?;
+                if f.checksum_matches(&record.checksum)
+                    || self.accepts_file_checksum(f, &record.checksum)
+                    || self.resolutions.is_force_applied(&f.id)
+                {
+                    return None;
+                }
+                Some(ModifiedMigration {
+                    id: id.to_string(),
+                    directory: directory_name(f),
+                    expected: record.checksum.clone(),
+                    actual: current_checksum_for(f, &record.checksum),
+                })
+            })
+            .collect();
+
         let total_applied = applied.len();
         let total_pending = pending.len();
 
@@ -889,6 +916,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
             pending,
             total_applied,
             total_pending,
+            modified,
         })
     }
 
@@ -1108,14 +1136,34 @@ fn check_completed_steps(
 /// Migration status information.
 #[derive(Debug)]
 pub struct MigrationStatus {
-    /// Applied migrations.
+    /// Applied migrations, sorted by id.
     pub applied: Vec<MigrationRecord>,
-    /// Pending migration IDs.
+    /// Pending migration IDs, sorted by id.
     pub pending: Vec<String>,
     /// Total number of applied migrations.
     pub total_applied: usize,
     /// Total number of pending migrations.
     pub total_pending: usize,
+    /// Applied migrations whose file changed since they were applied, and
+    /// whose change was not accepted: deploy refuses to run while any is
+    /// listed ([`MigrationError::ChecksumMismatch`]).
+    pub modified: Vec<ModifiedMigration>,
+}
+
+/// An applied migration whose file changed since it was applied, without
+/// an accepted checksum change (see [`MigrationStatus::modified`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModifiedMigration {
+    /// The id the event log records it under (as in
+    /// [`MigrationStatus::applied`]).
+    pub id: String,
+    /// Its directory name, which names it unambiguously for
+    /// `prax migrate resolve --checksum` / `PgMigrator::accept_checksum`.
+    pub directory: String,
+    /// Checksum recorded when it was applied.
+    pub expected: String,
+    /// The file's current checksum (see [`MigrationError::ChecksumMismatch`]).
+    pub actual: String,
 }
 
 /// Result of a dev migration operation.
@@ -2078,6 +2126,92 @@ mod tests {
         assert_eq!(status.total_applied, 1);
         assert_eq!(status.total_pending, 0);
         assert_eq!(status.applied[0].id, "20240101000000");
+    }
+
+    /// Status lists applied migrations by id (not in hash order) and
+    /// reports an applied migration whose file changed since it was applied
+    /// (unless the change was accepted), naming its directory.
+    #[tokio::test]
+    async fn status_sorts_applied_and_reports_modified_migrations() {
+        let temp = tempfile::tempdir().unwrap();
+        let ids = [
+            "20240101000005",
+            "20240101000001",
+            "20240101000009",
+            "20240101000003",
+            "20240101000007",
+        ];
+        let event_store = InMemoryEventStore::new();
+        for id in ids {
+            write_migration(
+                temp.path(),
+                &format!("{id}_m"),
+                &format!("SELECT {};", &id[12..]),
+                "",
+            )
+            .await;
+            let file = crate::file::MigrationFileManager::new(temp.path())
+                .list_migrations()
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|f| f.id == id)
+                .unwrap();
+            event_store
+                .append_event(
+                    id,
+                    EventType::Applied,
+                    EventData::Applied {
+                        checksum: file.checksum,
+                        duration_ms: 1,
+                        applied_by: None,
+                        up_sql_preview: None,
+                        auto_generated: false,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        // Two files change after they were applied; one change is accepted.
+        write_migration(temp.path(), "20240101000003_m", "SELECT 'changed';", "").await;
+        write_migration(temp.path(), "20240101000007_m", "SELECT 'accepted';", "").await;
+        let files = crate::file::MigrationFileManager::new(temp.path())
+            .list_migrations()
+            .await
+            .unwrap();
+        let accepted = files.iter().find(|f| f.id == "20240101000007").unwrap();
+        let events = event_store.get_all_events().await.unwrap();
+        let old = events
+            .iter()
+            .find_map(|e| match (&e.migration_id[..], &e.event_data) {
+                ("20240101000007", EventData::Applied { checksum, .. }) => Some(checksum.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let mut resolutions = ResolutionConfig::new();
+        resolutions
+            .add(Resolution::accept_checksum(
+                "20240101000007",
+                old,
+                accepted.checksum.clone(),
+                "ok",
+            ))
+            .unwrap();
+
+        let engine = MigrationEngine::with_resolutions(
+            MigrationConfig::new().migrations_dir(temp.path()),
+            StubHistory::default(),
+            event_store,
+            resolutions,
+        );
+        let status = engine.status().await.unwrap();
+        let applied: Vec<&str> = status.applied.iter().map(|r| r.id.as_str()).collect();
+        let mut sorted = ids.to_vec();
+        sorted.sort();
+        assert_eq!(applied, sorted);
+        assert_eq!(status.modified.len(), 1, "{:?}", status.modified);
+        assert_eq!(status.modified[0].id, "20240101000003");
+        assert_eq!(status.modified[0].directory, "20240101000003_m");
     }
 
     #[tokio::test]

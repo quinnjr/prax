@@ -330,7 +330,7 @@ impl PgMigrationStore {
     }
 
     /// Whether the event log table exists in the configured schema.
-    pub(crate) async fn event_log_exists(&self) -> MigrateResult<bool> {
+    pub async fn event_log_exists(&self) -> MigrateResult<bool> {
         self.relation_exists(&self.table).await
     }
 

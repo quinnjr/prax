@@ -1202,6 +1202,134 @@ mod migrate_e2e {
         p.teardown().await;
     }
 
+    /// `migrate status` lists migrations by id, applied and pending
+    /// interleaved, and flags an applied migration whose file changed.
+    #[tokio::test]
+    async fn status_lists_by_id_and_flags_modified_migrations() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let ids = [
+            "20260101000039",
+            "20260101000929",
+            "20260101000833",
+            "20260101000101",
+            "20260101000500",
+            "20260101000007",
+        ];
+        for id in ids {
+            p.migration(&format!("{id}_m"), &[("up.sql", "SELECT 1;")]);
+        }
+        p.prax(&["migrate", "deploy"]).assert().success();
+        p.migration("20260101000200_pending", &[("up.sql", "SELECT 2;")]);
+        p.migration("20260101000101_m", &[("up.sql", "SELECT 'changed';")]);
+        let out = p.prax(&["migrate", "status"]).assert().success();
+        let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+        let mut expected: Vec<&str> = ids.to_vec();
+        expected.push("20260101000200");
+        expected.sort();
+        let positions: Vec<usize> = expected
+            .iter()
+            .map(|id| {
+                stdout
+                    .find(id)
+                    .unwrap_or_else(|| panic!("{id} missing:\n{stdout}"))
+            })
+            .collect();
+        assert!(
+            positions.windows(2).all(|w| w[0] < w[1]),
+            "not sorted by id:\n{stdout}"
+        );
+        let modified_line = stdout
+            .lines()
+            .find(|l| l.contains("20260101000101"))
+            .unwrap();
+        assert!(
+            modified_line.contains("Modified since applied"),
+            "{modified_line}"
+        );
+        assert!(
+            stdout.contains("prax migrate resolve --checksum 20260101000101_m"),
+            "{stdout}"
+        );
+        assert!(
+            !stdout
+                .lines()
+                .any(|l| l.contains("20260101000039") && l.contains("Modified"))
+        );
+        p.teardown().await;
+    }
+
+    /// `migrate dev` refuses, before generating anything, when an applied
+    /// migration's file changed since it was applied.
+    #[tokio::test]
+    async fn dev_refuses_when_an_applied_migration_changed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(MODEL_A);
+        p.migration("20240101000000_one", &[("up.sql", "SELECT 1;")]);
+        p.prax(&["migrate", "deploy"]).assert().success();
+        p.migration("20240101000000_one", &[("up.sql", "SELECT 2;")]);
+        for args in [
+            &["migrate", "dev", "--name", "a", "--skip-seed"][..],
+            &[
+                "migrate",
+                "dev",
+                "--name",
+                "a",
+                "--skip-seed",
+                "--create-only",
+            ][..],
+        ] {
+            p.prax(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("Checksum mismatch"))
+                .stderr(predicate::str::contains(
+                    "prax migrate resolve --checksum 20240101000000_one",
+                ));
+            assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+        }
+        assert!(!p.table_exists("Alpha").await);
+        p.teardown().await;
+    }
+
+    /// `migrate dev` with the migrations directory gone but migrations
+    /// applied in the database errors (as status and deploy do) instead of
+    /// diffing and reporting no changes.
+    #[tokio::test]
+    async fn dev_without_the_migrations_directory_but_applied_migrations_errors() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(MODEL_A);
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        fs::remove_dir_all(p.dir.path().join("prax/migrations")).unwrap();
+        for args in [
+            &["migrate", "dev", "--name", "a", "--skip-seed"][..],
+            &[
+                "migrate",
+                "dev",
+                "--name",
+                "a",
+                "--skip-seed",
+                "--create-only",
+            ][..],
+        ] {
+            p.prax(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("does not exist"))
+                .stderr(predicate::str::contains("applied"));
+            assert!(!p.dir.path().join("prax/migrations").exists());
+        }
+        p.prax(&["migrate", "status"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("does not exist"));
+        p.teardown().await;
+    }
+
     #[tokio::test]
     async fn legacy_migration_sql_directories_deploy() {
         let Some(url) = e2e_url() else { return };
