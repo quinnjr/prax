@@ -475,6 +475,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `removed`. The migrations docs describe squashing.
 - **cli**: `migrate dev` warns about applied migrations whose directory is
   missing, as `status` and `deploy` do.
+- **migrate**: the refusal of a prax V1 migration table says that nothing
+  upgrades it automatically and carries the SQL to run once (new
+  `Bootstrap::upgrade_sql` / `Bootstrap::migration_instructions_for`, schema
+  qualified, in one transaction; it also renames the V1 primary key so the
+  event log can be created). It no longer points at the nonexistent
+  `prax migrate init` / `prax migrate bootstrap`. `MIGRATE_V1_TO_V2_SQL` now
+  writes the `type` tag the event log's readers need.
 
 - **migrate**: `migrate dev` no longer drops or re-adds columns whose type
   prax cannot map (`interval`, `point`, ...): they stay as they are, a

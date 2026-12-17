@@ -156,6 +156,18 @@ migration whose file changed since it was applied until the change is
 accepted that way, since its `down.sql` may not undo what was applied. The
 checksum covers the up SQL and manifest steps, not `down.sql`.
 
+### Upgrading a V1 migration table
+
+A `_prax_migrations` table from older prax versions (a boolean
+`rolled_back` column) is not upgraded automatically: `PgMigrator` refuses
+it (deploy, status, dry run), and adoption cannot take it over. The error
+carries the upgrade, which `Bootstrap::upgrade_sql(schema, v1_table,
+log_table)` also returns: back up the database and run it once. In one
+transaction it renames the V1 table to `<v1_table>_v1_backup`, creates the
+event log and appends an `applied` event for each V1 row with
+`rolled_back = false`. The applied migrations then show as applied, and
+deploy runs only newer ones.
+
 ### Removed and squashed migrations
 
 An applied migration whose directory is gone is reported by status

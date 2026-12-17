@@ -126,12 +126,22 @@ fn refuse(msg: String) -> MigrationError {
     MigrationError::InvalidMigration(msg)
 }
 
+/// The refusal of V1 table `table`, with the upgrade to run
+/// ([`Bootstrap::migration_instructions_for`]). A V1 table configured as
+/// the legacy table must also leave the adoption configuration.
+///
+/// [`Bootstrap::migration_instructions_for`]: crate::Bootstrap::migration_instructions_for
 fn v1_refusal(store: &PgMigrationStore, table: &str) -> MigrationError {
+    let adoption = if table == store.table() {
+        ""
+    } else {
+        " Remove it from the adoption configuration as well."
+    };
     refuse(format!(
-        "table {} is a prax V1 migration table (it has a boolean `rolled_back` column); \
-         adoption never handles V1 tables. Upgrade it with the V1 → V2 bootstrap \
-         (see `Bootstrap::migration_instructions`)",
-        store.qualify(table)
+        "table {} is a prax V1 migration table (it has a boolean `rolled_back` column).{adoption} \
+         {}",
+        store.qualify(table),
+        crate::Bootstrap::migration_instructions_for(store.schema(), table, store.table())
     ))
 }
 

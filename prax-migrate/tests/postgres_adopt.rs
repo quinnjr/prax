@@ -613,6 +613,8 @@ async fn v1_table_is_not_adopted() {
     let migrator = env.migrator().adoption(config).build().await.unwrap();
     let msg = expect_invalid(migrator.deploy().await);
     assert!(msg.contains("V1"), "{msg}");
+    assert!(msg.contains("does not upgrade"), "{msg}");
+    assert!(msg.contains("BEGIN;"), "{msg}");
     assert!(env.table_exists("_prax_migrations").await);
     assert!(!env.table_exists("_prax_migrations_legacy").await);
 

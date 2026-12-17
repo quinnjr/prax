@@ -90,8 +90,9 @@ impl Drop for MigrationLock {
 /// **Legacy**: this is the V1 schema (mutable `rolled_back` flag), retained only
 /// so [`Bootstrap`](crate::bootstrap::Bootstrap) can detect old databases. It shares
 /// the `_prax_migrations` table name with the current V2 event-log schema
-/// ([`POSTGRES_EVENT_LOG_INIT_SQL`]), but the two are incompatible — bootstrap
-/// migrates a V1 table to the V2 format. New code must use the V2 event log.
+/// ([`POSTGRES_EVENT_LOG_INIT_SQL`]), but the two are incompatible: a V1 table
+/// is upgraded by hand with [`Bootstrap::upgrade_sql`](crate::bootstrap::Bootstrap::upgrade_sql).
+/// New code must use the V2 event log.
 #[deprecated(
     since = "0.11.0",
     note = "V1 schema retained only for bootstrap detection; use the V2 event-log table"
@@ -117,8 +118,9 @@ pub const POSTGRES_UNLOCK_SQL: &str = "SELECT pg_advisory_unlock(42424242)";
 ///
 /// This is the current `_prax_migrations` schema: an append-only event log with
 /// a `CHECK` constraint on `event_type`. It shares the table name with the legacy
-/// V1 schema ([`POSTGRES_INIT_SQL`]); [`Bootstrap`](crate::bootstrap::Bootstrap)
-/// detects V1 tables and migrates them to this V2 format.
+/// V1 schema ([`POSTGRES_INIT_SQL`]); a V1 table is refused, and upgraded to
+/// this format by hand with
+/// [`Bootstrap::upgrade_sql`](crate::bootstrap::Bootstrap::upgrade_sql).
 ///
 /// `CREATE TABLE IF NOT EXISTS` leaves an existing table alone: a table
 /// created before `step_applied` events existed keeps its old constraint

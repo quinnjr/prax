@@ -2547,6 +2547,80 @@ model Native {
         p.teardown().await;
     }
 
+    /// A prax V1 table is refused by status and deploy with the upgrade to
+    /// run: every command the message names exists, and running its SQL
+    /// leaves the V1 migrations applied, so deploy applies only the newer
+    /// one.
+    #[tokio::test]
+    async fn a_v1_table_is_refused_with_an_upgrade_that_works() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let schema = p.schema.clone();
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "CREATE SCHEMA \"{schema}\"; \
+             CREATE TABLE \"{schema}\"._prax_migrations (\
+                 id VARCHAR(255) PRIMARY KEY, checksum VARCHAR(64) NOT NULL, \
+                 applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), \
+                 duration_ms BIGINT NOT NULL DEFAULT 0, \
+                 rolled_back BOOLEAN NOT NULL DEFAULT FALSE); \
+             CREATE TABLE \"{schema}\".v1_made (id INT); \
+             INSERT INTO \"{schema}\"._prax_migrations (id, checksum) VALUES \
+                 ('20240101000000', encode(sha256(convert_to('SELECT 1;', 'UTF8')), 'hex')), \
+                 ('20240102000000', 'gone');\
+             UPDATE \"{schema}\"._prax_migrations SET rolled_back = true \
+                 WHERE id = '20240102000000';"
+        ))
+        .await
+        .unwrap();
+        p.migration("20240101000000_one", &[("up.sql", "SELECT 1;")]);
+        p.migration(
+            "20240103000000_two",
+            &[(
+                "up.sql",
+                &format!("CREATE TABLE \"{schema}\".v2_made (id INT);"),
+            )],
+        );
+        let mut message = String::new();
+        for args in [&["migrate", "status"][..], &["migrate", "deploy"][..]] {
+            let out = p.prax(args).assert().code(5);
+            message = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+            assert!(message.contains("prax V1 migration table"), "{message}");
+            assert!(message.contains("does not upgrade"), "{message}");
+            assert!(!message.contains("migrate init"), "{message}");
+            assert!(!message.contains("migrate bootstrap"), "{message}");
+        }
+        let commands: Vec<&str> = message
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|span| span.starts_with("prax "))
+            .collect();
+        assert!(!commands.is_empty(), "{message}");
+        for command in commands {
+            let mut args: Vec<&str> = command.split_whitespace().skip(1).collect();
+            args.push("--help");
+            p.prax(&args).assert().success();
+        }
+        let start = message.find("BEGIN;").expect("upgrade SQL");
+        let end = message.find("COMMIT;").expect("upgrade SQL") + "COMMIT;".len();
+        c.batch_execute(&message[start..end]).await.unwrap();
+
+        p.prax(&["migrate", "status"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("20240101000000_one - "))
+            .stdout(predicate::str::contains("Applied"));
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("20240103000000"))
+            .stdout(predicate::str::contains("20240101000000").not());
+        assert!(p.table_exists("v2_made").await);
+        p.prax(&["migrate", "status"]).assert().success();
+        p.teardown().await;
+    }
+
     /// A legacy tracking table without `[migrate.adopt]` is refused with
     /// the CLI's remedy, not the library's builder method.
     #[tokio::test]

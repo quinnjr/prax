@@ -285,6 +285,23 @@ sql = "up.sql"
       </section>
 
       <section>
+        <h2 class="text-2xl font-semibold mb-4">Upgrading a prax V1 migration table</h2>
+        <p class="text-muted mb-4">
+          Older prax versions kept a <code>_prax_migrations</code> table with a boolean
+          <code>rolled_back</code> column. Nothing upgrades it automatically:
+          <code>prax migrate status</code>, <code>deploy</code> and <code>dev</code> refuse it, and
+          <code>[migrate.adopt]</code> cannot take it over. The error prints the SQL to run once,
+          for your schema. Back up the database first, then run that SQL (for example with
+          <code>psql</code>). In one transaction it renames the table to
+          <code>_prax_migrations_v1_backup</code>, creates the event log, and records each
+          migration the V1 table lists as applied. Afterwards <code>prax migrate status</code>
+          lists those migrations as applied, and <code>prax migrate deploy</code> applies only
+          newer ones. Drop the backup table when you no longer need it. Library users get the same
+          SQL from <code>Bootstrap::upgrade_sql(schema, "_prax_migrations", "_prax_migrations")</code>.
+        </p>
+      </section>
+
+      <section>
         <h2 class="text-2xl font-semibold mb-4">Adopting a legacy tracking table</h2>
         <p class="text-muted mb-4">
           <code>[migrate.adopt]</code> lets the first <code>prax migrate deploy</code> take over
