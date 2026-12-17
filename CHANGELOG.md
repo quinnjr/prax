@@ -51,12 +51,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `drop_legacy = []` step, are now errors.
 - **migrate**: `ResolutionConfig::add` returns `MigrateResult<()>` and
   never replaces an entry silently: adding an identical resolution (same
-  action) is a no-op, and any other resolution for a migration that already
-  has one is a `ResolutionConflict`, as is a resolution keyed by the
-  directory id a `Rename` maps (or a `Rename` whose `from_id` is another
-  entry's key), or a second `Rename` from a directory id another `Rename`
-  maps. `ResolutionConfig::load` refuses an entry whose `migration_id`
-  differs from its key, and the same conflicts.
+  action and same `expires_at`; `reason` and `created_by` are not compared)
+  is a no-op, and any other resolution for a migration that already has one
+  is a `ResolutionConflict`, as is a resolution keyed by the directory id a
+  `Rename` maps (or a `Rename` whose `from_id` is another entry's key), or
+  a second `Rename` from a directory id another `Rename` maps.
+  `ResolutionConfig::load` refuses an entry whose `migration_id` differs
+  from its key, and the same conflicts. `ResolutionConfig::merge` returns
+  `MigrateResult<()>` and adds through the same checks, all or nothing
+  (it used to keep existing entries and skip the checks). The new
+  `ResolutionConfig::check_consistency` applies these rules to a whole
+  config; `MigrationEngine::plan`, `migrate` and `status` run it first, so
+  resolutions installed with `with_resolutions` or `resolutions_mut` cannot
+  bypass them.
 - **migrate**: `ResolutionWarning::BaselineNotFound` and
   `RenameSourceNotFound` are removed: nothing ever produced them (there is
   no check of resolutions against the migration files that reports

@@ -115,16 +115,12 @@ impl ResolutionConfig {
         // The cross-entry conflicts `add` refuses (a resolution keyed by a
         // Rename's source, two Renames from one directory) are refused
         // here too, so a loaded config never holds them.
-        let mut keys: Vec<&String> = config.resolutions.keys().collect();
-        keys.sort();
-        for key in keys {
-            if let Some(message) = config.overlap_with(&config.resolutions[key]) {
-                return Err(MigrationError::ResolutionConflict(format!(
-                    "{}: {message}",
-                    path.display()
-                )));
+        config.check_consistency().map_err(|e| match e {
+            MigrationError::ResolutionConflict(message) => {
+                MigrationError::ResolutionConflict(format!("{}: {message}", path.display()))
             }
-        }
+            other => other,
+        })?;
         config.file_path = Some(path.to_path_buf());
         Ok(config)
     }
@@ -168,12 +164,14 @@ impl ResolutionConfig {
     /// A migration has at most one resolution, and nothing is replaced
     /// silently:
     ///
-    /// - adding an identical resolution (the same action for the same
-    ///   migration; `reason`, timestamps and metadata are not compared) is a
-    ///   no-op that leaves the existing entry unchanged;
+    /// - adding an identical resolution (the same action and the same
+    ///   `expires_at` for the same migration; `reason`, `created_by`,
+    ///   `created_at` and metadata are not compared) is a no-op that leaves
+    ///   the existing entry unchanged;
     /// - any other resolution for a migration that already has one, of the
     ///   same kind or not (a `Rename` with another `from_id`, an
-    ///   `AcceptChecksum` with another checksum pair), is refused with
+    ///   `AcceptChecksum` with another checksum pair, another expiry), is
+    ///   refused with
     ///   [`MigrationError::ResolutionConflict`];
     /// - so is a resolution that names, by its directory id, a migration a
     ///   `Rename` already covers: a `Rename` whose `from_id` is another
@@ -186,13 +184,19 @@ impl ResolutionConfig {
     /// [`remove`](Self::remove) the existing entry first to change it.
     pub fn add(&mut self, resolution: Resolution) -> MigrateResult<()> {
         if let Some(existing) = self.resolutions.get(&resolution.migration_id) {
-            if existing.action == resolution.action {
+            if existing.action == resolution.action && existing.expires_at == resolution.expires_at
+            {
                 return Ok(());
             }
             return Err(MigrationError::ResolutionConflict(format!(
-                "migration '{}' already has a resolution ({:?}); refusing to replace it with \
-                 {:?}. A migration has one resolution: remove the existing one first",
-                resolution.migration_id, existing.action, resolution.action
+                "migration '{}' already has a resolution ({:?}, expires {:?}); refusing to \
+                 replace it with {:?} (expires {:?}). A migration has one resolution: remove \
+                 the existing one first",
+                resolution.migration_id,
+                existing.action,
+                existing.expires_at,
+                resolution.action,
+                resolution.expires_at
             )));
         }
         if let Some(message) = self.overlap_with(&resolution) {
@@ -406,11 +410,44 @@ impl ResolutionConfig {
         Ok(warnings)
     }
 
-    /// Merge another config into this one.
-    pub fn merge(&mut self, other: ResolutionConfig) {
-        for (id, resolution) in other.resolutions {
-            self.resolutions.entry(id).or_insert(resolution);
+    /// Merge another config into this one: each of its resolutions is
+    /// [`add`](Self::add)ed, with the same checks. All or nothing: on a
+    /// conflict this config is left unchanged.
+    pub fn merge(&mut self, other: ResolutionConfig) -> MigrateResult<()> {
+        let mut merged = self.clone();
+        let mut incoming: Vec<Resolution> = other.resolutions.into_values().collect();
+        incoming.sort_by(|a, b| a.migration_id.cmp(&b.migration_id));
+        for resolution in incoming {
+            merged.add(resolution)?;
         }
+        self.resolutions = merged.resolutions;
+        Ok(())
+    }
+
+    /// Check the rules [`add`](Self::add) enforces across the whole config:
+    /// every entry is keyed by its `migration_id`, no resolution is keyed
+    /// by a directory id a `Rename` maps, and no two `Rename`s map the same
+    /// directory. For a config built without `add` (the public
+    /// `resolutions` map edited directly); [`load`](Self::load) and the
+    /// migration engine run it. Fails with
+    /// [`MigrationError::ResolutionConflict`].
+    pub fn check_consistency(&self) -> MigrateResult<()> {
+        let mut keys: Vec<&String> = self.resolutions.keys().collect();
+        keys.sort();
+        for key in keys {
+            let resolution = &self.resolutions[key];
+            if *key != resolution.migration_id {
+                return Err(MigrationError::ResolutionConflict(format!(
+                    "the resolution keyed '{key}' resolves migration '{}'; each entry must be \
+                     keyed by its migration_id, and a migration has one resolution",
+                    resolution.migration_id
+                )));
+            }
+            if let Some(message) = self.overlap_with(resolution) {
+                return Err(MigrationError::ResolutionConflict(message));
+            }
+        }
+        Ok(())
     }
 
     /// Count resolutions by type.
@@ -1109,6 +1146,117 @@ mod tests {
         let err = checksums
             .add(Resolution::accept_checksum("m", "a", "c", "r"))
             .unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+    }
+
+    /// A different `expires_at` makes a resolution differ: refused.
+    #[test]
+    fn add_treats_a_different_expiry_as_a_conflict() {
+        let later = OffsetDateTime::now_utc() + time::Duration::days(1);
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::force_apply("m", "r").with_expiration(later))
+            .unwrap();
+        config
+            .add(Resolution::force_apply("m", "other reason").with_expiration(later))
+            .unwrap();
+        for differing in [
+            Resolution::force_apply("m", "r"),
+            Resolution::force_apply("m", "r").with_expiration(later + time::Duration::days(1)),
+        ] {
+            let err = config.add(differing).unwrap_err();
+            assert!(
+                matches!(err, MigrationError::ResolutionConflict(_)),
+                "{err:?}"
+            );
+        }
+        assert_eq!(config.get("m").unwrap().expires_at, Some(later));
+    }
+
+    /// merge goes through the same checks as add, all or nothing.
+    #[test]
+    fn merge_refuses_conflicts_and_changes_nothing() {
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+
+        let mut fine = ResolutionConfig::new();
+        fine.add(Resolution::skip("a", "r")).unwrap();
+        fine.add(Resolution::rename(
+            "20240101000000",
+            "20230101000000",
+            "same",
+        ))
+        .unwrap();
+        config.merge(fine).unwrap();
+        assert!(config.should_skip("a"));
+
+        let mut overlapping = ResolutionConfig::new();
+        overlapping.add(Resolution::skip("b", "r")).unwrap();
+        overlapping
+            .add(Resolution::skip(
+                "20230101000000",
+                "keyed by the Rename's directory",
+            ))
+            .unwrap();
+        let err = config.merge(overlapping).unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        assert!(!config.has_resolution("b"), "merge must be all or nothing");
+
+        let mut duplicate = ResolutionConfig::new();
+        duplicate
+            .add(Resolution::rename(
+                "20240303000000",
+                "20230101000000",
+                "again",
+            ))
+            .unwrap();
+        let err = config.merge(duplicate).unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+    }
+
+    /// check_consistency finds the conflicts add refuses in a config built
+    /// by editing the public map directly.
+    #[test]
+    fn check_consistency_finds_conflicts_in_an_edited_map() {
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        config.check_consistency().unwrap();
+        config.resolutions.insert(
+            "20230101000000".to_string(),
+            Resolution::skip("20230101000000", "bypassing add"),
+        );
+        let err = config.check_consistency().unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+
+        let mut config = ResolutionConfig::new();
+        config
+            .resolutions
+            .insert("x".to_string(), Resolution::skip("y", "wrong key"));
+        let err = config.check_consistency().unwrap_err();
         assert!(
             matches!(err, MigrationError::ResolutionConflict(_)),
             "{err:?}"

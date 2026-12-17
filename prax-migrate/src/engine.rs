@@ -281,6 +281,11 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
     }
 
     /// Create a new migration engine with resolutions.
+    ///
+    /// `resolutions` is not checked here: [`plan`](Self::plan),
+    /// [`migrate`](Self::migrate) and [`status`](Self::status) run
+    /// [`ResolutionConfig::check_consistency`] first and fail with
+    /// [`MigrationError::ResolutionConflict`] on an inconsistent config.
     pub fn with_resolutions(
         config: MigrationConfig,
         history: H,
@@ -330,7 +335,9 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
         &self.resolutions
     }
 
-    /// Get mutable resolutions.
+    /// Get mutable resolutions. Edits that bypass
+    /// [`ResolutionConfig::add`] are checked when the engine next uses them
+    /// (see [`with_resolutions`](Self::with_resolutions)).
     pub fn resolutions_mut(&mut self) -> &mut ResolutionConfig {
         &mut self.resolutions
     }
@@ -369,6 +376,9 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
     /// only consulted while the event store is still empty, i.e. before the
     /// first event-sourced migration run.
     pub async fn plan(&self, current_schema: &prax_schema::Schema) -> MigrateResult<MigrationPlan> {
+        // Resolutions installed without `add` (`with_resolutions`,
+        // `resolutions_mut`) are checked before they are used.
+        self.resolutions.check_consistency()?;
         let mut plan = MigrationPlan::empty();
 
         // Get applied migrations (event replay preferred; V1 history is the
@@ -518,6 +528,9 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
         &self,
         lock_alive: &(dyn Fn() -> MigrateResult<()> + Send + Sync),
     ) -> MigrateResult<MigrationResult> {
+        // Resolutions installed without `add` (`with_resolutions`,
+        // `resolutions_mut`) are checked before they are used.
+        self.resolutions.check_consistency()?;
         let mut result = MigrationResult {
             applied_count: 0,
             duration_ms: 0,
@@ -821,6 +834,9 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
     /// Resolutions apply as in [`migrate`](Self::migrate): a skipped migration
     /// is not pending, and a renamed one counts as applied under its recorded id.
     pub async fn status(&self) -> MigrateResult<MigrationStatus> {
+        // Resolutions installed without `add` (`with_resolutions`,
+        // `resolutions_mut`) are checked before they are used.
+        self.resolutions.check_consistency()?;
         let events = self.event_store.get_all_events().await?;
         let files = self.file_manager.list_migrations().await?;
 
@@ -1462,6 +1478,51 @@ mod tests {
         let status = engine.status().await.unwrap();
         assert!(status.pending.is_empty(), "{:?}", status.pending);
         assert_eq!(status.total_pending, 0);
+    }
+
+    /// Resolutions installed by `with_resolutions` / `resolutions_mut`
+    /// bypass `add`; the engine checks them before using them, so a
+    /// conflicting config makes migrate, plan and status fail loudly.
+    #[tokio::test]
+    async fn conflicting_resolutions_fail_migrate_plan_and_status() {
+        let temp = tempfile::tempdir().unwrap();
+        write_migration(temp.path(), "20230101000000_a", "SELECT 1;", "").await;
+        let mut engine = MigrationEngine::new(
+            MigrationConfig::new().migrations_dir(temp.path()),
+            StubHistory::default(),
+            InMemoryEventStore::new(),
+        );
+        let resolutions = engine.resolutions_mut();
+        resolutions
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        resolutions.resolutions.insert(
+            "20230101000000".to_string(),
+            Resolution::skip("20230101000000", "bypassing add"),
+        );
+
+        let err = engine.migrate_with_lock_held().await.unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        let err = engine
+            .plan(&prax_schema::Schema::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        let err = engine.status().await.unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
