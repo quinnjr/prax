@@ -1211,6 +1211,21 @@ fn extract_index_diffs(model: &Model) -> Vec<IndexDiff> {
     indexes
 }
 
+/// The first column of `index` (on `model`'s table) whose type prax cannot
+/// manage, with that type.
+fn unmanaged_index_column(model: &Model, index: &IndexDiff) -> Option<(String, String)> {
+    index.columns.iter().find_map(|column| {
+        let field = model
+            .fields
+            .values()
+            .find(|f| !f.is_relation() && field_column_name(f) == column)?;
+        match column_type(field) {
+            ColumnType::Unsupported(sql_type) => Some((column.clone(), sql_type)),
+            ColumnType::Sql(_) => None,
+        }
+    })
+}
+
 /// Structural equality for two index definitions keyed by the same name.
 fn index_def_eq(a: &IndexDiff, b: &IndexDiff) -> bool {
     a.table_name == b.table_name
@@ -1818,6 +1833,12 @@ pub(crate) fn column_type(field: &Field) -> ColumnType {
     };
     match base {
         ColumnType::Sql(sql) if field.is_list() => ColumnType::Sql(format!("{sql}[]")),
+        // Introspection reads an array of a type prax cannot map as
+        // `Unsupported("interval[]")`: keep the list marker so
+        // `String[] @db.Interval` compares equal to it.
+        ColumnType::Unsupported(name) if field.is_list() => {
+            ColumnType::Unsupported(format!("{name}[]"))
+        }
         other => other,
     }
 }
@@ -2024,8 +2045,25 @@ fn diff_models(
     // Diff model-level indexes (@@index / @@unique, keyed by index name).
     // BTreeMap keeps iteration sorted by index name so add/drop ordering
     // (and therefore generated SQL and checksums) is deterministic.
-    let source_indexes = extract_index_diffs(source);
-    let target_indexes = extract_index_diffs(target);
+    // An index covering a column of a type prax cannot manage is managed
+    // on neither side, as the column is not: introspection leaves the
+    // database's out, and the schema's is reported, not created.
+    let mut source_indexes = extract_index_diffs(source);
+    source_indexes.retain(|i| unmanaged_index_column(source, i).is_none());
+    let mut target_indexes = extract_index_diffs(target);
+    target_indexes.retain(|i| match unmanaged_index_column(target, i) {
+        None => true,
+        Some((column, sql_type)) => {
+            warnings.push(format!(
+                "index \"{}\" on \"{}\" covers column \"{column}\" of type `{sql_type}`, \
+                 which prax cannot manage: the index is not created or changed (create it by \
+                 hand, in a migration of its own)",
+                i.name,
+                target.table_name(),
+            ));
+            false
+        }
+    });
 
     // Index identity is its shape — the ordered column list plus uniqueness —
     // NOT its name. An introspected source names an index by its real
@@ -2242,6 +2280,29 @@ fn diff_fields(
     let (source_type, target_type) = match (&source_column, &target_column) {
         (ColumnType::Sql(s), ColumnType::Sql(t)) => (s.clone(), t.clone()),
         (ColumnType::Unsupported(s), ColumnType::Unsupported(t)) if s.eq_ignore_ascii_case(t) => {
+            // The types agree, but prax cannot alter such a column: a
+            // nullability or default change is reported, not applied.
+            let mut changes = Vec::new();
+            if source.is_optional() != target.is_optional() {
+                changes.push(if target.is_optional() {
+                    "nullability (to nullable)"
+                } else {
+                    "nullability (to NOT NULL)"
+                });
+            }
+            if field_default_sql(source).as_deref().map(canonical_default)
+                != field_default_sql(target).as_deref().map(canonical_default)
+            {
+                changes.push("default");
+            }
+            if !changes.is_empty() {
+                warnings.push(format!(
+                    "column \"{table}\".\"{}\" is of type `{s}`, which prax cannot change: \
+                     its {} change is not applied (make it by hand, in a migration of its own)",
+                    field_column_name(target),
+                    changes.join(" and "),
+                ));
+            }
             return None;
         }
         _ => {
@@ -3689,6 +3750,102 @@ mod tests {
                 "{w}"
             );
             assert!(w.contains("TEXT"), "{w}");
+        }
+
+        /// An unsupported list (`String[] @db.Interval`) is the introspected
+        /// `interval[]`: equal, no warning.
+        #[test]
+        fn an_unsupported_list_declared_with_its_native_type_compares_equal() {
+            let source = with_unsupported(BASE, "Doc", "spans", "interval[]");
+            let target = schema("model Doc {\n id Int @id\n spans String[] @db.Interval\n}\n");
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+            // A list is not its element.
+            let source = with_unsupported(BASE, "Doc", "spans", "interval");
+            let target = schema("model Doc {\n id Int @id\n spans String[] @db.Interval\n}\n");
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert_eq!(diff.warnings.len(), 1, "{:?}", diff.warnings);
+        }
+
+        /// A nullability or default change on an unsupported column is not
+        /// applied, and says so.
+        #[test]
+        fn a_nullability_or_default_change_on_an_unsupported_column_warns_without_ddl() {
+            let source = with_unsupported(BASE, "Doc", "span", "interval");
+            for (target, what) in [
+                (
+                    "model Doc {\n id Int @id\n span String? @db.Interval\n}\n",
+                    "nullability",
+                ),
+                (
+                    "model Doc {\n id Int @id\n span String @db.Interval \
+                     @default(dbgenerated(\"'1 day'::interval\"))\n}\n",
+                    "default",
+                ),
+            ] {
+                let diff = SchemaDiffer::new(schema(target))
+                    .with_source(source.clone())
+                    .diff()
+                    .unwrap();
+                assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+                assert_eq!(diff.warnings.len(), 1, "{target}: {:?}", diff.warnings);
+                let w = &diff.warnings[0];
+                assert!(
+                    w.contains("\"Doc\".\"span\"") && w.contains("interval") && w.contains(what),
+                    "{w}"
+                );
+            }
+        }
+
+        /// An index covering an unsupported column is managed on neither
+        /// side: the schema's is not created (a warning says so), the
+        /// database's is not dropped.
+        #[test]
+        fn an_index_on_an_unsupported_column_is_left_alone_with_a_warning() {
+            let mut source = schema(
+                "model Doc {\n id Int @id\n span String\n n Int\n \
+                 @@index([span, n], map: \"doc_span_idx\")\n}\n",
+            );
+            source
+                .models
+                .get_mut("Doc")
+                .unwrap()
+                .fields
+                .get_mut("span")
+                .unwrap()
+                .field_type = FieldType::Unsupported("interval".into());
+            // The database's index is not dropped.
+            let diff = SchemaDiffer::new(schema(
+                "model Doc {\n id Int @id\n span String @db.Interval\n n Int\n}\n",
+            ))
+            .with_source(source.clone())
+            .diff()
+            .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+            // The schema's is not created, and the warning names it.
+            let diff = SchemaDiffer::new(schema(
+                "model Doc {\n id Int @id\n span String @db.Interval\n n Int\n \
+                 @@index([n, span], map: \"doc_n_span_idx\")\n}\n",
+            ))
+            .with_source(source)
+            .diff()
+            .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert_eq!(diff.warnings.len(), 1, "{:?}", diff.warnings);
+            let w = &diff.warnings[0];
+            assert!(
+                w.contains("doc_n_span_idx") && w.contains("\"Doc\"") && w.contains("span"),
+                "{w}"
+            );
         }
 
         #[test]

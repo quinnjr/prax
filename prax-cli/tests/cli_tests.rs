@@ -2201,14 +2201,19 @@ model Native {
             .success();
         let c = p.client().await;
         c.batch_execute(&format!(
-            "ALTER TABLE \"{}\".\"Doc\" ADD COLUMN span interval, ADD COLUMN pos point, \
-             ADD COLUMN spans interval[]",
+            "ALTER TABLE \"{0}\".\"Doc\" ADD COLUMN span interval, ADD COLUMN pos point, \
+             ADD COLUMN spans interval[]; \
+             CREATE INDEX doc_span_idx ON \"{0}\".\"Doc\" (span)",
             p.schema
         ))
         .await
         .unwrap();
+        // The list keeps its marker (`interval[]`), and the index on the
+        // unmappable column is left alone on both sides, with a warning.
         p.schema_file(
-            "model Doc {\n    id   Int     @id @auto\n    span String  @db.Interval\n    note String?\n}\n",
+            "model Doc {\n    id    Int       @id @auto\n    span  String?   @db.Interval\n    \
+             spans String[]? @db.Interval\n    note  String?\n    \
+             @@index([span], map: \"doc_span_idx\")\n}\n",
         );
         p.prax(&["migrate", "dev", "--name", "note", "--skip-seed"])
             .assert()
@@ -2217,15 +2222,44 @@ model Native {
         assert_eq!(dirs.len(), 2, "{dirs:?}");
         let up = fs::read_to_string(dirs[1].join("up.sql")).unwrap();
         assert!(up.contains("ADD COLUMN \"note\""), "{up}");
-        assert!(!up.contains("span") && !up.contains("pos"), "{up}");
+        let statements: String = up.lines().filter(|l| !l.starts_with("--")).collect();
+        assert!(
+            !statements.contains("span") && !statements.contains("pos"),
+            "{up}"
+        );
+        assert!(!up.contains("\"spans\""), "{up}");
         for _ in 0..2 {
-            p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+            let out = p
+                .prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
                 .assert()
                 .success()
                 .stdout(predicate::str::contains(
                     "No changes: the database already matches the schema",
-                ));
+                ))
+                .get_output()
+                .clone();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                text.contains("index \"doc_span_idx\"") && text.contains("cannot manage"),
+                "{text}"
+            );
+            assert!(!text.contains("spans"), "{text}");
         }
+        assert!(p.table_exists("Doc").await);
+        let c = p.client().await;
+        let indexes: i64 = c
+            .query_one(
+                "SELECT count(*) FROM pg_indexes WHERE schemaname = $1 AND indexname = 'doc_span_idx'",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(indexes, 1);
         p.schema_file(
             "model Doc {\n    id   Int     @id @auto\n    span String\n    note String?\n}\n",
         );
