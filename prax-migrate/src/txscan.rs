@@ -2,7 +2,8 @@
 //!
 //! A transactional step runs inside a transaction that prax opens, together
 //! with the step's `StepApplied` event. A `BEGIN`, `START TRANSACTION`,
-//! `COMMIT`, `ROLLBACK`, `ABORT` or `END` statement in it would end or
+//! `COMMIT`, `ROLLBACK`, `ABORT`, `END` or `PREPARE TRANSACTION` statement
+//! in it would end or
 //! nest that transaction and break the step's atomicity, so such steps are
 //! refused when the migration is loaded.
 //!
@@ -15,11 +16,14 @@
 //! - dollar-quoted bodies (`$$...$$`, `$tag$...$tag$`), so PL/pgSQL
 //!   `BEGIN ... END` blocks in function bodies and `DO` blocks never count,
 //! - comments (`-- ...` and nested `/* ... */`),
-//! - `BEGIN ... END` blocks opened by a `BEGIN` that is not the first word of
-//!   its statement: SQL-standard function bodies (`CREATE FUNCTION ...
-//!   BEGIN ATOMIC ... END`) and other dialects' procedure and trigger bodies,
-//!   whose inner `;` do not end the statement,
+//! - `BEGIN ... END` blocks: SQL-standard function bodies (`BEGIN ATOMIC
+//!   ... END`) and, in a `CREATE [OR REPLACE] FUNCTION / PROCEDURE /
+//!   TRIGGER / EVENT` statement, other dialects' routine bodies, whose inner
+//!   `;` do not end the statement. Any other `BEGIN` that is not the first
+//!   word of its statement is an identifier (`ADD COLUMN begin date`),
 //! - `CASE ... END` expressions.
+//!
+//! `AS end`, `t.end` and `t.begin` are names, never block keywords.
 
 /// The first top-level transaction-control statement in `sql` (see the
 /// module docs), as its keyword(s) in upper case, or `None`.
@@ -30,18 +34,23 @@ pub(crate) fn transaction_control_statement(sql: &str) -> Option<&'static str> {
     let mut depth = 0usize;
     // The next token is the first of a top-level statement.
     let mut at_start = true;
+    // The current top-level statement defines a routine (function,
+    // procedure, trigger, event), whose body a bare `BEGIN` may open.
+    let mut in_routine = false;
     let mut i = 0;
     while i < tokens.len() {
         let token = &tokens[i];
+        let prev = i.checked_sub(1).map(|p| &tokens[p]);
         i += 1;
         let word = match token {
             Token::Semicolon => {
                 if depth == 0 {
                     at_start = true;
+                    in_routine = false;
                 }
                 continue;
             }
-            Token::Other => {
+            Token::Dot | Token::Other => {
                 at_start = false;
                 continue;
             }
@@ -66,21 +75,40 @@ pub(crate) fn transaction_control_statement(sql: &str) -> Option<&'static str> {
                     return Some("END");
                 }
                 "START" => {
-                    if matches!(tokens.get(i), Some(Token::Word(w)) if w == "TRANSACTION") {
+                    if next_word_is(&tokens, i, "TRANSACTION") {
                         return Some("START TRANSACTION");
                     }
+                }
+                "PREPARE" => {
+                    if next_word_is(&tokens, i, "TRANSACTION") {
+                        return Some("PREPARE TRANSACTION");
+                    }
+                }
+                "CREATE" => {
+                    in_routine = defines_routine(&tokens[i..]);
                 }
                 _ => {}
             }
             continue;
         }
+        // `t.begin` / `t.end` / `AS end` name a column or an alias.
+        let is_name =
+            matches!(prev, Some(Token::Dot)) || matches!(prev, Some(Token::Word(w)) if w == "AS");
+        if is_name {
+            continue;
+        }
         match word {
-            // A `BEGIN` that does not start its statement opens a body:
-            // `CREATE FUNCTION ... BEGIN ATOMIC ... END` (SQL-standard
-            // function bodies; `ATOMIC` is just the next word), or another
-            // dialect's procedure / trigger body. Nested `BEGIN`s inside a
-            // body (at any position) open nested blocks.
-            "BEGIN" | "CASE" => {
+            // A `BEGIN` that does not start its statement opens a body when
+            // it is `BEGIN ATOMIC` (SQL-standard function bodies), when it
+            // is in a routine definition (another dialect's procedure,
+            // trigger or event body), or when it is nested in a body.
+            // Anywhere else (`ADD COLUMN begin date`) it is an identifier.
+            "BEGIN" => {
+                if depth > 0 || in_routine || next_word_is(&tokens, i, "ATOMIC") {
+                    depth += 1;
+                }
+            }
+            "CASE" => {
                 depth += 1;
             }
             "END" => {
@@ -107,11 +135,53 @@ pub(crate) fn transaction_control_statement(sql: &str) -> Option<&'static str> {
     None
 }
 
+/// Whether `tokens[i]` is the word `expected`.
+fn next_word_is(tokens: &[Token], i: usize, expected: &str) -> bool {
+    matches!(tokens.get(i), Some(Token::Word(w)) if w == expected)
+}
+
+/// Whether the statement after its leading `CREATE` (`rest`) defines a
+/// routine: `CREATE [OR REPLACE] [CONSTRAINT] FUNCTION | PROCEDURE |
+/// TRIGGER | EVENT`, allowing a MySQL `DEFINER = ...` clause before the
+/// kind.
+fn defines_routine(rest: &[Token]) -> bool {
+    let mut in_definer = false;
+    for token in rest {
+        match token {
+            Token::Word(w) => match w.as_str() {
+                "FUNCTION" | "PROCEDURE" | "TRIGGER" | "EVENT" => {
+                    return true;
+                }
+                "OR" | "REPLACE" | "CONSTRAINT" => {}
+                "DEFINER" => {
+                    in_definer = true;
+                }
+                _ => {
+                    if !in_definer {
+                        return false;
+                    }
+                }
+            },
+            Token::Semicolon => {
+                return false;
+            }
+            Token::Dot | Token::Other => {
+                if !in_definer {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     /// A bare word (keyword or unquoted identifier), upper-cased.
     Word(String),
     Semicolon,
+    /// `.`, so `t.begin` / `t.end` are known to be column names.
+    Dot,
     /// Anything else: punctuation, numbers, strings, quoted identifiers,
     /// dollar-quoted bodies.
     Other,
@@ -142,6 +212,9 @@ fn tokenize(sql: &str) -> Vec<Token> {
             i = skip_block_comment(bytes, i);
         } else if b == b';' {
             tokens.push(Token::Semicolon);
+            i += 1;
+        } else if b == b'.' {
+            tokens.push(Token::Dot);
             i += 1;
         } else if b == b'\'' {
             i = skip_quoted(bytes, i, b'\'', false);
@@ -376,6 +449,65 @@ mod tests {
         assert_eq!(tc("SAVEPOINT s; RELEASE SAVEPOINT s;"), None);
         assert_eq!(tc("SELECT $1, a$b$ FROM t; SELECT 1;"), None);
         assert_eq!(tc("SELECT CASE WHEN a THEN 'end' END FROM t;"), None);
+    }
+
+    #[test]
+    fn begin_as_an_identifier_does_not_open_a_block() {
+        // `begin` is not reserved in PostgreSQL: a column may be named so.
+        assert_eq!(
+            tc("ALTER TABLE t ADD COLUMN begin date; COMMIT;"),
+            Some("COMMIT")
+        );
+        assert_eq!(
+            tc("CREATE TABLE t (begin date, x int); ROLLBACK;"),
+            Some("ROLLBACK")
+        );
+        assert_eq!(
+            tc("SELECT begin FROM t; SELECT t.begin FROM t; END;"),
+            Some("END")
+        );
+        assert_eq!(tc("ALTER TABLE t ADD COLUMN begin date;"), None);
+    }
+
+    #[test]
+    fn begin_opens_a_block_only_in_routines_or_as_begin_atomic() {
+        // `BEGIN ATOMIC` anywhere, and `BEGIN` in a routine definition.
+        assert_eq!(
+            tc(
+                "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC \
+                SELECT 1; END; COMMIT;"
+            ),
+            Some("COMMIT")
+        );
+        assert_eq!(
+            tc("CREATE OR REPLACE PROCEDURE p() BEGIN SELECT 1; END; SELECT 2;"),
+            None
+        );
+        assert_eq!(
+            tc("CREATE CONSTRAINT TRIGGER trg AFTER INSERT ON t BEGIN SELECT 1; END; SELECT 2;"),
+            None
+        );
+    }
+
+    #[test]
+    fn prepare_transaction_is_found() {
+        assert_eq!(
+            tc("CREATE TABLE t (id INT); PREPARE TRANSACTION 'x';"),
+            Some("PREPARE TRANSACTION")
+        );
+        assert_eq!(tc("prepare transaction 'x';"), Some("PREPARE TRANSACTION"));
+        // A prepared statement is not transaction control.
+        assert_eq!(tc("PREPARE q AS SELECT 1; EXECUTE q;"), None);
+    }
+
+    #[test]
+    fn end_as_an_alias_inside_a_body_does_not_close_it() {
+        let sql = "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC \
+                   SELECT 1 AS end; SELECT t.end FROM t; END; SELECT 2;";
+        assert_eq!(tc(sql), None);
+        let then_commit = "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC \
+                           SELECT 1 AS end; END; COMMIT;";
+        assert_eq!(tc(then_commit), Some("COMMIT"));
     }
 
     #[test]
