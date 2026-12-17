@@ -178,7 +178,7 @@ not parse is reported with its file and line (and not read).
 | Code | Meaning |
 |------|---------|
 | 0    | Success |
-| 1    | General error |
+| 1    | General error, including a read of the database that gave up behind another session's lock on a table (`migrate dev`/`diff` and `db pull` name the table; nothing was written, run the command again once the lock is released) |
 | 2    | Configuration error (`prax.toml`, `.env`, an unset `${VAR}`) |
 | 3    | Schema validation error (the schema does not parse or validate) |
 | 4    | Database connection error (no server answered, or it refused the connection: wrong password, missing database, too many connections) |

@@ -67,9 +67,11 @@ pub enum CliError {
     FeatureUnavailable(String),
 
     /// Reading the database gave up behind another session's lock on a
-    /// table (the introspection session's `lock_timeout`); the message
-    /// names the tables. Distinct from [`CliError::Database`] so a caller
-    /// with a fallback read (`db pull`) does not wait on the lock again.
+    /// table (the introspection session's `lock_timeout`, SQLSTATE 55P03);
+    /// the message names the tables. Distinct from [`CliError::Database`]
+    /// so a caller with a fallback read (`db pull`) does not wait on the
+    /// lock again. Exits with 1 (the general code), as the README
+    /// documents: the server answered, so it is no connection error (4).
     #[error("Database error: {0}")]
     #[diagnostic(code(prax::database_locked))]
     Locked(String),
@@ -221,5 +223,14 @@ mod tests {
         for (err, code) in cases {
             assert_eq!(err.exit_code(), code, "{err:?}");
         }
+        // A read that gave up behind another session's lock is no
+        // connection error (the server answered): the README says it ends
+        // with 1.
+        let readme = include_str!("../README.md");
+        let general = readme
+            .lines()
+            .find(|l| l.starts_with("| 1 "))
+            .expect("exit code 1 row");
+        assert!(general.contains("lock"), "{general}");
     }
 }
