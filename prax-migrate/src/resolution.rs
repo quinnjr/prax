@@ -126,7 +126,11 @@ impl ResolutionConfig {
     }
 
     /// Save resolutions to file.
+    ///
+    /// Refuses, writing nothing, a config that fails
+    /// [`check_consistency`](Self::check_consistency).
     pub async fn save(&self, path: impl AsRef<Path>) -> MigrateResult<()> {
+        self.check_consistency()?;
         let path = path.as_ref();
 
         // Ensure parent directory exists
@@ -413,6 +417,10 @@ impl ResolutionConfig {
     /// Merge another config into this one: each of its resolutions is
     /// [`add`](Self::add)ed, with the same checks. All or nothing: on a
     /// conflict this config is left unchanged.
+    ///
+    /// Entries are re-keyed by their `migration_id` (the keys of `other`'s
+    /// map are ignored), so an entry `other` holds under a mis-matched key
+    /// is normalised rather than copied under that key.
     pub fn merge(&mut self, other: ResolutionConfig) -> MigrateResult<()> {
         let mut merged = self.clone();
         let mut incoming: Vec<Resolution> = other.resolutions.into_values().collect();
@@ -1227,6 +1235,31 @@ mod tests {
             matches!(err, MigrationError::ResolutionConflict(_)),
             "{err:?}"
         );
+    }
+
+    /// save refuses to write an inconsistent config (and writes nothing).
+    #[tokio::test]
+    async fn save_refuses_an_inconsistent_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolutions.toml");
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        config.resolutions.insert(
+            "20230101000000".to_string(),
+            Resolution::skip("20230101000000", "bypassing add"),
+        );
+        let err = config.save(&path).await.unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        assert!(!path.exists());
     }
 
     /// check_consistency finds the conflicts add refuses in a config built

@@ -61,7 +61,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `MigrateResult<()>` and adds through the same checks, all or nothing
   (it used to keep existing entries and skip the checks). The new
   `ResolutionConfig::check_consistency` applies these rules to a whole
-  config; `MigrationEngine::plan`, `migrate` and `status` run it first, so
+  config; `ResolutionConfig::save` refuses to write a config that fails it,
+  and `MigrationEngine::plan`, `migrate` and `status` run it first, so
   resolutions installed with `with_resolutions` or `resolutions_mut` cannot
   bypass them.
 - **migrate**: `ResolutionWarning::BaselineNotFound` and
