@@ -191,7 +191,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: a migration renamed by a `Rename` resolution is now applied
   and baselined under the id the resolution records, so the next deploy no
   longer runs it again. `PgMigrator::accept_checksum`, `resolve` and the
-  rollbacks accept its directory's id or its recorded id; an id that more
+  rollbacks, and the new `PgMigrator::history_of` (used by `prax migrate
+  history --migration`), accept its directory's id or its recorded id; an id that more
   than one file maps to is refused as an ambiguous configuration.
   `Resolution::rename`'s parameters are now named `recorded_id` and
   `file_id` (same order), and the `Rename` docs say which is which.

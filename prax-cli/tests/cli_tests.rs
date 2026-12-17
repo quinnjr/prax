@@ -1007,6 +1007,42 @@ mod migrate_e2e {
         p.teardown().await;
     }
 
+    /// `history --migration` takes a renamed migration's directory id as
+    /// well as the id its `Rename` resolution records it under.
+    #[tokio::test]
+    async fn history_accepts_a_renamed_migrations_directory_id() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.migration(
+            "20260202000000_two",
+            &[(
+                "up.sql",
+                &format!("CREATE TABLE \"{}\".t2 (id INT);", p.schema),
+            )],
+        );
+        let mut resolutions = prax_migrate::ResolutionConfig::new();
+        resolutions
+            .add(prax_migrate::Resolution::rename(
+                "20260101000000",
+                "20260202000000",
+                "renumbered",
+            ))
+            .unwrap();
+        resolutions
+            .save(&p.dir.path().join("prax/migrations/resolutions.toml"))
+            .await
+            .unwrap();
+        p.prax(&["migrate", "deploy"]).assert().success();
+
+        for id in ["20260101000000", "20260202000000", "20260202000000_two"] {
+            p.prax(&["migrate", "history", "--migration", id])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains("Applied 20260101000000"));
+        }
+        p.teardown().await;
+    }
+
     #[tokio::test]
     async fn resolve_marks_applied() {
         let Some(url) = e2e_url() else { return };

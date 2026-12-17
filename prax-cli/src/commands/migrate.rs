@@ -663,16 +663,14 @@ async fn run_history(args: crate::cli::MigrateHistoryArgs) -> CliResult<()> {
     }
     output::newline();
 
-    let events = migrator.history().await.map_err(cli_migrate_error)?;
+    // A renamed migration is found by its directory id or its recorded id.
+    let events = match &args.migration {
+        Some(id) => migrator.history_of(id).await,
+        None => migrator.history().await,
+    }
+    .map_err(cli_migrate_error)?;
     let mut shown = 0;
-    let wanted = args
-        .migration
-        .as_deref()
-        .map(prax_migrate::normalize_migration_id);
-    for event in events
-        .iter()
-        .filter(|e| wanted.as_deref().is_none_or(|m| e.migration_id == m))
-    {
+    for event in &events {
         shown += 1;
         output::list_item(&format!(
             "{} {:?} {}{}",
@@ -878,6 +876,13 @@ mod pg {
 
         pub async fn history(
             &self,
+        ) -> prax_migrate::MigrateResult<Vec<prax_migrate::MigrationEvent>> {
+            unreachable!("Unsupported is never constructed")
+        }
+
+        pub async fn history_of(
+            &self,
+            _: &str,
         ) -> prax_migrate::MigrateResult<Vec<prax_migrate::MigrationEvent>> {
             unreachable!("Unsupported is never constructed")
         }

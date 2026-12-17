@@ -701,6 +701,17 @@ impl PgMigrator {
         Ok(Vec::new())
     }
 
+    /// The events of migration `id`, oldest first. `id` is a migration id
+    /// or directory name and, for a migration renamed by a `Rename`
+    /// resolution, either its directory's id or the id it is recorded
+    /// under (as [`resolve`](Self::resolve) takes it). Read-only.
+    pub async fn history_of(&self, id: &str) -> MigrateResult<Vec<MigrationEvent>> {
+        let recorded = self.recorded_id(&normalize_migration_id(id)).await?;
+        let mut events = self.history().await?;
+        events.retain(|e| e.migration_id == recorded);
+        Ok(events)
+    }
+
     /// Record an operator's decision about migration `id` as a `Resolved`
     /// event, without running anything.
     ///
