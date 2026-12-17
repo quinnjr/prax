@@ -117,8 +117,10 @@ pub fn read_dotenv(path: &Path) -> Option<DotenvFile> {
     Some(parse_dotenv(path, &content))
 }
 
-/// Parse `.env` content read from `path` (used in messages).
+/// Parse `.env` content read from `path` (used in messages). A UTF-8 byte
+/// order mark at the start is skipped.
 fn parse_dotenv(path: &Path, content: &str) -> DotenvFile {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let lines = logical_lines(content);
     let items: Vec<_> = dotenvy::from_read_iter(content.as_bytes()).collect();
     // `lines` mirrors how dotenvy splits the file; if the two ever
@@ -299,6 +301,21 @@ fn logical_lines(content: &str) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A UTF-8 byte order mark (as some Windows editors write) is not part
+    /// of the first variable's name.
+    #[test]
+    fn a_byte_order_mark_is_ignored() {
+        let file = parse_dotenv(
+            Path::new(".env"),
+            "\u{feff}DATABASE_URL=postgres://u@h/d\nOTHER=1\n",
+        );
+        assert!(file.issues.is_empty(), "{:?}", file.issues);
+        assert_eq!(file.value("DATABASE_URL"), Some("postgres://u@h/d"));
+        assert_eq!(file.entries[0].line, Some(1));
+        assert_eq!(file.value("OTHER"), Some("1"));
+        assert_eq!(file.entries[1].line, Some(2));
+    }
 
     #[test]
     fn dotenv_values_are_read_and_the_last_assignment_wins() {

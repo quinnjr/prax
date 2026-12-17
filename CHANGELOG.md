@@ -495,6 +495,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   'b'::text`, `nextval(...)`, `lower('X'::text)`) are read back whole as
   `dbgenerated(...)`; a `::` is a cast only when a type name is all that
   follows it.
+- **cli**: a UTF-8 byte order mark at the start of `.env` is skipped instead
+  of making its first line unparseable.
 
 ## [0.15.0] - 2026-12-12
 
