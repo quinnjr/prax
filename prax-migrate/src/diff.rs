@@ -2439,15 +2439,19 @@ fn pair_indexes(
     take(&mut sources, &mut targets, |s, t| {
         s.name == t.name && same(s, t)
     });
-    let mut renames: Vec<IndexChange> = take(&mut sources, &mut targets, same)
+    // Identical under another name: renamed when the schema names it,
+    // else kept under the database's name.
+    let (explicit, mut kept): (Vec<_>, Vec<_>) = take(&mut sources, &mut targets, same)
         .into_iter()
-        .filter(|(old, new)| new.explicit_name && old.name != new.name)
+        .filter(|(old, new)| old.name != new.name)
+        .partition(|(_, new)| new.explicit_name);
+    let mut renames: Vec<IndexChange> = explicit
+        .into_iter()
         .map(|(old, new)| IndexChange {
             old: old.clone(),
             new: new.clone(),
         })
         .collect();
-    renames.sort_by(|a, b| a.new.name.cmp(&b.new.name));
     let mut changes: Vec<IndexChange> = take(&mut sources, &mut targets, |s, t| s.name == t.name)
         .into_iter()
         .chain(take(&mut sources, &mut targets, |s, t| {
@@ -2462,6 +2466,30 @@ fn pair_indexes(
 
     let adds: Vec<IndexDiff> = targets.into_iter().flatten().cloned().collect();
     let drops: Vec<IndexDiff> = sources.into_iter().flatten().cloned().collect();
+
+    // A kept index holding a name another index takes (a rename's, a new
+    // or recreated one's) is renamed to the schema's name for it first,
+    // which may free a name in turn.
+    let mut wanted: HashSet<String> = renames
+        .iter()
+        .map(|r| r.new.name.clone())
+        .chain(adds.iter().map(|a| a.name.clone()))
+        .chain(
+            changes
+                .iter()
+                .filter(|c| c.old.name != c.new.name)
+                .map(|c| c.new.name.clone()),
+        )
+        .collect();
+    while let Some(i) = kept.iter().position(|(old, _)| wanted.contains(&old.name)) {
+        let (old, new) = kept.remove(i);
+        wanted.insert(new.name.clone());
+        renames.push(IndexChange {
+            old: old.clone(),
+            new: new.clone(),
+        });
+    }
+    renames.sort_by(|a, b| a.new.name.cmp(&b.new.name));
     (adds, drops, changes, renames)
 }
 
@@ -5432,6 +5460,53 @@ mod tests {
                 vec![("N".to_string(), "M".to_string())]
             );
             assert_eq!(pair(&source, &target), (vec!["N".into()], none(), vec![]));
+        }
+
+        /// The database has `foo(x)` and `bar(y)`; the schema names the
+        /// index on `x` `bar` and leaves the one on `y` its derived name.
+        /// `bar(y)` would keep its name, so `foo` could not take it: `bar`
+        /// is renamed to its derived name first. The same goes for a new
+        /// index that wants a name a kept one holds.
+        #[test]
+        fn a_name_a_kept_index_holds_is_freed_first() {
+            let on = |name: &str, column: &str| IndexDiff::new(name, "t", vec![column.into()]);
+            let source = [on("foo", "x"), on("bar", "y")];
+            let target = [named(on("bar", "x")), on("idx_t_y", "y")];
+            assert_eq!(
+                renames(&source, &target),
+                vec![
+                    ("foo".to_string(), "bar".to_string()),
+                    ("bar".to_string(), "idx_t_y".to_string()),
+                ]
+            );
+            assert_eq!(pair(&source, &target), (none(), none(), vec![]));
+
+            // A new index wants the name.
+            let source = [on("bar", "y")];
+            let target = [named(on("bar", "z")), on("idx_t_y", "y")];
+            assert_eq!(
+                renames(&source, &target),
+                vec![("bar".to_string(), "idx_t_y".to_string())]
+            );
+            assert_eq!(pair(&source, &target), (vec!["bar".into()], none(), vec![]));
+
+            // And the SQL renames `bar` out of the way before `foo` takes
+            // the name.
+            let source = [on("foo", "x"), on("bar", "y")];
+            let target = [named(on("bar", "x")), on("idx_t_y", "y")];
+            let (_, _, _, rename_indexes) = pair_indexes(&source, &target, &CanonicalForms::new());
+            let mut diff = SchemaDiff::default();
+            diff.alter_models.push(ModelAlterDiff {
+                name: "T".into(),
+                table_name: "t".into(),
+                rename_indexes,
+                ..Default::default()
+            });
+            assert_eq!(
+                crate::sql::PostgresSqlGenerator.generate(&diff).up,
+                "ALTER INDEX \"bar\" RENAME TO \"idx_t_y\";\n\n\
+                 ALTER INDEX \"foo\" RENAME TO \"bar\";"
+            );
         }
 
         fn none() -> Vec<String> {

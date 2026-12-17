@@ -4781,6 +4781,34 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The database has `foo(x)` and `bar(y)`; the schema names the index
+    /// on `x` `bar` and leaves the one on `y` its derived name: `bar` is
+    /// renamed out of the way first, and the next `dev` is a no-op.
+    #[tokio::test]
+    async fn a_name_held_by_a_kept_index_is_freed_first() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |attrs: &str| {
+            format!("model T {{\n  id Int @id @auto\n  x  Int\n  y  Int\n{attrs}}}\n")
+        };
+        p.schema_file(&schema(
+            "  @@index([x], map: \"foo\")\n  @@index([y], map: \"bar\")\n",
+        ));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file(&schema("  @@index([x], map: \"bar\")\n  @@index([y])\n"));
+        p.prax(&["migrate", "dev", "--name", "rename", "--skip-seed"])
+            .assert()
+            .success();
+        let defs = index_defs(&p).await;
+        assert!(defs["bar"].ends_with("(x)"), "{defs:#?}");
+        assert!(defs["idx_T_y"].ends_with("(y)"), "{defs:#?}");
+        assert!(!defs.contains_key("foo"), "{defs:#?}");
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// A `@@unique` without `where:` is a UNIQUE constraint whether its
     /// table is created or altered (`NULLS NOT DISTINCT` too), and a
     /// database that has it as a plain unique index does not change.
