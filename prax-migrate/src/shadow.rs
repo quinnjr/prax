@@ -511,6 +511,8 @@ impl Drop for ShadowDatabase {
     /// deadlock one), and this waits for it, for at most 10 seconds
     /// (connect plus drop) whatever `timeout_seconds` is. On failure or
     /// timeout a warning names the database, which may be left behind.
+    // Without the `postgres` feature nothing follows the early return.
+    #[cfg_attr(not(feature = "postgres"), allow(clippy::needless_return))]
     fn drop(&mut self) {
         if !self.config.auto_cleanup || self.state() != ShadowState::Ready {
             return;

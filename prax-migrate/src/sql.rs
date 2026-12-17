@@ -154,12 +154,13 @@ impl PostgresSqlGenerator {
         let ts_pre = timescale_sql::pre(&diff.timescale);
         let ts_post = timescale_sql::post(&diff.timescale);
 
-        // Create extensions first (they provide types used by tables)
+        // Create extensions first (they provide types used by tables). The
+        // down never drops one: `IF NOT EXISTS` may have found it installed,
+        // and other objects (or other migrations) may use it. Leaving it
+        // installed is harmless, so it does not make the migration
+        // irreversible either.
         for ext in &diff.create_extensions {
             up.push(self.create_extension(ext));
-            // No CASCADE: whatever still uses the extension's types makes the
-            // rollback fail loudly instead of being dropped silently.
-            down.undo(format!("DROP EXTENSION IF EXISTS \"{}\";", ext.name));
         }
 
         // Drop extensions: their schema and version are not known here.
@@ -913,6 +914,17 @@ impl MySqlGenerator {
                 }
             }
 
+            // An added foreign key makes MySQL create an index for it unless
+            // one already supports it; see `alter_table_steps`.
+            for fk in &alter.add_foreign_keys {
+                warnings.push(format!(
+                    "Adding foreign key '{}' to table '{}': MySQL creates an index for it \
+                     unless an existing index supports it, which a rollback cannot tell \
+                     apart, so this migration gets no down.sql",
+                    fk.constraint_name, alter.table_name
+                ));
+            }
+
             for step in self.alter_table_steps(alter) {
                 down.record(&step);
                 up.push(step.up);
@@ -1154,13 +1166,13 @@ impl MySqlGenerator {
                 clause.push_str(&format!(" ON UPDATE {}", action));
             }
             clause.push(';');
-            stmts.push(Paired::reversible(
-                clause,
-                format!(
-                    "ALTER TABLE `{}` DROP FOREIGN KEY `{}`;",
-                    table, fk.constraint_name
-                ),
-            ));
+            // Irreversible: unless an index on the table already supports
+            // the foreign key, MySQL creates one (named after the
+            // constraint), and `DROP FOREIGN KEY` leaves it behind. Whether
+            // one did depends on indexes the diff does not see, and MySQL
+            // has no `DROP INDEX IF EXISTS`, so no down can undo exactly
+            // what this did.
+            stmts.push(Paired::irreversible(clause));
         }
 
         stmts
@@ -4675,7 +4687,8 @@ mod tests {
         let diff = down_order_diff();
         let pg = PostgresSqlGenerator.generate(&diff).down;
         assert!(pg.contains("DROP TYPE"), "{pg}");
-        assert!(pg.contains("DROP EXTENSION"), "{pg}");
+        // The extension is never dropped (see `down_never_drops_an_extension`).
+        assert!(!pg.contains("DROP EXTENSION"), "{pg}");
         assert_down_order(
             "postgres",
             &pg,
@@ -4685,7 +4698,6 @@ mod tests {
                 "DROP TABLE IF EXISTS \"orders\"",
                 "DROP TABLE IF EXISTS \"users\"",
                 "DROP TYPE",
-                "DROP EXTENSION",
             ],
         );
         let duck = DuckDbSqlGenerator.generate(&diff).down;
@@ -5726,14 +5738,17 @@ mod down_inverse_tests {
 
     #[test]
     fn mysql_down_inverts_reversible_changes_and_refuses_irreversible_ones() {
-        let sql = MySqlGenerator.generate(&create_and_alter_mix());
+        // Without the added foreign key, the column and the new table are
+        // undone.
+        let mut mix = create_and_alter_mix();
+        for alter in &mut mix.alter_models {
+            alter.add_foreign_keys.clear();
+        }
+        let sql = MySqlGenerator.generate(&mix);
         assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
-        // MySQL's alter emits no index for an existing table; the FK and the
-        // column are undone, then the new table.
         assert_eq!(
             statements(&sql.down, "\n\n"),
             vec![
-                "ALTER TABLE `users` DROP FOREIGN KEY `users_tag_id_fkey`;",
                 "ALTER TABLE `users` DROP COLUMN `tag_id`;",
                 "DROP TABLE IF EXISTS `tags`;",
             ]
@@ -5746,6 +5761,78 @@ mod down_inverse_tests {
             assert!(sql.down.is_empty(), "{needle}: {}", sql.down);
             assert!(!sql.irreversible.is_empty(), "{needle}");
         }
+    }
+
+    /// MySQL creates an index for a foreign key added to an existing table
+    /// (named after the constraint) unless an index on the table already
+    /// supports it, which the diff cannot tell. Dropping only the constraint
+    /// would leave that index behind, so the added foreign key has no down:
+    /// it is irreversible, with a warning saying why.
+    #[test]
+    fn mysql_added_foreign_key_is_irreversible() {
+        let sql = MySqlGenerator.generate(&create_and_alter_mix());
+        assert!(sql.down.is_empty(), "{}", sql.down);
+        assert_eq!(sql.irreversible.len(), 1, "{:?}", sql.irreversible);
+        assert!(
+            sql.irreversible[0].contains("ADD CONSTRAINT `users_tag_id_fkey` FOREIGN KEY"),
+            "{:?}",
+            sql.irreversible
+        );
+        assert!(
+            sql.warnings
+                .iter()
+                .any(|w| w.contains("users_tag_id_fkey") && w.contains("index")),
+            "{:?}",
+            sql.warnings
+        );
+        // A foreign key in a new table goes with the table.
+        let diff = SchemaDiff {
+            create_models: create_and_alter_mix().create_models,
+            ..Default::default()
+        };
+        assert!(!diff.create_models.is_empty());
+        let sql = MySqlGenerator.generate(&diff);
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        assert!(!sql.down.is_empty());
+    }
+
+    /// The down of a migration that installs an extension never drops it
+    /// (other objects, and other migrations, may use it), and the extension
+    /// does not make the rest of the migration irreversible.
+    #[test]
+    fn down_never_drops_an_extension() {
+        let mut diff = SchemaDiff::default();
+        diff.create_extensions.push(ExtensionDiff {
+            name: "pgcrypto".to_string(),
+            schema: None,
+            version: None,
+        });
+        let only = PostgresSqlGenerator.generate(&diff);
+        assert!(
+            only.up.contains("CREATE EXTENSION IF NOT EXISTS"),
+            "{}",
+            only.up
+        );
+        assert!(only.down.is_empty(), "{}", only.down);
+        assert!(only.irreversible.is_empty(), "{:?}", only.irreversible);
+
+        diff.create_models.push(model("fresh"));
+        let with_table = PostgresSqlGenerator.generate(&diff);
+        assert!(
+            with_table.irreversible.is_empty(),
+            "{:?}",
+            with_table.irreversible
+        );
+        assert!(
+            !with_table.down.contains("EXTENSION"),
+            "{}",
+            with_table.down
+        );
+        assert!(
+            with_table.down.contains("DROP TABLE IF EXISTS \"fresh\""),
+            "{}",
+            with_table.down
+        );
     }
 
     #[test]
