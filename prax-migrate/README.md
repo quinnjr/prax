@@ -171,7 +171,7 @@ plain batch, with session state reset between steps, so it predicts deploy
 failures (for example `CREATE INDEX CONCURRENTLY` in a transactional step).
 The base must be a `postgres://` URL. `auto_cleanup` drops a shadow still
 `Ready` when it is dropped, waiting at most 10 seconds (on timeout a warning
-names the database left behind). `timeout_seconds` is the connect timeout;
+names the database, which may be left behind). `timeout_seconds` is the connect timeout;
 like deploy, shadow connections have no statement timeout unless you set one
 with `with_statement_timeout`.
 

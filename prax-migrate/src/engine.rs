@@ -449,8 +449,8 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
                             plan.warnings.push(format!(
                                 "Migration '{}' has been modified since it was applied \
                                  (recorded checksum {}, file now {}). If the change is \
-                                 intended, accept it with an `AcceptChecksum` entry for it to \
-                                 resolutions.toml or, on PostgreSQL, `prax migrate resolve \
+                                 intended, accept it by adding an `AcceptChecksum` entry for it to \
+                                 resolutions.toml or, on PostgreSQL, with `prax migrate resolve \
                                  --checksum {}` (`PgMigrator::accept_checksum`)",
                                 file.id, record_checksum, file.checksum, file.id
                             ));
@@ -1336,12 +1336,12 @@ mod tests {
             .find(|w| w.contains("modified since it was applied"))
             .expect("a checksum warning");
         assert!(
-            warning.contains("an `AcceptChecksum` entry for it to resolutions.toml"),
+            warning.contains("by adding an `AcceptChecksum` entry for it to resolutions.toml"),
             "{warning}"
         );
         assert!(
             warning.contains(
-                "on PostgreSQL, `prax migrate resolve --checksum 20240101000000` \
+                "on PostgreSQL, with `prax migrate resolve --checksum 20240101000000` \
                  (`PgMigrator::accept_checksum`)"
             ),
             "{warning}"

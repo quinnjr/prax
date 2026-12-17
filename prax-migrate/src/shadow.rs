@@ -64,8 +64,8 @@ pub struct ShadowConfig {
     /// separate thread with its own runtime, and `Drop` waits for it for at
     /// most 10 seconds (connect plus `DROP DATABASE`), independent of
     /// [`timeout_seconds`](Self::timeout_seconds); if it fails or times
-    /// out, a warning naming the leaked database is logged (with the
-    /// `tracing` feature) and the database is left behind. Call
+    /// out, a warning naming the database is logged (with the `tracing`
+    /// feature): it may be left behind. Call
     /// [`ShadowDatabase::drop`] to handle errors yourself.
     pub auto_cleanup: bool,
     /// Connect timeout, in seconds, for the connections `ShadowDatabase` and
@@ -492,7 +492,7 @@ impl Drop for ShadowDatabase {
     /// runtime (so this works inside or outside a Tokio runtime, and cannot
     /// deadlock one), and this waits for it, for at most 10 seconds
     /// (connect plus drop) whatever `timeout_seconds` is. On failure or
-    /// timeout a warning names the leaked database.
+    /// timeout a warning names the database, which may be left behind.
     fn drop(&mut self) {
         if !self.config.auto_cleanup || self.state() != ShadowState::Ready {
             return;
@@ -524,7 +524,7 @@ impl Drop for ShadowDatabase {
                 runtime.shutdown_timeout(std::time::Duration::from_millis(100));
                 outcome.unwrap_or_else(|_| {
                     Err(MigrationError::ShadowDatabaseError(format!(
-                        "auto-cleanup timed out after {}s",
+                        "auto-cleanup timed out after {}s; the database may be left behind",
                         DROP_CLEANUP_TIMEOUT.as_secs()
                     )))
                 })
@@ -543,7 +543,7 @@ impl Drop for ShadowDatabase {
                 tracing::warn!(
                     database = %self.db_name,
                     error = %_reason,
-                    "could not drop shadow database on drop; it is left behind"
+                    "could not confirm the shadow database was dropped; it may be left behind"
                 );
             }
         }

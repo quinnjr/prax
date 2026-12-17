@@ -14,7 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `legacy_checksum`; migrations recorded with a legacy checksum still match,
   and legacy `AcceptChecksum` resolutions are still honoured.
 - **migrate**: `MigrationError` is not `#[non_exhaustive]`, and gains the
-  variants `Sql`, `StepFailed` and `RustStepNeedsApplication`. Exhaustive matches must handle them.
+  variants `Sql`, `StepFailed` and `RustStepNeedsApplication`. Exhaustive
+  matches must handle them.
 - **migrate**: `EventType::StepApplied` and `EventData::StepApplied` are new
   variants; exhaustive matches on `EventType` / `EventData` must handle them.
 - **migrate**: `MigrationFile` gains the fields `steps`, `baseline`,
@@ -38,14 +39,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   must be a `postgres://` URL (key=value strings are refused), and
   `auto_cleanup` now really drops a still-`Ready` shadow when its
   `ShadowDatabase` is dropped, waiting at most 10 seconds (then it logs a
-  warning naming the database left behind). `ShadowConfig` gains the public
-  field `statement_timeout_seconds`, so struct literals need it (or
-  `..Default::default()`).
+  warning naming the database, which may be left behind). `ShadowConfig`
+  gains the public field `statement_timeout_seconds`, so struct literals
+  need it (or `..Default::default()`).
 - **migrate**: `ChecksumMismatch`'s message (and the plan's warning) reads
   "recorded ..., file now ..." and names both remedies: an `AcceptChecksum`
   entry in `resolutions.toml`, or on PostgreSQL `prax migrate resolve
-  --checksum` / `PgMigrator::accept_checksum`; when the recorded checksum is in the legacy
-  form, `actual` also shows the file's legacy form.
+  --checksum` / `PgMigrator::accept_checksum`; when the recorded checksum
+  is in the legacy form, `actual` also shows the file's legacy form.
 - **migrate**: two migration directories with the same id, and an empty
   `drop_legacy = []` step, are now errors.
 - **cli**: `prax migrate` writes `up.sql` and `down.sql` instead of
@@ -113,8 +114,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `from_values`, `override_from_env_vars`, `override_from_values`,
   `validate` and `timeout_ms` (a sub-millisecond timeout never renders as
   `0ms`), plus `LOCK_TIMEOUT_ENV`, `LOCK_RETRIES_ENV`,
-  `MAX_LOCK_TIMEOUT_MS` and `is_valid_lock_timeout_ms`. `PgMigratorBuilder::build`
-  refuses a lock timeout outside 1ms..=`i32::MAX` ms.
+  `MAX_LOCK_TIMEOUT_MS` and `is_valid_lock_timeout_ms`.
+  `PgMigratorBuilder::build` refuses a lock timeout outside
+  1ms..=`i32::MAX` ms.
 - **migrate**: adoption of a foreign legacy tracking table
   (`AdoptionConfig`, `AdoptionVerifier`, `EntrySetVerifier`). Deploy-only and
   atomic; the old table is renamed to `_prax_migrations_legacy` and the
