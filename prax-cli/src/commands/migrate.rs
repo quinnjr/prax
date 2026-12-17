@@ -56,21 +56,12 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
     let loaded = crate::schema_loader::load_schema(args.schema.as_deref())?;
     let schema = loaded.schema;
 
-    // 2. Check for pending migrations
+    // 2. Apply pending migrations first, so the diff below is taken against
+    //    a database that has them and the new migration does not repeat
+    //    their DDL.
     output::step(2, total_steps, "Checking migration status...");
-    if is_postgres_provider(&config.database.provider) {
-        // Informational only: the database may not exist yet (greenfield).
-        match pending_migrations(&cwd, &config).await {
-            Ok(pending) if !pending.is_empty() => {
-                output::list(&format!("{} pending migrations found:", pending.len()));
-                for id in &pending {
-                    output::list_item(id);
-                }
-                output::newline();
-            }
-            Ok(_) => {}
-            Err(e) => output::info(&format!("Could not read migration status: {e}")),
-        }
+    if is_postgres_provider(&config.database.provider) && migrations_dir.is_dir() {
+        apply_pending_before_dev(&cwd, &config, args.create_only).await?;
     }
 
     // 3. Diff schema against database
@@ -154,6 +145,55 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
     output::list_item("Review the generated migration SQL");
     output::list_item("Run `prax generate` to update your client");
 
+    Ok(())
+}
+
+/// `migrate dev` step 2: when migrations are pending, apply them (and report
+/// which) before the new migration is diffed. With `--create-only` nothing
+/// may be applied, so pending migrations are an error instead.
+///
+/// A status that cannot be read (no database yet, no `DATABASE_URL`) is
+/// reported and skipped: the diff then falls back as usual.
+async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool) -> CliResult<()> {
+    let pending = match pending_migrations(cwd, config).await {
+        Ok(pending) => pending,
+        Err(e) => {
+            output::info(&format!("Could not read migration status: {e}"));
+            return Ok(());
+        }
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    output::list(&format!("{} pending migrations found:", pending.len()));
+    for id in &pending {
+        output::list_item(id);
+    }
+    output::newline();
+    if create_only {
+        return Err(CliError::Command(format!(
+            "{} pending migration(s) ({}) are not applied yet; apply pending migrations \
+             first (`prax migrate deploy`), so the new migration is diffed against a \
+             database that has them, or run `prax migrate dev` without --create-only to \
+             apply them and create the migration in one go",
+            pending.len(),
+            pending.join(", ")
+        )));
+    }
+    output::info("Applying pending migrations before diffing...");
+    let url = get_database_url(config)?;
+    let migrator = pg::build(cwd, config, &url, false).await?;
+    let result = migrator.deploy().await.map_err(cli_migrate_error)?;
+    for id in &result.baselined_migrations {
+        output::list_item(&format!("Baselined {id}"));
+    }
+    for id in &result.applied_migrations {
+        output::list_item(&format!("Applied {id}"));
+    }
+    for w in &result.warnings {
+        warn(w);
+    }
+    output::newline();
     Ok(())
 }
 

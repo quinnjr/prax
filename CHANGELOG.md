@@ -108,6 +108,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RenameSourceNotFound` are removed: nothing ever produced them (there is
   no check of resolutions against the migration files that reports
   warnings).
+- **cli**: `prax migrate dev` on PostgreSQL applies pending migrations
+  (listing each one applied) before it diffs the schema against the
+  database, so the new migration no longer repeats their DDL. With
+  `--create-only`, pending migrations are an error asking to apply them
+  first (`prax migrate deploy`); nothing is generated.
 - **cli**: on PostgreSQL, `prax migrate dev` introspects `[migrate].schema`
   (default `public`) instead of always `public`, and leaves the adoption
   rename target (`[migrate.adopt].rename_to`) out of the comparison, so it

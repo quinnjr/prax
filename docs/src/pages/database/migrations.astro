@@ -181,7 +181,7 @@ const migrationFiles = `prax/
             <tbody class="text-muted">
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate dev</code></td>
-                <td class="py-3 px-4">Generate a migration from schema changes and apply it (PostgreSQL); <code>--create-only</code> only generates it</td>
+                <td class="py-3 px-4">Generate a migration from schema changes and apply it (PostgreSQL). Pending migrations are applied first, so the new one does not repeat them; <code>--create-only</code> only generates it, and refuses while migrations are pending (run <code>prax migrate deploy</code> first)</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate deploy</code></td>

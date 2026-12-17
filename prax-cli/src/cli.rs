@@ -160,7 +160,9 @@ pub struct MigrateArgs {
 /// Migrate subcommands
 #[derive(Subcommand, Debug)]
 pub enum MigrateSubcommand {
-    /// Create and apply migrations during development
+    /// Create and apply migrations during development. Pending migrations
+    /// are applied first, then the schema is diffed against
+    /// `[migrate].schema` (PostgreSQL)
     Dev(MigrateDevArgs),
 
     /// Deploy pending migrations to production
@@ -199,7 +201,8 @@ pub struct MigrateDevArgs {
     #[arg(short, long)]
     pub name: Option<String>,
 
-    /// Create migration without applying
+    /// Create migration without applying. Refused while migrations are
+    /// pending: apply them first (`prax migrate deploy`)
     #[arg(long)]
     pub create_only: bool,
 

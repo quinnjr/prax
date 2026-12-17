@@ -722,6 +722,37 @@ mod migrate_e2e {
     }
 
     impl Project {
+        /// A project whose connection's `search_path` is its schema, so
+        /// unqualified DDL (as `migrate dev` generates) lands there.
+        fn with_search_path(url: &str) -> Self {
+            let p = Self::new(url);
+            let sep = if url.contains('?') { '&' } else { '?' };
+            let config = fs::read_to_string(p.dir.path().join("prax.toml")).unwrap();
+            let scoped = format!("{url}{sep}options=-csearch_path%3D{}", p.schema);
+            fs::write(
+                p.dir.path().join("prax.toml"),
+                config.replace(&format!("url = \"{url}\""), &format!("url = \"{scoped}\"")),
+            )
+            .unwrap();
+            p
+        }
+
+        fn schema_file(&self, content: &str) {
+            fs::create_dir_all(self.dir.path().join("prax")).unwrap();
+            fs::write(self.dir.path().join("prax/schema.prax"), content).unwrap();
+        }
+
+        /// The migration directories, sorted.
+        fn migration_dirs(&self) -> Vec<std::path::PathBuf> {
+            let mut dirs: Vec<_> = fs::read_dir(self.dir.path().join("prax/migrations"))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.is_dir())
+                .collect();
+            dirs.sort();
+            dirs
+        }
+
         fn new(url: &str) -> Self {
             let schema = format!("prax_t_{}", uuid::Uuid::new_v4().simple());
             let lock_key = uuid::Uuid::new_v4().as_u64_pair().0 as i64;
@@ -1280,6 +1311,87 @@ mod migrate_e2e {
             .unwrap()
             .get(0);
         assert_eq!(failed, 1, "no retry with PRAX_MIGRATE_LOCK_RETRIES=0");
+        p.teardown().await;
+    }
+
+    const MODEL_A: &str = "model Alpha {\n    id   Int    @id @auto\n    name String\n}\n";
+    const MODEL_B: &str = "model Beta {\n    id    Int    @id @auto\n    title String\n}\n";
+
+    /// `migrate dev` with a pending migration applies it first, so the new
+    /// migration is diffed against a database that has it and does not
+    /// repeat its DDL; `--create-only` refuses instead.
+    #[tokio::test]
+    async fn dev_applies_pending_migrations_before_diffing() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(MODEL_A);
+        // A: generated, not applied.
+        p.prax(&["migrate", "dev", "--name", "a", "--create-only", "--skip-seed"])
+            .assert()
+            .success();
+        let dirs = p.migration_dirs();
+        assert_eq!(dirs.len(), 1);
+        let a_sql = fs::read_to_string(dirs[0].join("up.sql")).unwrap();
+        assert!(a_sql.contains("Alpha"), "{a_sql}");
+        assert!(!p.table_exists("Alpha").await);
+
+        // B with --create-only while A is pending: refused, nothing written.
+        p.schema_file(&format!("{MODEL_A}\n{MODEL_B}"));
+        p.prax(&["migrate", "dev", "--name", "b", "--create-only", "--skip-seed"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("apply pending migrations first"))
+            .stderr(predicate::str::contains("prax migrate deploy"));
+        assert_eq!(p.migration_dirs().len(), 1);
+
+        // B: applies A first (and says so), then generates only Beta.
+        // Same-second directory names would collide on the id.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let a_id = dirs[0].file_name().unwrap().to_string_lossy()[..14].to_string();
+        p.prax(&["migrate", "dev", "--name", "b", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(format!("Applied {a_id}")));
+        let dirs = p.migration_dirs();
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        let b_sql = fs::read_to_string(dirs[1].join("up.sql")).unwrap();
+        assert!(b_sql.contains("Beta"), "{b_sql}");
+        assert!(!b_sql.contains("Alpha"), "B repeats A's DDL:\n{b_sql}");
+        assert!(p.table_exists("Alpha").await);
+        assert!(p.table_exists("Beta").await);
+
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No pending migrations"));
+        p.teardown().await;
+    }
+
+    /// `migrate dev` diffs `[migrate].schema` and never proposes to drop the
+    /// event log or the adoption rename target.
+    #[tokio::test]
+    async fn dev_diffs_the_configured_schema_without_tracking_tables() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "CREATE SCHEMA \"{s}\"; CREATE TABLE \"{s}\"._prax_migrations_legacy (filename TEXT)",
+            s = p.schema
+        ))
+        .await
+        .unwrap();
+        p.schema_file(MODEL_A);
+        p.prax(&["migrate", "dev", "--name", "a", "--skip-seed", "--allow-destructive"])
+            .assert()
+            .success();
+        assert!(p.table_exists("Alpha").await);
+        // Nothing left to change: no drop of _prax_migrations(_legacy).
+        p.prax(&["migrate", "dev", "--name", "again", "--skip-seed", "--allow-destructive"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No migration created"));
+        assert_eq!(p.migration_dirs().len(), 1);
+        assert!(p.table_exists("_prax_migrations_legacy").await);
         p.teardown().await;
     }
 }
