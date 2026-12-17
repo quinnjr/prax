@@ -913,6 +913,37 @@ fn dev_project(url: Option<&str>) -> TempDir {
     dir
 }
 
+/// A database URL that does not parse, or names another scheme, is a
+/// configuration error (exit 2) for every migrate command, never a
+/// migration failure.
+#[cfg(feature = "postgres")]
+#[test]
+fn a_malformed_database_url_is_a_config_error() {
+    for url in [
+        "mysql://u:p@127.0.0.1:1/d",
+        "postgres://u:8/Hx@127.0.0.1:1/d",
+        "not a url",
+    ] {
+        let dir = dev_project(Some(url));
+        for args in [
+            &["migrate", "deploy"][..],
+            &["migrate", "status"][..],
+            &["migrate", "dev", "--skip-seed", "--name", "x"][..],
+            &["migrate", "rollback"][..],
+            &["migrate", "history"][..],
+        ] {
+            prax_cmd()
+                .current_dir(dir.path())
+                .env_remove("DATABASE_URL")
+                .args(args)
+                .assert()
+                .code(2)
+                .stdout(predicate::str::contains("Hx").not())
+                .stderr(predicate::str::contains("Hx").not());
+        }
+    }
+}
+
 /// The migration directories of a `dev_project`, sorted.
 fn dev_migration_dirs(dir: &TempDir) -> Vec<std::path::PathBuf> {
     let mut dirs: Vec<_> = fs::read_dir(dir.path().join("prax/migrations"))

@@ -79,6 +79,11 @@ pub enum MigrationError {
         step_name: String,
     },
 
+    /// The database URL does not parse, or is not a PostgreSQL URL: a
+    /// configuration error, raised before anything connects.
+    #[error("Invalid database URL: {0}")]
+    InvalidDatabaseUrl(String),
+
     /// Schema parsing error.
     #[error("Schema error: {0}")]
     Schema(String),

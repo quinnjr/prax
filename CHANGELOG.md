@@ -15,8 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and legacy `AcceptChecksum` resolutions are still honoured.
 - **migrate**: `MigrationError` is not `#[non_exhaustive]`, and gains the
   variants `Sql`, `StepFailed`, `RustStepNeedsApplication`,
-  `ConnectionFailed`, `ConnectionRefused`, `ConnectionLost` and
-  `ConnectionLostInStep`. One rule
+  `ConnectionFailed`, `ConnectionRefused`, `ConnectionLost`,
+  `ConnectionLostInStep` and `InvalidDatabaseUrl` (a URL that does not
+  parse or is not a PostgreSQL URL; the CLI exits 2 for it, as for any
+  configuration error). One rule
   classifies connection errors on every path (a pool checkout for a store
   query, the advisory-lock session, the reset session), with the same
   message on each: a new connection the server answered and refused with a

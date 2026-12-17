@@ -268,8 +268,10 @@ impl PgMigratorBuilder {
         let mut adoption_verifiers: Vec<Arc<dyn AdoptionVerifier>> =
             vec![Arc::new(EntrySetVerifier)];
         adoption_verifiers.extend(self.adoption_verifiers);
-        let config = PgConfig::from_url(url)
-            .map_err(|e| MigrationError::Database(format!("invalid database url: {e}")))?;
+        let config = PgConfig::from_url(url).map_err(|e| match e {
+            prax_postgres::PgError::Config(message) => MigrationError::InvalidDatabaseUrl(message),
+            other => MigrationError::InvalidDatabaseUrl(other.to_string()),
+        })?;
         // Steps may change session state (`SET search_path`, `set_config(...,
         // false)`) that outlives their transaction. `Clean` resets it before
         // a connection is reused, so no step sees another step's settings.

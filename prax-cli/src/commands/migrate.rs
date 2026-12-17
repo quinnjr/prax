@@ -932,6 +932,9 @@ fn cli_migrate_error(err: prax_migrate::MigrationError) -> CliError {
     match err {
         MigrationError::ConnectionFailed(msg) => CliError::Unreachable(msg),
         MigrationError::ConnectionRefused { message, .. } => CliError::ConnectionRefused(message),
+        MigrationError::InvalidDatabaseUrl(message) => {
+            CliError::Config(format!("invalid database URL: {message}"))
+        }
         other => CliError::Migration(other.to_string()),
     }
 }
