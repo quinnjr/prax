@@ -1888,6 +1888,38 @@ mod migrate_e2e {
     const MODEL_A: &str = "model Alpha {\n    id   Int    @id @auto\n    name String\n}\n";
     const MODEL_B: &str = "model Beta {\n    id    Int    @id @auto\n    title String\n}\n";
 
+    /// A `dev` apply that fails on a NOT NULL violation (a required column
+    /// added to a table with rows) names the column, never "Invalid input
+    /// for :".
+    #[tokio::test]
+    async fn a_failed_dev_apply_names_the_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(MODEL_A);
+        p.prax(&["migrate", "dev", "--name", "a", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO \"{}\".\"Alpha\" (name) VALUES ('x')",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        p.schema_file(
+            "model Alpha {\n    id    Int    @id @auto\n    name  String\n    \
+             email String\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "b", "--skip-seed"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("23502"))
+            .stderr(predicate::str::contains("Invalid input for email:"))
+            .stderr(predicate::str::contains("for :").not());
+        p.teardown().await;
+    }
+
     /// `migrate dev` with a pending migration applies it first, so the new
     /// migration is diffed against a database that has it and does not
     /// repeat its DDL; `--create-only` refuses instead.

@@ -161,14 +161,27 @@ pub(crate) fn classify_sqlstate(
     display: &str,
     detail: Option<&str>,
 ) -> QueryError {
+    classify_sqlstate_on(code, display, detail, None, None)
+}
+
+/// [`classify_sqlstate`], naming the table and column the server reported
+/// (`DbError::table` / `DbError::column`) on constraint and not-null
+/// violations, so the message says which column instead of leaving it out.
+pub(crate) fn classify_sqlstate_on(
+    code: Option<&str>,
+    display: &str,
+    detail: Option<&str>,
+    table: Option<&str>,
+    column: Option<&str>,
+) -> QueryError {
     let gate_text = detail.unwrap_or(display);
     let error = match code {
         // Unique / foreign key / check violations.
         Some("23505") | Some("23503") | Some("23514") => {
-            QueryError::constraint_violation("", display)
+            QueryError::constraint_violation(table.unwrap_or_default(), display)
         }
         // Not null violation.
-        Some("23502") => QueryError::invalid_input("", display),
+        Some("23502") => QueryError::invalid_input(column.unwrap_or_default(), display),
         // Stale server-side prepared plan after DDL — transient, retry. The
         // 0A000 class also covers real "feature not supported" errors, which
         // are terminal, so match the specific cached-plan message.
@@ -230,8 +243,17 @@ impl From<PgError> for QueryError {
                 // error as just "db error".
                 let code_str = e.code().map(|c| c.code().to_owned());
                 let display = describe_pg_error(&e);
-                let detail = e.as_db_error().map(|db| db.message().to_owned());
-                let mapped = classify_sqlstate(code_str.as_deref(), &display, detail.as_deref());
+                let db = e.as_db_error();
+                let detail = db.map(|db| db.message().to_owned());
+                let table = db.and_then(|db| db.table()).map(str::to_owned);
+                let column = db.and_then(|db| db.column()).map(str::to_owned);
+                let mapped = classify_sqlstate_on(
+                    code_str.as_deref(),
+                    &display,
+                    detail.as_deref(),
+                    table.as_deref(),
+                    column.as_deref(),
+                );
                 mapped.with_source(e)
             }
             PgError::Config(msg) => QueryError::connection(msg),
@@ -282,6 +304,18 @@ mod tests {
             classify_sqlstate(Some("23502"), "boom", None).code,
             ErrorCode::InvalidParameter
         );
+    }
+
+    /// The table and column the server reported name the violation; without
+    /// them the message leaves the name out (never "for :").
+    #[test]
+    fn test_classify_names_the_reported_column_and_table() {
+        let e = classify_sqlstate_on(Some("23502"), "boom", None, Some("users"), Some("email"));
+        assert_eq!(e.message, "Invalid input for email: boom");
+        let e = classify_sqlstate_on(Some("23505"), "dup", None, Some("users"), None);
+        assert_eq!(e.message, "Constraint violation on users: dup");
+        let e = classify_sqlstate(Some("23502"), "boom", None);
+        assert_eq!(e.message, "Invalid input: boom");
     }
 
     #[test]

@@ -164,6 +164,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   1 record"), and a deploy that only adopted a legacy table says "Adopted 1
   legacy migration successfully!" instead of "Applied 0 migrations".
   `MigrationPlan::summary` reads "1 pending migration; 1 baseline".
+- **query**: `QueryError::invalid_input` and `constraint_violation` given
+  an empty field or model leave it out ("Invalid input: ...",
+  "Constraint violation: ...") instead of printing "Invalid input for :
+  ...", and do not record an empty field/model in the context. The
+  PostgreSQL driver now passes the column (not-null violations) and table
+  (unique, foreign key and check violations) the server reports, so a
+  failed `migrate dev` apply reads "Invalid input for email: ERROR 23502:
+  column \"email\" of relation ... contains null values".
 - **cli**: colored output honours `NO_COLOR` (and `FORCE_COLOR` /
   `CLICOLOR_FORCE`), and is plain when stdout/stderr is not a terminal.
 - **docs**: the `prax-migrate` README lists the real `prax migrate`
