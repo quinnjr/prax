@@ -850,6 +850,123 @@ pub fn extensions_created_by(sql: &str) -> Vec<String> {
     names
 }
 
+/// `value` as a schema writes it (`[a, b]`, `"text"`, `Gin`, ...).
+fn render_attribute_value(value: &prax_schema::ast::AttributeValue) -> String {
+    use prax_schema::ast::AttributeValue;
+    let list = |items: Vec<String>| format!("[{}]", items.join(", "));
+    match value {
+        AttributeValue::String(s) => format!("{s:?}"),
+        AttributeValue::Int(n) => n.to_string(),
+        AttributeValue::Float(f) => f.to_string(),
+        AttributeValue::Boolean(b) => b.to_string(),
+        AttributeValue::Ident(s) | AttributeValue::FieldRef(s) => s.to_string(),
+        AttributeValue::Function(name, args) => format!(
+            "{name}({})",
+            args.iter()
+                .map(render_attribute_value)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        AttributeValue::Array(items) => list(items.iter().map(render_attribute_value).collect()),
+        AttributeValue::FieldRefList(items) => list(items.iter().map(|i| i.to_string()).collect()),
+    }
+}
+
+/// A model-level attribute as a schema writes it: `@@index([name], type: Gin)`.
+fn render_model_attribute(attr: &prax_schema::ast::Attribute) -> String {
+    let args: Vec<String> = attr
+        .args
+        .iter()
+        .map(|arg| match &arg.name {
+            Some(name) => format!("{}: {}", name.as_str(), render_attribute_value(&arg.value)),
+            None => render_attribute_value(&arg.value),
+        })
+        .collect();
+    format!("@@{}({})", attr.name(), args.join(", "))
+}
+
+/// The database name of `@@index`/`@@unique` `attr` of `model`: its `map:`
+/// (or `name:`), else `idx_`/`uq_`, the table and the columns; `None` when
+/// it lists no columns.
+fn model_index_name(model: &Model, attr: &prax_schema::ast::Attribute) -> Option<String> {
+    let columns: Vec<String> = match attr.first_arg()? {
+        prax_schema::ast::AttributeValue::FieldRef(col) => vec![col.to_string()],
+        prax_schema::ast::AttributeValue::FieldRefList(cols) => {
+            cols.iter().map(|c| c.to_string()).collect()
+        }
+        _ => return None,
+    };
+    let custom = attr
+        .get_arg("map")
+        .or_else(|| attr.get_arg("name"))
+        .and_then(|v| v.as_string());
+    Some(match custom {
+        Some(name) => name.to_string(),
+        None => {
+            let prefix = if attr.name() == "unique" { "uq" } else { "idx" };
+            let column_names: Vec<String> = columns
+                .iter()
+                .map(|field| index_column_name(model, field))
+                .collect();
+            format!("{prefix}_{}_{}", model.table_name(), column_names.join("_"))
+        }
+    })
+}
+
+/// Every index name two declarations of one model share, as a message
+/// naming both declarations: two `@@index([name])` with different options
+/// (both `idx_<Model>_name`), an `@@unique` and an explicit `map:`, a
+/// field's `@unique` (`<table>_<column>_key`) and another index's `map:`.
+/// The database would have only one of them; `map:` gives each its own
+/// name. Empty when every name is distinct.
+///
+/// [`SchemaDiffer::diff`] fails with these, so `prax migrate dev` and
+/// `diff` write nothing; `prax validate` reports them too.
+#[must_use]
+pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
+    let mut models: Vec<&Model> = schema.models.values().collect();
+    models.sort_by_key(|m| m.name());
+    let mut conflicts = Vec::new();
+    for model in models {
+        let mut declared: Vec<(String, String)> = Vec::new();
+        for attr in &model.attributes {
+            if attr.name() != "index" && attr.name() != "unique" {
+                continue;
+            }
+            if let Some(name) = model_index_name(model, attr) {
+                declared.push((name, render_model_attribute(attr)));
+            }
+        }
+        for field in model.fields.values() {
+            if field.is_relation() || field.has_attribute("id") {
+                continue;
+            }
+            let Some(unique) = field.get_attribute("unique") else {
+                continue;
+            };
+            let name = unique
+                .get_arg("map")
+                .and_then(|v| v.as_string())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!("{}_{}_key", model.table_name(), field_column_name(field))
+                });
+            declared.push((name, format!("@unique on {}", field.name())));
+        }
+        for (i, (name, first)) in declared.iter().enumerate() {
+            if let Some((_, second)) = declared[i + 1..].iter().find(|(n, _)| n == name) {
+                conflicts.push(format!(
+                    "model {}: {first} and {second} are both named \"{name}\", but a table's \
+                     indexes need names of their own; give one of them its own name with \
+                     `map:` (e.g. `map: \"{name}_2\"`)",
+                    model.name()
+                ));
+            }
+        }
+    }
+    conflicts
+}
+
 /// Schema differ for comparing schemas.
 pub struct SchemaDiffer {
     /// Source schema (current database state).
@@ -1061,6 +1178,12 @@ impl SchemaDiffer {
             backend: self.backend,
             extensions: &available_extensions,
         };
+
+        // Two indexes of a table cannot share a name.
+        let conflicts = index_name_conflicts(&self.target);
+        if !conflicts.is_empty() {
+            return Err(MigrationError::InvalidMigration(conflicts.join("; ")));
+        }
 
         // Every index option must be one the backend can honour.
         if let Some(backend) = self.backend {
@@ -4646,6 +4769,64 @@ mod tests {
     /// Indexes pair one to one: identical definitions first (same name
     /// first), then by name, then by columns and uniqueness; two indexes on
     /// the same columns are never collapsed into one.
+    mod index_names {
+        use super::*;
+
+        fn diff_err(schema: &str) -> String {
+            let target = prax_schema::parse_schema(schema).unwrap();
+            match SchemaDiffer::new(target).diff() {
+                Ok(_) => panic!("expected an error"),
+                Err(e) => e.to_string(),
+            }
+        }
+
+        /// Two `@@index` on `[name]` derive the same name: an error naming
+        /// both declarations, telling the user to set `map:`.
+        #[test]
+        fn two_derived_index_names_clash() {
+            let err = diff_err(
+                "model Tag {\n  id   Int    @id @auto\n  name String\n  \
+                 @@index([name])\n  @@index([name], type: Gin, ops: gin_trgm_ops)\n}\n",
+            );
+            assert!(err.contains("\"idx_Tag_name\""), "{err}");
+            assert!(err.contains("@@index([name])"), "{err}");
+            assert!(
+                err.contains("@@index([name], type: Gin, ops: gin_trgm_ops)"),
+                "{err}"
+            );
+            assert!(err.contains("map:"), "{err}");
+        }
+
+        /// `@@unique`, a field's `@unique` and explicit names clash too.
+        #[test]
+        fn uniques_and_explicit_names_clash() {
+            let err = diff_err(
+                "model T {\n  id Int @id @auto\n  a  String\n  \
+                 @@unique([a])\n  @@unique([a], where: \"a <> ''\")\n}\n",
+            );
+            assert!(err.contains("\"uq_T_a\""), "{err}");
+            let err = diff_err(
+                "model T {\n  id Int @id @auto\n  a  String @unique\n  b String\n  \
+                 @@index([b], map: \"T_a_key\")\n}\n",
+            );
+            assert!(err.contains("\"T_a_key\""), "{err}");
+            assert!(err.contains("@unique on a"), "{err}");
+            assert!(err.contains("@@index([b], map: \"T_a_key\")"), "{err}");
+        }
+
+        /// Two indexes on the same columns with their own names are fine.
+        #[test]
+        fn distinct_names_pass() {
+            let target = prax_schema::parse_schema(
+                "model A {\n  id Int @id @auto\n  name String\n  @@index([name])\n  \
+                 @@index([name], type: Gin, ops: gin_trgm_ops, map: \"a_name_trgm\")\n}\n",
+            )
+            .unwrap();
+            assert!(index_name_conflicts(&target).is_empty());
+            SchemaDiffer::new(target).diff().unwrap();
+        }
+    }
+
     mod index_pairing {
         use super::*;
 

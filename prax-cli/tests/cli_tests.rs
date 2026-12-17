@@ -454,6 +454,54 @@ model User {
         .failure();
 }
 
+/// Two indexes deriving one name (`idx_Tag_name`) stop `migrate diff` and
+/// `validate`, naming both declarations; nothing is written.
+#[test]
+fn clashing_index_names_are_an_error() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("prax.toml"),
+        "[database]\nprovider = \"postgresql\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(temp.path().join("prax")).unwrap();
+    fs::write(
+        temp.path().join("prax/schema.prax"),
+        "model Tag {\n  id   Int    @id @auto\n  name String\n  @@index([name])\n  \
+         @@index([name], type: Gin, ops: gin_trgm_ops)\n}\n",
+    )
+    .unwrap();
+    let out = temp.path().join("out.sql");
+    let names_both = || {
+        predicate::str::contains("@@index([name])")
+            .and(predicate::str::contains(
+                "@@index([name], type: Gin, ops: gin_trgm_ops)",
+            ))
+            .and(predicate::str::contains("\"idx_Tag_name\""))
+            .and(predicate::str::contains("map:"))
+    };
+    prax_cmd()
+        .current_dir(temp.path())
+        .env_remove("DATABASE_URL")
+        .args([
+            "migrate",
+            "diff",
+            "--from-empty",
+            "--output",
+            out.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(names_both());
+    assert!(!out.exists());
+    prax_cmd()
+        .current_dir(temp.path())
+        .args(["validate"])
+        .assert()
+        .failure()
+        .stdout(names_both());
+}
+
 #[test]
 fn test_format_schema() {
     let temp_dir = TempDir::new().unwrap();

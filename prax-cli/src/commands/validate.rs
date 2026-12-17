@@ -169,6 +169,9 @@ fn validate_schema(schema: &prax_schema::ast::Schema) -> Result<(), Vec<String>>
         }
     }
 
+    // Two indexes of a table cannot share a name (a derived one included).
+    errors.extend(prax_migrate::index_name_conflicts(schema));
+
     // Check for duplicate model/enum names
     let mut type_names = std::collections::HashSet::new();
     for model in schema.models.values() {
@@ -312,6 +315,23 @@ mod key_tests {
         .unwrap();
         assert_eq!(validate_schema(&schema), Ok(()));
 
+        let schema = prax_schema::parse_schema("model C {\n  x Int\n}\n").unwrap();
+        let errors = validate_schema(&schema).unwrap_err();
+        assert!(!errors.is_empty());
+
+        // Two indexes deriving one name.
+        let schema = prax_schema::parse_schema(
+            "model D {\n  id Int @id\n  name String\n  @@index([name])\n  \
+             @@index([name], type: Hash)\n}\n",
+        )
+        .unwrap();
+        let errors = validate_schema(&schema).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("\"idx_D_name\"") && e.contains("map:")),
+            "{errors:?}"
+        );
         let schema = prax_schema::parse_schema("model C {\n  x Int\n}\n").unwrap();
         let errors = validate_schema(&schema).unwrap_err();
         assert!(
