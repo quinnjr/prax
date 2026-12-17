@@ -254,7 +254,7 @@ model Post {
     published Boolean    @default(false)
     author    User       @relation(fields: [authorId], references: [id])
     authorId  Int        @map("author_id")
-    tags      Tag[]
+    tags      PostTag[]
     createdAt DateTime   @default(now()) @map("created_at")
     updatedAt DateTime   @updatedAt @map("updated_at")
 
@@ -265,11 +265,24 @@ model Post {
 
 /// Tags for posts
 model Tag {
-    id    Int    @id @auto
-    name  String @unique
-    posts Post[]
+    id    Int       @id @auto
+    name  String    @unique
+    posts PostTag[]
 
     @@map("tags")
+}
+
+/// Which tags a post has: an explicit join model for the many-to-many
+/// relation between Post and Tag
+model PostTag {
+    post   Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+    postId Int  @map("post_id")
+    tag    Tag  @relation(fields: [tagId], references: [id], onDelete: Cascade)
+    tagId  Int  @map("tag_id")
+
+    @@id([postId, tagId])
+    @@map("post_tags")
+    @@index([tagId])
 }
 
 /// User roles

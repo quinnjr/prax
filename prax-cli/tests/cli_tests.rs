@@ -880,29 +880,61 @@ fn dev_cmd(dir: &TempDir, args: &[&str]) -> Command {
     cmd
 }
 
-/// `prax init`'s example schema has an implicit many-to-many relation
-/// (`Post.tags` / `Tag.posts`), which prax does not support yet: `migrate
-/// dev` says no join table is created and how to model it explicitly.
+/// An implicit many-to-many relation (`Post.tags Tag[]` / `Tag.posts
+/// Post[]`), which prax does not support yet: `migrate dev` says no join
+/// table is created and shows the explicit join model to write.
 #[test]
 fn dev_warns_about_implicit_many_to_many_relations() {
-    let tmp = TempDir::new().unwrap();
-    prax_cmd()
-        .current_dir(tmp.path())
-        .args(["init", "example", "--yes", "--provider", "postgresql"])
-        .assert()
-        .success();
-    let schema = fs::read_to_string(tmp.path().join("example/prax/schema.prax")).unwrap();
     let dir = dev_project(None);
-    fs::write(dir.path().join("prax/schema.prax"), schema).unwrap();
+    fs::write(
+        dir.path().join("prax/schema.prax"),
+        "model Post {\n    id   Int   @id @auto\n    tags Tag[]\n}\n\n\
+         model Tag {\n    id    Int    @id @auto\n    posts Post[]\n}\n",
+    )
+    .unwrap();
     dev_cmd(&dir, &["--name", "init", "--create-only"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
             "Post.tags and Tag.posts form an implicit many-to-many relation",
         ))
-        .stdout(predicate::str::contains("no join table"));
+        .stdout(predicate::str::contains("no join table"))
+        .stdout(predicate::str::contains("model PostTag {"));
     let up = fs::read_to_string(dev_migration_dirs(&dir)[0].join("up.sql")).unwrap();
     assert!(!up.contains("_Post_to_Tag"), "{up}");
+}
+
+/// `prax init`'s example schema only shows relations that work end to end:
+/// Post and Tag are related through the explicit join model `PostTag`, so
+/// `migrate dev` has nothing to warn about, and `prax validate` accepts it
+/// (its composite `@@id` is a primary key).
+#[test]
+fn init_example_schema_uses_an_explicit_join_model() {
+    let tmp = TempDir::new().unwrap();
+    prax_cmd()
+        .current_dir(tmp.path())
+        .args(["init", "example", "--yes", "--provider", "postgresql"])
+        .assert()
+        .success();
+    let project = tmp.path().join("example");
+    let schema = fs::read_to_string(project.join("prax/schema.prax")).unwrap();
+    assert!(schema.contains("model PostTag {"), "{schema}");
+    assert!(schema.contains("@@id([postId, tagId])"), "{schema}");
+    // Neither side lists the other directly (that would be implicit m2m).
+    assert!(!schema.contains(" Tag[]"), "{schema}");
+    assert!(schema.contains("posts PostTag[]"), "{schema}");
+    prax_cmd()
+        .current_dir(&project)
+        .arg("validate")
+        .assert()
+        .success();
+    let dir = dev_project(None);
+    fs::write(dir.path().join("prax/schema.prax"), &schema).unwrap();
+    dev_cmd(&dir, &["--name", "init", "--create-only"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("many-to-many").not())
+        .stdout(predicate::str::contains("no column backs").not());
 }
 
 /// A fresh project with no database URL still gets its first migration.
@@ -2212,6 +2244,112 @@ mod migrate_e2e {
             .get(0)
     }
 
+    /// The `prax init` example's many-to-many relation is the explicit
+    /// join model `PostTag`: `migrate dev` creates its `post_tags` table
+    /// with a composite primary key and a cascading foreign key to each
+    /// side, the join works, and rollback leaves no tables or types.
+    #[tokio::test]
+    async fn init_example_join_table_is_created_with_its_foreign_keys_and_rolls_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(&init_example_schema());
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("many-to-many").not());
+        assert!(p.table_exists("post_tags").await);
+        let c = p.client().await;
+        let fks: Vec<(String, String, String, String)> = c
+            .query(
+                "SELECT kcu.column_name::text, ccu.table_name::text, ccu.column_name::text, \
+                        rc.delete_rule::text \
+                 FROM information_schema.table_constraints tc \
+                 JOIN information_schema.key_column_usage kcu \
+                   ON kcu.constraint_name = tc.constraint_name \
+                  AND kcu.constraint_schema = tc.constraint_schema \
+                 JOIN information_schema.constraint_column_usage ccu \
+                   ON ccu.constraint_name = tc.constraint_name \
+                  AND ccu.constraint_schema = tc.constraint_schema \
+                 JOIN information_schema.referential_constraints rc \
+                   ON rc.constraint_name = tc.constraint_name \
+                  AND rc.constraint_schema = tc.constraint_schema \
+                 WHERE tc.table_schema = $1 AND tc.table_name = 'post_tags' \
+                   AND tc.constraint_type = 'FOREIGN KEY' ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .collect();
+        assert_eq!(
+            fks,
+            vec![
+                (
+                    "post_id".to_string(),
+                    "posts".to_string(),
+                    "id".to_string(),
+                    "CASCADE".to_string()
+                ),
+                (
+                    "tag_id".to_string(),
+                    "tags".to_string(),
+                    "id".to_string(),
+                    "CASCADE".to_string()
+                ),
+            ]
+        );
+        let pk: Vec<String> = c
+            .query(
+                "SELECT kcu.column_name::text \
+                 FROM information_schema.table_constraints tc \
+                 JOIN information_schema.key_column_usage kcu \
+                   ON kcu.constraint_name = tc.constraint_name \
+                  AND kcu.constraint_schema = tc.constraint_schema \
+                 WHERE tc.table_schema = $1 AND tc.table_name = 'post_tags' \
+                   AND tc.constraint_type = 'PRIMARY KEY' ORDER BY kcu.ordinal_position",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(pk, vec!["post_id".to_string(), "tag_id".to_string()]);
+        // The join works, a duplicate pair is refused, and deleting a post
+        // removes its tag links.
+        let s = &p.schema;
+        c.batch_execute(&format!(
+            "INSERT INTO \"{s}\".users (email, password, updated_at) VALUES ('a@x', 'p', now()); \
+             INSERT INTO \"{s}\".posts (title, author_id, updated_at) VALUES ('t', 1, now()); \
+             INSERT INTO \"{s}\".tags (name) VALUES ('rust'); \
+             INSERT INTO \"{s}\".post_tags (post_id, tag_id) VALUES (1, 1);"
+        ))
+        .await
+        .unwrap();
+        let dup = c
+            .batch_execute(&format!(
+                "INSERT INTO \"{s}\".post_tags (post_id, tag_id) VALUES (1, 1)"
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(dup.code().map(|c| c.code()), Some("23505"), "{dup:?}");
+        c.batch_execute(&format!("DELETE FROM \"{s}\".posts"))
+            .await
+            .unwrap();
+        let links: i64 = c
+            .query_one(&format!("SELECT count(*) FROM \"{s}\".post_tags"), &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(links, 0);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(tables_in(&p).await, vec!["_prax_migrations".to_string()]);
+        assert_eq!(user_types_in(&p).await, 0);
+        p.teardown().await;
+    }
+
     /// A second `migrate dev` on a `prax init` project (a new enum and a
     /// column using it, a new model the existing `posts` table references,
     /// and a renamed field) writes a down.sql that fully undoes it: two
@@ -2228,8 +2366,8 @@ mod migrate_e2e {
 
         let changed = base
             .replace(
-                "    tags      Tag[]\n",
-                "    tags      Tag[]\n    priority  Priority?\n    \
+                "    tags      PostTag[]\n",
+                "    tags      PostTag[]\n    priority  Priority?\n    \
                  category  Category?  @relation(fields: [categoryId], references: [id])\n    \
                  categoryId Int?      @map(\"category_id\")\n",
             )

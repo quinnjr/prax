@@ -114,11 +114,15 @@ fn validate_schema(schema: &prax_schema::ast::Schema) -> Result<(), Vec<String>>
 
     // Validate each model
     for model in schema.models.values() {
-        // Check for @id field
-        let has_id = model.fields.values().any(|f| f.is_id());
+        // Check for a primary key: a field's @id or a model-level @@id
+        // (a composite key, as on a join model).
+        let has_id = model
+            .unique_key_sets()
+            .iter()
+            .any(|k| k.kind == prax_schema::ast::KeyKind::Id);
         if !has_id {
             errors.push(format!(
-                "Model '{}' must have a field with @id attribute",
+                "Model '{}' must have a primary key: a field with @id, or @@id([...])",
                 model.name()
             ));
         }
@@ -291,4 +295,30 @@ fn check_config(schema: &prax_schema::ast::Schema) -> Vec<String> {
     }
 
     warnings
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// A composite primary key (`@@id([a, b])`, as on a join model) is a
+    /// primary key; a model with neither `@id` nor `@@id` is still refused.
+    #[test]
+    fn a_model_level_composite_id_is_a_primary_key() {
+        let schema = prax_schema::validate_schema(
+            "model A {\n  id Int @id\n}\nmodel B {\n  id Int @id\n}\n\
+             model AB {\n  aId Int\n  bId Int\n  @@id([aId, bId])\n}\n",
+        )
+        .unwrap();
+        assert_eq!(validate_schema(&schema), Ok(()));
+
+        let schema = prax_schema::parse_schema("model C {\n  x Int\n}\n").unwrap();
+        let errors = validate_schema(&schema).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Model 'C'") && e.contains("@@id")),
+            "{errors:?}"
+        );
+    }
 }

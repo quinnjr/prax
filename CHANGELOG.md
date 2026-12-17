@@ -188,10 +188,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   DATABASE_URL. `${env('VAR')}` is accepted as a spelling of `${VAR}`.
 - **cli**: `prax migrate dev` warns about list relations no foreign key
   backs: implicit many-to-many relations such as `Post.tags Tag[]` /
-  `Tag.posts Post[]` in the `prax init` example schema (not supported yet:
-  no join table is generated and the generated client cannot load them;
-  the warning shows the explicit join model to write) and list fields whose
-  target has no field pointing back.
+  `Tag.posts Post[]` (not supported yet: no join table is generated and the
+  generated client cannot load them; the warning shows the explicit join
+  model to write) and list fields whose target has no field pointing back.
+- **cli**: `prax init`'s example schema relates Post and Tag through an
+  explicit join model, `PostTag` (`post_tags`: a foreign key to each side
+  with `onDelete: Cascade`, composite `@@id([postId, tagId])`, an index on
+  `tagId`), instead of an implicit many-to-many relation that produced no
+  join table. The schema docs (overview, relations, examples) show the same
+  pattern. `prax validate` accepts a model-level `@@id([...])` as a primary
+  key (it required a field-level `@id`, refusing join models).
 - **cli**: colored output honours `NO_COLOR` (and `FORCE_COLOR` /
   `CLICOLOR_FORCE`), and is plain when stdout/stderr is not a terminal.
 - **docs**: the `prax-migrate` README lists the real `prax migrate`

@@ -81,35 +81,31 @@ model PostWithCategory {
     category   Category? @relation(fields: [categoryId], references: [id])
 }`;
 
-const manyToMany = `// Many-to-Many: Posts have many Tags, Tags have many Posts
-// Implicit join table (Prax manages it)
+const manyToMany = `// Many-to-Many: Posts have many Tags, Tags have many Posts,
+// through an explicit join model (one row per post/tag pair)
 model Post {
-    id    Int    @id @auto
+    id    Int       @id @auto
     title String
-    tags  Tag[]  // Many tags per post
+    tags  PostTag[]
 }
 
 model Tag {
-    id    Int    @id @auto
-    name  String @unique
-    posts Post[] // Many posts per tag
+    id    Int       @id @auto
+    name  String    @unique
+    posts PostTag[]
 }
 
-// Explicit join table (you manage it)
-// Use when you need additional fields on the relationship
-model PostTagExplicit {
-    // Composite primary key
+model PostTag {
+    // Relations (deleting a post or tag removes its links)
+    post   Post @relation(fields: [postId], references: [id], onDelete: Cascade)
     postId Int
+    tag    Tag  @relation(fields: [tagId], references: [id], onDelete: Cascade)
     tagId  Int
 
-    // Additional relationship data
-    addedAt   DateTime @default(now())
-    addedById Int?
+    // Optional data about the link itself
+    addedAt DateTime @default(now())
 
-    // Relations
-    post Post @relation(fields: [postId], references: [id])
-    tag  Tag  @relation(fields: [tagId], references: [id])
-
+    // Composite primary key: each pair at most once
     @@id([postId, tagId])
     @@index([tagId])
 }`;
@@ -152,7 +148,7 @@ model User {
     email         String    @unique
     writtenPosts  Post[]    @relation("PostAuthor")    // Posts I wrote
     editedPosts   Post[]    @relation("PostEditor")    // Posts I edited
-    likedPosts    Post[]    @relation("PostLikes")     // Posts I liked
+    likes         PostLike[]                           // Posts I liked
 }
 
 model Post {
@@ -167,7 +163,16 @@ model Post {
     editorId   Int?
     editor     User?    @relation("PostEditor", fields: [editorId], references: [id])
 
-    likedBy    User[]   @relation("PostLikes")  // Many-to-many
+    likes      PostLike[]                       // Many-to-many, via PostLike
+}
+
+model PostLike {
+    user   User @relation(fields: [userId], references: [id], onDelete: Cascade)
+    userId Int
+    post   Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+    postId Int
+
+    @@id([userId, postId])
 }`;
 
 const refActions = `// Referential actions control cascading behavior
@@ -302,24 +307,27 @@ let post = client
         title: "New Post",
         author: {
             connect: { id: 1 }
-        },
-        tags: {
-            connect: [{ id: 1 }, { id: 2 }]
         }
     })
     .exec()
     .await?;
 
-// Disconnect relations
-let post = client
-    .post()
-    .update()
-    .where(post::id::equals(1))
-    .data(data! {
-        tags: {
-            disconnect: [{ id: 3 }]
-        }
+// Many-to-many links are rows of the join model: tag the post...
+client
+    .post_tag()
+    .create(data! {
+        post: { connect: { id: post.id } },
+        tag: { connect: { id: 1 } }
     })
+    .exec()
+    .await?;
+
+// ...and untag it
+client
+    .post_tag()
+    .delete_many()
+    .where(post_tag::post_id::equals(post.id))
+    .where(post_tag::tag_id::equals(3))
     .exec()
     .await?;`;
 
@@ -394,7 +402,7 @@ model Order {
           <div class="p-4 rounded-xl bg-surface border border-border text-center">
             <div class="text-3xl mb-2">M:N</div>
             <h4 class="font-semibold mb-1">Many-to-Many</h4>
-            <p class="text-muted text-sm">Posts[] ↔ Tags[]</p>
+            <p class="text-muted text-sm">Post ↔ PostTag ↔ Tag</p>
           </div>
         </div>
       </section>
@@ -430,13 +438,18 @@ model Order {
         <h2 class="text-2xl font-semibold mb-4">Many-to-Many Relations</h2>
         <p class="text-muted mb-4">
           Many-to-many relations allow records in both models to have multiple related records.
-          Prax can manage the join table automatically, or you can define it explicitly.
+          Model them with an explicit join model: one row per pair, with a foreign key to each side
+          and a composite <code class="px-2 py-1 bg-surface-elevated rounded">&#64;&#64;id</code>.
+          Implicit many-to-many relations (<code>tags Tag[]</code> on Post with <code>posts Post[]</code>
+          on Tag, and no join model) are not supported yet: no join table is generated, and
+          <code>prax migrate dev</code> warns about them and shows the join model to write.
         </p>
         <CodeBlock code={manyToMany} lang="prax" filename="prax/schema.prax" />
         <div class="mt-4 p-4 rounded-xl bg-warning-500/10 border border-warning-500/30">
           <p class="text-warning-400 text-sm">
-            <strong>When to use explicit join tables:</strong> When you need additional data on the relationship
-            (timestamps, ordering, metadata) or need more control over the join table structure.
+            <strong>Join model tips:</strong> Add fields to the join model for data about the link itself
+            (timestamps, ordering, metadata), and index the second key column
+            (<code>&#64;&#64;index([tagId])</code>): the composite primary key already serves lookups by the first.
           </p>
         </div>
       </section>

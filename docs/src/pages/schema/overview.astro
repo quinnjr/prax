@@ -62,7 +62,7 @@ model Post {
     status    Status   @default(DRAFT)
     author    User     @relation(fields: [authorId], references: [id])
     authorId  Int      @map("author_id")
-    tags      Tag[]
+    tags      PostTag[]
     createdAt DateTime @default(now())
 
     @@index([authorId, status])
@@ -78,11 +78,22 @@ model Profile {
     user   User    @relation(fields: [userId], references: [id])
 }
 
-/// Tags for posts (many-to-many)
+/// Tags for posts (many-to-many with Post, through PostTag)
 model Tag {
-    id    Int    @id @auto
-    name  String @unique
-    posts Post[]
+    id    Int       @id @auto
+    name  String    @unique
+    posts PostTag[]
+}
+
+/// Which tags a post has: the explicit join model of Post and Tag
+model PostTag {
+    post   Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+    postId Int
+    tag    Tag  @relation(fields: [tagId], references: [id], onDelete: Cascade)
+    tagId  Int
+
+    @@id([postId, tagId])
+    @@index([tagId])
 }
 
 // =============================================================================
