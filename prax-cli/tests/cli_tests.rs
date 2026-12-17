@@ -4756,7 +4756,9 @@ model Thing {
                  CREATE INDEX doc_expr ON \"Doc\" (\"tenantId\", lower(name)); \
                  CREATE INDEX doc_lower ON \"Doc\" (lower(name)); \
                  CREATE INDEX doc_include ON \"Doc\" (\"tenantId\") INCLUDE (extra); \
-                 CREATE UNIQUE INDEX doc_desc ON \"Doc\" (\"tenantId\" DESC, name);",
+                 CREATE UNIQUE INDEX doc_desc ON \"Doc\" (\"tenantId\" DESC, name); \
+                 CREATE INDEX doc_collate ON \"Doc\" (name COLLATE \"C\"); \
+                 CREATE INDEX doc_fill ON \"Doc\" (extra) WITH (fillfactor = 70);",
                 s = p.schema
             ))
             .await
@@ -4767,7 +4769,7 @@ model Thing {
             defs
         };
         let before = doc_indexes().await;
-        assert_eq!(before.len(), 5, "{before:#?}");
+        assert_eq!(before.len(), 7, "{before:#?}");
         let warned = || {
             predicate::str::contains(
                 "index \"doc_expr\" on \"Doc\" has a key that is an expression",
@@ -4778,6 +4780,12 @@ model Thing {
             ))
             .and(predicate::str::contains(
                 "index \"doc_desc\" on \"Doc\" has a column sorted DESC or NULLS FIRST",
+            ))
+            .and(predicate::str::contains(
+                "index \"doc_collate\" on \"Doc\" has a column with a non-default collation",
+            ))
+            .and(predicate::str::contains(
+                "index \"doc_fill\" on \"Doc\" has storage parameters a schema cannot declare",
             ))
         };
         for _ in 0..2 {
@@ -4794,7 +4802,8 @@ model Thing {
         // Declared by name (as its plain column, which a schema can say):
         // the database's is taken to be it.
         p.schema_file(&schema(
-            "  @@index([tenantId], map: \"doc_expr\")\n  @@index([tenantId], map: \"doc_include\")\n",
+            "  @@index([tenantId], map: \"doc_expr\")\n  @@index([tenantId], map: \"doc_include\")\n  \
+             @@index([name], map: \"doc_collate\")\n  @@index([extra], map: \"doc_fill\")\n",
         ));
         dev_no_op(&p);
         assert_eq!(doc_indexes().await, before);

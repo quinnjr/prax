@@ -1336,7 +1336,9 @@ const vectorOpsTable = [
           recreates it from the database's definition. An index the database has that a schema
           cannot declare (a key that is an expression such as <code>lower(name)</code>,
           <code>INCLUDE</code> columns, a <code>DESC</code> or <code>NULLS FIRST</code> column, a
-          method prax does not know) is never compared: <code>dev</code> leaves it as it is and
+          column with a collation other than its own such as <code>COLLATE "C"</code>, storage
+          parameters other than pgvector's such as <code>fillfactor</code> or
+          <code>fastupdate</code>, a method prax does not know) is never compared: <code>dev</code> leaves it as it is and
           warns, naming it; a schema index of the same name is taken to be it. Two
           indexes on the same columns are two indexes, each with a name of its own: two
           declarations whose names clash (<code>@@index([name])</code> and

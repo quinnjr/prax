@@ -282,11 +282,21 @@ pub struct IndexInfo {
 
 impl IndexInfo {
     /// Why a Prax schema cannot declare this index as it is, when it
-    /// cannot: a key that is an expression, `INCLUDE` columns, or a column
-    /// sorted other than ascending with NULLs last. `None` when its
-    /// columns, method and options say all there is.
+    /// cannot: a key that is an expression, `INCLUDE` columns, a column
+    /// sorted other than ascending with NULLs last, a column with a
+    /// collation other than its own, or storage parameters other than
+    /// pgvector's (`m`, `ef_construction`, `lists`), such as `fillfactor`
+    /// or `fastupdate`. `None` when its columns, method and options say all
+    /// there is.
     #[must_use]
     pub fn unsupported_reason(&self) -> Option<&'static str> {
+        let declarable = |option: &String| {
+            let key = option.split('=').next().unwrap_or_default().trim();
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "m" | "ef_construction" | "lists"
+            )
+        };
         if self.has_expressions {
             Some("a key that is an expression")
         } else if !self.include.is_empty() {
@@ -297,6 +307,10 @@ impl IndexInfo {
             .any(|c| c.order == SortOrder::Desc || c.nulls == NullsOrder::First)
         {
             Some("a column sorted DESC or NULLS FIRST")
+        } else if self.columns.iter().any(|c| c.collation.is_some()) {
+            Some("a column with a non-default collation")
+        } else if !self.options.iter().all(declarable) {
+            Some("storage parameters a schema cannot declare")
         } else {
             None
         }
@@ -319,6 +333,10 @@ pub struct IndexColumn {
     /// index method.
     #[serde(default)]
     pub opclass_is_default: bool,
+    /// The collation the index uses for the column when it is not the
+    /// column's own (`COLLATE "C"`, PostgreSQL).
+    #[serde(default)]
+    pub collation: Option<String>,
 }
 
 /// Sort order for index columns.
@@ -1704,6 +1722,31 @@ mod tests {
         let mut nulls_first = index("nf", &["a"]);
         nulls_first.columns[0].nulls = NullsOrder::First;
         assert!(nulls_first.unsupported_reason().is_some());
+        // A column with a collation other than its own (`COLLATE "C"`).
+        let mut collated = index("coll", &["a"]);
+        collated.columns[0].collation = Some("C".into());
+        assert_eq!(
+            collated.unsupported_reason(),
+            Some("a column with a non-default collation")
+        );
+        // Storage parameters other than pgvector's (which a schema
+        // declares as `m:`, `ef_construction:` and `lists:`).
+        for option in ["fillfactor=70", "fastupdate=off", "deduplicate_items=off"] {
+            let mut stored = index("ff", &["a"]);
+            stored.options = vec!["m=16".into(), option.into()];
+            assert_eq!(
+                stored.unsupported_reason(),
+                Some("storage parameters a schema cannot declare"),
+                "{option}"
+            );
+        }
+        let mut vector = index("hnsw", &["a"]);
+        vector.options = vec![
+            "m=16".into(),
+            "ef_construction=64".into(),
+            "lists=10".into(),
+        ];
+        assert_eq!(vector.unsupported_reason(), None);
 
         let mut db = extras_fixture();
         db.tables[0].columns.push(ColumnInfo {

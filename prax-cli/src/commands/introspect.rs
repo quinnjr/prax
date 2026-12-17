@@ -1022,8 +1022,9 @@ pub mod postgres {
             // `NULLS NOT DISTINCT` (PostgreSQL 15+: read through `to_jsonb`
             // so older servers report false); whether a key is an
             // expression (an index of expressions only has one row, with no
-            // column); whether each column is a key or an INCLUDE one; and
-            // its sort options (`indoption`: 1 DESC, 2 NULLS FIRST).
+            // column); whether each column is a key or an INCLUDE one;
+            // its sort options (`indoption`: 1 DESC, 2 NULLS FIRST); and
+            // the collation it uses when that is not the column's own.
             let idx_sql = "SELECT \
                     i.relname as index_name, \
                     a.attname as column_name, \
@@ -1044,7 +1045,10 @@ pub mod postgres {
                     COALESCE(array_position(ix.indkey, a.attnum) < ix.indnkeyatts, true) \
                         as is_key, \
                     COALESCE(ix.indoption[array_position(ix.indkey, a.attnum)], 0)::int4 \
-                        as sort_option \
+                        as sort_option, \
+                    (SELECT coll.collname::text FROM pg_collation coll \
+                        WHERE coll.oid = ix.indcollation[array_position(ix.indkey, a.attnum)] \
+                          AND coll.oid <> a.attcollation) as collation \
                  FROM pg_index ix \
                  JOIN pg_class t ON t.oid = ix.indrelid \
                  JOIN pg_class i ON i.oid = ix.indexrelid \
@@ -1184,6 +1188,7 @@ pub mod postgres {
                     let has_expressions: bool = idx_row.try_get(12).unwrap_or(false);
                     let is_key: bool = idx_row.try_get(13).unwrap_or(true);
                     let sort_option: i32 = idx_row.try_get(14).unwrap_or(0);
+                    let collation: Option<String> = idx_row.try_get(15).ok().flatten();
 
                     let idx = idx_map
                         .entry(idx_name.clone())
@@ -1226,6 +1231,7 @@ pub mod postgres {
                         },
                         opclass,
                         opclass_is_default,
+                        collation,
                     });
                 }
 
