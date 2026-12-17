@@ -1137,7 +1137,9 @@ mod tests {
         );
         let msg = lost.to_string();
         assert!(msg.contains("gone"), "{msg}");
-        assert!(msg.contains("event log"), "{msg}");
+        assert!(msg.contains("prax migrate status"), "{msg}");
+        assert!(msg.contains("transactional = false"), "{msg}");
+        assert!(msg.contains("partly run"), "{msg}");
         assert!(!msg.contains("nothing"), "{msg}");
         let other = lost_after_connect(MigrationError::Database("x".into()));
         assert!(matches!(other, MigrationError::Database(_)), "{other:?}");
