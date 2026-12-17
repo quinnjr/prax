@@ -54,8 +54,8 @@ const modelAttrs = `model User {
     // Composite primary key
     @@id([tenantId, id])
 
-    // Full-text search index (PostgreSQL)
-    @@index([name, bio], type: GIN)
+    // Trigram index for LIKE/ILIKE search (PostgreSQL, needs the pg_trgm extension)
+    @@index([role], type: Gin, ops: gin_trgm_ops)
 }`;
 
 // Relation Attributes
@@ -421,34 +421,49 @@ const docAttrs = `model User {
 }`;
 
 // Index Types
-const indexTypes = `model SearchDocument {
-    id       Int    @id @auto
-    title    String
-    content  String
-    tags     String[]
-    location Json
+const indexTypes = `datasource db {
+    provider   = "postgresql"
+    extensions = [pg_trgm]
+}
+
+model SearchDocument {
+    id        Int      @id @auto
+    title     String
+    slug      String
+    body      String
+    tags      String[]
+    meta      Json
+    email     String?
+    active    Boolean
+    createdAt DateTime
 
     // B-Tree index (default)
     @@index([title])
 
     // Hash index (equality only)
-    @@index([id], type: Hash)
+    @@index([slug], type: Hash)
 
-    // GIN index (arrays, JSONB, full-text)
-    @@index([tags], type: GIN)
-    @@index([content], type: GIN)  // Full-text search
+    // GIN index: arrays and JSONB (their default operator classes)
+    @@index([tags], type: Gin)
+    @@index([meta], type: Gin)
 
-    // GiST index (geometric, full-text)
-    @@index([location], type: GiST)
+    // GIN with an operator class: smaller JSONB index for @> only
+    @@index([meta], type: Gin, ops: jsonb_path_ops, map: "doc_meta_path")
 
-    // BRIN index (large sorted tables)
-    @@index([createdAt], type: BRIN)
+    // GIN on text needs an operator class, e.g. pg_trgm's for LIKE/ILIKE
+    @@index([body], type: Gin, ops: gin_trgm_ops)
 
-    // Partial index with condition
-    @@index([email], where: "active = true")
+    // BRIN index (large tables in insertion order)
+    @@index([createdAt], type: Brin)
 
-    // Unique index with nulls handling
-    @@unique([email], nulls: NotDistinct)
+    // Partial index: only rows matching the predicate (SQL)
+    @@index([title], where: "active = true", map: "doc_active_title")
+
+    // Partial unique: unique among active rows only
+    @@unique([slug], where: "active", map: "doc_active_slug")
+
+    // Unique where NULLs compare equal (PostgreSQL 15+)
+    @@unique([email, slug], nulls: NotDistinct)
 }`;
 
 // TimescaleDB
@@ -547,10 +562,12 @@ model AdvancedSearch {
 // Index types reference table
 const indexTypesTable = [
   { type: 'BTree', use: 'Default, range queries, sorting', pg: '✅', mysql: '✅', sqlite: '✅' },
-  { type: 'Hash', use: 'Equality comparisons only', pg: '✅', mysql: '✅', sqlite: '❌' },
-  { type: 'GIN', use: 'Arrays, JSONB, full-text', pg: '✅', mysql: '❌', sqlite: '❌' },
-  { type: 'GiST', use: 'Geometric, full-text, ranges', pg: '✅', mysql: '❌', sqlite: '❌' },
-  { type: 'BRIN', use: 'Large sorted tables', pg: '✅', mysql: '❌', sqlite: '❌' },
+  { type: 'Hash', use: 'Equality comparisons only', pg: '✅', mysql: '❌', sqlite: '❌' },
+  { type: 'Gin', use: 'Arrays, JSONB, tsvector, trigram text (ops: gin_trgm_ops)', pg: '✅', mysql: '❌', sqlite: '❌' },
+  { type: 'Gist', use: 'Ranges, geometry, tsvector (needs a GiST operator class for the type)', pg: '✅', mysql: '❌', sqlite: '❌' },
+  { type: 'SpGist', use: 'Partitioned search trees: ranges, points, text prefixes', pg: '✅', mysql: '❌', sqlite: '❌' },
+  { type: 'Brin', use: 'Large tables in insertion order', pg: '✅', mysql: '❌', sqlite: '❌' },
+  { type: 'FullText', use: 'MySQL full-text search', pg: '❌', mysql: '✅', sqlite: '❌' },
   { type: 'Hnsw', use: 'Vector similarity (best recall)', pg: '✅*', mysql: '❌', sqlite: '❌' },
   { type: 'IvfFlat', use: 'Vector similarity (fast build)', pg: '✅*', mysql: '❌', sqlite: '❌' },
 ];
@@ -1294,6 +1311,20 @@ const vectorOpsTable = [
         </div>
 
         <p class="text-sm text-muted mb-4">* Requires pgvector extension</p>
+
+        <p class="text-muted mb-4">
+          Options of <code>@@index</code> (and <code>@@unique</code>), names case-insensitive:
+          <code>type:</code> the method above; <code>ops:</code> the operator class of every
+          column (a pgvector distance for <code>Hnsw</code>/<code>IvfFlat</code>, or any operator
+          class name such as <code>jsonb_path_ops</code>); <code>where:</code> a partial index's
+          predicate, in SQL; <code>nulls: NotDistinct</code> (<code>@@unique</code> only);
+          <code>m:</code>, <code>ef_construction:</code> and <code>lists:</code> for vector
+          indexes; <code>map:</code> the index name. <code>prax migrate dev</code> compares them
+          with the database (predicates in PostgreSQL's own form) and recreates an index whose
+          method, operator class, predicate or parameters changed, reversibly. Only PostgreSQL
+          honours them (MySQL: <code>type: FullText</code>); an option the database cannot honour
+          is an error naming the model and the index.
+        </p>
 
         <CodeBlock code={indexTypes} lang="prax" filename="prax/schema.prax" />
       </section>

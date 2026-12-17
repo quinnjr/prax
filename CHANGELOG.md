@@ -364,7 +364,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   error. `migrate resolve` needs exactly one of `--applied`,
   `--rolled-back` or `--checksum`.
 
+- **migrate**: `ModelAlterDiff` gains `change_indexes: Vec<IndexChange>`
+  (an index recreated because its definition changed), `IndexDiff` gains
+  `opclass`, `default_opclass`, `predicate` and `nulls_not_distinct`, and
+  `introspect::IndexInfo` gains `opclass`, `default_opclass`, `predicate`,
+  `nulls_not_distinct` and `options` (it now derives `Default`). In
+  prax-query, `introspection::IndexInfo` gains `nulls_not_distinct` and
+  `options`, and `IndexColumn` gains `opclass` and `opclass_is_default`.
+  Code building these by hand needs the fields.
+
 ### Added
+
+- **migrate**: `@@index` / `@@unique` options on PostgreSQL, end to end
+  (generated, introspected, compared, recreated when changed): `type:`
+  (`BTree`, `Hash`, `Gin`, `Gist`, `SpGist`, `Brin`, `Hnsw`, `IvfFlat`),
+  `ops:` (a pgvector distance or any operator class, e.g.
+  `jsonb_path_ops`), `where:` (partial indexes and partial uniques),
+  `nulls: NotDistinct`, and `m:`, `ef_construction:`, `lists:`. An option
+  the database cannot honour, or a malformed one, is an error naming the
+  model and the index. Changing an index's method, operator class,
+  predicate or parameters drops and recreates it, reversibly. MySQL,
+  SQLite and SQL Server alters now also create added indexes.
+- **migrate**: SQL-expression defaults (`@default(dbgenerated(...))`,
+  `now() + interval '1 day'`, casts, arithmetic) and partial index
+  predicates are compared in PostgreSQL's own form, rendered in one
+  rolled-back round trip, so `dev` converges on expressions PostgreSQL
+  rewrites (`CanonicalForms`, `canonical_requests`). Offline they are
+  compared as written.
+- **cli**: `prax migrate diff --from-empty` prints the schema's full DDL
+  without connecting to the database (e.g. for squashing migrations).
 
 - **migrate**: refusing to adopt a legacy table because the baseline
   migration is not marked `baseline = true` now names its `migration.toml`
@@ -466,6 +494,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   event log's schema it drops.
 
 ### Fixed
+
+- **schema**: list defaults validate for every element type
+  (`Boolean[] @default([true, false])`, `DateTime[]`, `Bytes[]`, `Uuid[]`),
+  and Boolean list defaults converge.
+- **cli**: the additive-only header of `dev`/`diff` output appears only
+  when destructive statements were omitted, and says how many.
+- **cli**: `prax migrate rollback` reports migrations by directory name.
+- **migrate**: `dev` ignores the `<table>_v1_backup` table the V1 upgrade
+  leaves (and the adopted legacy table's backup), in the configured
+  schema and table.
+- **migrate**: columns of types prax cannot map keep their list marker
+  (`text[]` compares as `text[]`), an index on one is left alone with a
+  warning, and a nullability or default change on one warns instead of
+  being ignored silently.
+- **migrate**: retyping a PostgreSQL column that has a default drops the
+  default, changes the type and sets the default again (and the down
+  likewise); retyping a column to or from an enum is detected.
+- **docs**: `migrate diff` is documented as comparing with the configured
+  database (it was described as printing the full schema); the squashing
+  steps use `migrate diff --from-empty`. The index examples are valid
+  schemas (operator classes for GIN on text, no GiST on Json, partial
+  and `NULLS NOT DISTINCT` uniques), and the index-type table matches
+  what each database accepts.
 
 - **migrate**: an applied migration whose directory was removed on purpose
   (squashed into a baseline) can be acknowledged with a `removed` entry in
