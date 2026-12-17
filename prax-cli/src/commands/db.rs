@@ -23,7 +23,7 @@ pub async fn run(args: DbArgs) -> CliResult<()> {
     }
 }
 
-/// Run `prax db push` - Push schema to database without migrations
+/// Run `prax db push`: not yet available; points at `prax migrate dev`.
 async fn run_push(args: crate::cli::DbPushArgs) -> CliResult<()> {
     output::header("Database Push");
 
@@ -50,15 +50,13 @@ async fn run_push(args: crate::cli::DbPushArgs) -> CliResult<()> {
     output::step(1, 1, "Parsing schema...");
     crate::schema_loader::load_schema(args.schema.as_deref())?;
 
-    // Pushing requires diffing the parsed schema against the introspected
-    // database state and executing the resulting SQL. The CLI has no
-    // introspected database state to feed prax-migrate's differ here, so
-    // fail honestly instead of claiming the database is in sync.
+    // Not built yet: a push without a migration would bypass the event
+    // log. `migrate dev` diffs against the database and applies the result
+    // as a recorded migration.
     Err(CliError::Command(
-        "`prax db push` is not yet implemented: computing schema changes requires database \
-         introspection and diffing, which are not available yet. Use \
-         `prax migrate dev --create-only` to generate migration SQL, then apply it with an \
-         external tool (psql, mysql, sqlite3)."
+        "`prax db push` is not yet available. Use `prax migrate dev` to generate a migration \
+         from the schema and apply it (PostgreSQL), or `prax migrate dev --create-only` and \
+         then `prax migrate deploy`."
             .to_string(),
     ))
 }

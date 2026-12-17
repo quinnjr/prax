@@ -333,7 +333,8 @@ pub struct DbArgs {
 /// Db subcommands
 #[derive(Subcommand, Debug)]
 pub enum DbSubcommand {
-    /// Push schema to database without migrations
+    /// Push schema to database without migrations (not yet available; use
+    /// `prax migrate dev`)
     Push(DbPushArgs),
 
     /// Introspect database and generate schema

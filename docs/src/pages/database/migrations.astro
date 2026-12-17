@@ -308,6 +308,10 @@ sql = "up.sql"
                 <td class="py-3 px-4">Drop and recreate <code>[migrate].schema</code> (the event log's schema), then deploy, under the advisory lock; local databases only unless <code>--force-remote</code></td>
               </tr>
               <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">prax db push</code></td>
+                <td class="py-3 px-4">Not yet available: it exits with an error. Use <code>prax migrate dev</code>, which records the change as a migration</td>
+              </tr>
+              <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate diff</code></td>
                 <td class="py-3 px-4">Print PostgreSQL-flavored DDL for the full schema (not a diff against live database state)</td>
               </tr>

@@ -507,6 +507,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`PgMigrator::accept_checksum`, `PgMigratorBuilder::adoption`) any more.
   The library's messages are unchanged; the adoption remedy is
   `prax_migrate::postgres::CONFIGURE_ADOPTION_HINT`.
+- **cli**: `prax db push` is listed as not yet available (in its help, the
+  CLI README and the migrations docs), and its error points at `prax migrate
+  dev` instead of external tools.
 
 ## [0.15.0] - 2026-12-12
 

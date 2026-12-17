@@ -78,7 +78,8 @@ prax migrate reset
 ### Direct Database Operations
 
 ```bash
-# Push schema to database (creates tables without migrations)
+# Push schema to database without migrations: not yet available
+# (use `prax migrate dev`)
 prax db push
 
 # Pull schema from existing database

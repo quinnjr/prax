@@ -113,6 +113,28 @@ fn test_db_help() {
         .stdout(predicate::str::contains("pull"));
 }
 
+/// `db push` is not available yet: its help says so, and running it points
+/// at `migrate dev`, without touching the database.
+#[test]
+fn db_push_is_not_yet_available() {
+    prax_cmd()
+        .args(["db", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("not yet available"));
+    let dir = dev_project(Some("postgres://u:p@127.0.0.1:1/d"));
+    prax_cmd()
+        .current_dir(dir.path())
+        .args(["db", "push"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "`prax db push` is not yet available",
+        ))
+        .stderr(predicate::str::contains("prax migrate dev"))
+        .stderr(predicate::str::contains("external tool").not());
+}
+
 #[test]
 fn test_validate_help() {
     prax_cmd()
