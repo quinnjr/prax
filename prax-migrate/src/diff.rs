@@ -1122,8 +1122,9 @@ struct DeclaredName {
 /// What a [`DeclaredName`] names, which says what it can clash with.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NameKind {
-    /// A table: two of those (or a table and a primary key) never clash
-    /// here (a duplicate table is another error).
+    /// A table: two of those never clash here (a duplicate table is
+    /// another error); a table and an index (a primary key's or a
+    /// unique's included) do, as on PostgreSQL both are relations.
     Table,
     /// A primary key: a constraint of its table, and an index.
     PrimaryKey,
@@ -1150,10 +1151,12 @@ impl NameKind {
     }
 
     /// Whether two names of these kinds clash when equal: two relations
-    /// (in the namespace `shared` says), or two constraints of one table.
+    /// (in the namespace `shared` says: PostgreSQL's tables, indexes and
+    /// index-backed constraints share one per database schema), or two
+    /// constraints of one table (a foreign key's name need only be unique
+    /// among its table's constraints).
     fn clash(self, other: Self, same_model: bool, shared: bool) -> bool {
-        let tables = |k: Self| matches!(k, Self::Table | Self::PrimaryKey);
-        if tables(self) && tables(other) {
+        if self == Self::Table && other == Self::Table {
             return false;
         }
         (self.is_relation() && other.is_relation() && (shared || same_model))
@@ -6052,6 +6055,69 @@ mod tests {
             assert!(name.ends_with("_key"), "{name}");
             assert_eq!(pg_object_name("T", Some("a"), "key"), "T_a_key");
             assert_eq!(pg_object_name("T", None, "pkey"), "T_pkey");
+        }
+
+        /// PostgreSQL's rules, schema-wide: tables, indexes and the
+        /// constraints an index backs (primary keys, uniques) share one
+        /// namespace per database schema, so two models' primary keys
+        /// cannot share a name, nor a key take a table's name (its own
+        /// table's included). Constraint names are per table otherwise:
+        /// two tables' foreign keys may share one, and a foreign key may
+        /// take another table's index name, but not a name its own table's
+        /// constraints use.
+        #[test]
+        fn names_follow_postgres_namespaces_schema_wide() {
+            let conflicts =
+                |src: &str| index_name_conflicts(&prax_schema::parse_schema(src).unwrap());
+            let two_keys = conflicts(
+                "model A {\n  id Int @id(map: \"pk\")\n}\nmodel B {\n  id Int @id(map: \"pk\")\n}\n",
+            );
+            assert_eq!(two_keys.len(), 1, "{two_keys:?}");
+            assert!(
+                two_keys[0].contains("the primary key of model A"),
+                "{two_keys:?}"
+            );
+            assert!(
+                two_keys[0].contains("the primary key of model B"),
+                "{two_keys:?}"
+            );
+            let key_named_as_a_table =
+                conflicts("model A {\n  id Int @id(map: \"B\")\n}\nmodel B {\n  id Int @id\n}\n");
+            assert_eq!(key_named_as_a_table.len(), 1, "{key_named_as_a_table:?}");
+            assert!(key_named_as_a_table[0].contains("the table of model B"));
+            let own_table = conflicts("model A {\n  id Int @id(map: \"A\")\n}\n");
+            assert_eq!(own_table.len(), 1, "{own_table:?}");
+            // A derived key name clashes with a table of that name.
+            let derived = conflicts(
+                "model A {\n  id Int @id\n}\nmodel APkey {\n  id Int @id\n  @@map(\"A_pkey\")\n}\n",
+            );
+            assert_eq!(derived.len(), 1, "{derived:?}");
+            // A unique on another model, cut to 63 bytes, clashes with a key.
+            let long = "k".repeat(63);
+            let truncated = conflicts(&format!(
+                "model A {{\n  id Int @id(map: \"{long}\")\n}}\n\
+                 model B {{\n  id Int @id\n  x Int @unique(map: \"{long}_x\")\n}}\n"
+            ));
+            assert_eq!(truncated.len(), 1, "{truncated:?}");
+            assert!(truncated[0].contains("63 bytes"), "{truncated:?}");
+            // Foreign keys: per table.
+            let fks = conflicts(
+                "model O {\n  id Int @id\n}\n\
+                 model A {\n  id Int @id\n  o Int\n  org O @relation(fields: [o], references: [id], map: \"fk\")\n}\n\
+                 model B {\n  id Int @id\n  o Int\n  org O @relation(fields: [o], references: [id], map: \"fk\")\n  \
+                 @@index([o], map: \"A_pkey_x\")\n}\n",
+            );
+            assert!(fks.is_empty(), "{fks:?}");
+            let fk_and_index = conflicts(
+                "model O {\n  id Int @id\n}\n\
+                 model A {\n  id Int @id\n  o Int\n  org O @relation(fields: [o], references: [id], map: \"O_pkey\")\n}\n",
+            );
+            assert!(fk_and_index.is_empty(), "{fk_and_index:?}");
+            let fk_and_own_key = conflicts(
+                "model O {\n  id Int @id\n}\n\
+                 model A {\n  id Int @id\n  o Int\n  org O @relation(fields: [o], references: [id], map: \"A_pkey\")\n}\n",
+            );
+            assert_eq!(fk_and_own_key.len(), 1, "{fk_and_own_key:?}");
         }
 
         /// MySQL names indexes per table: two tables may share one.
