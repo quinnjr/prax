@@ -4571,6 +4571,7 @@ version = "0.15.0"
 dependencies = [
  "assert_cmd",
  "clap",
+ "dotenvy",
  "miette",
  "owo-colors",
  "prax-codegen",

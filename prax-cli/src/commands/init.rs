@@ -73,8 +73,10 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
     output::step(2, 4, "Creating configuration file...");
 
     // Create config
+    // The URL (and its password) goes in .env, never in prax.toml, which
+    // only references it.
     let mut config = Config::default_for_provider(&provider.to_string());
-    config.database.url = db_url.clone();
+    config.database.url = Some(DATABASE_URL_REFERENCE.to_string());
     std::fs::write(&config_path, config_file(&config)?)?;
 
     output::step(3, 4, "Creating schema file...");
@@ -89,11 +91,14 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
 
     output::step(4, 4, "Creating .env file...");
 
-    // Create .env file
+    // Create or update .env, and keep it out of git.
     let env_path = project_path.join(".env");
     if !env_path.exists() {
         create_env_file(&env_path, provider, &db_url)?;
+    } else if let Some(url) = &db_url {
+        add_database_url(&env_path, url)?;
     }
+    ignore_env_file(&project_path.join(".gitignore"))?;
 
     output::newline();
     success("Project initialized successfully!");
@@ -358,7 +363,12 @@ generator client {{
     Ok(())
 }
 
-/// Create .env file
+/// What `prax init` writes as prax.toml's `[database] url`: the URL itself
+/// lives in `.env` (or the environment).
+const DATABASE_URL_REFERENCE: &str = "${DATABASE_URL}";
+
+/// Create .env file. Without a URL, DATABASE_URL is left commented out (an
+/// example), so commands say it is not set instead of trying the example.
 fn create_env_file(path: &Path, provider: DatabaseProvider, url: &Option<String>) -> CliResult<()> {
     let default_url = match provider {
         DatabaseProvider::Postgresql => "postgresql://user:password@localhost:5432/mydb",
@@ -366,11 +376,15 @@ fn create_env_file(path: &Path, provider: DatabaseProvider, url: &Option<String>
         DatabaseProvider::Sqlite => "file:./dev.db",
     };
 
-    let url = url.as_deref().unwrap_or(default_url);
+    let line = match url.as_deref() {
+        Some(url) => format!("DATABASE_URL={url}"),
+        None => format!("# DATABASE_URL={default_url}"),
+    };
 
     let content = format!(
-        r#"# Database connection URL
-DATABASE_URL={}
+        r#"# Database connection URL (prax.toml's url = "${{DATABASE_URL}}" reads it;
+# a DATABASE_URL set in the environment wins). Keep this file out of git.
+{}
 
 # Shadow database for migrations (optional, PostgreSQL/MySQL only)
 # SHADOW_DATABASE_URL=
@@ -378,9 +392,53 @@ DATABASE_URL={}
 # Direct database URL (bypasses connection pooling)
 # DIRECT_URL=
 "#,
-        url
+        line
     );
 
+    std::fs::write(path, content)?;
+    Ok(())
+}
+
+/// Add `DATABASE_URL=<url>` to an existing `.env`, unless it already sets
+/// DATABASE_URL: then it is left alone, with a warning if it differs.
+fn add_database_url(path: &Path, url: &str) -> CliResult<()> {
+    if let Some(existing) = crate::env::dotenv_var(path, "DATABASE_URL") {
+        if existing != url {
+            output::warn(&format!(
+                "{} already sets DATABASE_URL; left unchanged (the URL given with -u was \
+                 not written). Edit it there to use the new URL.",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+    let mut content = std::fs::read_to_string(path)?;
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(&format!("DATABASE_URL={url}\n"));
+    std::fs::write(path, content)?;
+    Ok(())
+}
+
+/// Make sure the `.gitignore` at `path` ignores `.env` (it holds the
+/// database password), creating the file if needed.
+fn ignore_env_file(path: &Path) -> CliResult<()> {
+    let mut content = if path.exists() {
+        std::fs::read_to_string(path)?
+    } else {
+        String::new()
+    };
+    if content
+        .lines()
+        .any(|l| matches!(l.trim(), ".env" | "/.env" | ".env*" | "*.env"))
+    {
+        return Ok(());
+    }
+    if !content.is_empty() && !content.ends_with('\n') {
+        content.push('\n');
+    }
+    content.push_str(".env\n");
     std::fs::write(path, content)?;
     Ok(())
 }

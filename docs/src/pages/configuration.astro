@@ -169,7 +169,10 @@ const envVarConfig = `# Environment variable interpolation
 [database]
 url = "${env('DATABASE_URL')}"
 
-# With fallback in your .env file
+# The prax CLI resolves each variable from the environment first, then from
+# a .env file in the project root; a referenced variable set in neither is an
+# error naming it. prax init writes exactly this url and puts the URL from
+# \`prax init -u <url>\` in .env (and .env in .gitignore).
 # DATABASE_URL=postgresql://localhost/myapp
 
 # Multiple variables
@@ -745,6 +748,25 @@ max_lifetime = "1h"      # hours`;
           This is the recommended way to manage sensitive values like database credentials.
         </p>
         <CodeBlock code={envVarConfig} lang="toml" filename="prax.toml" />
+
+        <h3 class="text-xl font-semibold mt-8 mb-4">Which database URL the CLI uses</h3>
+        <ol class="list-decimal pl-6 text-muted mb-4 space-y-1">
+          <li><code>[database] url</code> in <code>prax.toml</code>, when set, wins. Each
+            <code>&#36;{'{'}VAR{'}'}</code> in it (also written
+            <code>&#36;{'{'}env('VAR'){'}'}</code>) is replaced from the process environment, else from
+            <code>.env</code> in the project root.</li>
+          <li>Without a <code>url</code>, <code>DATABASE_URL</code> from the environment, else from
+            <code>.env</code>.</li>
+        </ol>
+        <p class="text-muted mb-4">
+          A literal URL in <code>prax.toml</code> therefore beats <code>DATABASE_URL</code>; keep
+          the URL out of <code>prax.toml</code> (as <code>prax init</code> does) so the environment
+          can choose it. The CLI only reads <code>.env</code>, it never changes the environment of
+          the process, so a variable the environment already sets always wins. Your application
+          loads <code>prax.toml</code> with <code>PraxConfig::from_file</code>, which replaces
+          <code>&#36;{'{'}VAR{'}'}</code> from the process environment only: load <code>.env</code>
+          yourself first (for example with <code>dotenvy::dotenv()</code>).
+        </p>
 
         <h3 class="text-xl font-semibold mt-8 mb-4">.env File Example</h3>
         <CodeBlock code={envFileExample} lang="bash" filename=".env" />

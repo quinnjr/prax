@@ -137,7 +137,21 @@ plugins = ["serde", "graphql"]
 
 ## Environment Variables
 
-- `DATABASE_URL`: Database connection URL (overrides config file)
+- `DATABASE_URL`: Database connection URL. `prax init` writes
+  `url = "${DATABASE_URL}"` in `prax.toml` and the URL given with
+  `prax init -u <url>` in `.env` (adding `.env` to `.gitignore`), so the URL
+  and its password never land in `prax.toml`.
+
+Which URL the CLI uses:
+
+1. `[database] url` in `prax.toml`, when set. Each `${VAR}` in it (also
+   written `${env('VAR')}`) is replaced from the environment, else from
+   `.env` in the project root; a variable set in neither is an error naming
+   it. A literal URL here beats `DATABASE_URL`.
+2. Otherwise `DATABASE_URL`, from the environment, else from `.env`.
+
+The CLI reads `.env` without changing its environment, so a variable the
+environment already sets always wins over `.env`.
 - `PRAX_SCHEMA`: Path to schema file (overrides config file)
 - `PRAX_OUTPUT`: Output directory for generated code
 

@@ -44,6 +44,9 @@ time = { workspace = true }
 # Regex for parsing
 regex-lite = { workspace = true }
 
+# Reading the project's .env for ${VAR} references in prax.toml
+dotenvy = { workspace = true }
+
 # URL parsing
 url = "2.5"
 

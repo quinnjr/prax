@@ -719,49 +719,89 @@ pub fn find_seed_file(cwd: &Path, config: &Config) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
-/// Get database URL from config or environment
+/// The database URL for the project in the current directory: see
+/// [`get_database_url_in`].
 pub fn get_database_url(config: &Config) -> CliResult<String> {
-    // Try config first
+    let dir = std::env::current_dir()?;
+    get_database_url_in(config, &dir)
+}
+
+/// The database URL for the project in `dir`.
+///
+/// `[database] url` in prax.toml wins when set; `${VAR}` (and `$VAR`) in it
+/// are replaced from the environment, else from `dir/.env`, and a `${VAR}`
+/// set in neither is an error naming it. Without a `url`, `DATABASE_URL`
+/// is used, from the environment or `.env`.
+pub fn get_database_url_in(config: &Config, dir: &Path) -> CliResult<String> {
     if let Some(ref url) = config.database.url {
-        // Expand environment variables
-        let expanded = expand_env_var(url);
-        if !expanded.is_empty() && !expanded.contains("${") {
+        let (expanded, missing) = expand_env_vars(url, |name| crate::env::var_in(dir, name));
+        if let Some(name) = missing.first() {
+            return Err(CliError::Config(format!(
+                "prax.toml's [database] url references ${{{name}}}, but {name} is not set: \
+                 set it in the environment or in {}",
+                dir.join(".env").display()
+            )));
+        }
+        if !expanded.is_empty() {
             return Ok(expanded);
         }
     }
 
-    // Try environment variable
-    std::env::var("DATABASE_URL").map_err(|_| {
+    crate::env::var_in(dir, "DATABASE_URL").ok_or_else(|| {
         CliError::Config(
-            "Database URL not found. Set DATABASE_URL environment variable or configure in prax.toml"
+            "Database URL not found. Set DATABASE_URL (in the environment or .env) or \
+             [database] url in prax.toml"
                 .to_string(),
         )
     })
 }
 
-/// Expand environment variables in a string
-fn expand_env_var(s: &str) -> String {
+/// The variable a `${...}` reference names: `VAR` for `${VAR}`, and for
+/// `${env('VAR')}` / `${env("VAR")}`.
+fn reference_name(inner: &str) -> &str {
+    let inner = inner.trim();
+    inner
+        .strip_prefix("env(")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .map(|arg| arg.trim().trim_matches(|c| c == '\'' || c == '"'))
+        .unwrap_or(inner)
+}
+
+/// Replace `${VAR}` (also written `${env('VAR')}`) and `$VAR` in `s` with
+/// `lookup(VAR)`. Returns the result and the names of `${VAR}` references
+/// `lookup` could not resolve (an unresolved `$VAR` is left as written: it
+/// may be part of a value).
+fn expand_env_vars(s: &str, lookup: impl Fn(&str) -> Option<String>) -> (String, Vec<String>) {
     let mut result = s.to_string();
+    let mut missing = Vec::new();
 
     // Match ${VAR} pattern
     let re = regex_lite::Regex::new(r"\$\{([^}]+)\}").unwrap();
     for cap in re.captures_iter(s) {
-        let var_name = &cap[1];
-        if let Ok(value) = std::env::var(var_name) {
-            result = result.replace(&cap[0], &value);
+        let var_name = reference_name(&cap[1]);
+        match lookup(var_name) {
+            Some(value) => {
+                result = result.replace(&cap[0], &value);
+            }
+            None => {
+                missing.push(var_name.to_string());
+            }
         }
+    }
+    if !missing.is_empty() {
+        return (result, missing);
     }
 
     // Also match $VAR pattern (no braces)
     let re2 = regex_lite::Regex::new(r"\$([A-Z_][A-Z0-9_]*)").unwrap();
     for cap in re2.captures_iter(&result.clone()) {
         let var_name = &cap[1];
-        if let Ok(value) = std::env::var(var_name) {
+        if let Some(value) = lookup(var_name) {
             result = result.replace(&cap[0], &value);
         }
     }
 
-    result
+    (result, missing)
 }
 
 /// Parse seed output for record counts
@@ -911,20 +951,58 @@ mod tests {
 
     #[test]
     fn test_expand_env_var() {
-        // SAFETY: Single-threaded test environment
-        unsafe {
-            std::env::set_var("TEST_VAR", "test_value");
-        }
-        assert_eq!(expand_env_var("${TEST_VAR}"), "test_value");
-        assert_eq!(expand_env_var("$TEST_VAR"), "test_value");
+        let lookup = |name: &str| (name == "TEST_VAR").then(|| "test_value".to_string());
+        assert_eq!(expand_env_vars("${TEST_VAR}", lookup).0, "test_value");
+        assert_eq!(expand_env_vars("$TEST_VAR", lookup).0, "test_value");
         assert_eq!(
-            expand_env_var("postgres://${TEST_VAR}@localhost"),
+            expand_env_vars("postgres://${TEST_VAR}@localhost", lookup).0,
             "postgres://test_value@localhost"
         );
-        // SAFETY: Single-threaded test environment
-        unsafe {
-            std::env::remove_var("TEST_VAR");
-        }
+        assert_eq!(
+            expand_env_vars("${NOPE}/${TEST_VAR}", lookup).1,
+            vec!["NOPE".to_string()]
+        );
+        assert_eq!(
+            expand_env_vars("${env('TEST_VAR')}/${env(\"TEST_VAR\")}", lookup).0,
+            "test_value/test_value"
+        );
+        assert_eq!(
+            expand_env_vars("${env('NOPE')}", lookup).1,
+            vec!["NOPE".to_string()]
+        );
+        // An unresolved $VAR is kept (it may be part of a password).
+        assert_eq!(
+            expand_env_vars("p$WORD", lookup),
+            ("p$WORD".to_string(), vec![])
+        );
+    }
+
+    /// prax.toml's url wins; its ${VAR} resolves from the environment, else
+    /// .env; an unset ${VAR} is an error naming it.
+    #[test]
+    fn database_url_resolves_references_from_dotenv() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default_for_provider("postgresql");
+        config.database.url = Some("${PRAX_SEED_TEST_URL}".to_string());
+        let err = get_database_url_in(&config, dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("${PRAX_SEED_TEST_URL}"), "{err}");
+        assert!(err.contains("PRAX_SEED_TEST_URL is not set"), "{err}");
+        std::fs::write(
+            dir.path().join(".env"),
+            "PRAX_SEED_TEST_URL=postgres://h/d\n",
+        )
+        .unwrap();
+        assert_eq!(
+            get_database_url_in(&config, dir.path()).unwrap(),
+            "postgres://h/d"
+        );
+        config.database.url = Some("postgres://literal/db".to_string());
+        assert_eq!(
+            get_database_url_in(&config, dir.path()).unwrap(),
+            "postgres://literal/db"
+        );
     }
 
     fn make_runner(seed_path: &str, provider: &str) -> SeedRunner {

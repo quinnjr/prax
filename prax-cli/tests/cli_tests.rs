@@ -163,6 +163,104 @@ fn test_init_creates_project_structure() {
     // Note: src directory may not be created immediately, depends on implementation
 }
 
+/// `prax init -u <url>` keeps the URL (and its password) out of
+/// prax.toml: prax.toml says `url = "${DATABASE_URL}"`, the URL goes in a
+/// `.env` that a `.gitignore` excludes, and the CLI reads it from there.
+#[test]
+fn init_url_goes_in_a_gitignored_env_file() {
+    let temp = TempDir::new().unwrap();
+    let url = "postgres://someone:s3cret-pw@127.0.0.1:1/nodb";
+    prax_cmd()
+        .current_dir(temp.path())
+        .args(["init", "p", "--yes", "--provider", "postgresql", "-u", url])
+        .assert()
+        .success();
+    let project = temp.path().join("p");
+    let config = fs::read_to_string(project.join("prax.toml")).unwrap();
+    assert!(!config.contains("s3cret-pw"), "{config}");
+    let parsed: toml::Value = toml::from_str(&config).unwrap();
+    assert_eq!(
+        parsed["database"]["url"].as_str(),
+        Some("${DATABASE_URL}"),
+        "{config}"
+    );
+    let env = fs::read_to_string(project.join(".env")).unwrap();
+    assert!(env.contains(&format!("DATABASE_URL={url}")), "{env}");
+    let gitignore = fs::read_to_string(project.join(".gitignore")).unwrap();
+    assert!(gitignore.lines().any(|l| l.trim() == ".env"), "{gitignore}");
+
+    // The CLI resolves ${DATABASE_URL} from .env: `db pull` shows the URL
+    // it uses (password masked) before failing to connect to port 1.
+    prax_cmd()
+        .current_dir(&project)
+        .env_remove("DATABASE_URL")
+        .args(["db", "pull"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("someone:****@127.0.0.1:1/nodb"));
+    // The environment beats .env.
+    prax_cmd()
+        .current_dir(&project)
+        .env("DATABASE_URL", "postgres://fromenv@127.0.0.1:1/envdb")
+        .args(["db", "pull"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("fromenv@127.0.0.1:1/envdb"));
+    // Neither: the error names the unset variable.
+    fs::remove_file(project.join(".env")).unwrap();
+    prax_cmd()
+        .current_dir(&project)
+        .env_remove("DATABASE_URL")
+        .args(["migrate", "status"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("${DATABASE_URL}"))
+        .stderr(predicate::str::contains("DATABASE_URL is not set"));
+}
+
+/// Re-running init keeps an existing `.gitignore` and `.env`: `.env` is
+/// appended to the former once, and a URL given while `.env` already
+/// sets DATABASE_URL is not silently dropped.
+#[test]
+fn init_keeps_an_existing_gitignore_and_env() {
+    let temp = TempDir::new().unwrap();
+    let project = temp.path().join("p");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join(".gitignore"), "target/\n").unwrap();
+    fs::write(project.join(".env"), "OTHER=1\n").unwrap();
+    let url = "postgres://a:b@127.0.0.1:1/c";
+    for _ in 0..2 {
+        prax_cmd()
+            .current_dir(temp.path())
+            .args(["init", "p", "--yes", "--provider", "postgresql", "-u", url])
+            .assert()
+            .success();
+    }
+    let gitignore = fs::read_to_string(project.join(".gitignore")).unwrap();
+    assert_eq!(gitignore, "target/\n.env\n");
+    let env = fs::read_to_string(project.join(".env")).unwrap();
+    assert_eq!(env.matches("DATABASE_URL=").count(), 1, "{env}");
+    assert!(env.starts_with("OTHER=1\n"), "{env}");
+    assert!(env.contains(&format!("DATABASE_URL={url}")), "{env}");
+    // A different URL while .env already sets one: left alone, with a warning.
+    prax_cmd()
+        .current_dir(temp.path())
+        .args([
+            "init",
+            "p",
+            "--yes",
+            "--provider",
+            "postgresql",
+            "-u",
+            "postgres://other@h/d",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(".env already sets DATABASE_URL"));
+    let env = fs::read_to_string(project.join(".env")).unwrap();
+    assert!(!env.contains("other@h"), "{env}");
+}
+
 /// `prax init` writes a prax.toml without `[migrations].table_name` (the
 /// event log table is always `_prax_migrations`), whose `[migrate]` table
 /// documents every key in comments, and which the CLI loads.
@@ -209,14 +307,15 @@ fn test_init_config_documents_migrate_keys() {
         assert!(config.contains(line), "{line} missing:\n{config}");
     }
     toml::from_str::<toml::Value>(&config).unwrap();
-    // The CLI loads it (status gets as far as the database URL).
+    // The CLI loads it (status gets as far as the database URL, which
+    // init without -u leaves commented out in .env).
     prax_cmd()
         .current_dir(temp_dir.path().join("p"))
         .env_remove("DATABASE_URL")
         .args(["migrate", "status"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("Database URL not found"));
+        .stderr(predicate::str::contains("DATABASE_URL is not set"));
 }
 
 #[test]

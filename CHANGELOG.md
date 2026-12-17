@@ -176,6 +176,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exported (only its `JwtClaimExtractor` alias was reachable), and the
   crate's docs build with `RUSTDOCFLAGS="-D warnings"` (broken intra-doc
   links and unescaped generics in doc comments fixed).
+- **cli**: `prax init -u <url>` no longer writes the URL (and its
+  password) into `prax.toml`: `prax.toml` gets `url = "${DATABASE_URL}"`,
+  the URL goes in `.env` (appended to an existing `.env` that does not set
+  DATABASE_URL; one that does is left alone, with a warning), and `.env` is
+  added to `.gitignore`. Without `-u`, `.env`'s DATABASE_URL is a
+  commented-out example. The CLI now reads `.env` from the project root
+  when resolving `${VAR}` in `[database] url` and the DATABASE_URL
+  fallback (the process environment wins over `.env`); a `${VAR}` set in
+  neither is an error naming it, instead of silently falling back to
+  DATABASE_URL. `${env('VAR')}` is accepted as a spelling of `${VAR}`.
 - **cli**: colored output honours `NO_COLOR` (and `FORCE_COLOR` /
   `CLICOLOR_FORCE`), and is plain when stdout/stderr is not a terminal.
 - **docs**: the `prax-migrate` README lists the real `prax migrate`
