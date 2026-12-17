@@ -1974,6 +1974,82 @@ model Native {
         p.teardown().await;
     }
 
+    /// Generated defaults converge (`uuid()` is `gen_random_uuid()`,
+    /// client-side generators have no SQL default, `dbgenerated` is
+    /// verbatim, `autoincrement()` a sequence); removing a default (on a
+    /// `Real` and on an enum field) is detected, dropped, and restored by
+    /// the down; `dev` is a no-op after each step.
+    #[tokio::test]
+    async fn dev_converges_generated_defaults_and_drops_removed_ones() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |r: &str, st: &str| {
+            format!(
+                "enum Status {{\n    active\n    inactive\n}}\n\nmodel D {{
+    id  Int    @id @auto
+    r   Float  @db.Real {r}
+    st  Status {st}
+    u   String @default(uuid())
+    uu  String @db.Uuid @default(uuid())
+    c   String @default(cuid())
+    c2  String @default(cuid2())
+    ul  String @default(ulid())
+    na  String @default(nanoid())
+    seq Int    @default(autoincrement())
+    dg  String @default(dbgenerated(\"lower('X')\"))
+    dg2 String @default(dbgenerated(\"('a' || 'b')\"))
+}}
+"
+            )
+        };
+        let no_op = |p: &Project| {
+            p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(
+                    "No changes: the database already matches the schema",
+                ));
+        };
+        p.schema_file(&schema("@default(2.5)", "@default(active)"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let up = fs::read_to_string(p.migration_dirs()[0].join("up.sql")).unwrap();
+        for needle in ["cuid", "ulid", "nanoid", "dbgenerated", "autoincrement"] {
+            assert!(!up.contains(needle), "{needle}: {up}");
+        }
+        assert!(up.contains("DEFAULT gen_random_uuid()"), "{up}");
+        assert!(up.contains("DEFAULT lower('X')"), "{up}");
+        no_op(&p);
+
+        p.schema_file(&schema("", ""));
+        p.prax(&["migrate", "dev", "--name", "nodefault", "--skip-seed"])
+            .assert()
+            .success();
+        let dirs = p.migration_dirs();
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        let up = fs::read_to_string(dirs[1].join("up.sql")).unwrap();
+        assert!(up.contains("ALTER COLUMN \"r\" DROP DEFAULT"), "{up}");
+        assert!(up.contains("ALTER COLUMN \"st\" DROP DEFAULT"), "{up}");
+        let down = fs::read_to_string(dirs[1].join("down.sql")).unwrap();
+        assert!(
+            down.contains("ALTER COLUMN \"r\" SET DEFAULT 2.5"),
+            "{down}"
+        );
+        assert!(
+            down.contains("ALTER COLUMN \"st\" SET DEFAULT 'active'"),
+            "{down}"
+        );
+        no_op(&p);
+
+        // The down restores both defaults, and the old schema is a no-op.
+        p.prax(&["migrate", "rollback"]).assert().success();
+        p.schema_file(&schema("@default(2.5)", "@default(active)"));
+        fs::remove_dir_all(&dirs[1]).unwrap();
+        no_op(&p);
+        p.teardown().await;
+    }
+
     /// The reviewer's repro: a column of a type prax cannot map (here
     /// `interval`, `point` and `interval[]`, added outside prax) is neither
     /// re-added nor dropped. Declared with its native type it compares equal;

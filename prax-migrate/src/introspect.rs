@@ -746,11 +746,16 @@ impl SchemaBuilder {
             ));
         }
 
-        // Add @default if there's a default value (skip auto-increment defaults)
-        if let Some(default) = &column.column_default
-            && !default.contains("nextval")
-            && let Some(value) = parse_default_value(default)
-        {
+        // Add @default if there's a default value. A PostgreSQL default is
+        // read in full (a sequence's `nextval(...)` included: the differ
+        // matches it against an auto-increment target); elsewhere
+        // auto-increment defaults are skipped.
+        let parsed = match &column.column_default {
+            Some(default) if self.postgres_native_types => parse_postgres_default(default),
+            Some(default) if !default.contains("nextval") => parse_default_value(default),
+            _ => None,
+        };
+        if let Some(value) = parsed {
             attributes.push(Attribute::new(
                 Ident::new("default", span),
                 vec![AttributeArg::positional(value, span)],
@@ -989,7 +994,7 @@ fn parse_default_value(default: &str) -> Option<AttributeValue> {
             return Some(AttributeValue::String(value));
         }
         if let Some(cast) = rest.strip_prefix("::")
-            && !cast.contains("::")
+            && is_type_name(cast)
         {
             if is_numeric_cast(cast) {
                 if let Ok(int) = value.trim().parse::<i64>() {
@@ -1001,6 +1006,8 @@ fn parse_default_value(default: &str) -> Option<AttributeValue> {
             }
             return Some(AttributeValue::String(value));
         }
+        // An expression starting with a literal: keep it whole.
+        return Some(AttributeValue::String(trimmed.to_string()));
     }
 
     // Handle booleans
@@ -1034,9 +1041,12 @@ fn parse_default_value(default: &str) -> Option<AttributeValue> {
         return Some(AttributeValue::String(inner.to_string()));
     }
 
-    // Handle PostgreSQL type casts (e.g., 'value'::type)
-    if let Some(pos) = trimmed.find("::") {
-        return parse_default_value(&trimmed[..pos]);
+    // A value cast to a type (`0::smallint`): only when the cast is the
+    // whole remainder, so `'a'::text || 'b'` is not cut short.
+    if let Some((value, cast)) = trimmed.split_once("::")
+        && is_type_name(cast)
+    {
+        return parse_default_value(value);
     }
 
     // Handle function calls (e.g., now(), uuid_generate_v4())
@@ -1073,6 +1083,130 @@ fn parse_default_value(default: &str) -> Option<AttributeValue> {
 
     // Unknown default - return as string
     Some(AttributeValue::String(trimmed.to_string()))
+}
+
+/// Whether `text` (what follows a `::` cast) is a type name and nothing
+/// else: `integer`, `character varying`, `numeric(10,2)`, `text[]`,
+/// `timestamp(3) without time zone`, `"Flag"`, `public."Flag"`; not
+/// `text || 'b'::text` or `numeric + 1`.
+fn is_type_name(text: &str) -> bool {
+    let text = text.trim();
+    let starts_well = text
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '"');
+    if !starts_well {
+        return false;
+    }
+    let mut in_quotes = false;
+    let mut in_parens = false;
+    for c in text.chars() {
+        let ok = match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                true
+            }
+            _ if in_quotes => true,
+            '(' if !in_parens => {
+                in_parens = true;
+                true
+            }
+            ')' if in_parens => {
+                in_parens = false;
+                true
+            }
+            _ if in_parens => c.is_ascii_digit() || c == ',' || c == ' ',
+            '[' | ']' | '.' | ' ' | '_' => true,
+            _ => c.is_ascii_alphanumeric(),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    !in_quotes && !in_parens
+}
+
+/// The name of a call with no arguments (`now()`, `gen_random_uuid()`,
+/// `public.uuid_generate_v4()`), optionally parenthesized, or `None`.
+fn bare_call(text: &str) -> Option<&str> {
+    let mut text = text.trim();
+    while let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        text = inner.trim();
+    }
+    let name = text.strip_suffix("()")?;
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.');
+    valid.then_some(name)
+}
+
+/// `dbgenerated("<expr>")`: a default expression kept verbatim.
+fn db_generated(expr: &str) -> AttributeValue {
+    AttributeValue::Function(
+        "dbgenerated".into(),
+        vec![AttributeValue::String(expr.to_string())],
+    )
+}
+
+/// Parse a PostgreSQL column default (`information_schema.columns
+/// .column_default`) into the `@default` a schema writes for it.
+///
+/// A quoted literal, cast or not (`'it''s'::text`, `'-1'::integer`), is its
+/// value; a call with no arguments (`now()`, `(gen_random_uuid())::text`)
+/// that function; `true`, `false` and numbers themselves; `CURRENT_TIMESTAMP`
+/// and friends their function. Anything else (`'a'::text || 'b'::text`,
+/// `nextval('s'::regclass)`, `lower('X'::text)`, `CURRENT_USER`) is kept
+/// whole as `dbgenerated("<expr>")`, which renders back verbatim.
+fn parse_postgres_default(default: &str) -> Option<AttributeValue> {
+    let trimmed = default.trim();
+
+    if let Some((value, rest)) = split_quoted_literal(trimmed) {
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return Some(AttributeValue::String(value));
+        }
+        if let Some(cast) = rest.strip_prefix("::")
+            && is_type_name(cast)
+        {
+            if is_numeric_cast(cast) {
+                if let Ok(int) = value.trim().parse::<i64>() {
+                    return Some(AttributeValue::Int(int));
+                }
+                if let Ok(float) = value.trim().parse::<f64>() {
+                    return Some(AttributeValue::Float(float));
+                }
+            }
+            return Some(AttributeValue::String(value));
+        }
+        return Some(db_generated(trimmed));
+    }
+
+    // A cast call or number: `(gen_random_uuid())::text`, `0::smallint`.
+    let uncast = match trimmed.rsplit_once("::") {
+        Some((value, cast)) if is_type_name(cast) => value.trim(),
+        _ => trimmed,
+    };
+    if let Some(name) = bare_call(uncast) {
+        return Some(AttributeValue::Function(name.into(), vec![]));
+    }
+    let number = uncast.trim_start_matches('(').trim_end_matches(')');
+    if let Ok(int) = number.parse::<i64>() {
+        return Some(AttributeValue::Int(int));
+    }
+    if let Ok(float) = number.parse::<f64>() {
+        return Some(AttributeValue::Float(float));
+    }
+
+    match trimmed.to_ascii_uppercase().as_str() {
+        "TRUE" => Some(AttributeValue::Boolean(true)),
+        "FALSE" => Some(AttributeValue::Boolean(false)),
+        "NULL" => None,
+        "CURRENT_TIMESTAMP" | "NOW" => Some(AttributeValue::Function("now".into(), vec![])),
+        "CURRENT_DATE" => Some(AttributeValue::Function("current_date".into(), vec![])),
+        "CURRENT_TIME" => Some(AttributeValue::Function("current_time".into(), vec![])),
+        _ => Some(db_generated(trimmed)),
+    }
 }
 
 /// Sanitize a raw introspected value into a legal `.prax` identifier
@@ -1410,6 +1544,23 @@ mod tests {
         );
         // A string that looks like a number stays a string.
         assert_eq!(parse_default_value("'42'::text"), string("42"));
+    }
+
+    /// A `::` is a cast only when a type name is all that follows it.
+    #[test]
+    fn test_parse_default_value_keeps_the_tail_after_a_cast() {
+        assert_eq!(
+            parse_default_value("'a'::text || 'b'"),
+            Some(AttributeValue::String("'a'::text || 'b'".to_string()))
+        );
+        assert_eq!(
+            parse_default_value("0::numeric + 1"),
+            Some(AttributeValue::String("0::numeric + 1".to_string()))
+        );
+        assert_eq!(
+            parse_default_value("7::smallint"),
+            Some(AttributeValue::Int(7))
+        );
     }
 
     #[test]
@@ -1836,5 +1987,54 @@ mod tests {
             .unwrap();
         assert!(diff.is_empty(), "{}", diff.summary());
         assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+    }
+
+    /// PostgreSQL defaults that are expressions, not literals or a bare
+    /// function, are kept whole as `dbgenerated`.
+    #[test]
+    fn postgres_expression_defaults_are_kept_whole() {
+        let db = |expr: &str| {
+            Some(AttributeValue::Function(
+                "dbgenerated".into(),
+                vec![AttributeValue::String(expr.to_string())],
+            ))
+        };
+        for (default, expected) in [
+            ("'a'::text || 'b'::text", db("'a'::text || 'b'::text")),
+            ("('a'::text || 'b'::text)", db("('a'::text || 'b'::text)")),
+            (
+                "nextval('my_seq'::regclass)",
+                db("nextval('my_seq'::regclass)"),
+            ),
+            ("lower('X'::text)", db("lower('X'::text)")),
+            ("CURRENT_USER", db("CURRENT_USER")),
+            ("(0)::numeric + 1", db("(0)::numeric + 1")),
+            (
+                "'x'::character varying",
+                Some(AttributeValue::String("x".to_string())),
+            ),
+            (
+                "'{a,b}'::text[]",
+                Some(AttributeValue::String("{a,b}".to_string())),
+            ),
+            (
+                "'a'::\"Flag\"",
+                Some(AttributeValue::String("a".to_string())),
+            ),
+            (
+                "(gen_random_uuid())::text",
+                Some(AttributeValue::Function("gen_random_uuid".into(), vec![])),
+            ),
+            (
+                "gen_random_uuid()",
+                Some(AttributeValue::Function("gen_random_uuid".into(), vec![])),
+            ),
+            (
+                "now()",
+                Some(AttributeValue::Function("now".into(), vec![])),
+            ),
+        ] {
+            assert_eq!(parse_postgres_default(default), expected, "{default}");
+        }
     }
 }

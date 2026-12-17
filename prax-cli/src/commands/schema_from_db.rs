@@ -1024,6 +1024,43 @@ mod tests {
             ),
             // A type prax cannot create, declared with its native type.
             ("String @db.Interval", pg("interval")),
+            // Generated defaults, as PostgreSQL reports them.
+            (
+                "String @default(uuid())",
+                pg("text").default("gen_random_uuid()"),
+            ),
+            (
+                "String @db.Uuid @default(uuid())",
+                pg("uuid").default("gen_random_uuid()"),
+            ),
+            ("String @default(cuid())", pg("text")),
+            ("String @default(cuid2())", pg("text")),
+            ("String @default(ulid())", pg("text")),
+            ("String @default(nanoid())", pg("text")),
+            (
+                "Int @default(autoincrement())",
+                pg("int4").default("nextval('items_c_seq'::regclass)"),
+            ),
+            (
+                "Int @default(dbgenerated(\"nextval('my_seq')\"))",
+                pg("int4").default("nextval('my_seq'::regclass)"),
+            ),
+            (
+                "String @default(dbgenerated(\"lower('X')\"))",
+                pg("text").default("lower('X'::text)"),
+            ),
+            (
+                "String @default(dbgenerated(\"('a' || 'b')\"))",
+                pg("text").default("('a'::text || 'b'::text)"),
+            ),
+            (
+                "DateTime @default(now())",
+                pg("timestamptz").dt(6).default("now()"),
+            ),
+            (
+                "DateTime @default(now())",
+                pg("timestamptz").dt(6).default("CURRENT_TIMESTAMP"),
+            ),
             ("Decimal @db.Decimal(10, 2)", pg("numeric").num(10, 2)),
             ("Decimal @db.Decimal(10)", pg("numeric").num(10, 0)),
             ("Decimal @db.Numeric(12, 4)", pg("numeric").num(12, 4)),
@@ -1159,6 +1196,10 @@ mod tests {
             ("String", pg("_text")),
             ("String[]", pg("text")),
             ("Int[]", pg("_int8")),
+            // A removed default.
+            ("Float @db.Real", pg("float4").default("2.5")),
+            ("String", pg("text").default("lower('X'::text)")),
+            ("Int", pg("int4").default("nextval('my_seq'::regclass)")),
         ] {
             let target = prax_schema::parse_schema(&format!(
                 "model Item {{\n    id Int @id\n    c  {decl}\n    @@map(\"items\")\n}}\n"

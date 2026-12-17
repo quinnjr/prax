@@ -134,6 +134,77 @@ fn is_irreversible_marker(line: &str) -> bool {
 }
 
 /// SQL generator for PostgreSQL.
+/// The `ALTER COLUMN` steps of a nullability and default change, in the
+/// PostgreSQL syntax DuckDB shares, each with its inverse: `DROP NOT NULL`
+/// and `SET NOT NULL` undo each other, a new default is undone by the old one
+/// (or `DROP DEFAULT`), and a removed default (`old_default` set,
+/// `new_default` not) is dropped and restored by setting the old one.
+fn nullability_and_default_steps(table: &str, field: &FieldAlterDiff) -> Vec<Paired> {
+    let column = &field.column_name;
+    let alter =
+        |action: &str| format!("ALTER TABLE \"{table}\" ALTER COLUMN \"{column}\" {action};");
+    let mut stmts = Vec::new();
+    if let Some(nullable) = field.new_nullable {
+        let (up, down) = if nullable {
+            ("DROP NOT NULL", "SET NOT NULL")
+        } else {
+            ("SET NOT NULL", "DROP NOT NULL")
+        };
+        stmts.push(Paired::reversible(alter(up), alter(down)));
+    }
+    let restore = |old: &Option<String>| match old {
+        Some(old) => alter(&format!("SET DEFAULT {old}")),
+        None => alter("DROP DEFAULT"),
+    };
+    match (&field.new_default, &field.old_default) {
+        (Some(new), old) => stmts.push(Paired::reversible(
+            alter(&format!("SET DEFAULT {new}")),
+            restore(old),
+        )),
+        (None, Some(_)) => stmts.push(Paired::reversible(
+            alter("DROP DEFAULT"),
+            restore(&field.old_default),
+        )),
+        (None, None) => {}
+    }
+    stmts
+}
+
+/// The MySQL form of a default rendered in PostgreSQL form: `uuid()`'s
+/// `gen_random_uuid()` is `(UUID())`.
+fn mysql_default(default: &str) -> String {
+    match default {
+        "gen_random_uuid()" => "(UUID())".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The SQL Server form of a default rendered in PostgreSQL form:
+/// `gen_random_uuid()` is `NEWID()`.
+fn mssql_default(default: &str) -> String {
+    match default {
+        "gen_random_uuid()" => "NEWID()".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// A T-SQL statement dropping the default constraint of `table`.`column`,
+/// whatever the server named it, if there is one.
+fn mssql_drop_default(table: &str, column: &str) -> String {
+    let bracket = |name: &str| format!("[{}]", name.replace(']', "]]"));
+    let literal = |text: &str| text.replace('\'', "''");
+    format!(
+        "DECLARE @prax_drop_default nvarchar(max) = (SELECT N'ALTER TABLE {table_b} DROP \
+         CONSTRAINT ' + QUOTENAME(dc.name) FROM sys.default_constraints dc JOIN sys.columns c \
+         ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id WHERE \
+         dc.parent_object_id = OBJECT_ID(N'{table_l}') AND c.name = N'{column_l}'); IF \
+         @prax_drop_default IS NOT NULL EXEC sp_executesql @prax_drop_default;",
+        table_b = literal(&bracket(table)),
+        table_l = literal(&bracket(table)),
+        column_l = literal(column),
+    )
+}
+
 pub struct PostgresSqlGenerator;
 
 impl SupportsGeneratedColumns for PostgresSqlGenerator {}
@@ -639,10 +710,10 @@ impl PostgresSqlGenerator {
     /// Generate ALTER COLUMN statements, each with its inverse.
     ///
     /// A type change has no safe inverse (the cast back may lose or reject
-    /// data), and neither does relaxing NOT NULL: its inverse would tighten
-    /// the column again, failing on any NULL written since. Tightening is
-    /// undone by `DROP NOT NULL`; a default change by restoring the old
-    /// default (or dropping it when there was none).
+    /// data). A nullability change is undone by the opposite one (restoring
+    /// NOT NULL fails if NULLs were written since); a default change by
+    /// restoring the old default, or dropping it when there was none; a
+    /// removed default by setting the old one again.
     fn alter_column_steps(&self, table: &str, field: &FieldAlterDiff) -> Vec<Paired> {
         let column = &field.column_name;
         let mut stmts = Vec::new();
@@ -654,46 +725,7 @@ impl PostgresSqlGenerator {
             )));
         }
 
-        if let Some(new_nullable) = field.new_nullable {
-            if new_nullable {
-                stmts.push(Paired::irreversible(format!(
-                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP NOT NULL;",
-                    table, column
-                )));
-            } else {
-                stmts.push(Paired::reversible(
-                    format!(
-                        "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET NOT NULL;",
-                        table, column
-                    ),
-                    format!(
-                        "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP NOT NULL;",
-                        table, column
-                    ),
-                ));
-            }
-        }
-
-        if let Some(new_default) = &field.new_default {
-            let inverse = match &field.old_default {
-                Some(old) => format!(
-                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET DEFAULT {};",
-                    table, column, old
-                ),
-                None => format!(
-                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP DEFAULT;",
-                    table, column
-                ),
-            };
-            stmts.push(Paired::reversible(
-                format!(
-                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET DEFAULT {};",
-                    table, column, new_default
-                ),
-                inverse,
-            ));
-        }
-
+        stmts.extend(nullability_and_default_steps(table, field));
         stmts
     }
 
@@ -1088,7 +1120,7 @@ impl MySqlGenerator {
         }
 
         if let Some(default) = &field.default {
-            parts.push(format!("DEFAULT {}", default));
+            parts.push(format!("DEFAULT {}", mysql_default(default)));
         }
 
         parts.join(" ")
@@ -1183,9 +1215,10 @@ impl MySqlGenerator {
 
     /// Generate ALTER COLUMN statements.
     ///
-    /// MySQL has no standalone SET/DROP NOT NULL or SET DEFAULT syntax for
-    /// columns; type, nullability, and default changes are all folded into a
-    /// single MODIFY COLUMN carrying the full column definition. The type is
+    /// A change to the default alone is `ALTER COLUMN ... SET DEFAULT` (or
+    /// `DROP DEFAULT` when it was removed). MySQL has no standalone SET/DROP
+    /// NOT NULL, so a type or nullability change is a MODIFY COLUMN carrying
+    /// the full column definition, with the new default if any. The type is
     /// taken from `new_type`, falling back to `old_type` when the type itself
     /// is unchanged; when neither is known the full definition cannot be
     /// built and a comment noting the limitation is emitted instead.
@@ -1197,7 +1230,21 @@ impl MySqlGenerator {
     fn alter_column(&self, table: &str, field: &FieldAlterDiff) -> Vec<String> {
         let mut stmts = Vec::new();
 
-        if field.new_type.is_none() && field.new_nullable.is_none() && field.new_default.is_none() {
+        // A default-only change (or removal) needs no full definition.
+        if field.new_type.is_none() && field.new_nullable.is_none() {
+            match (&field.new_default, &field.old_default) {
+                (Some(new), _) => stmts.push(format!(
+                    "ALTER TABLE `{}` ALTER COLUMN `{}` SET DEFAULT {};",
+                    table,
+                    field.column_name,
+                    mysql_default(new)
+                )),
+                (None, Some(_)) => stmts.push(format!(
+                    "ALTER TABLE `{}` ALTER COLUMN `{}` DROP DEFAULT;",
+                    table, field.column_name
+                )),
+                (None, None) => {}
+            }
             return stmts;
         }
 
@@ -1220,8 +1267,9 @@ impl MySqlGenerator {
             None => {}
         }
 
+        // Without a DEFAULT clause MODIFY COLUMN removes the default.
         if let Some(new_default) = &field.new_default {
-            definition.push_str(&format!(" DEFAULT {}", new_default));
+            definition.push_str(&format!(" DEFAULT {}", mysql_default(new_default)));
         }
 
         stmts.push(format!(
@@ -1333,6 +1381,18 @@ impl SqliteGenerator {
                             "Changing column '{}' type in table '{}' - reverse migration may fail if data is incompatible",
                             field.name, alter.table_name
                         ));
+                }
+                // SQLite cannot alter a column's nullability or default.
+                if field.new_nullable.is_some()
+                    || field.new_default.is_some()
+                    || field.old_default.is_some()
+                {
+                    warnings.push(format!(
+                        "Changing the nullability or default of column '{}' in table '{}' \
+                         requires a table rebuild - SQLite cannot alter a column, so it is \
+                         not applied",
+                        field.name, alter.table_name
+                    ));
                 }
             }
 
@@ -1529,6 +1589,9 @@ impl SqliteGenerator {
                 "1"
             } else if trimmed == "FALSE" {
                 "0"
+            } else if trimmed == "gen_random_uuid()" {
+                // SQLite has no UUID function: 16 random bytes as hex.
+                "(lower(hex(randomblob(16))))"
             } else {
                 default.as_str()
             };
@@ -1915,7 +1978,7 @@ impl MssqlGenerator {
         }
 
         if let Some(default) = &field.default {
-            parts.push(format!("DEFAULT {}", default));
+            parts.push(format!("DEFAULT {}", mssql_default(default)));
         }
 
         parts.join(" ")
@@ -2028,11 +2091,12 @@ impl MssqlGenerator {
     /// by the differ) to keep a NOT NULL column NOT NULL on a pure type
     /// change.
     ///
-    /// Defaults are separate named constraints in MSSQL. A new default is
-    /// added as CONSTRAINT [DF_<table>_<column>] (mirroring the PK_/UQ_
-    /// naming used by create_table). Dropping a previous default is not
-    /// generated: create-table defaults are unnamed (server-named), so the
-    /// constraint to drop cannot be named reliably — a comment notes this.
+    /// Defaults are separate named constraints in MSSQL. Create-table
+    /// defaults are server-named, so a changed or removed default first
+    /// drops the column's default constraint found in
+    /// `sys.default_constraints`; a new default is then added as CONSTRAINT
+    /// [DF_<table>_<column>] (mirroring the PK_/UQ_ naming used by
+    /// create_table).
     fn alter_column(&self, table: &str, field: &FieldAlterDiff) -> Vec<String> {
         let mut stmts = Vec::new();
 
@@ -2058,16 +2122,19 @@ impl MssqlGenerator {
             }
         }
 
+        // A changed or removed default: drop the old default constraint
+        // (whatever the server named it), then add the new one, if any.
+        if field.new_default.is_some() || field.old_default.is_some() {
+            stmts.push(mssql_drop_default(table, &field.column_name));
+        }
         if let Some(new_default) = &field.new_default {
-            // A pre-existing default constraint must be dropped before the new
-            // one applies; see the fn docs for why the drop is manual.
-            stmts.push(format!(
-                "-- Drop any existing default constraint on [{}].[{}] before applying the new default",
-                table, field.column_name
-            ));
             stmts.push(format!(
                 "ALTER TABLE [{}] ADD CONSTRAINT [DF_{}_{}] DEFAULT {} FOR [{}];",
-                table, table, field.column_name, new_default, field.column_name
+                table,
+                table,
+                field.column_name,
+                mssql_default(new_default),
+                field.column_name
             ));
         }
 
@@ -2572,7 +2639,7 @@ impl DuckDbSqlGenerator {
     }
 
     /// Generate ALTER COLUMN statements, each with its inverse; as for
-    /// PostgreSQL, a type change and relaxing NOT NULL have none.
+    /// PostgreSQL, a type change has none.
     fn alter_column_steps(&self, table: &str, field: &FieldAlterDiff) -> Vec<Paired> {
         let column = &field.column_name;
         let mut stmts = Vec::new();
@@ -2584,46 +2651,7 @@ impl DuckDbSqlGenerator {
             )));
         }
 
-        if let Some(new_nullable) = field.new_nullable {
-            if new_nullable {
-                stmts.push(Paired::irreversible(format!(
-                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP NOT NULL;",
-                    table, column
-                )));
-            } else {
-                stmts.push(Paired::reversible(
-                    format!(
-                        "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET NOT NULL;",
-                        table, column
-                    ),
-                    format!(
-                        "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP NOT NULL;",
-                        table, column
-                    ),
-                ));
-            }
-        }
-
-        if let Some(new_default) = &field.new_default {
-            let inverse = match &field.old_default {
-                Some(old) => format!(
-                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET DEFAULT {};",
-                    table, column, old
-                ),
-                None => format!(
-                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" DROP DEFAULT;",
-                    table, column
-                ),
-            };
-            stmts.push(Paired::reversible(
-                format!(
-                    "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" SET DEFAULT {};",
-                    table, column, new_default
-                ),
-                inverse,
-            ));
-        }
-
+        stmts.extend(nullability_and_default_steps(table, field));
         stmts
     }
 
@@ -3493,12 +3521,13 @@ mod tests {
         });
 
         let sql = generator.generate(&diff);
-        // Should only warn about the type change, not nullable change
-        assert_eq!(sql.warnings.len(), 1);
+        // The type change, and the nullability change SQLite cannot apply.
+        assert_eq!(sql.warnings.len(), 2, "{:?}", sql.warnings);
         assert!(sql.warnings[0].contains("age"));
         assert!(sql.warnings[0].contains("users"));
         assert!(sql.warnings[0].contains("reverse migration"));
         assert!(sql.warnings[0].contains("incompatible"));
+        assert!(sql.warnings[1].contains("email") && sql.warnings[1].contains("not applied"));
     }
 
     #[test]
@@ -3988,8 +4017,8 @@ mod tests {
             "ALTER TABLE [users] ALTER COLUMN [age] BIGINT NOT NULL;"
         );
 
-        // New default: named default constraint per the DF_<table>_<column>
-        // convention, with a comment noting any old constraint must be dropped.
+        // New default: any old default constraint is dropped first, then a
+        // named one per the DF_<table>_<column> convention is added.
         let with_default = FieldAlterDiff {
             name: "status".to_string(),
             column_name: "status".to_string(),
@@ -4002,7 +4031,7 @@ mod tests {
         };
         let stmts = generator.alter_column("users", &with_default);
         assert_eq!(stmts.len(), 2);
-        assert!(stmts[0].starts_with("--"));
+        assert!(stmts[0].contains("sys.default_constraints"), "{}", stmts[0]);
         assert_eq!(
             stmts[1],
             "ALTER TABLE [users] ADD CONSTRAINT [DF_users_status] DEFAULT 0 FOR [status];"
@@ -5668,21 +5697,6 @@ mod down_inverse_tests {
 
         let mut d = SchemaDiff::default();
         let mut a = alter("users");
-        a.alter_fields.push(FieldAlterDiff {
-            name: "age".to_string(),
-            column_name: "age".to_string(),
-            old_type: None,
-            new_type: None,
-            old_nullable: Some(false),
-            new_nullable: Some(true),
-            old_default: None,
-            new_default: None,
-        });
-        d.alter_models.push(a);
-        cases.push(("DROP NOT NULL", d));
-
-        let mut d = SchemaDiff::default();
-        let mut a = alter("users");
         a.drop_indexes.push("users_age_idx".to_string());
         d.alter_models.push(a);
         cases.push(("DROP INDEX", d));
@@ -5936,6 +5950,142 @@ mod down_inverse_tests {
             }
             assert!(sql.down.is_empty(), "{needle}: {}", sql.down);
             assert!(!sql.irreversible.is_empty(), "{needle}");
+        }
+    }
+
+    fn default_removed(column: &str, old: &str) -> SchemaDiff {
+        let mut diff = SchemaDiff::default();
+        let mut users = alter("users");
+        users.alter_fields.push(FieldAlterDiff {
+            name: column.to_string(),
+            column_name: column.to_string(),
+            old_type: None,
+            new_type: None,
+            old_nullable: Some(false),
+            new_nullable: None,
+            old_default: Some(old.to_string()),
+            new_default: None,
+        });
+        diff.alter_models.push(users);
+        diff
+    }
+
+    /// Removing a default drops it; where the dialect has a down, the down
+    /// restores the old default.
+    #[test]
+    fn a_removed_default_is_dropped_by_every_dialect() {
+        let diff = default_removed("score", "0");
+        for sql in [
+            PostgresSqlGenerator.generate(&diff),
+            DuckDbSqlGenerator.generate(&diff),
+        ] {
+            assert_eq!(
+                statements(&sql.up, "\n\n"),
+                vec!["ALTER TABLE \"users\" ALTER COLUMN \"score\" DROP DEFAULT;"]
+            );
+            assert_eq!(
+                statements(&sql.down, "\n\n"),
+                vec!["ALTER TABLE \"users\" ALTER COLUMN \"score\" SET DEFAULT 0;"]
+            );
+            assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        }
+        let mysql = MySqlGenerator.generate(&diff);
+        assert!(
+            mysql
+                .up
+                .contains("ALTER TABLE `users` ALTER COLUMN `score` DROP DEFAULT;"),
+            "{}",
+            mysql.up
+        );
+        let mssql = MssqlGenerator.generate(&diff);
+        assert!(
+            mssql.up.contains("sys.default_constraints") && mssql.up.contains("DROP CONSTRAINT"),
+            "{}",
+            mssql.up
+        );
+        let sqlite = SqliteGenerator.generate(&diff);
+        assert!(
+            sqlite
+                .warnings
+                .iter()
+                .any(|w| w.contains("score") && w.contains("default")),
+            "{:?}",
+            sqlite.warnings
+        );
+    }
+
+    /// An MSSQL default change drops the old (server-named) default
+    /// constraint before adding the new one.
+    #[test]
+    fn mssql_default_change_drops_the_old_constraint_first() {
+        let mut diff = default_removed("score", "0");
+        diff.alter_models[0].alter_fields[0].new_default = Some("1".to_string());
+        let up = MssqlGenerator.generate(&diff).up;
+        let drop = up.find("DROP CONSTRAINT").expect(&up);
+        let add = up
+            .find("ADD CONSTRAINT [DF_users_score] DEFAULT 1")
+            .expect(&up);
+        assert!(drop < add, "{up}");
+    }
+
+    /// Relaxing NOT NULL is undone by restoring it.
+    #[test]
+    fn relaxing_not_null_is_reversible() {
+        let mut diff = SchemaDiff::default();
+        let mut users = alter("users");
+        users.alter_fields.push(FieldAlterDiff {
+            name: "age".to_string(),
+            column_name: "age".to_string(),
+            old_type: None,
+            new_type: None,
+            old_nullable: Some(false),
+            new_nullable: Some(true),
+            old_default: None,
+            new_default: None,
+        });
+        diff.alter_models.push(users);
+        for sql in [
+            PostgresSqlGenerator.generate(&diff),
+            DuckDbSqlGenerator.generate(&diff),
+        ] {
+            assert_eq!(
+                statements(&sql.up, "\n\n"),
+                vec!["ALTER TABLE \"users\" ALTER COLUMN \"age\" DROP NOT NULL;"]
+            );
+            assert_eq!(
+                statements(&sql.down, "\n\n"),
+                vec!["ALTER TABLE \"users\" ALTER COLUMN \"age\" SET NOT NULL;"]
+            );
+            assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        }
+    }
+
+    /// `uuid()` renders as each dialect's UUID generator.
+    #[test]
+    fn uuid_defaults_use_each_dialects_generator() {
+        let mut diff = SchemaDiff::default();
+        let mut m = model("users");
+        let mut token = field("token", "TEXT");
+        token.default = Some("gen_random_uuid()".to_string());
+        m.fields.push(token);
+        diff.create_models.push(m);
+        for (up, expected) in [
+            (
+                PostgresSqlGenerator.generate(&diff).up,
+                "DEFAULT gen_random_uuid()",
+            ),
+            (
+                DuckDbSqlGenerator.generate(&diff).up,
+                "DEFAULT gen_random_uuid()",
+            ),
+            (MySqlGenerator.generate(&diff).up, "DEFAULT (UUID())"),
+            (MssqlGenerator.generate(&diff).up, "DEFAULT NEWID()"),
+            (
+                SqliteGenerator.generate(&diff).up,
+                "DEFAULT (lower(hex(randomblob(16))))",
+            ),
+        ] {
+            assert!(up.contains(expected), "{expected}: {up}");
         }
     }
 }
