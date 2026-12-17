@@ -1339,7 +1339,10 @@ const vectorOpsTable = [
           column with a collation other than its own such as <code>COLLATE "C"</code>, storage
           parameters other than pgvector's such as <code>fillfactor</code> or
           <code>fastupdate</code>, a method prax does not know) is never compared: <code>dev</code> leaves it as it is and
-          warns, naming it; a schema index of the same name is taken to be it. Two
+          warns, naming it; a schema index of the same name is taken to be it. <code>prax db
+          pull</code> leaves such an index out with a comment, except a unique one a foreign key
+          references: that one is written as <code>@@unique([columns], map: "its name")</code>,
+          with a comment, so the pulled relation references a unique key. Two
           indexes on the same columns are two indexes, each with a name of its own: two
           declarations whose names clash (<code>@@index([name])</code> and
           <code>@@index([name], type: Gin, ops: gin_trgm_ops)</code> both derive

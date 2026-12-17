@@ -1224,7 +1224,7 @@ fn generate_model_with(
     }
 
     // Model attributes
-    let attrs = generate_model_attributes(table);
+    let attrs = generate_model_attributes(table, all_tables);
     if !attrs.is_empty() {
         output.push('\n');
         output.push_str(&attrs);
@@ -1335,7 +1335,7 @@ fn generate_relation(fk: &ForeignKeyInfo, all_tables: &[TableInfo]) -> String {
     format!("    {} {} {}\n", field_name, ref_name, attrs.join(" "))
 }
 
-fn generate_model_attributes(table: &TableInfo) -> String {
+fn generate_model_attributes(table: &TableInfo, all_tables: &[TableInfo]) -> String {
     let mut output = String::new();
 
     // Pin the real table name whenever it differs *exactly* from the model
@@ -1361,6 +1361,38 @@ fn generate_model_attributes(table: &TableInfo) -> String {
     // different index on its plain columns.
     for idx in &table.indexes {
         if let Some(reason) = idx.unsupported_reason().filter(|_| !idx.is_primary) {
+            // A unique one a foreign key references is declared by its
+            // columns all the same (under its name, which migrations take
+            // to be it and leave alone), so the relation references a
+            // unique key and the pulled schema validates.
+            let sorted = |columns: Vec<String>| {
+                let mut columns = columns;
+                columns.sort_unstable();
+                columns
+            };
+            let key = sorted(idx.columns.iter().map(|c| c.name.clone()).collect());
+            let referenced = idx.is_unique
+                && !idx.has_expressions
+                && idx.filter.is_none()
+                && !key.is_empty()
+                && all_tables.iter().any(|t| {
+                    t.foreign_keys.iter().any(|fk| {
+                        fk.referenced_table == table.name
+                            && sorted(fk.referenced_columns.clone()) == key
+                    })
+                });
+            if referenced {
+                let cols: Vec<_> = idx.columns.iter().map(|c| camel_case(&c.name)).collect();
+                output.push_str(&format!(
+                    "    // index \"{}\" has {reason}, which a schema cannot declare: declared by \
+                     its columns, as a foreign key references it; migrations leave it as it is\n\
+                     \x20   @@unique([{}], map: \"{}\")\n",
+                    idx.name.replace(['\n', '\r'], " "),
+                    cols.join(", "),
+                    escape_map_value(&idx.name)
+                ));
+                continue;
+            }
             output.push_str(&format!(
                 "    // index \"{}\" has {reason}, which a schema cannot declare: left out\n",
                 idx.name.replace(['\n', '\r'], " ")
@@ -1699,6 +1731,89 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    /// A unique index a schema cannot declare as it is (here a DESC
+    /// column, or a storage parameter) that a foreign key references is
+    /// still declared by its columns (`@@unique(..., map:)`, under its
+    /// name, with a comment), so the pulled relation references a unique
+    /// key; one no foreign key references is left out.
+    #[test]
+    fn an_unmanaged_unique_a_foreign_key_references_is_declared() {
+        let mut desc = index("org_code_desc", &["code"]);
+        desc.is_unique = true;
+        desc.columns[0].order = SortOrder::Desc;
+        let mut filled = index("org_ab_fill", &["a", "b"]);
+        filled.is_unique = true;
+        filled.options = vec!["fillfactor=70".into()];
+        let mut lonely = index("org_c_fill", &["c"]);
+        lonely.is_unique = true;
+        lonely.options = vec!["fillfactor=70".into()];
+        let column = |name: &str| ColumnInfo {
+            name: name.into(),
+            normalized_type: NormalizedType::Int,
+            ..Default::default()
+        };
+        let fk = |name: &str, columns: &[&str], referenced: &[&str]| ForeignKeyInfo {
+            name: name.into(),
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            referenced_table: "org".into(),
+            referenced_schema: None,
+            referenced_columns: referenced.iter().map(|c| c.to_string()).collect(),
+            on_delete: ReferentialAction::NoAction,
+            on_update: ReferentialAction::NoAction,
+        };
+        let db = DatabaseSchema {
+            name: "db".into(),
+            tables: vec![
+                TableInfo {
+                    name: "org".into(),
+                    columns: ["id", "code", "a", "b", "c"]
+                        .into_iter()
+                        .map(column)
+                        .collect(),
+                    primary_key: vec!["id".into()],
+                    indexes: vec![desc, filled, lonely],
+                    ..Default::default()
+                },
+                TableInfo {
+                    name: "member".into(),
+                    columns: ["id", "org_code", "x", "y"]
+                        .into_iter()
+                        .map(column)
+                        .collect(),
+                    primary_key: vec!["id".into()],
+                    foreign_keys: vec![
+                        fk("member_code_fk", &["org_code"], &["code"]),
+                        fk("member_ab_fk", &["x", "y"], &["b", "a"]),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let pulled = generate_prax_schema(&db);
+        assert!(
+            pulled.contains("    @@unique([code], map: \"org_code_desc\")\n"),
+            "{pulled}"
+        );
+        assert!(
+            pulled.contains("    @@unique([a, b], map: \"org_ab_fill\")\n"),
+            "{pulled}"
+        );
+        assert!(
+            pulled.contains(
+                "// index \"org_code_desc\" has a column sorted DESC or NULLS FIRST, which a \
+                 schema cannot declare: declared by its columns, as a foreign key references it; \
+                 migrations leave it as it is"
+            ),
+            "{pulled}"
+        );
+        assert!(!pulled.contains("map: \"org_c_fill\""), "{pulled}");
+        assert!(
+            pulled.contains("// index \"org_c_fill\" has storage parameters"),
+            "{pulled}"
+        );
     }
 
     /// An expression key, INCLUDE columns and a DESC or NULLS FIRST column

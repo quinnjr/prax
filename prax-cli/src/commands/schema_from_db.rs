@@ -1448,4 +1448,65 @@ mod tests {
             assert_eq!(warning.matches("cannot declare").count(), 1, "{warning}");
         }
     }
+
+    /// `db pull` of a database whose foreign key references a unique index
+    /// a schema cannot declare as it is (DESC) writes a schema whose
+    /// relation references a unique key: `relation_reference_problems`
+    /// finds nothing.
+    #[test]
+    fn a_pulled_relation_to_an_unmanaged_unique_validates() {
+        use prax_query::introspection::{SortOrder, generate_prax_schema};
+        let mut desc = IndexInfo {
+            name: "org_code_desc".to_string(),
+            columns: vec![IndexColumn {
+                name: "code".to_string(),
+                order: SortOrder::Desc,
+                ..Default::default()
+            }],
+            is_unique: true,
+            ..Default::default()
+        };
+        desc.index_type = Some("btree".to_string());
+        let db = DatabaseSchema {
+            name: "db".to_string(),
+            tables: vec![
+                TableInfo {
+                    name: "org".to_string(),
+                    columns: vec![
+                        column("id", NormalizedType::Int, false),
+                        column("code", NormalizedType::Int, false),
+                    ],
+                    primary_key: vec!["id".to_string()],
+                    indexes: vec![desc],
+                    ..Default::default()
+                },
+                TableInfo {
+                    name: "member".to_string(),
+                    columns: vec![
+                        column("id", NormalizedType::Int, false),
+                        column("org_code", NormalizedType::Int, false),
+                    ],
+                    primary_key: vec!["id".to_string()],
+                    foreign_keys: vec![ForeignKeyInfo {
+                        name: "member_code_fk".to_string(),
+                        columns: vec!["org_code".to_string()],
+                        referenced_table: "org".to_string(),
+                        referenced_schema: None,
+                        referenced_columns: vec!["code".to_string()],
+                        on_delete: ReferentialAction::NoAction,
+                        on_update: ReferentialAction::NoAction,
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let pulled = generate_prax_schema(&db);
+        let schema = prax_schema::parse_schema(&pulled).unwrap();
+        assert_eq!(
+            prax_migrate::relation_reference_problems(&schema),
+            Vec::<String>::new(),
+            "{pulled}"
+        );
+    }
 }
