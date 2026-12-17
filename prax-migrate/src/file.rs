@@ -958,6 +958,23 @@ mod tests {
         assert!(files.is_empty());
     }
 
+    /// A directory without a timestamp name that holds a migration file is
+    /// refused (deliberately: a misnamed migration would otherwise be
+    /// skipped without a word), naming the directory.
+    #[tokio::test]
+    async fn non_timestamp_directory_with_a_migration_file_is_refused() {
+        for file in ["up.sql", "migration.sql", "migration.toml"] {
+            let err = list_one("add_users", &[(file, "SELECT 1;")])
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MigrationError::InvalidMigration(_)),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("add_users"), "{file}: {err}");
+        }
+    }
+
     #[tokio::test]
     async fn transactional_step_with_transaction_control_is_refused() {
         // Plain up.sql: one transactional step.

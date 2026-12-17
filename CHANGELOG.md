@@ -119,6 +119,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the server) with the server's message, never as "Database unreachable".
 - **cli**: colored output honours `NO_COLOR` (and `FORCE_COLOR` /
   `CLICOLOR_FORCE`), and is plain when stdout/stderr is not a terminal.
+- **docs**: the `prax-migrate` README lists the real `prax migrate`
+  commands (`dev`, `deploy`, `diff`, `reset`, `status`, `resolve`,
+  `rollback`, `history`), not `generate`/`up`/`down`.
 - **migrate**: ids an operator types (`PgMigrator::resolve`,
   `accept_checksum`, `rollback_to`, `history_of`; `prax migrate resolve`,
   `rollback --to`, `history --migration`) are matched by full directory
@@ -127,8 +130,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming both directories, instead of silently naming the renamed one.
 - **migrate**: a `<timestamp>_<name>` migration directory with none of
   `up.sql`, `migration.sql` or `migration.toml` is an `InvalidMigration`
-  error naming the directory instead of being skipped (directories without
-  a timestamp name are still ignored).
+  error naming the directory instead of being skipped. A directory without
+  a timestamp name is ignored unless it holds one of those files; then it
+  is refused too.
 - **migrate**: a transactional SQL step (`up.sql`, or a manifest step
   without `transactional = false`) that contains a top-level `BEGIN`,
   `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `ABORT`, `END` or `PREPARE

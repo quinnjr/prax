@@ -139,7 +139,9 @@ completed. A `Rename` entry
 migration whose directory has id `from_id` is recorded in the history as
 the entry's `migration_id`: deploy records and looks it up under that id,
 and `accept_checksum`, `resolve`, `rollback_last` and `rollback_to` take
-either id. When a recorded id names more than one directory (a `Rename`
+either id (a full directory name names that directory exactly; a bare id
+that is one directory's recorded id and another's own id is refused as
+ambiguous). When a recorded id names more than one directory (a `Rename`
 onto another directory's own id), every operation refuses the ambiguous
 configuration instead of recording two directories under one id.
 
@@ -166,8 +168,10 @@ is refused if a completed step has changed.
 Checksums are SHA-256. Migrations recorded with the older checksum still match.
 Two migration directories with the same id are an error, as is a
 `drop_legacy = []` step, and so is a `<timestamp>_<name>` directory holding
-none of `up.sql`, `migration.sql` or `migration.toml` (directories without a
-timestamp name are ignored).
+none of `up.sql`, `migration.sql` or `migration.toml`. A directory without
+a `<timestamp>_<name>` name is ignored unless it holds one of those files:
+then it is refused, deliberately, since a misnamed migration would otherwise
+be skipped without a word.
 
 Each transactional SQL step (`up.sql`, or a manifest step without
 `transactional = false`) runs in a transaction prax opens, together with its
@@ -221,25 +225,46 @@ CLI (`prax migrate deploy | resolve | history | rollback | reset | status | dev`
 
 ## CLI
 
+The `prax` CLI (`prax-orm-cli`) drives the PostgreSQL runtime through
+`prax migrate`:
+
 ```bash
-# Generate a new migration
-prax migrate generate add_posts_table
+# Development: apply pending migrations, diff the schema against the
+# database, write a new migration (up.sql + down.sql) and apply it
+prax migrate dev --name add_posts_table
+prax migrate dev --name add_posts_table --create-only   # write, don't apply
 
-# Apply all pending migrations
-prax migrate up
+# Production: apply every pending migration (or preview with --dry-run)
+prax migrate deploy
+prax migrate deploy --dry-run
 
-# Rollback the last migration
-prax migrate down
+# Show the SQL the schema needs, without writing or applying it
+prax migrate diff
 
-# Show migration status
+# Applied and pending migrations, sorted by id; flags modified ones
 prax migrate status
 
-# View migration history
-prax migrate history
+# Record a decision without running anything
+prax migrate resolve 20260101000000_add_posts_table --applied
+prax migrate resolve 20260101000000_add_posts_table --rolled-back
+prax migrate resolve 20260101000000_add_posts_table --checksum
 
-# Rollback with reason
+# Roll back the last migration, or back to (not including) a target
 prax migrate rollback --reason "Schema change needed"
+prax migrate rollback --to 20260101000000_add_posts_table
+
+# The event log, for every migration or one
+prax migrate history
+prax migrate history --migration 20260101000000_add_posts_table
+
+# Drop and recreate the configured schema, then deploy (development only)
+prax migrate reset
 ```
+
+Commands that take a migration accept its directory name, which always
+names that directory, or its bare id. In a rename chain a bare id can be one
+directory's recorded id and another directory's own id; it is then refused
+as ambiguous, and the error asks for the directory name.
 
 ## License
 
