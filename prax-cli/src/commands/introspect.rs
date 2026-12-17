@@ -479,7 +479,26 @@ pub mod postgres {
     }
 
     fn db_err(what: &str, e: tokio_postgres::Error) -> CliError {
-        CliError::Database(format!("Failed to query {what}: {e}"))
+        query_error(what, e.code(), &prax_postgres::describe_pg_error(&e))
+    }
+
+    /// The error for a failed query of `what`: [`CliError::Locked`] when it
+    /// gave up waiting for a lock (`lock_timeout`, SQLSTATE 55P03
+    /// `lock_not_available`), which the caller may refine with the tables
+    /// another session holds; [`CliError::Database`] for anything else, so
+    /// another failure (a `statement_timeout`, a permission error) is never
+    /// reported as a lock.
+    pub(super) fn query_error(
+        what: &str,
+        code: Option<&tokio_postgres::error::SqlState>,
+        detail: &dyn std::fmt::Display,
+    ) -> CliError {
+        let message = format!("Failed to query {what}: {detail}");
+        if code == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+            CliError::Locked(message)
+        } else {
+            CliError::Database(message)
+        }
     }
 
     /// Column `idx` of a catalog row; `what` names the query in errors.
@@ -747,9 +766,20 @@ pub mod postgres {
             .await;
             match read {
                 Ok(read) => Ok(read),
-                Err(e) => Err(Self::locked_tables_error(&client, schema)
+                Err(e) => Err(Self::refine_lock_error(&client, schema, e).await),
+            }
+        }
+
+        /// After a failed read: `error`, or for one that gave up waiting
+        /// for a lock ([`CliError::Locked`], SQLSTATE 55P03 only) the
+        /// error naming the tables of `schema` another session holds, when
+        /// any.
+        async fn refine_lock_error(client: &Client, schema: &str, error: CliError) -> CliError {
+            match error {
+                CliError::Locked(_) => Self::locked_tables_error(client, schema)
                     .await
-                    .unwrap_or(e)),
+                    .unwrap_or(error),
+                other => other,
             }
         }
 
@@ -831,9 +861,7 @@ pub mod postgres {
                 Ok(schema) => Ok(schema),
                 Err(e) => {
                     let schema = options.schema.as_deref().unwrap_or("public");
-                    Err(Self::locked_tables_error(&client, schema)
-                        .await
-                        .unwrap_or(e))
+                    Err(Self::refine_lock_error(&client, schema, e).await)
                 }
             }
         }
@@ -859,7 +887,7 @@ pub mod postgres {
             let table_rows = client
                 .query(&tables_sql, &[])
                 .await
-                .map_err(|e| CliError::Database(format!("Failed to query tables: {}", e)))?;
+                .map_err(|e| db_err("tables", e))?;
 
             for row in table_rows {
                 let table_name: String = row.get(0);
@@ -918,7 +946,7 @@ pub mod postgres {
             let col_rows = client
                 .query(cols_sql, &[&schema_name])
                 .await
-                .map_err(|e| CliError::Database(format!("Failed to query columns: {}", e)))?;
+                .map_err(|e| db_err("columns", e))?;
 
             let mut columns_by_table: HashMap<String, Vec<Row>> = HashMap::new();
             for col_row in col_rows {
@@ -939,7 +967,7 @@ pub mod postgres {
             let pk_rows = client
                 .query(pk_sql, &[&schema_name])
                 .await
-                .map_err(|e| CliError::Database(format!("Failed to query primary keys: {}", e)))?;
+                .map_err(|e| db_err("primary keys", e))?;
 
             let mut pks_by_table: HashMap<String, Vec<Row>> = HashMap::new();
             for pk_row in pk_rows {
@@ -980,7 +1008,7 @@ pub mod postgres {
             let fk_rows = client
                 .query(fk_sql, &[&schema_name])
                 .await
-                .map_err(|e| CliError::Database(format!("Failed to query foreign keys: {}", e)))?;
+                .map_err(|e| db_err("foreign keys", e))?;
 
             let mut fks_by_table: HashMap<String, Vec<Row>> = HashMap::new();
             for fk_row in fk_rows {
@@ -1022,7 +1050,7 @@ pub mod postgres {
             let idx_rows = client
                 .query(idx_sql, &[&schema_name])
                 .await
-                .map_err(|e| CliError::Database(format!("Failed to query indexes: {}", e)))?;
+                .map_err(|e| db_err("indexes", e))?;
 
             let mut indexes_by_table: HashMap<String, Vec<Row>> = HashMap::new();
             for idx_row in idx_rows {
@@ -1177,7 +1205,7 @@ pub mod postgres {
             let enum_rows = client
                 .query(&enums_sql, &[])
                 .await
-                .map_err(|e| CliError::Database(format!("Failed to query enums: {}", e)))?;
+                .map_err(|e| db_err("enums", e))?;
 
             let mut enum_map: HashMap<String, EnumInfo> = HashMap::new();
             for enum_row in enum_rows {
@@ -1203,7 +1231,7 @@ pub mod postgres {
                 let view_rows = client
                     .query(&views_sql, &[])
                     .await
-                    .map_err(|e| CliError::Database(format!("Failed to query views: {}", e)))?;
+                    .map_err(|e| db_err("views", e))?;
 
                 for view_row in view_rows {
                     let view_name: String = view_row.get(0);
@@ -1260,6 +1288,27 @@ pub mod postgres {
             assert_eq!(prax.get_dbname(), Some("db"));
             assert_eq!(prax.get_ports(), &[5433]);
             assert!(connection_config("not a url ===").is_err());
+        }
+
+        /// Only `lock_not_available` (55P03) is a lock error; a
+        /// `statement_timeout` (57014) or anything else stays a database
+        /// error.
+        #[test]
+        fn only_lock_not_available_is_a_lock_error() {
+            use tokio_postgres::error::SqlState;
+            let detail = "canceling statement";
+            assert!(matches!(
+                query_error("columns", Some(&SqlState::LOCK_NOT_AVAILABLE), &detail),
+                CliError::Locked(m) if m == "Failed to query columns: canceling statement"
+            ));
+            assert!(matches!(
+                query_error("columns", Some(&SqlState::QUERY_CANCELED), &detail),
+                CliError::Database(_)
+            ));
+            assert!(matches!(
+                query_error("columns", None, &detail),
+                CliError::Database(_)
+            ));
         }
     }
 }

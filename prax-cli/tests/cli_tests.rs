@@ -4873,6 +4873,56 @@ model Thing {
         p.teardown().await;
     }
 
+    /// Only a read that gave up waiting for a lock (SQLSTATE 55P03) is
+    /// reported as a locked table: one cancelled by `statement_timeout`
+    /// while another session holds a lock surfaces its own error.
+    #[tokio::test]
+    async fn only_a_lock_timeout_is_reported_as_a_locked_table() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(
+            "model Doc {\n    id     Int     @id @auto\n    title  String  @default(\"x\")\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let toml = p.dir.path().join("prax.toml");
+        let config = fs::read_to_string(&toml).unwrap();
+        fs::write(
+            &toml,
+            config.replace(
+                &format!("search_path%3D{}", p.schema),
+                &format!("search_path%3D{}%20-cstatement_timeout%3D1000", p.schema),
+            ),
+        )
+        .unwrap();
+        p.schema_file(
+            "model Doc {\n    id     Int     @id @auto\n    title  String  @default(\"x\")\n    \
+             body   String?\n}\n",
+        );
+
+        let locker = p.client().await;
+        locker
+            .batch_execute(&format!(
+                "BEGIN; LOCK TABLE \"{}\".\"Doc\" IN ACCESS EXCLUSIVE MODE",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let output = p
+            .prax(&["migrate", "dev", "--name", "body", "--skip-seed"])
+            .timeout(std::time::Duration::from_secs(60))
+            .output()
+            .unwrap();
+        locker.batch_execute("ROLLBACK").await.unwrap();
+        drop(locker);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(stderr.contains("statement timeout"), "{stderr}");
+        assert!(!stderr.contains("locked by another session"), "{stderr}");
+        p.teardown().await;
+    }
+
     /// `db pull` reads the database over the same session as `migrate dev`:
     /// behind a table another session holds `ACCESS EXCLUSIVE`, each read
     /// (the catalog read for the Prax format, its fallback, and the plain
