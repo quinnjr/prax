@@ -194,6 +194,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Dropped`. `cleanup_all` (and `ShadowDatabaseManager::is_shadow_database`)
   match only names of the generated shape, `{prefix}{hex}_{hex}`, so a
   prefix such as `app` never matches `app_production`. `ShadowConfig::validate_base_url`.
+- **postgres**: `PgConfig::from_url` honours libpq's `options` parameter
+  (`?options=-csearch_path%3Dapp`, as tokio-postgres and psql take it):
+  its `-c key=value` / `--key=value` assignments become `options` entries.
+  It used to be sent as a GUC named `options`, which the server refused, so
+  every connection (pool, migration lock, steps) failed; a malformed value
+  is now a configuration error.
 - **postgres**: `PgEngine::batch_execute`, `connect_standalone`, and
   SQLSTATE on `QueryError` via `QueryError::sqlstate()`.
   `connect_standalone` logs a driver error that ends the connection.
