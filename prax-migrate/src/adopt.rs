@@ -17,7 +17,7 @@ use std::path::Path;
 
 use crate::error::{MigrateResult, MigrationError};
 use crate::file::MigrationFile;
-use crate::step::LegacyObject;
+use crate::step::{LegacyObject, MigrationStep};
 
 /// Default name the legacy table is renamed to.
 pub const DEFAULT_RENAME_TO: &str = "_prax_migrations_legacy";
@@ -146,6 +146,93 @@ pub fn entry_set_problems(config: &AdoptionConfig, actual: &[Option<String>]) ->
     problems
 }
 
+/// The problem for a baseline migration whose manifest does not say
+/// `baseline = true`, with the exact `migration.toml` to write.
+fn baseline_not_marked(baseline: &MigrationFile) -> String {
+    let manifest_path = baseline.path.join("migration.toml");
+    let manifest = indent(&baseline_manifest(baseline), "        ");
+    if baseline.has_manifest {
+        format!(
+            "migration '{}' is the adoption baseline but is not marked as one: add \
+             `baseline = true` as the first line of {}, so it reads:\n\n{manifest}",
+            baseline.id,
+            manifest_path.display()
+        )
+    } else {
+        format!(
+            "migration '{}' is the adoption baseline but is not marked as one: it has no \
+             manifest, so create {} with:\n\n{manifest}",
+            baseline.id,
+            manifest_path.display()
+        )
+    }
+}
+
+/// `baseline = true` followed by one `[[steps]]` table per step of
+/// `migration` (for a migration without a manifest, its `up.sql`).
+fn baseline_manifest(migration: &MigrationFile) -> String {
+    let quote = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut out = String::from("baseline = true\n");
+    for step in &migration.steps {
+        out.push_str("\n[[steps]]\n");
+        match step {
+            MigrationStep::Sql { name, .. } => {
+                out.push_str(&format!("sql = {}\n", quote(name)));
+            }
+            MigrationStep::Rust { name, .. } => {
+                out.push_str(&format!("rust = {}\n", quote(name)));
+            }
+            MigrationStep::DropLegacy { objects, .. } => {
+                let objects: Vec<String> = objects
+                    .iter()
+                    .map(|o| match o {
+                        LegacyObject::Trigger {
+                            name,
+                            table,
+                            schema,
+                        } => {
+                            let mut fields =
+                                format!("trigger = {}, table = {}", quote(name), quote(table));
+                            if let Some(schema) = schema {
+                                fields.push_str(&format!(", schema = {}", quote(schema)));
+                            }
+                            format!("{{ {fields} }}")
+                        }
+                        LegacyObject::Function { name, args, schema } => {
+                            let mut fields =
+                                format!("function = {}, args = {}", quote(name), quote(args));
+                            if let Some(schema) = schema {
+                                fields.push_str(&format!(", schema = {}", quote(schema)));
+                            }
+                            format!("{{ {fields} }}")
+                        }
+                    })
+                    .collect();
+                out.push_str(&format!("drop_legacy = [{}]\n", objects.join(", ")));
+            }
+        }
+        if !step.transactional() {
+            out.push_str("transactional = false\n");
+        }
+    }
+    out
+}
+
+/// Every line of `text` prefixed with `prefix` (blank lines stay blank).
+fn indent(text: &str, prefix: &str) -> String {
+    text.lines()
+        .map(|l| {
+            if l.is_empty() {
+                String::new()
+            } else {
+                format!("{prefix}{l}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
 /// Problems with the adoption setup itself, independent of the database's
 /// contents: the baseline must be marked `baseline = true` and be the first
 /// of `files` (anything ordered before it could never be adopted), and
@@ -161,10 +248,7 @@ pub fn config_problems(
 ) -> Vec<String> {
     let mut problems = Vec::new();
     if !baseline.baseline {
-        problems.push(format!(
-            "migration '{}' is not marked `baseline = true` in its manifest",
-            baseline.id
-        ));
+        problems.push(baseline_not_marked(baseline));
     }
     let earlier: Vec<&str> = files
         .iter()
@@ -318,7 +402,53 @@ mod tests {
             false,
         );
         assert_eq!(problems.len(), 1, "{problems:?}");
-        assert!(problems[0].contains("baseline = true"), "{problems:?}");
+        // No manifest yet: the exact migration.toml to write.
+        let problem = &problems[0];
+        assert!(problem.contains("migration.toml"), "{problem}");
+        assert!(
+            problem.contains(
+                "\n        baseline = true\n\n        [[steps]]\n        sql = \"up.sql\"\n"
+            ),
+            "{problem}"
+        );
+    }
+
+    #[test]
+    fn baseline_with_a_manifest_but_not_marked_says_what_to_add() {
+        let mut baseline = file("1", false);
+        baseline.has_manifest = true;
+        baseline.steps = vec![
+            crate::step::MigrationStep::Sql {
+                name: "schema.sql".to_string(),
+                sql: "SELECT 1;".to_string(),
+                transactional: true,
+            },
+            crate::step::MigrationStep::Sql {
+                name: "index.sql".to_string(),
+                sql: "SELECT 2;".to_string(),
+                transactional: false,
+            },
+        ];
+        let files = vec![baseline];
+        let problems = config_problems(
+            &config(&["a"]),
+            &files,
+            &files[0],
+            "_prax_migrations",
+            false,
+        );
+        let problem = &problems[0];
+        assert!(
+            problem.contains("add `baseline = true` as the first line"),
+            "{problem}"
+        );
+        assert!(
+            problem.contains(
+                "        baseline = true\n\n        [[steps]]\n        sql = \"schema.sql\"\n\n        \
+                 [[steps]]\n        sql = \"index.sql\"\n        transactional = false\n"
+            ),
+            "{problem}"
+        );
     }
 
     #[test]

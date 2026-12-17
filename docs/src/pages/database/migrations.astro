@@ -71,7 +71,8 @@ legacy_table = "_prax_migrations"
 key_column = "filename"
 rename_to = "_prax_migrations_legacy"
 expected_entries_file = "prax/legacy_migrations.txt"  # one entry per line
-baseline = "20261216000000_baseline"                  # id or directory name
+baseline = "20261216000000_baseline"                  # id or directory name; its
+                                                      # migration.toml needs baseline = true
 legacy_objects = [{ trigger = "users_credential_epoch", table = "users" }]`;
 
 const migrationFiles = `prax/
@@ -89,6 +90,52 @@ const migrationFiles = `prax/
 # A down.sql, when present, is run by \`prax migrate rollback\`.
 # Directories from older versions that hold a migration.sql
 # instead of up.sql are still read.`;
+
+const manifestExample = `# prax/migrations/20260301000000_backfill_emails/migration.toml
+# Every key is optional except [[steps]]; unknown keys are errors.
+
+baseline = false              # true only for the [migrate.adopt] baseline
+snapshot = "schema.json"      # optional schema snapshot (JSON) in this directory
+
+# Steps run in order; each needs exactly one of sql, rust or drop_legacy.
+[[steps]]
+sql = "schema.sql"            # a SQL file in this directory (no ../ paths)
+
+[[steps]]
+rust = "backfill_emails"      # a Rust data step registered with
+                              # PgMigratorBuilder::data_step (the CLI cannot run it)
+
+[[steps]]
+sql = "index.sql"
+transactional = false         # default true; false runs the step outside a
+                              # transaction (CREATE INDEX CONCURRENTLY) and
+                              # never retries it
+
+[[steps]]
+drop_legacy = [               # drop objects the legacy tool left behind
+  { trigger = "users_audit", table = "users" },          # schema = "..." optional
+  { function = "audit_fn", args = "integer, text" },     # schema = "..." optional
+]`;
+
+const adoptExample = `# prax.toml
+[migrate.adopt]
+legacy_table = "schema_migrations"
+key_column = "version"
+expected_entries_file = "prax/legacy_migrations.txt"
+baseline = "20260101000000_baseline"
+
+# prax/legacy_migrations.txt: the legacy table's keys, one per line
+001_init.sql
+002_users.sql
+
+# prax/migrations/20260101000000_baseline/migration.toml
+baseline = true
+
+[[steps]]
+sql = "up.sql"
+
+# prax/migrations/20260101000000_baseline/up.sql: the schema the legacy tool
+# built (used for new databases; on the adopted one it is recorded, not run)`;
 ---
 
 <DocsLayout title="Migrations - Prax ORM">
@@ -174,6 +221,43 @@ const migrationFiles = `prax/
       <section>
         <h2 class="text-2xl font-semibold mb-4">Migration Files</h2>
         <CodeBlock code={migrationFiles} lang="text" />
+      </section>
+
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Multi-step migrations: <code>migration.toml</code></h2>
+        <p class="text-muted mb-4">
+          A migration directory may hold a <code>migration.toml</code> manifest. Without one, the
+          migration is its <code>up.sql</code>, run in one transaction. With one, the manifest's
+          <code>[[steps]]</code> are the migration (<code>up.sql</code> is read only if a step
+          names it); <code>down.sql</code> is still what rollback runs. Each completed step is
+          recorded, so an interrupted migration resumes at its first incomplete step (refused if a
+          completed step changed). The checksum covers the manifest and every SQL step.
+        </p>
+        <ul class="list-disc pl-6 text-muted mb-4 space-y-1">
+          <li><code>baseline</code> (default <code>false</code>): marks the migration
+            <code>[migrate.adopt].baseline</code> names. Adoption refuses a baseline without it.</li>
+          <li><code>snapshot</code>: a JSON schema snapshot file in the directory.</li>
+          <li><code>[[steps]]</code> (at least one), each with exactly one of <code>sql</code> (a
+            file in the directory), <code>rust</code> (a registered data step) or
+            <code>drop_legacy</code> (triggers and functions to drop), plus
+            <code>transactional</code> (default <code>true</code>). A transactional SQL step may
+            not contain top-level <code>BEGIN</code>/<code>COMMIT</code>/<code>ROLLBACK</code>;
+            an empty SQL step (only whitespace or comments) is refused.</li>
+        </ul>
+        <CodeBlock code={manifestExample} lang="toml" />
+      </section>
+
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Adopting a legacy tracking table</h2>
+        <p class="text-muted mb-4">
+          <code>[migrate.adopt]</code> lets the first <code>prax migrate deploy</code> take over
+          another tool's tracking table: it checks the table holds exactly the entries in
+          <code>expected_entries_file</code>, renames it to <code>rename_to</code>, and records the
+          baseline migration as adopted without running it. The baseline must be the first
+          migration and its <code>migration.toml</code> must say <code>baseline = true</code>; if it
+          does not, deploy refuses and prints the exact manifest to write.
+        </p>
+        <CodeBlock code={adoptExample} lang="toml" />
       </section>
 
       <section>

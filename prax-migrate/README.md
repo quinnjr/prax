@@ -159,12 +159,48 @@ checksum covers the up SQL and manifest steps, not `down.sql`.
 ### Migration directories and `migration.toml`
 
 Each migration is a directory holding `up.sql` and (optionally) `down.sql`.
-Add a `migration.toml` for multi-step migrations: an ordered list of steps,
-each `Sql` (a file in the directory), `Rust` (a registered data step) or
-`DropLegacy`, plus optional `baseline` and `snapshot` flags. Step paths cannot
-leave the migration directory and unknown keys are errors. Each completed
-step is recorded, so an interrupted migration resumes where it stopped; resume
-is refused if a completed step has changed.
+Add a `migration.toml` for multi-step migrations. With a manifest, its steps
+are the migration (`up.sql` is read only when a step names it); `down.sql`
+is still what rollback runs. Each completed step is recorded, so an
+interrupted migration resumes where it stopped; resume is refused if a
+completed step has changed. The checksum covers the manifest and every SQL
+step.
+
+```toml
+# migrations/20260301000000_backfill_emails/migration.toml
+baseline = false          # optional; true marks the [migrate.adopt] baseline
+snapshot = "schema.json"  # optional JSON schema snapshot in this directory
+
+# At least one step; each has exactly one of sql, rust or drop_legacy.
+[[steps]]
+sql = "schema.sql"        # a file in this directory (paths cannot leave it)
+
+[[steps]]
+rust = "backfill_emails"  # registered with PgMigratorBuilder::data_step
+
+[[steps]]
+sql = "index.sql"
+transactional = false     # default true; false: no transaction, no retry
+
+[[steps]]
+drop_legacy = [
+  { trigger = "users_audit", table = "users" },       # schema optional
+  { function = "audit_fn", args = "integer, text" },  # schema optional
+]
+```
+
+Unknown keys are errors. The migration `AdoptionConfig` adopts as its
+baseline must say `baseline = true`; for a plain `up.sql` baseline that is:
+
+```toml
+# migrations/20260101000000_baseline/migration.toml
+baseline = true
+
+[[steps]]
+sql = "up.sql"
+```
+
+Without it, adoption is refused with the exact `migration.toml` to write.
 
 Checksums are SHA-256. Migrations recorded with the older checksum still match.
 Two migration directories with the same id are an error, as is a
@@ -216,7 +252,8 @@ with `with_statement_timeout`.
 `AdoptionConfig` with an `AdoptionVerifier` (for example `EntrySetVerifier`)
 lets `deploy` take over a foreign migration-tracking table. After verification
 the table is renamed to `_prax_migrations_legacy` and the baseline migration
-is recorded as adopted (`Resolved { "adopted" }`); the legacy table's
+(the first migration, marked `baseline = true` in its `migration.toml`, see
+above) is recorded as adopted (`Resolved { "adopted" }`); the legacy table's
 individual entries are verified, not recorded. Adoption runs only in `deploy` and is atomic;
 adopted and baseline migrations cannot be rolled back.
 

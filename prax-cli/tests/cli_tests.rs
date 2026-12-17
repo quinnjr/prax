@@ -199,6 +199,15 @@ fn test_init_config_documents_migrate_keys() {
             "{key} is not documented:\n{config}"
         );
     }
+    // The baseline's manifest must mark it, with a worked example.
+    for line in [
+        "migration.toml",
+        "#     baseline = true",
+        "#     [[steps]]",
+        "#     sql = \"up.sql\"",
+    ] {
+        assert!(config.contains(line), "{line} missing:\n{config}");
+    }
     toml::from_str::<toml::Value>(&config).unwrap();
     // The CLI loads it (status gets as far as the database URL).
     prax_cmd()
@@ -1705,6 +1714,22 @@ mod migrate_e2e {
             )],
         );
 
+        // First without the manifest: refused, with the exact migration.toml
+        // to write, which then makes the same deploy adopt.
+        let manifest = p
+            .dir
+            .path()
+            .join("prax/migrations/20260101000000_baseline/migration.toml");
+        let written = fs::read_to_string(&manifest).unwrap();
+        fs::remove_file(&manifest).unwrap();
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(manifest.display().to_string()))
+            .stderr(predicate::str::contains(
+                "        baseline = true\n\n        [[steps]]\n        sql = \"up.sql\"",
+            ));
+        fs::write(&manifest, written).unwrap();
         p.prax(&["migrate", "deploy"])
             .assert()
             .success()

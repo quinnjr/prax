@@ -145,6 +145,15 @@ const MIGRATE_TEMPLATE: &str = r#"# Migration runtime (`prax migrate dev`, `depl
 # expected_entries_file = "prax/legacy_migrations.txt" # expected keys, one per line
 # baseline = "20260101000000_baseline"                # migration recorded as adopted
 # legacy_objects = [{ trigger = "t", table = "users" }] # tolerated until drop_legacy
+#
+# The baseline migration (the first one, describing the schema the legacy
+# tool built; it is recorded as adopted, never run) must say so in its
+# manifest, e.g. prax/migrations/20260101000000_baseline/migration.toml:
+#
+#     baseline = true
+#
+#     [[steps]]
+#     sql = "up.sql"
 "#;
 
 /// The prax.toml `prax init` writes: `config`, with the `[migrate]` table

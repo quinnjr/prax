@@ -258,6 +258,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **migrate**: refusing to adopt a legacy table because the baseline
+  migration is not marked `baseline = true` now names its `migration.toml`
+  and prints the exact manifest to write (its steps, or `sql = "up.sql"`
+  for a migration without a manifest). The `migration.toml` format
+  (`baseline`, `snapshot`, `[[steps]]` with `sql` / `rust` / `drop_legacy`
+  and `transactional`) is documented in the migrations guide and the
+  `prax-migrate` README, with a worked adoption example; `prax init`'s
+  `[migrate.adopt]` comments say the baseline needs `baseline = true`.
 - **migrate**: `migration.toml` manifest for multi-step migrations
   (`MigrationStep::{Sql, Rust, DropLegacy}`), with `baseline` and `snapshot`
   flags. Paths are confined to the migration directory and unknown keys are
