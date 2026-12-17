@@ -159,6 +159,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unreachable" / "Database not reachable" wording is gone. A missing
   database (`3D000`) on a pool checkout used to read "Could not connect",
   and `migrate dev` then treated it as a new database.
+- **cli**: `prax migrate` output is pluralised ("Applied 1 migration
+  successfully!", "1 pending migration found:", "1 change skipped", "Seeded
+  1 record"), and a deploy that only adopted a legacy table says "Adopted 1
+  legacy migration successfully!" instead of "Applied 0 migrations".
+  `MigrationPlan::summary` reads "1 pending migration; 1 baseline".
 - **cli**: colored output honours `NO_COLOR` (and `FORCE_COLOR` /
   `CLICOLOR_FORCE`), and is plain when stdout/stderr is not a terminal.
 - **docs**: the `prax-migrate` README lists the real `prax migrate`

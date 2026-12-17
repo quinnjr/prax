@@ -111,6 +111,12 @@ pub fn info(text: &str) {
     println!("{} {}", out("ℹ", |t| t.blue().bold().to_string()), text);
 }
 
+/// `n` and the noun, singular for 1 and plural otherwise: `count(1,
+/// "migration", "migrations")` is "1 migration".
+pub fn count(n: usize, singular: &str, plural: &str) -> String {
+    format!("{n} {}", if n == 1 { singular } else { plural })
+}
+
 /// Print a warning message
 pub fn warn(text: &str) {
     println!(

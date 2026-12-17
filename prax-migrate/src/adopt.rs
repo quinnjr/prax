@@ -141,7 +141,8 @@ pub fn entry_set_problems(config: &AdoptionConfig, actual: &[Option<String>]) ->
         ));
     }
     if nulls > 0 {
-        problems.push(format!("{table}.{column}: {nulls} row(s) with a NULL key"));
+        let rows = if nulls == 1 { "row" } else { "rows" };
+        problems.push(format!("{table}.{column}: {nulls} {rows} with a NULL key"));
     }
     problems
 }

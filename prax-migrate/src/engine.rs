@@ -185,6 +185,11 @@ pub struct ChecksumMismatch {
     pub actual: String,
 }
 
+/// `n` and the noun, singular for 1 and plural otherwise.
+fn count(n: usize, singular: &str, plural: &str) -> String {
+    format!("{n} {}", if n == 1 { singular } else { plural })
+}
+
 impl MigrationPlan {
     /// Create an empty migration plan.
     pub fn empty() -> Self {
@@ -217,7 +222,11 @@ impl MigrationPlan {
         let mut parts = Vec::new();
 
         if !self.pending.is_empty() {
-            parts.push(format!("{} pending migrations", self.pending.len()));
+            parts.push(count(
+                self.pending.len(),
+                "pending migration",
+                "pending migrations",
+            ));
         }
 
         if !self.skipped.is_empty() {
@@ -225,20 +234,22 @@ impl MigrationPlan {
         }
 
         if !self.baselines.is_empty() {
-            parts.push(format!("{} baselines", self.baselines.len()));
+            parts.push(count(self.baselines.len(), "baseline", "baselines"));
         }
 
         if !self.resolved_checksums.is_empty() {
-            parts.push(format!(
-                "{} resolved checksums",
-                self.resolved_checksums.len()
+            parts.push(count(
+                self.resolved_checksums.len(),
+                "resolved checksum",
+                "resolved checksums",
             ));
         }
 
         if !self.unresolved_checksums.is_empty() {
-            parts.push(format!(
-                "{} UNRESOLVED checksums",
-                self.unresolved_checksums.len()
+            parts.push(count(
+                self.unresolved_checksums.len(),
+                "UNRESOLVED checksum",
+                "UNRESOLVED checksums",
             ));
         }
 
@@ -1241,6 +1252,21 @@ pub(crate) fn refuse_rollback_of_unrun(events: &[MigrationEvent], id: &str) -> M
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn summaries_are_pluralised() {
+        let mut plan = MigrationPlan::empty();
+        plan.pending.push(MigrationFile::new(
+            "1",
+            "a",
+            crate::sql::MigrationSql::default(),
+        ));
+        plan.baselines.push("0".to_string());
+        assert_eq!(plan.summary(), "1 pending migration; 1 baseline");
+        plan.pending.push(plan.pending[0].clone());
+        plan.baselines.push("00".to_string());
+        assert_eq!(plan.summary(), "2 pending migrations; 2 baselines");
+    }
+
     use super::*;
     use crate::event::{EventData, EventType};
     use crate::event_store::InMemoryEventStore;

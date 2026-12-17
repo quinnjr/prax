@@ -126,7 +126,10 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 
             match runner.run().await {
                 Ok(result) => {
-                    output::list_item(&format!("Seeded {} records", result.records_affected));
+                    output::list_item(&format!(
+                        "Seeded {}",
+                        output::count(result.records_affected as usize, "record", "records")
+                    ));
                 }
                 Err(e) => {
                     output::warn(&format!("Seed failed: {}. Continuing...", e));
@@ -186,12 +189,12 @@ async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool
                 .map_err(cli_migrate_error)?;
             if !files.is_empty() {
                 return Err(CliError::Unreachable(format!(
-                    "{msg}. {} holds {} migration(s) that cannot be checked against the \
-                     database, so a new migration could repeat their DDL; nothing was \
-                     written. Make the database reachable (or fix DATABASE_URL) and run \
-                     `prax migrate dev` again",
+                    "{msg}. {} holds {} that cannot be checked against the database, so a \
+                     new migration could repeat their DDL; nothing was written. Make the \
+                     database reachable (or fix DATABASE_URL) and run `prax migrate dev` \
+                     again",
                     dir.display(),
-                    files.len()
+                    output::count(files.len(), "migration", "migrations")
                 )));
             }
             output::info(&format!(
@@ -216,20 +219,13 @@ async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool
     if pending.is_empty() {
         return Ok(());
     }
-    output::list(&format!("{} pending migrations found:", pending.len()));
+    output::list(&pending_header(pending.len()));
     for id in &pending {
         output::list_item(id);
     }
     output::newline();
     if create_only {
-        return Err(CliError::Command(format!(
-            "{} pending migration(s) ({}) are not applied yet; apply pending migrations \
-             first (`prax migrate deploy`), so the new migration is diffed against a \
-             database that has them, or run `prax migrate dev` without --create-only to \
-             apply them and create the migration in one go",
-            pending.len(),
-            pending.join(", ")
-        )));
+        return Err(CliError::Command(create_only_pending_error(&pending)));
     }
     output::info("Applying pending migrations before diffing...");
     let result = migrator.deploy().await.map_err(cli_migrate_error)?;
@@ -266,11 +262,11 @@ async fn check_no_applied_without_dir(config: &Config, url: &str, dir: &Path) ->
         return Ok(());
     };
     Err(CliError::Migration(format!(
-        "migrations directory '{}' does not exist, but the database has {} applied \
-         migration(s) (first: {first}); nothing was written. Restore the directory, or \
-         point [migrations].directory at the directory holding your migrations",
+        "migrations directory '{}' does not exist, but the database has {} (first: \
+         {first}); nothing was written. Restore the directory, or point \
+         [migrations].directory at the directory holding your migrations",
         dir.display(),
-        applied.len(),
+        output::count(applied.len(), "applied migration", "applied migrations"),
     )))
 }
 
@@ -322,11 +318,49 @@ fn report_deploy(result: &prax_migrate::MigrationResult, dry_run: bool) {
     } else if dry_run {
         output::info("Dry run: no changes were made.");
     } else {
-        success(&format!(
-            "Applied {} migrations successfully!",
-            result.applied_count
+        success(&deploy_success_message(
+            result.applied_count,
+            result.baselined_migrations.len(),
         ));
     }
+}
+
+/// The success line of a deploy that applied `applied` migrations and
+/// adopted `adopted` legacy ones.
+fn deploy_success_message(applied: usize, adopted: usize) -> String {
+    let adopted_text = output::count(adopted, "legacy migration", "legacy migrations");
+    match (applied, adopted) {
+        (_, 0) => format!(
+            "Applied {} successfully!",
+            output::count(applied, "migration", "migrations")
+        ),
+        (0, _) => format!("Adopted {adopted_text} successfully!"),
+        _ => format!(
+            "Applied {} and adopted {adopted_text} successfully!",
+            output::count(applied, "migration", "migrations")
+        ),
+    }
+}
+
+/// The header above the pending migrations `dev` applies first.
+fn pending_header(n: usize) -> String {
+    format!(
+        "{} found:",
+        output::count(n, "pending migration", "pending migrations")
+    )
+}
+
+/// The `dev --create-only` refusal while migrations are pending.
+fn create_only_pending_error(pending: &[String]) -> String {
+    let verb = if pending.len() == 1 { "is" } else { "are" };
+    format!(
+        "{} ({}) {verb} not applied yet; apply pending migrations first (`prax migrate \
+         deploy`), so the new migration is diffed against a database that has them, or \
+         run `prax migrate dev` without --create-only to apply them and create the \
+         migration in one go",
+        output::count(pending.len(), "pending migration", "pending migrations"),
+        pending.join(", ")
+    )
 }
 
 /// Run `prax migrate reset` - drop and recreate the configured schema, then deploy
@@ -373,7 +407,10 @@ async fn run_reset(args: crate::cli::MigrateResetArgs) -> CliResult<()> {
                 cwd.clone(),
             )?;
             let seeded = runner.run().await?;
-            output::list_item(&format!("Seeded {} records", seeded.records_affected));
+            output::list_item(&format!(
+                "Seeded {}",
+                output::count(seeded.records_affected as usize, "record", "records")
+            ));
         } else {
             output::list_item("No seed file found, skipping");
         }
@@ -1379,14 +1416,20 @@ fn print_notes(generated: &GeneratedMigration) {
         output::warn(note);
     }
     if !generated.skipped.is_empty() {
-        output::warn(&format!(
-            "{} change(s) skipped — re-run with --allow-destructive to include them.",
-            generated.skipped.len()
-        ));
+        output::warn(&skipped_summary(generated.skipped.len()));
     }
     if let Some(warning) = irreversible_warning(&generated.irreversible) {
         output::warn(&warning);
     }
+}
+
+/// How many changes were skipped for lacking `--allow-destructive`.
+fn skipped_summary(n: usize) -> String {
+    let pronoun = if n == 1 { "it" } else { "them" };
+    format!(
+        "{} skipped — re-run with --allow-destructive to include {pronoun}.",
+        output::count(n, "change", "changes")
+    )
 }
 
 /// The warning for a migration with no down migration because some of its
@@ -1635,6 +1678,48 @@ async fn apply_migration(migration_path: &Path, _config: &Config) -> CliResult<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -- counted output ----------------------------------------------------
+
+    #[test]
+    fn counted_output_is_pluralised() {
+        assert_eq!(
+            deploy_success_message(1, 0),
+            "Applied 1 migration successfully!"
+        );
+        assert_eq!(
+            deploy_success_message(2, 0),
+            "Applied 2 migrations successfully!"
+        );
+        assert_eq!(
+            deploy_success_message(0, 1),
+            "Adopted 1 legacy migration successfully!"
+        );
+        assert_eq!(
+            deploy_success_message(3, 1),
+            "Applied 3 migrations and adopted 1 legacy migration successfully!"
+        );
+        assert_eq!(pending_header(1), "1 pending migration found:");
+        assert_eq!(pending_header(2), "2 pending migrations found:");
+        assert!(
+            create_only_pending_error(&["a".to_string()])
+                .starts_with("1 pending migration (a) is not applied yet;")
+        );
+        assert!(
+            create_only_pending_error(&["a".to_string(), "b".to_string()])
+                .starts_with("2 pending migrations (a, b) are not applied yet;")
+        );
+        assert_eq!(
+            skipped_summary(1),
+            "1 change skipped — re-run with --allow-destructive to include it."
+        );
+        assert_eq!(
+            skipped_summary(2),
+            "2 changes skipped — re-run with --allow-destructive to include them."
+        );
+        assert_eq!(crate::output::count(1, "record", "records"), "1 record");
+        assert_eq!(crate::output::count(0, "record", "records"), "0 records");
+    }
 
     // -- provider -> SqlBackend --------------------------------------------
 
