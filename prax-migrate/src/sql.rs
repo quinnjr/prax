@@ -714,18 +714,35 @@ impl PostgresSqlGenerator {
     /// NOT NULL fails if NULLs were written since); a default change by
     /// restoring the old default, or dropping it when there was none; a
     /// removed default by setting the old one again.
+    ///
+    /// A type change on a column that has a default drops the default
+    /// first and sets the new one after: PostgreSQL cannot cast a default
+    /// to the new type (`text DEFAULT 'x'` to an enum).
     fn alter_column_steps(&self, table: &str, field: &FieldAlterDiff) -> Vec<Paired> {
         let column = &field.column_name;
+        let alter =
+            |action: &str| format!("ALTER TABLE \"{table}\" ALTER COLUMN \"{column}\" {action};");
         let mut stmts = Vec::new();
 
-        if let Some(new_type) = &field.new_type {
-            stmts.push(Paired::irreversible(format!(
-                "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" TYPE {} USING \"{}\"::{};",
-                table, column, new_type, column, new_type
-            )));
+        let Some(new_type) = &field.new_type else {
+            return nullability_and_default_steps(table, field);
+        };
+        if let Some(old) = &field.old_default {
+            stmts.push(Paired::reversible(
+                alter("DROP DEFAULT"),
+                alter(&format!("SET DEFAULT {old}")),
+            ));
         }
-
-        stmts.extend(nullability_and_default_steps(table, field));
+        stmts.push(Paired::irreversible(alter(&format!(
+            "TYPE {new_type} USING \"{column}\"::{new_type}"
+        ))));
+        // The default was dropped above when there was one, so only a new
+        // one remains to set.
+        let rest = FieldAlterDiff {
+            old_default: None,
+            ..field.clone()
+        };
+        stmts.extend(nullability_and_default_steps(table, &rest));
         stmts
     }
 
@@ -3065,6 +3082,54 @@ mod tests {
         assert_eq!(stmts.len(), 1);
         assert!(stmts[0].contains("ADD COLUMN"));
         assert!(stmts[0].contains("age"));
+    }
+
+    /// A type change on a column with a default drops the default first
+    /// (PostgreSQL cannot cast it to the new type: `text DEFAULT 'x'` to an
+    /// enum), changes the type, then sets the new default.
+    #[test]
+    fn test_postgres_alter_column_type_with_a_default_drops_it_first() {
+        let generator = PostgresSqlGenerator;
+        let field = FieldAlterDiff {
+            name: "role".to_string(),
+            column_name: "role".to_string(),
+            old_type: Some("TEXT".to_string()),
+            new_type: Some("\"Role\"".to_string()),
+            old_nullable: Some(false),
+            new_nullable: None,
+            old_default: Some("'x'".to_string()),
+            new_default: Some("'a'".to_string()),
+        };
+        let stmts = generator.alter_column("users", &field);
+        assert_eq!(
+            stmts,
+            vec![
+                "ALTER TABLE \"users\" ALTER COLUMN \"role\" DROP DEFAULT;".to_string(),
+                "ALTER TABLE \"users\" ALTER COLUMN \"role\" TYPE \"Role\" USING \"role\"::\"Role\";"
+                    .to_string(),
+                "ALTER TABLE \"users\" ALTER COLUMN \"role\" SET DEFAULT 'a';".to_string(),
+            ]
+        );
+        // A removed default is dropped before the type change, and not set.
+        let removed = FieldAlterDiff {
+            new_default: None,
+            ..field.clone()
+        };
+        let stmts = generator.alter_column("users", &removed);
+        assert_eq!(stmts.len(), 2, "{stmts:?}");
+        assert!(stmts[0].ends_with("DROP DEFAULT;"), "{stmts:?}");
+        assert!(stmts[1].contains(" TYPE "), "{stmts:?}");
+        // Each step's inverse is the opposite default change.
+        let steps = generator.alter_column_steps("users", &field);
+        assert_eq!(
+            steps[0].down.as_deref(),
+            Some("ALTER TABLE \"users\" ALTER COLUMN \"role\" SET DEFAULT 'x';")
+        );
+        assert!(steps[1].down.is_none());
+        assert_eq!(
+            steps[2].down.as_deref(),
+            Some("ALTER TABLE \"users\" ALTER COLUMN \"role\" DROP DEFAULT;")
+        );
     }
 
     #[test]

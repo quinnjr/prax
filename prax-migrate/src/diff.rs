@@ -2035,8 +2035,12 @@ fn diff_models(
     // Find fields to alter
     for (name, target_field) in &target_fields {
         if let Some(source_field) = source_fields.get(name)
-            && let Some(alter) =
-                diff_fields(target.table_name(), source_field, target_field, warnings)
+            && let Some(alter) = diff_fields(
+                target.table_name(),
+                (source_field, source_schema),
+                (target_field, target_schema),
+                warnings,
+            )
         {
             alter_fields.push(alter);
         }
@@ -2197,6 +2201,10 @@ fn canonical_sql_type(sql_type: &str) -> String {
     if let Some(element) = sql_type.trim().strip_suffix("[]") {
         return format!("{}[]", canonical_sql_type(element));
     }
+    // A quoted type name (an enum) is exact.
+    if sql_type.trim().starts_with('"') {
+        return sql_type.trim().to_string();
+    }
     let upper = sql_type
         .trim()
         .to_ascii_uppercase()
@@ -2246,6 +2254,22 @@ fn canonical_sql_type(sql_type: &str) -> String {
     out
 }
 
+/// The column type of an enum field: its enum's quoted database name
+/// (`"role"`, `"role"[]` for a list), or `None` for a field of another type.
+fn enum_column_type(field: &Field, schema: &Schema) -> Option<ColumnType> {
+    let name = match &field.field_type {
+        FieldType::Enum(name) | FieldType::Model(name) => name,
+        _ => return None,
+    };
+    let db_name = schema.enums.get(name.as_str())?.database_name();
+    let sql = format!("\"{}\"", db_name.replace('"', "\"\""));
+    Some(ColumnType::Sql(if field.is_list() {
+        format!("{sql}[]")
+    } else {
+        sql
+    }))
+}
+
 /// A database type name as a `@db.*` attribute name: `interval` is
 /// `Interval`, `tstzrange` `Tstzrange`, `geometry[]` `Geometry`.
 fn pascal_type_name(name: &str) -> String {
@@ -2266,8 +2290,8 @@ fn pascal_type_name(name: &str) -> String {
 /// types is pushed to `warnings` and no alteration is returned.
 fn diff_fields(
     table: &str,
-    source: &Field,
-    target: &Field,
+    (source, source_schema): (&Field, &Schema),
+    (target, target_schema): (&Field, &Schema),
     warnings: &mut Vec<String>,
 ) -> Option<FieldAlterDiff> {
     // Honor `@db.*` native types on both sides (e.g. `String @db.Uuid` is a
@@ -2275,8 +2299,13 @@ fn diff_fields(
     // churn. The introspected source expresses the type as a scalar
     // (`Scalar(Uuid)` → `UUID`); the hand-written target expresses it as
     // `String @db.Uuid` — both must resolve to the same SQL type here.
-    let source_column = column_type(source);
-    let target_column = column_type(target);
+    // An enum column's type is its enum's database type (`"role"`), from
+    // the schema that declares it, so retyping a column to or from an enum
+    // (or to another enum) is a type change.
+    let source_column =
+        enum_column_type(source, source_schema).unwrap_or_else(|| column_type(source));
+    let target_column =
+        enum_column_type(target, target_schema).unwrap_or_else(|| column_type(target));
     let (source_type, target_type) = match (&source_column, &target_column) {
         (ColumnType::Sql(s), ColumnType::Sql(t)) => (s.clone(), t.clone()),
         (ColumnType::Unsupported(s), ColumnType::Unsupported(t)) if s.eq_ignore_ascii_case(t) => {
@@ -2371,12 +2400,15 @@ fn diff_fields(
         } else {
             None
         },
-        old_default: if default_changed {
+        // A type change carries the default even when it is unchanged: the
+        // PostgreSQL generator drops it before the type change (it cannot
+        // be cast to the new type) and sets it again after.
+        old_default: if default_changed || type_changed {
             source_default
         } else {
             None
         },
-        new_default: if default_changed {
+        new_default: if default_changed || type_changed {
             target_default
         } else {
             None
@@ -4095,6 +4127,24 @@ datasource db {
             .diff()
             .unwrap();
             assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+        }
+
+        /// A type change carries the column's default, changed or not:
+        /// PostgreSQL drops it before the type change and sets it after.
+        #[test]
+        fn a_type_change_carries_an_unchanged_default() {
+            let alters = alter_of("Int @default(1)", "BigInt @default(1)");
+            assert_eq!(alters.len(), 1);
+            assert_eq!(alters[0].old_default.as_deref(), Some("1"));
+            assert_eq!(alters[0].new_default.as_deref(), Some("1"));
+            let alters = alter_of("Int", "BigInt");
+            assert_eq!(
+                (
+                    alters[0].old_default.as_deref(),
+                    alters[0].new_default.as_deref()
+                ),
+                (None, None)
+            );
         }
 
         #[test]

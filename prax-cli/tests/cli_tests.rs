@@ -2656,6 +2656,67 @@ model Native {
         p.teardown().await;
     }
 
+    /// A text column with a default retyped to an enum with a default:
+    /// the default is dropped before the type change and set after, so the
+    /// migration applies (PostgreSQL cannot cast the old default), and a
+    /// second `dev` has nothing to do.
+    #[tokio::test]
+    async fn dev_retypes_a_column_with_a_default() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(
+            "model Doc {\n    id   Int    @id @auto\n    role String @default(\"x\")\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO \"{}\".\"Doc\" DEFAULT VALUES",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        p.schema_file(
+            "enum Role {\n    a\n    x\n}\n\n\
+             model Doc {\n    id   Int  @id @auto\n    role Role @default(a)\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "retype", "--skip-seed"])
+            .assert()
+            .success();
+        let up: String = fs::read_to_string(p.migration_dirs()[1].join("up.sql"))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let drop = up.find("DROP DEFAULT").expect(&up);
+        let retype = up.find("ALTER COLUMN \"role\" TYPE").expect(&up);
+        let set = up.find("SET DEFAULT 'a'").expect(&up);
+        assert!(drop < retype && retype < set, "{up}");
+        p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "No changes: the database already matches the schema",
+            ));
+        let c = p.client().await;
+        let role: String = c
+            .query_one(
+                &format!(
+                    "INSERT INTO \"{}\".\"Doc\" DEFAULT VALUES RETURNING role::text",
+                    p.schema
+                ),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(role, "a");
+        p.teardown().await;
+    }
+
     /// After the documented V1 upgrade, `dev` leaves the V1 backup table
     /// alone: it is not part of the schema, like the adoption table.
     #[tokio::test]
