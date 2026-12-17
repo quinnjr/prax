@@ -1515,6 +1515,111 @@ fn index_matches(source: &IndexDiff, target: &IndexDiff, canonical: &CanonicalFo
         && source.ivfflat_lists == target.ivfflat_lists
 }
 
+/// The UNIQUE constraint of each field-level `@unique` of `model` (not
+/// `@id`, not a relation, not of a type prax cannot manage, not on a column
+/// in `skip`), as a single-column unique index named `@unique(map: ...)`
+/// or, by default, as PostgreSQL names an inline one: `<table>_<column>_key`.
+fn field_unique_indexes(model: &Model, skip: &[String]) -> Vec<IndexDiff> {
+    let mut indexes: Vec<IndexDiff> = model
+        .fields
+        .values()
+        .filter(|f| !f.is_relation() && f.has_attribute("unique") && !f.has_attribute("id"))
+        .filter(|f| matches!(column_type(f), ColumnType::Sql(_)))
+        .map(|f| (f, field_column_name(f).to_string()))
+        .filter(|(_, column)| !skip.contains(column))
+        .map(|(f, column)| {
+            let name = f
+                .get_attribute("unique")
+                .and_then(|a| a.get_arg("map"))
+                .and_then(|v| v.as_string())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("{}_{column}_key", model.table_name()));
+            IndexDiff::new(name, model.table_name(), vec![column]).unique()
+        })
+        .collect();
+    indexes.sort_by(|a, b| a.name.cmp(&b.name));
+    indexes
+}
+
+/// Pair the database's indexes (`source`) with the schema's (`target`), one
+/// to one: an index is never paired twice, so two indexes on the same
+/// columns (a B-tree and a partial one, two HNSW indexes with different
+/// distances) stay two. In order:
+///
+/// 1. identical definitions ([`index_matches`]: columns, uniqueness, method,
+///    operator classes, predicate, `NULLS NOT DISTINCT`, parameters),
+///    same-named ones first: nothing to do, whatever the names;
+/// 2. the same name: a changed definition, recreated;
+/// 3. the same columns and uniqueness: a changed definition, recreated;
+/// 4. the rest: the schema's are created, the database's dropped.
+///
+/// Returns `(add, drop, change)`, each sorted by name.
+fn pair_indexes(
+    source: &[IndexDiff],
+    target: &[IndexDiff],
+    canonical: &CanonicalForms,
+) -> (Vec<IndexDiff>, Vec<IndexDiff>, Vec<IndexChange>) {
+    let by_name = |a: &&IndexDiff, b: &&IndexDiff| {
+        a.name.cmp(&b.name).then_with(|| a.columns.cmp(&b.columns))
+    };
+    let mut sources: Vec<Option<&IndexDiff>> = {
+        let mut v: Vec<&IndexDiff> = source.iter().collect();
+        v.sort_by(by_name);
+        v.into_iter().map(Some).collect()
+    };
+    let mut targets: Vec<Option<&IndexDiff>> = {
+        let mut v: Vec<&IndexDiff> = target.iter().collect();
+        v.sort_by(by_name);
+        v.into_iter().map(Some).collect()
+    };
+
+    // Pair each remaining target with the first remaining source `pairs`
+    // accepts, and return the pairs.
+    fn take<'a>(
+        sources: &mut [Option<&'a IndexDiff>],
+        targets: &mut [Option<&'a IndexDiff>],
+        pairs: impl Fn(&IndexDiff, &IndexDiff) -> bool,
+    ) -> Vec<(&'a IndexDiff, &'a IndexDiff)> {
+        let mut paired = Vec::new();
+        for slot in targets.iter_mut() {
+            let Some(target) = *slot else {
+                continue;
+            };
+            let found = sources
+                .iter_mut()
+                .find(|s| s.is_some_and(|source| pairs(source, target)));
+            if let Some(source_slot) = found
+                && let Some(source) = source_slot.take()
+            {
+                paired.push((source, target));
+                *slot = None;
+            }
+        }
+        paired
+    }
+
+    let same = |s: &IndexDiff, t: &IndexDiff| index_matches(s, t, canonical);
+    take(&mut sources, &mut targets, |s, t| {
+        s.name == t.name && same(s, t)
+    });
+    take(&mut sources, &mut targets, same);
+    let mut changes: Vec<IndexChange> = take(&mut sources, &mut targets, |s, t| s.name == t.name)
+        .into_iter()
+        .chain(take(&mut sources, &mut targets, |s, t| {
+            s.unique == t.unique && s.columns == t.columns
+        }))
+        .map(|(old, new)| IndexChange {
+            old: old.clone(),
+            new: new.clone(),
+        })
+        .collect();
+    changes.sort_by(|a, b| a.new.name.cmp(&b.new.name));
+
+    let adds: Vec<IndexDiff> = targets.into_iter().flatten().cloned().collect();
+    let drops: Vec<IndexDiff> = sources.into_iter().flatten().cloned().collect();
+    (adds, drops, changes)
+}
+
 /// Extract foreign key constraints from a model's relation fields.
 fn extract_foreign_keys(model: &Model, schema: &Schema) -> Vec<ForeignKeyDiff> {
     let mut fks = Vec::new();
@@ -2325,9 +2430,9 @@ fn diff_models(
         }
     }
 
-    // Diff model-level indexes (@@index / @@unique, keyed by index name).
-    // BTreeMap keeps iteration sorted by index name so add/drop ordering
-    // (and therefore generated SQL and checksums) is deterministic.
+    // Diff model-level indexes (@@index / @@unique), paired one to one (see
+    // [`pair_indexes`]); adds, drops and changes come out sorted by name so
+    // the generated SQL (and its checksum) is deterministic.
     // An index covering a column of a type prax cannot manage is managed
     // on neither side, as the column is not: introspection leaves the
     // database's out, and the schema's is reported, not created.
@@ -2348,48 +2453,18 @@ fn diff_models(
         }
     });
 
-    // Index identity is its shape — the ordered column list plus uniqueness —
-    // NOT its name. An introspected source names an index by its real
-    // database name (`bots_repository_idx`), while the target derives
-    // `idx_<table>_<cols>`; keying on the name alone would drop the former and
-    // add the latter for an index that already covers the same columns. Keying
-    // on the shape reconciles them: same columns + uniqueness ⇒ same index, no
-    // churn. A genuine definition change (e.g. uniqueness flip) still shows up
-    // because it changes the signature.
-    fn index_sig(i: &IndexDiff) -> (bool, Vec<String>) {
-        (i.unique, i.columns.clone())
-    }
-    let source_by_sig: std::collections::BTreeMap<(bool, Vec<String>), &IndexDiff> =
-        source_indexes.iter().map(|i| (index_sig(i), i)).collect();
-    let target_by_sig: std::collections::BTreeMap<(bool, Vec<String>), &IndexDiff> =
-        target_indexes.iter().map(|i| (index_sig(i), i)).collect();
+    // A field-level `@unique` is an index too (a UNIQUE constraint): a
+    // `@@unique([email])` in the schema is the database's `email @unique`
+    // (introspection reads a single-column unique index as one), and adding
+    // or removing `@unique` on an existing column changes the table. A
+    // column added or dropped here carries its own (inline) constraint.
+    let added: Vec<String> = add_fields.iter().map(|f| f.column_name.clone()).collect();
+    source_indexes.extend(field_unique_indexes(source, &drop_fields));
+    target_indexes.extend(field_unique_indexes(target, &added));
 
-    let mut add_indexes = Vec::new();
-    let mut drop_indexes = Vec::new();
-    let mut change_indexes = Vec::new();
-
-    for (sig, target_index) in &target_by_sig {
-        match source_by_sig.get(sig) {
-            // No index of this shape exists in the database — create it.
-            None => add_indexes.push((*target_index).clone()),
-            // An index of the same shape already exists (any name). Recreate
-            // only when a non-shape property the differ tracks actually
-            // differs (method, operator class, predicate, ...); a pure name
-            // difference is left alone.
-            Some(source_index) if !index_matches(source_index, target_index, canonical) => {
-                change_indexes.push(IndexChange {
-                    old: (*source_index).clone(),
-                    new: (*target_index).clone(),
-                });
-            }
-            _ => {}
-        }
-    }
-    for (sig, source_index) in &source_by_sig {
-        if !target_by_sig.contains_key(sig) {
-            drop_indexes.push(source_index.name.clone());
-        }
-    }
+    let (add_indexes, drop_indexes, change_indexes) =
+        pair_indexes(&source_indexes, &target_indexes, canonical);
+    let drop_indexes: Vec<String> = drop_indexes.into_iter().map(|i| i.name).collect();
 
     // Diff foreign keys. Each side resolves against its own schema so the
     // introspected source's PascalCase relation targets (`Users`) resolve
@@ -3961,12 +4036,15 @@ mod tests {
 
         assert_eq!(diff.alter_models.len(), 1);
         let alter = &diff.alter_models[0];
-        let added: Vec<&str> = alter.add_indexes.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(added, vec!["a_idx", "b_idx"]);
-        assert_eq!(
-            alter.drop_indexes,
-            vec!["a_idx".to_string(), "b_idx".to_string()]
-        );
+        // Same names, new columns: each is recreated (a change), in name
+        // order.
+        assert!(alter.add_indexes.is_empty() && alter.drop_indexes.is_empty());
+        let changed: Vec<(&str, &str)> = alter
+            .change_indexes
+            .iter()
+            .map(|c| (c.old.name.as_str(), c.new.name.as_str()))
+            .collect();
+        assert_eq!(changed, vec![("a_idx", "a_idx"), ("b_idx", "b_idx")]);
     }
 
     #[test]
@@ -4067,7 +4145,7 @@ mod tests {
 
     #[test]
     fn test_same_name_index_with_changed_definition_is_recreated() {
-        // Same index name but different columns: drop + re-add.
+        // Same index name but different columns: recreated (a change).
         let source = prax_schema::validate_schema(
             r#"
             model Post {
@@ -4100,13 +4178,230 @@ mod tests {
 
         assert_eq!(diff.alter_models.len(), 1);
         let alter = &diff.alter_models[0];
-        assert_eq!(alter.drop_indexes, vec!["post_search".to_string()]);
-        assert_eq!(alter.add_indexes.len(), 1);
-        assert_eq!(alter.add_indexes[0].name, "post_search");
+        assert!(alter.drop_indexes.is_empty() && alter.add_indexes.is_empty());
+        assert_eq!(alter.change_indexes.len(), 1);
+        let change = &alter.change_indexes[0];
+        assert_eq!(change.old.name, "post_search");
+        assert_eq!(change.old.columns, vec!["title".to_string()]);
+        assert_eq!(change.new.name, "post_search");
         assert_eq!(
-            alter.add_indexes[0].columns,
+            change.new.columns,
             vec!["title".to_string(), "slug".to_string()]
         );
+    }
+
+    /// Indexes pair one to one: identical definitions first (same name
+    /// first), then by name, then by columns and uniqueness; two indexes on
+    /// the same columns are never collapsed into one.
+    mod index_pairing {
+        use super::*;
+
+        fn pair(
+            source: &[IndexDiff],
+            target: &[IndexDiff],
+        ) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
+            let (add, drop, change) = pair_indexes(source, target, &CanonicalForms::new());
+            (
+                add.into_iter().map(|i| i.name).collect(),
+                drop.into_iter().map(|i| i.name).collect(),
+                change
+                    .into_iter()
+                    .map(|c| (c.old.name, c.new.name))
+                    .collect(),
+            )
+        }
+
+        fn title(name: &str) -> IndexDiff {
+            IndexDiff::new(name, "t", vec!["title".into()])
+        }
+
+        fn none() -> Vec<String> {
+            Vec::new()
+        }
+
+        /// Stage 1: identical definitions pair whatever their names, so a
+        /// B-tree and a partial index on one column both match.
+        #[test]
+        fn identical_definitions_pair_first_even_on_the_same_columns() {
+            let source = [
+                title("doc_title_btree"),
+                title("doc_active_title").with_predicate("(active = true)"),
+            ];
+            let target = [
+                title("doc_active_title").with_predicate("(active = true)"),
+                title("idx_doc_title"),
+            ];
+            assert_eq!(pair(&source, &target), (none(), none(), vec![]));
+        }
+
+        /// Stage 1 prefers the same name among identical definitions:
+        /// duplicates pair with their namesakes, not crosswise.
+        #[test]
+        fn duplicate_definitions_pair_with_their_namesakes() {
+            let source = [title("a"), title("b")];
+            let target = [title("b"), title("a")];
+            assert_eq!(pair(&source, &target), (none(), none(), vec![]));
+            // A third identical index is created, not folded into one.
+            let target = [title("b"), title("a"), title("c")];
+            assert_eq!(pair(&source, &target), (vec!["c".into()], none(), vec![]));
+        }
+
+        /// Stage 2: a changed definition under the same name is a change,
+        /// even with another index on the same columns.
+        #[test]
+        fn a_same_name_change_leaves_the_other_index_on_the_column_alone() {
+            let source = [
+                title("idx_title"),
+                title("doc_active_title").with_predicate("(active = true)"),
+            ];
+            let target = [
+                title("idx_title"),
+                title("doc_active_title").with_predicate("(active = false)"),
+            ];
+            assert_eq!(
+                pair(&source, &target),
+                (
+                    none(),
+                    none(),
+                    vec![("doc_active_title".into(), "doc_active_title".into())]
+                )
+            );
+        }
+
+        /// Stage 3: an index of the same columns and uniqueness under
+        /// another name is a change (the introspected name differs from
+        /// the schema's derived one).
+        #[test]
+        fn a_renamed_index_of_the_same_shape_is_a_change() {
+            let source = [title("posts_title_idx").with_type(IndexType::Hash)];
+            let target = [title("idx_posts_title")];
+            assert_eq!(
+                pair(&source, &target),
+                (
+                    none(),
+                    none(),
+                    vec![("posts_title_idx".into(), "idx_posts_title".into())]
+                )
+            );
+        }
+
+        /// Stage 4: what is left is created or dropped; adding a B-tree
+        /// and a partial index on one column creates both.
+        #[test]
+        fn leftovers_are_added_and_dropped() {
+            let source = [IndexDiff::new("old", "t", vec!["slug".into()])];
+            let target = [
+                IndexDiff::new("idx_t_body", "t", vec!["body".into()]),
+                IndexDiff::new("t_active_body", "t", vec!["body".into()]).with_predicate("active"),
+            ];
+            assert_eq!(
+                pair(&source, &target),
+                (
+                    vec!["idx_t_body".into(), "t_active_body".into()],
+                    vec!["old".into()],
+                    vec![]
+                )
+            );
+        }
+
+        /// Two HNSW indexes on one vector column (cosine and inner
+        /// product) are two indexes.
+        #[test]
+        fn two_vector_indexes_on_one_column_stay_two() {
+            let emb = |name: &str, ops: VectorOps| {
+                IndexDiff::new(name, "t", vec!["embedding".into()])
+                    .with_type(IndexType::Hnsw)
+                    .with_vector_ops(ops)
+            };
+            let source = [
+                emb("t_embedding_idx", VectorOps::Cosine),
+                emb("ip_idx", VectorOps::InnerProduct),
+            ];
+            let target = [
+                emb("idx_t_embedding", VectorOps::Cosine),
+                emb("ip_idx", VectorOps::InnerProduct),
+            ];
+            assert_eq!(pair(&source, &target), (none(), none(), vec![]));
+        }
+
+        fn alter(source: &str, target: &str) -> Option<ModelAlterDiff> {
+            let schema = |attrs: &str| {
+                prax_schema::validate_schema(&format!(
+                    "model T {{\n id Int @id\n title String\n body String\n \
+                     active Boolean\n {attrs}\n}}\n"
+                ))
+                .unwrap()
+            };
+            SchemaDiffer::new(schema(target))
+                .with_source(schema(source))
+                .diff()
+                .unwrap()
+                .alter_models
+                .into_iter()
+                .next()
+        }
+
+        /// End to end through the differ: the docs' B-tree plus partial
+        /// index on one column converge, and adding both on another column
+        /// creates both.
+        #[test]
+        fn the_differ_keeps_same_column_indexes_apart() {
+            let both = "@@index([title])\n \
+                        @@index([title], where: \"active = true\", map: \"doc_active_title\")";
+            assert!(alter(both, both).is_none());
+            let more = format!(
+                "{both}\n @@index([body])\n \
+                 @@index([body], where: \"active\", map: \"doc_active_body\")"
+            );
+            let alter = alter(both, &more).expect("two indexes to add");
+            let added: Vec<&str> = alter.add_indexes.iter().map(|i| i.name.as_str()).collect();
+            assert_eq!(added, vec!["doc_active_body", "idx_T_body"]);
+            assert!(alter.drop_indexes.is_empty() && alter.change_indexes.is_empty());
+        }
+
+        /// A field-level `@unique` and a single-column `@@unique` are the
+        /// same UNIQUE constraint; adding or removing `@unique` on an
+        /// existing column is a change of the table.
+        #[test]
+        fn field_level_unique_pairs_with_a_single_column_unique() {
+            let field = |unique: &str| {
+                prax_schema::validate_schema(&format!(
+                    "model T {{\n id Int @id\n email String {unique}\n code String\n}}\n"
+                ))
+                .unwrap()
+            };
+            let model = |attr: &str| {
+                prax_schema::validate_schema(&format!(
+                    "model T {{\n id Int @id\n email String\n code String\n {attr}\n}}\n"
+                ))
+                .unwrap()
+            };
+            let diff = |source: Schema, target: Schema| {
+                SchemaDiffer::new(target)
+                    .with_source(source)
+                    .diff()
+                    .unwrap()
+                    .alter_models
+                    .into_iter()
+                    .next()
+            };
+            // The database's `email @unique(map: "uq_T_email")` is the
+            // schema's `@@unique([email])`.
+            assert!(
+                diff(
+                    field("@unique(map: \"uq_T_email\")"),
+                    model("@@unique([email])")
+                )
+                .is_none()
+            );
+            assert!(diff(field("@unique"), field("@unique")).is_none());
+            let added = diff(field(""), field("@unique")).expect("a constraint to add");
+            assert_eq!(added.add_indexes.len(), 1);
+            assert_eq!(added.add_indexes[0].name, "T_email_key");
+            assert!(added.add_indexes[0].unique);
+            let dropped = diff(field("@unique"), field("")).expect("a constraint to drop");
+            assert_eq!(dropped.drop_indexes, vec!["T_email_key".to_string()]);
+        }
     }
 
     /// `@@index` / `@@unique` options: method, operator class, predicate,

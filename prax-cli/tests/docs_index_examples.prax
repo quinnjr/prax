@@ -1,0 +1,73 @@
+datasource db {
+    provider   = "postgresql"
+    extensions = [pg_trgm, vector]
+}
+
+model SearchDocument {
+    id        Int      @id @auto
+    title     String
+    slug      String
+    body      String
+    tags      String[]
+    meta      Json
+    email     String?
+    active    Boolean
+    createdAt DateTime
+
+    // B-Tree index (default)
+    @@index([title])
+
+    // Hash index (equality only)
+    @@index([slug], type: Hash)
+
+    // GIN index: arrays and JSONB (their default operator classes)
+    @@index([tags], type: Gin)
+    @@index([meta], type: Gin)
+
+    // GIN with an operator class: smaller JSONB index for @> only
+    @@index([meta], type: Gin, ops: jsonb_path_ops, map: "doc_meta_path")
+
+    // GIN on text needs an operator class, e.g. pg_trgm's for LIKE/ILIKE
+    @@index([body], type: Gin, ops: gin_trgm_ops)
+
+    // BRIN index (large tables in insertion order)
+    @@index([createdAt], type: Brin)
+
+    // Partial index: only rows matching the predicate (SQL)
+    @@index([title], where: "active = true", map: "doc_active_title")
+
+    // Partial unique: unique among active rows only
+    @@unique([slug], where: "active", map: "doc_active_slug")
+
+    // Unique where NULLs compare equal (PostgreSQL 15+)
+    @@unique([email, slug], nulls: NotDistinct)
+}
+
+model Document {
+    id        Int          @id @auto
+    title     String
+    content   String
+    embedding Vector @dim(1536)  // OpenAI embedding dimension
+
+    // HNSW index - best recall, recommended for most use cases
+    @@index([embedding], type: Hnsw, ops: Cosine)
+}
+
+model ImageSearch {
+    id       Int        @id @auto
+    features Vector @dim(512)
+
+    // IVFFlat index - faster builds for large datasets
+    @@index([features], type: IvfFlat, ops: L2, lists: 100)
+}
+
+model AdvancedSearch {
+    id        Int          @id @auto
+    embedding Vector @dim(768)
+
+    // HNSW with custom parameters
+    @@index([embedding], type: Hnsw, ops: Cosine, m: 32, ef_construction: 128)
+
+    // Inner product for max similarity
+    @@index([embedding], type: Hnsw, ops: InnerProduct, name: "ip_idx")
+}

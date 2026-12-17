@@ -3755,4 +3755,166 @@ model Doc {{
         assert!(p.table_exists("_prax_migrations_legacy").await);
         p.teardown().await;
     }
+
+    /// Tests that create database-wide extensions (`pg_trgm`, `btree_gin`,
+    /// `btree_gist`, in their project's schema) run one at a time: an
+    /// extension exists once per database, and a teardown drops it.
+    static EXTENSION_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// `migrate dev` run again reports no changes.
+    fn dev_no_op(p: &Project) {
+        p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "No changes: the database already matches the schema",
+            ));
+    }
+
+    /// The project schema's indexes: name to definition.
+    async fn index_defs(p: &Project) -> std::collections::BTreeMap<String, String> {
+        p.client()
+            .await
+            .query(
+                "SELECT indexname::text, indexdef FROM pg_indexes WHERE schemaname = $1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+            .collect()
+    }
+
+    /// The docs' index examples (`docs/src/pages/schema/attributes.astro`:
+    /// `SearchDocument`, `Document`, `ImageSearch`, `AdvancedSearch`,
+    /// verbatim) are created and converge: two indexes on one column (a
+    /// B-tree and a partial one, GIN with and without an operator class,
+    /// HNSW cosine and inner product) are two indexes, not one.
+    #[tokio::test]
+    async fn the_docs_index_examples_converge() {
+        let Some(url) = e2e_url() else { return };
+        let _serial = EXTENSION_TESTS.lock().await;
+        let p = Project::with_search_path_and_public(&url);
+        p.schema_file(include_str!("docs_index_examples.prax"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let created = index_defs(&p).await;
+        for name in [
+            "idx_SearchDocument_title",
+            "doc_active_title",
+            "idx_SearchDocument_meta",
+            "doc_meta_path",
+            "idx_SearchDocument_body",
+            "idx_AdvancedSearch_embedding",
+            "ip_idx",
+            "idx_Document_embedding",
+            "idx_ImageSearch_features",
+        ] {
+            assert!(created.contains_key(name), "{name}: {created:#?}");
+        }
+        dev_no_op(&p);
+        dev_no_op(&p);
+        assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+        assert_eq!(index_defs(&p).await, created);
+        p.teardown().await;
+    }
+
+    /// On an existing table, adding a B-tree and a partial index on one
+    /// column creates both; changing one of two indexes on a column
+    /// recreates that one only.
+    #[tokio::test]
+    async fn dev_keeps_two_indexes_on_one_column_apart() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |indexes: &str| {
+            format!(
+                "model Doc {{\n    id     Int     @id @auto\n    title  String\n    \
+                 body   String\n    active Boolean\n\n    @@index([title])\n{indexes}}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+
+        let both = "    @@index([body])\n    \
+                    @@index([body], where: \"active = true\", map: \"doc_active_body\")\n";
+        p.schema_file(&schema(both));
+        p.prax(&["migrate", "dev", "--name", "both", "--skip-seed"])
+            .assert()
+            .success();
+        let defs = index_defs(&p).await;
+        assert!(
+            defs["idx_Doc_body"].ends_with("USING btree (body)"),
+            "{defs:#?}"
+        );
+        assert!(
+            defs["doc_active_body"].contains("WHERE (active = true)"),
+            "{defs:#?}"
+        );
+        dev_no_op(&p);
+
+        let one_changed = "    @@index([body])\n    \
+                           @@index([body], where: \"active = false\", map: \"doc_active_body\")\n";
+        p.schema_file(&schema(one_changed));
+        p.prax(&["migrate", "dev", "--name", "change", "--skip-seed"])
+            .assert()
+            .success();
+        let dirs = p.migration_dirs();
+        let up = fs::read_to_string(dirs.last().unwrap().join("up.sql")).unwrap();
+        assert!(up.contains("\"doc_active_body\""), "{up}");
+        assert!(!up.contains("idx_Doc_body"), "only the changed index: {up}");
+        let changed = index_defs(&p).await;
+        assert_eq!(changed["idx_Doc_body"], defs["idx_Doc_body"]);
+        assert!(
+            changed["doc_active_body"].contains("WHERE (active = false)"),
+            "{changed:#?}"
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A single-column `@@unique` (created as a UNIQUE constraint, read back
+    /// as `@unique`) converges; adding `@unique` to an existing column
+    /// creates the constraint and removing it drops it.
+    #[tokio::test]
+    async fn single_column_uniques_converge_and_change() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |email: &str, attrs: &str| {
+            format!(
+                "model T {{\n    id    Int    @id @auto\n    email String {email}\n    \
+                 code  String\n{attrs}}}\n"
+            )
+        };
+        p.schema_file(&schema("", "    @@unique([code])\n"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        dev_no_op(&p);
+
+        p.schema_file(&schema("@unique", "    @@unique([code])\n"));
+        p.prax(&["migrate", "dev", "--name", "email", "--skip-seed"])
+            .assert()
+            .success();
+        assert!(index_defs(&p).await.contains_key("T_email_key"));
+        dev_no_op(&p);
+
+        p.schema_file(&schema("", "    @@unique([code])\n"));
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "no-email",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        assert!(!index_defs(&p).await.contains_key("T_email_key"));
+        dev_no_op(&p);
+        p.teardown().await;
+    }
 }

@@ -555,16 +555,37 @@ impl SchemaBuilder {
 
             // Single-column unique indexes map to field-level @unique,
             // matching how single-column UNIQUE constraints are emitted
-            // (unless they have options, e.g. a predicate).
+            // (unless they have options, e.g. a predicate), named with
+            // `map:` unless PostgreSQL's inline-constraint name
+            // (`<table>_<column>_key`). A second one on the column is an
+            // `@@unique` of its own, never folded into the first.
             if index.is_unique && field_names.len() == 1 && plain {
-                if let Some(field) = model.fields.get_mut(field_names[0].as_str())
-                    && !field.has_attribute("unique")
-                {
-                    field
-                        .attributes
-                        .push(Attribute::simple(Ident::new("unique", span), span));
+                let default_name = format!("{}_{}_key", table.name, index.columns[0]);
+                let args = if index.name == default_name {
+                    Vec::new()
+                } else {
+                    vec![AttributeArg::named(
+                        Ident::new("map", span),
+                        AttributeValue::String(index.name.clone()),
+                        span,
+                    )]
+                };
+                // The index of a UNIQUE constraint the field's `@unique`
+                // already stands for: name it.
+                let backs_constraint = constraints.iter().any(|c| {
+                    c.constraint_type == "UNIQUE" && c.name == index.name && c.columns.len() == 1
+                });
+                if let Some(field) = model.fields.get_mut(field_names[0].as_str()) {
+                    if backs_constraint || !field.has_attribute("unique") {
+                        field.attributes.retain(|a| !a.is("unique"));
+                        field.attributes.push(Attribute::new(
+                            Ident::new("unique", span),
+                            args,
+                            span,
+                        ));
+                        continue;
+                    }
                 }
-                continue;
             }
 
             let attr_name = if index.is_unique { "unique" } else { "index" };
