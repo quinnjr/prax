@@ -156,6 +156,7 @@ fn checkout_query_error(message: String, sqlstate: Option<&str>) -> QueryError {
 /// "db error" via `Display`, so the cached-plan text is only visible in the
 /// DbError. When `detail` is `None` (no DbError, e.g. a synthesized error) the
 /// gate falls back to `display`.
+#[cfg(test)]
 pub(crate) fn classify_sqlstate(
     code: Option<&str>,
     display: &str,
@@ -164,7 +165,8 @@ pub(crate) fn classify_sqlstate(
     classify_sqlstate_on(code, display, detail, None, None)
 }
 
-/// [`classify_sqlstate`], naming the table and column the server reported
+/// Classify a server error as described above (`classify_sqlstate` is the
+/// test shorthand without a table and column), naming the table and column the server reported
 /// (`DbError::table` / `DbError::column`) on constraint and not-null
 /// violations, so the message says which column instead of leaving it out.
 pub(crate) fn classify_sqlstate_on(
