@@ -392,8 +392,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@@unique`, `@unique` and explicit names) are an error from `migrate dev`,
   `migrate diff` and `prax validate`, naming both declarations; set `map:`
   on one of them. Such a schema used to keep only one of the indexes.
+- **migrate**: `ModelAlterDiff::drop_foreign_keys` is a
+  `Vec<ForeignKeyDiff>` (it was the constraint names); `UniqueConstraint`
+  gains `nulls_not_distinct`; prax-query's `introspection::IndexColumn`
+  gains `collation`. Code building these by hand needs the changes.
+- **migrate**: dropping a foreign key (removing a relation) is no longer
+  held back for `--allow-destructive` (a foreign key holds no data); the
+  down adds it back when its columns and the ones it references still
+  exist (PostgreSQL, MySQL, SQL Server), else the migration is
+  irreversible. A drop held back for the flag holds back what still depends
+  on it: a table kept keeps its foreign keys, so the unique one of them
+  references is not dropped either (the SKIPPED note names the foreign
+  key).
+- **migrate**: index name clashes are checked across every model on
+  PostgreSQL (indexes, UNIQUE constraints, primary keys and tables share
+  one namespace per schema) and as PostgreSQL keeps names, cut to 63 bytes;
+  a relation whose `references:` is neither the primary key nor a unique key
+  (a `@unique` removed while the relation stays) is an error naming the
+  relation and the field. `migrate dev` and `migrate diff` report both as
+  schema errors, exit code 3 (they exited 5), as `prax validate` does.
+- **migrate**: a plain `@@unique` (no `where:`, method, operator class or
+  parameters; `nulls: NotDistinct` allowed) is a UNIQUE constraint both in
+  `CREATE TABLE` and when added to an existing table (it was a `CREATE
+  UNIQUE INDEX` there, and a `NULLS NOT DISTINCT` one was an index in
+  `CREATE TABLE`). A database that has it either way does not change.
+- **migrate**: PostgreSQL creates new tables without their foreign keys and
+  adds every foreign key last, after column adds and index/unique creates
+  (the down drops them first).
 
 ### Added
+
+- **migrate**: `relation_reference_problems` and `foreign_keys_of` are
+  public.
 
 - **migrate**: an explicit `map:`/`name:` (or `@unique(map:)`) that differs
   from the database's name on an otherwise identical index renames it
@@ -536,6 +566,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: removing a relation and the `@unique` it referenced in one
+  change writes a migration that applies without `--allow-destructive`
+  (the unique drop was kept while the foreign key drop was held back, so it
+  failed with 2BP01).
+- **migrate**: a new table can reference a column or `@unique` added to an
+  existing table in the same migration (it failed with 42830).
+- **migrate**: a rename (or a new index) that takes a name an identical,
+  kept index still holds renames that index to the schema's name for it
+  first (it failed with 42P07).
+- **migrate**: a step failing because a NOT NULL column meets rows without
+  a value (23502, `contains null values`, e.g. a required column added to a
+  populated table) says what to do: `@default(...)`, an optional field, or
+  a manual step that backfills before `SET NOT NULL`.
+- **migrate**: the extension scan skips dollar-quoted bodies and `E'...'`
+  strings: a `CREATE EXTENSION` inside a function body is not taken as
+  created by the migration files.
+- **cli**: an index using a collation other than its column's (`COLLATE
+  "C"`) or storage parameters other than pgvector's (`fillfactor`,
+  `fastupdate`, `deduplicate_items`, ...) is introspected as one a schema
+  cannot declare: left as it is with a warning, never taken to equal a plain
+  declaration. Warnings about such indexes come out sorted by table and
+  name, and introspected indexes, foreign keys and enums in name order.
 - **migrate**: declared datasource extensions are written into a migration
   unless an existing migration file creates them, even when the development
   database already has them installed, so `migrate reset` and a fresh
