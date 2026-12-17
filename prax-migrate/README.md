@@ -204,7 +204,8 @@ Without it, adoption is refused with the exact `migration.toml` to write.
 
 Checksums are SHA-256. Migrations recorded with the older checksum still match.
 Two migration directories with the same id are an error, as is a
-`drop_legacy = []` step, and so is a `<timestamp>_<name>` directory holding
+`drop_legacy = []` step, an `up.sql` or SQL step with no statement (empty,
+or only whitespace and comments), and so is a `<timestamp>_<name>` directory holding
 none of `up.sql`, `migration.sql` or `migration.toml`. A directory without
 a `<timestamp>_<name>` name is ignored unless it holds one of those files:
 then it is refused, deliberately, since a misnamed migration would otherwise

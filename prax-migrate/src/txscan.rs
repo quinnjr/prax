@@ -201,6 +201,12 @@ fn defines_routine(rest: &[Token]) -> bool {
     false
 }
 
+/// Whether `sql` holds any statement: something other than whitespace,
+/// comments and bare `;`.
+pub(crate) fn has_statement(sql: &str) -> bool {
+    tokenize(sql).iter().any(|t| *t != Token::Semicolon)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     /// A bare word (keyword or unquoted identifier), upper-cased.

@@ -447,6 +447,7 @@ impl MigrationFileManager {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("up.sql");
+            check_has_statement(path, step_name, &up_sql)?;
             check_transactional_sql(step_name, &up_sql)?;
             let checksum = compute_checksum(&up_sql);
             let steps = vec![up_sql_step(&up_sql)];
@@ -506,6 +507,7 @@ impl MigrationFileManager {
                         e
                     ))
                 })?;
+                check_has_statement(path, &file, &sql)?;
                 if transactional {
                     check_transactional_sql(&file, &sql)?;
                 }
@@ -648,6 +650,23 @@ fn has_migration_name(path: &Path) -> bool {
 /// `END`, `PREPARE TRANSACTION`): prax runs the step in its own transaction
 /// together with its `StepApplied` event, which such a statement would end
 /// or break. See [`crate::txscan`] for what counts as top-level.
+/// Refuse a SQL step (`up.sql`, or a manifest's SQL step) with no
+/// statement: empty, or only whitespace, comments and `;`. An empty
+/// migration is almost always a mistake (a file saved before it was
+/// written), and applying it would record a migration that did nothing.
+fn check_has_statement(dir: &Path, step_name: &str, sql: &str) -> MigrateResult<()> {
+    if crate::txscan::has_statement(sql) {
+        return Ok(());
+    }
+    Err(MigrationError::InvalidMigration(format!(
+        "SQL step '{step_name}' of migration '{}' has no SQL statement (it is empty, or only \
+         whitespace and comments); write its SQL, or delete the migration directory",
+        dir.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| dir.display().to_string())
+    )))
+}
+
 fn check_transactional_sql(step_name: &str, sql: &str) -> MigrateResult<()> {
     if let Some(keyword) = crate::txscan::transaction_control_statement(sql) {
         return Err(MigrationError::InvalidMigration(format!(
@@ -807,6 +826,72 @@ mod tests {
         assert_eq!(migration.id, "20231215120000");
         assert_eq!(migration.name, "create_users");
         assert!(!migration.checksum.is_empty());
+    }
+
+    /// An `up.sql` or SQL step with no statement (empty, whitespace,
+    /// comments or bare semicolons) is refused at load, naming it.
+    #[tokio::test]
+    async fn empty_sql_steps_are_refused_at_load() {
+        for (files, needle) in [
+            (vec![("up.sql", "")], "up.sql"),
+            (vec![("up.sql", "  \n\t\n")], "up.sql"),
+            (
+                vec![("up.sql", "-- nothing yet\n/* still /* nothing */ */\n;\n")],
+                "up.sql",
+            ),
+            (
+                vec![("migration.sql", "-- legacy, empty\n")],
+                "migration.sql",
+            ),
+            (
+                vec![
+                    (
+                        "migration.toml",
+                        "[[steps]]\nsql = \"a.sql\"\n\n[[steps]]\nsql = \"b.sql\"\ntransactional = false\n",
+                    ),
+                    ("a.sql", "SELECT 1;"),
+                    ("b.sql", "-- todo\n"),
+                ],
+                "b.sql",
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let d = temp.path().join("20240101000000_empty");
+            std::fs::create_dir_all(&d).unwrap();
+            for (name, content) in &files {
+                std::fs::write(d.join(name), content).unwrap();
+            }
+            let err = MigrationFileManager::new(temp.path())
+                .list_migrations()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, MigrationError::InvalidMigration(_)),
+                "{files:?}: {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains(needle), "{msg}");
+            assert!(msg.contains("no SQL statement"), "{msg}");
+            assert!(msg.contains("20240101000000_empty"), "{msg}");
+        }
+    }
+
+    /// A manifest whose steps are all Rust steps has no SQL to check.
+    #[tokio::test]
+    async fn a_rust_only_manifest_is_not_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = temp.path().join("20240101000000_rust");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("migration.toml"),
+            "[[steps]]\nrust = \"backfill\"\ntransactional = false\n",
+        )
+        .unwrap();
+        let files = MigrationFileManager::new(temp.path())
+            .list_migrations()
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
     }
 
     #[tokio::test]

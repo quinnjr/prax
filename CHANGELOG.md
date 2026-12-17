@@ -69,7 +69,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   --checksum` / `PgMigrator::accept_checksum`; when the recorded checksum
   is in the legacy form, `actual` also shows the file's legacy form.
 - **migrate**: two migration directories with the same id, and an empty
-  `drop_legacy = []` step, are now errors.
+  `drop_legacy = []` step, are now errors. So is an `up.sql` (or
+  `migration.sql`, or a manifest's SQL step) holding no statement (empty,
+  or only whitespace, comments and `;`): it is refused when the migration
+  is loaded, naming the step and the migration, instead of being recorded
+  as applied having done nothing. Manifests whose steps are all Rust steps
+  are unaffected.
 - **migrate**: a failed non-transactional step (`transactional = false`)
   is never retried, whatever its SQLSTATE: deploy records exactly one
   `Failed` event and returns the error with its SQLSTATE, plus guidance on
