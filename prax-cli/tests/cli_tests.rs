@@ -943,7 +943,7 @@ fn dev_project(url: Option<&str>) -> TempDir {
 fn a_malformed_database_url_is_a_config_error() {
     for url in [
         "mysql://u:p@127.0.0.1:1/d",
-        "postgres://u:8/Hx@127.0.0.1:1/d",
+        "postgres://u:8/PwSecretX@127.0.0.1:1/d",
         "not a url",
     ] {
         let dir = dev_project(Some(url));
@@ -960,8 +960,10 @@ fn a_malformed_database_url_is_a_config_error() {
                 .args(args)
                 .assert()
                 .code(2)
-                .stdout(predicate::str::contains("Hx").not())
-                .stderr(predicate::str::contains("Hx").not());
+                // Longer than the 6 random characters of a tempdir name
+                // (printed in the output), so it cannot match one by chance.
+                .stdout(predicate::str::contains("PwSecretX").not())
+                .stderr(predicate::str::contains("PwSecretX").not());
         }
     }
 }
