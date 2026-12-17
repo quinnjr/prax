@@ -108,6 +108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RenameSourceNotFound` are removed: nothing ever produced them (there is
   no check of resolutions against the migration files that reports
   warnings).
+- **cli**: on PostgreSQL, `prax migrate dev` introspects `[migrate].schema`
+  (default `public`) instead of always `public`, and leaves the adoption
+  rename target (`[migrate.adopt].rename_to`) out of the comparison, so it
+  never proposes to drop it. `IntrospectionConfig::default()` also excludes
+  `_prax_migrations_legacy`; `IntrospectionConfig::exclude_table` adds one
+  exclusion.
 - **cli**: `prax migrate` writes `up.sql` and `down.sql` instead of
   `migration.sql`. `migration.sql` is still read, as an alias for `up.sql`.
 - **cli**: on PostgreSQL, `migrate deploy`, `resolve`, `history`,

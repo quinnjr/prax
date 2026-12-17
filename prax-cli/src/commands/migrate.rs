@@ -962,17 +962,10 @@ async fn introspect_source_schema(
     database_url: &str,
     with_timescale: bool,
 ) -> CliResult<Option<DiffSource>> {
-    use crate::commands::introspect::{IntrospectionOptions, introspect_database_with_catalog};
+    use crate::commands::introspect::introspect_database_with_catalog;
     use crate::commands::schema_from_db::schema_from_database;
 
-    // Scope introspection to a single schema/database where the provider needs
-    // it. MySQL's `information_schema` spans every database on the server, so
-    // without a `table_schema` filter the diff source would pull in unrelated
-    // schemas; derive the database name from the connection URL.
-    let mut options = IntrospectionOptions::default();
-    if is_mysql(&config.database.provider) {
-        options.schema = mysql_database_from_url(database_url);
-    }
+    let options = dev_introspection_options(config, database_url);
 
     match introspect_database_with_catalog(
         &config.database.provider,
@@ -983,7 +976,7 @@ async fn introspect_source_schema(
     .await
     {
         Ok((db_schema, catalog)) => {
-            let result = schema_from_database(&db_schema, Default::default())?;
+            let result = schema_from_database(&db_schema, dev_introspection_config(config))?;
             for warning in &result.warnings {
                 output::warn(warning);
             }
@@ -1008,6 +1001,45 @@ async fn introspect_source_schema(
         }
         Err(e) => Err(e),
     }
+}
+
+/// What `migrate dev` introspects as its diff source.
+///
+/// The schema or database is scoped where the provider needs it:
+/// - PostgreSQL: `[migrate].schema` (see [`migrate_schema`]; `public` by
+///   default), the schema deploy keeps its event log in.
+/// - MySQL: `information_schema` spans every database on the server, so
+///   without a `table_schema` filter the diff source would pull in unrelated
+///   schemas; the database name comes from the connection URL.
+fn dev_introspection_options(
+    config: &Config,
+    database_url: &str,
+) -> crate::commands::introspect::IntrospectionOptions {
+    let mut options = crate::commands::introspect::IntrospectionOptions::default();
+    if is_mysql(&config.database.provider) {
+        options.schema = mysql_database_from_url(database_url);
+    } else if is_postgres_provider(&config.database.provider) {
+        options.schema = Some(migrate_schema(config));
+    }
+    options
+}
+
+/// Which introspected tables `migrate dev` diffs against: everything but
+/// migration tracking tables, including the table `[migrate.adopt]` renames
+/// a legacy tracking table to (`rename_to`), so `dev` never proposes to drop
+/// them.
+fn dev_introspection_config(config: &Config) -> prax_migrate::IntrospectionConfig {
+    let mut introspection =
+        prax_migrate::IntrospectionConfig::default().database_schema(migrate_schema(config));
+    if let Some(rename_to) = config
+        .migrate
+        .adopt
+        .as_ref()
+        .and_then(|a| a.rename_to.as_ref())
+    {
+        introspection = introspection.exclude_table(rename_to.clone());
+    }
+    introspection
 }
 
 /// Whether the provider string denotes MySQL/MariaDB.
@@ -2213,6 +2245,48 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("--force-remote"), "{err}");
+    }
+
+    #[test]
+    fn dev_introspection_excludes_tracking_tables_and_adoption_target() {
+        let mut config = pg_config();
+        let introspection = dev_introspection_config(&config);
+        for table in ["_prax_migrations", "_prax_migrations_legacy"] {
+            assert!(!introspection.should_include_table(table), "{table}");
+        }
+        assert_eq!(introspection.database_schema, "public");
+
+        config.migrate.schema = Some("app".to_string());
+        config.migrate.adopt = Some(
+            toml::from_str(
+                "legacy_table = \"_prax_migrations\"\nkey_column = \"filename\"\n\
+                 rename_to = \"old_tracking\"\nexpected_entries_file = \"x.txt\"\n\
+                 baseline = \"20260101000000\"\n",
+            )
+            .unwrap(),
+        );
+        let introspection = dev_introspection_config(&config);
+        assert!(!introspection.should_include_table("old_tracking"));
+        assert!(!introspection.should_include_table("_prax_migrations_legacy"));
+        assert!(introspection.should_include_table("users"));
+        assert_eq!(introspection.database_schema, "app");
+    }
+
+    #[test]
+    fn dev_introspects_the_configured_schema() {
+        let mut config = pg_config();
+        let url = "postgres://u:p@localhost/db";
+        assert_eq!(dev_introspection_options(&config, url).schema.as_deref(), Some("public"));
+        config.migrate.schema = Some("app".to_string());
+        assert_eq!(dev_introspection_options(&config, url).schema.as_deref(), Some("app"));
+        // MySQL keeps scoping to the URL's database.
+        config.database.provider = "mysql".to_string();
+        assert_eq!(
+            dev_introspection_options(&config, "mysql://u:p@localhost/shop")
+                .schema
+                .as_deref(),
+            Some("shop")
+        );
     }
 
     #[test]

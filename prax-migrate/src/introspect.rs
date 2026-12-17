@@ -40,7 +40,10 @@ pub struct IntrospectionConfig {
     pub database_schema: String,
     /// Tables to include (empty = all).
     pub include_tables: Vec<String>,
-    /// Tables to exclude.
+    /// Tables to exclude. The default excludes migration tracking tables:
+    /// `_prax_migrations`, `_prax_migrations_legacy` (where adoption moves
+    /// a legacy tracking table, [`crate::adopt::DEFAULT_RENAME_TO`]),
+    /// `_prisma_migrations` and `schema_migrations`.
     pub exclude_tables: Vec<String>,
     /// Whether to include views.
     pub include_views: bool,
@@ -55,6 +58,7 @@ impl Default for IntrospectionConfig {
             include_tables: Vec::new(),
             exclude_tables: vec![
                 "_prax_migrations".to_string(),
+                crate::adopt::DEFAULT_RENAME_TO.to_string(),
                 "_prisma_migrations".to_string(),
                 "schema_migrations".to_string(),
             ],
@@ -85,6 +89,16 @@ impl IntrospectionConfig {
     /// Exclude these tables.
     pub fn exclude_tables(mut self, tables: Vec<String>) -> Self {
         self.exclude_tables = tables;
+        self
+    }
+
+    /// Exclude one more table, keeping the existing exclusions (e.g. a
+    /// custom adoption `rename_to`).
+    pub fn exclude_table(mut self, table: impl Into<String>) -> Self {
+        let table = table.into();
+        if !self.exclude_tables.contains(&table) {
+            self.exclude_tables.push(table);
+        }
         self
     }
 
@@ -1193,6 +1207,11 @@ mod tests {
     fn test_config_should_include_table() {
         let config = IntrospectionConfig::default();
         assert!(config.should_include_table("users"));
+        assert!(!config.should_include_table("_prax_migrations"));
+        // The table adoption renames a legacy tracking table to.
+        assert!(!config.should_include_table("_prax_migrations_legacy"));
+        let config = IntrospectionConfig::default().exclude_table("old_tracking");
+        assert!(!config.should_include_table("old_tracking"));
         assert!(!config.should_include_table("_prax_migrations"));
     }
 

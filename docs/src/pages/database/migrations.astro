@@ -134,6 +134,15 @@ const migrationFiles = `prax/
           set the search path, to put them in the same schema.
         </p>
         <p class="text-muted mb-4">
+          <code>prax migrate dev</code> compares your schema with the tables of
+          <code>[migrate].schema</code> (<code>public</code> by default) and writes unqualified DDL,
+          so point the connection's <code>search_path</code> at that schema too (for example
+          <code>?options=-csearch_path%3Dapp</code> in the URL) when it is not <code>public</code>.
+          The event log and the table <code>[migrate.adopt]</code> renames a legacy tracking table
+          to (<code>rename_to</code>, default <code>_prax_migrations_legacy</code>) are never part
+          of the comparison, so <code>dev</code> never proposes to drop them.
+        </p>
+        <p class="text-muted mb-4">
           <code>reset</code> drops <code>[migrate].schema</code> (with CASCADE, so the event log and
           every object, extension and grant in it go too), recreates it and redeploys, holding the
           advisory lock throughout. Objects migrations created in other schemas are not dropped. It
