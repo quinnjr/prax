@@ -15,22 +15,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and legacy `AcceptChecksum` resolutions are still honoured.
 - **migrate**: `MigrationError` is not `#[non_exhaustive]`, and gains the
   variants `Sql`, `StepFailed`, `RustStepNeedsApplication`,
-  `ConnectionFailed` and `ConnectionLost`. One rule classifies connection
-  errors on every path (a pool checkout for a store query, the advisory-lock
-  session, the reset session): a server that answered and refused with a
+  `ConnectionFailed`, `ConnectionRefused` and `ConnectionLost`. One rule
+  classifies connection errors on every path (a pool checkout for a store
+  query, the advisory-lock session, the reset session), with the same
+  message on each: a new connection the server answered and refused with a
   SQLSTATE (`3D000` missing database, `53300` too many connections, `57P03`
-  starting up, class `28` authentication) is `Database` with the server's
-  message; no server response at all (refused, unreachable, timed out, TLS
-  handshake) is `ConnectionFailed`, including on the advisory-lock session
-  that used to report this as `LockFailed`; a connection lost after a
-  `PgMigrator` operation took the advisory lock is `ConnectionLost`, whose
-  message says that transactional steps commit with their event while a
-  running non-transactional step may have partly run. An exhausted pool is
-  `Database`. `is_recoverable()` is true for `ConnectionFailed` and
-  `ConnectionLost`. Exhaustive matches must handle them.
+  starting up, class `28` authentication, class `08`) is
+  `ConnectionRefused { message, sqlstate }` with the server's message; no
+  server response at all (refused, unreachable, timed out, TLS handshake)
+  is `ConnectionFailed`, including on the advisory-lock session that used
+  to report this as `LockFailed`; a connection lost after a `PgMigrator`
+  operation took the advisory lock, or a session the server ended
+  (`57P01` admin shutdown, `57P02` crash shutdown, also inside a failed
+  step), is `ConnectionLost`, whose message says that transactional steps
+  commit with their event while a running non-transactional step may have
+  partly run. An exhausted pool is `Database`. `is_recoverable()` is true
+  for `ConnectionFailed`, `ConnectionLost` and any error carrying a
+  transient SQLSTATE (class `08`, `53300`, `57P01`, `57P02`, `57P03`; see
+  the new `is_transient_sqlstate`); step retries still cover only `55P03`
+  and `40P01`. Exhaustive matches must handle the new variants.
 - **migrate**: `MigrationStatus` gains `modified: Vec<ModifiedMigration>`
   (applied migrations whose file changed without an accepted checksum
-  change); code building a `MigrationStatus` by hand needs the field.
+  change), `missing: Vec<String>` (applied migrations with no directory on
+  disk) and `directories` (each migration's directory name by id, see
+  `MigrationStatus::display_name`); code building a `MigrationStatus` by
+  hand needs the fields.
   `MigrationStatus::applied` and `MigrationState::get_applied` are sorted
   by id. `MigrationStatus::pending` lists a migration a `Rename` resolution
   renames under its recorded id (the id deploy records it under and its
@@ -111,8 +120,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   migration, statement by statement in reverse order, for every dialect:
   an added column is dropped, an index or foreign key added to an existing
   table is dropped, a tightened `NOT NULL` is relaxed, a changed default is
-  restored, and new tables, enum types, views, indexes, procedures and
-  extensions are dropped after everything that depends on them. It used to
+  restored, and new tables, enum types, views, indexes and procedures are
+  dropped after everything that depends on them. An extension the up
+  migration installs (`CREATE EXTENSION IF NOT EXISTS`) is never dropped by
+  the down migration (it may have been installed already, and other objects
+  may use it) and does not make the migration irreversible. It used to
   undo only creations: rolling back left added columns, indexes and foreign
   keys behind (the next deploy then failed, e.g. `42701` duplicate
   column), failed to drop a new enum type still used by an added column,
@@ -123,9 +135,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   up statement has no safe inverse (a dropped table, column, enum type,
   index, view, extension, foreign key, procedure or trigger, an added enum
   value, a column type change, relaxing `NOT NULL`, a recreated view; on
-  MySQL and SQL Server every column alter, on SQLite an added `UNIQUE`
-  column, on SQL Server an added column with a default, on DuckDB an added
-  foreign key), there is no down migration at all and
+  MySQL and SQL Server every column alter, on MySQL a foreign key added to
+  an existing table (MySQL may create an index for it, which dropping the
+  constraint would leave behind; a warning says so), on SQLite an added
+  `UNIQUE` column, on SQL Server an added column with a default, on DuckDB
+  an added foreign key), there is no down migration at all and
   `MigrationSql::irreversible` (a new public field) names those
   statements. `MigrationSql` derives `Default`; struct literals need the
   new field (or `..Default::default()`). `ProcedureSqlGenerator`'s down
@@ -138,9 +152,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **cli**: `prax migrate status` lists applied and pending migrations
   together, sorted by id (they used to come out in hash order), and marks
   an applied migration whose file changed since it was applied ("✗
-  Modified since applied — run `prax migrate resolve --checksum <dir>`").
-  When any is modified, `status` then exits non-zero naming them (deploy
-  would refuse to run); pending migrations alone still exit 0.
+  Modified since applied — run `prax migrate resolve --checksum <dir>`"),
+  each named by its directory (`20240101000000_init`, not the bare id).
+  When any is modified, or an applied migration's directory is missing
+  (warned about, as deploy does), `status` then exits non-zero naming them;
+  pending migrations alone still exit 0.
 - **cli**: `prax migrate dev` refuses, before generating anything, when an
   applied migration's file changed (the checksum mismatch `deploy`
   reports), and when the migrations directory is missing while the
@@ -179,13 +195,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **cli**: `prax init -u <url>` no longer writes the URL (and its
   password) into `prax.toml`: `prax.toml` gets `url = "${DATABASE_URL}"`,
   the URL goes in `.env` (appended to an existing `.env` that does not set
-  DATABASE_URL; one that does is left alone, with a warning), and `.env` is
-  added to `.gitignore`. Without `-u`, `.env`'s DATABASE_URL is a
+  DATABASE_URL, or replacing an empty `DATABASE_URL=`; one that sets it, or
+  has a DATABASE_URL line that does not parse, is left alone with a
+  warning, never given a second line), and `.env` is added to
+  `.gitignore`. The URL is quoted so it reads back exactly (single quotes,
+  or double quotes escaping `\`, `"` and `$`): unquoted, a password with
+  `$` was expanded and one with `\`, `'` or a space dropped the line. A
+  `.env` line that does not parse is reported with its file and line
+  instead of being skipped silently. Without `-u`, `.env`'s DATABASE_URL is a
   commented-out example. The CLI now reads `.env` from the project root
   when resolving `${VAR}` in `[database] url` and the DATABASE_URL
   fallback (the process environment wins over `.env`); a `${VAR}` set in
   neither is an error naming it, instead of silently falling back to
   DATABASE_URL. `${env('VAR')}` is accepted as a spelling of `${VAR}`.
+- **cli**: errors end the CLI with the exit codes the README documents: 2
+  configuration, 3 schema, 4 database connection (unreachable or refused),
+  5 migration, 1 anything else (it always exited 1). `prax migrate dev`
+  whose only changes need `--allow-destructive` (it creates nothing, "the
+  database does not match the schema") exits 5.
+- **cli**: a `[database] url` referencing a variable set nowhere is a
+  configuration error for every command, `migrate dev` and `migrate diff`
+  included, before anything is written; only a project with no `url` and
+  no DATABASE_URL is treated as having no database ("No database URL
+  configured"). `dev` used to report "No DATABASE_URL configured", write a
+  full-schema migration and then fail.
+- **cli**: `${VAR}` / `$VAR` in `[database] url` are expanded in one pass:
+  a `$` inside a substituted value (a password) is no longer expanded
+  again.
+- **cli**: `prax migrate dev` / `diff` on PostgreSQL converge for columns
+  with `@db.*` native types (`VarChar(n)`, `Char(n)`, `Decimal(p, s)`,
+  `Real`, `SmallInt`, `Timestamp`, a `Time` / `Timestamp` / `Timestamptz`
+  precision, ...) and for defaults PostgreSQL rewrites (`'it''s'::text`,
+  `'-1'::integer`): a second run finds no changes instead of writing an
+  `ALTER` migration every time. `@db.Time(p)`, `@db.Timestamp(p)` and
+  `@db.Timestamptz(p)` now create the precision asked for, and
+  `@db.Decimal(p)` creates `DECIMAL(p)`. `prax_migrate::ColumnInfo` gains
+  `numeric_scale` and `datetime_precision`, `SchemaBuilder` gains
+  `with_postgres_native_types`, and `prax_query::introspection::ColumnInfo`
+  gains `datetime_precision` (struct literals need the fields).
+- **cli**: a server that refuses the connection reads the same on every
+  `prax migrate` command ("The database refused the connection: ..."), and
+  a database that does not answer the same ("Could not connect to the
+  database: ..."); `deploy`, `rollback` and `reset` no longer prefix the
+  message with "connect for advisory lock" / "connect for reset".
+- **migrate**: refusing to roll back a migration marked applied by a
+  resolution reads "migration 'x' was marked applied (resolution:
+  adopted), not run".
 - **cli**: `prax migrate dev` warns about list relations no foreign key
   backs: implicit many-to-many relations such as `Post.tags Tag[]` /
   `Tag.posts Post[]` (not supported yet: no join table is generated and the

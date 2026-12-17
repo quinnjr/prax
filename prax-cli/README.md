@@ -151,7 +151,24 @@ Which URL the CLI uses:
 2. Otherwise `DATABASE_URL`, from the environment, else from `.env`.
 
 The CLI reads `.env` without changing its environment, so a variable the
-environment already sets always wins over `.env`.
+environment already sets always wins over `.env`. A `[database] url` that
+references a variable set nowhere is a configuration error; only a project
+with no `url` and no `DATABASE_URL` has no database (`migrate dev` then
+writes a migration for a new database).
+
+`.env` follows the usual dotenv rules: a value in single quotes is taken
+literally, while an unquoted or double-quoted value expands `$VAR` and
+`${VAR}` (an unset one becomes empty) and treats `\` as an escape. Quote a
+URL whose password holds `$`, `\`, `'`, `"`, `#` or a space:
+
+```dotenv
+DATABASE_URL='postgres://app:pa$$w0rd@localhost:5432/app'
+# A password with a single quote: double quotes, escaping \ " and $
+DATABASE_URL="postgres://app:it's\$ecret@localhost:5432/app"
+```
+
+`prax init -u <url>` writes the URL quoted this way. A `.env` line that does
+not parse is reported with its file and line (and not read).
 - `PRAX_SCHEMA`: Path to schema file (overrides config file)
 - `PRAX_OUTPUT`: Output directory for generated code
 
@@ -161,10 +178,10 @@ environment already sets always wins over `.env`.
 |------|---------|
 | 0    | Success |
 | 1    | General error |
-| 2    | Configuration error |
-| 3    | Schema validation error |
-| 4    | Database connection error |
-| 5    | Migration error |
+| 2    | Configuration error (`prax.toml`, `.env`, an unset `${VAR}`) |
+| 3    | Schema validation error (the schema does not parse or validate) |
+| 4    | Database connection error (no server answered, or it refused the connection: wrong password, missing database, too many connections) |
+| 5    | Migration error (a failed or refused migration, a modified or missing applied migration, a connection lost part-way, `migrate dev` finding only changes that need `--allow-destructive`) |
 
 ## License
 

@@ -135,10 +135,8 @@ CREATE EXTENSION IF NOT EXISTS "pg_trgm";
 CREATE EXTENSION IF NOT EXISTS "vector";
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
--- Down migration (rollback)
-DROP EXTENSION IF EXISTS "uuid-ossp" CASCADE;
-DROP EXTENSION IF EXISTS "vector" CASCADE;
-DROP EXTENSION IF EXISTS "pg_trgm" CASCADE;`;
+-- Down migration (rollback): extensions are never dropped, since other
+-- objects may use them; the down migration only undoes the rest.`;
 
 // ============================================================
 // VECTOR TYPES
