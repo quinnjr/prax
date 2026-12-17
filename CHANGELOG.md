@@ -166,7 +166,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: ids an operator types (`PgMigrator::resolve`,
   `accept_checksum`, `rollback_to`, `history_of`; `prax migrate resolve`,
   `rollback --to`, `history --migration`) are matched by full directory
-  name exactly. In a rename chain, a bare id that is one directory's
+  name exactly; a full directory name no directory has is
+  `MigrationFileNotFound` (it used to fall back to its bare id, which in a
+  rename chain can be another migration's recorded id). In a rename chain, a bare id that is one directory's
   recorded id and another directory's own id is refused as ambiguous,
   naming both directories, instead of silently naming the renamed one.
 - **migrate**: a `<timestamp>_<name>` migration directory with none of

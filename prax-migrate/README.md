@@ -139,7 +139,8 @@ completed. A `Rename` entry
 migration whose directory has id `from_id` is recorded in the history as
 the entry's `migration_id`: deploy records and looks it up under that id,
 and `accept_checksum`, `resolve`, `rollback_last` and `rollback_to` take
-either id (a full directory name names that directory exactly; a bare id
+either id (a full directory name names that directory exactly, and is not
+found when that directory is gone; a bare id
 that is one directory's recorded id and another's own id is refused as
 ambiguous). When a recorded id names more than one directory (a `Rename`
 onto another directory's own id), every operation refuses the ambiguous

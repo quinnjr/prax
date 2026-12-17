@@ -892,13 +892,22 @@ impl PgMigrator {
 
     /// The id the event log records the migration an operator named by
     /// `input` under (see [`file_for_input`]): the recorded id of its file,
-    /// or the bare id of `input` when no file matches (a migration whose
-    /// directory is gone). Refused when `input` is ambiguous.
+    /// or, for a bare id no file matches (a migration whose directory is
+    /// gone), that id. Refused when `input` is ambiguous, and when `input`
+    /// is a full directory name no directory has: the directory it named is
+    /// gone, and its id may now be another migration's recorded id (a
+    /// rename chain), so falling back to the id could name the wrong one.
     async fn recorded_id_for_input(&self, input: &str) -> MigrateResult<String> {
         let files = self.files.list_migrations().await?;
         match file_for_input(&files, self.resolutions(), input)? {
             Some(file) => Ok(self.effective_id(file).to_string()),
-            None => Ok(normalize_migration_id(input)),
+            None => {
+                let id = normalize_migration_id(input);
+                if id != input {
+                    return Err(MigrationError::MigrationFileNotFound(input.to_string()));
+                }
+                Ok(id)
+            }
         }
     }
 

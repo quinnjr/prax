@@ -1868,6 +1868,78 @@ async fn rename_chain_input_names_the_directory_typed_or_is_refused() {
     env.teardown().await;
 }
 
+/// A rename chain whose directory `a` was deleted after deploy: typing
+/// `a`'s full directory name is "not found" for every input-taking
+/// operation; it never falls back to the bare id 20230101000000, which is
+/// `b`'s recorded id, so `b` is never named by mistake.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_directory_name_is_not_found_not_retargeted() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    for (dir, table) in [
+        ("20230101000000_a", "gone_a"),
+        ("20240101000000_b", "gone_b"),
+    ] {
+        write_manifest(
+            env.dir.path(),
+            dir,
+            "[[steps]]\nsql = \"up.sql\"\n",
+            &[
+                (
+                    "up.sql",
+                    &format!("CREATE TABLE {} (id INT);", env.t(table)),
+                ),
+                ("down.sql", &format!("DROP TABLE {};", env.t(table))),
+            ],
+        );
+    }
+    save_resolutions(
+        env.dir.path(),
+        vec![
+            prax_migrate::Resolution::rename("20230101000000", "20240101000000", "b as a"),
+            prax_migrate::Resolution::rename("20220101000000", "20230101000000", "a as z"),
+        ],
+    );
+    let migrator = env.migrator().build().await.unwrap();
+    assert_eq!(migrator.deploy().await.unwrap().applied_count, 2);
+    std::fs::remove_dir_all(env.dir.path().join("20230101000000_a")).unwrap();
+
+    let not_found = |err: MigrationError| {
+        assert!(
+            matches!(&err, MigrationError::MigrationFileNotFound(id) if id == "20230101000000_a"),
+            "{err:?}"
+        );
+    };
+    not_found(migrator.history_of("20230101000000_a").await.unwrap_err());
+    not_found(
+        migrator
+            .accept_checksum("20230101000000_a", "x")
+            .await
+            .unwrap_err(),
+    );
+    not_found(
+        migrator
+            .resolve("20230101000000_a", false, "x")
+            .await
+            .unwrap_err(),
+    );
+    not_found(
+        migrator
+            .rollback_to("20230101000000_a", Default::default())
+            .await
+            .unwrap_err()
+            .source,
+    );
+    // Nothing happened to `b`.
+    assert!(env.table_exists("gone_b").await);
+    let events = migrator.history().await.unwrap();
+    let resolved = of_type(&events, EventType::Resolved);
+    assert!(resolved.is_empty(), "{resolved:?}");
+    env.teardown().await;
+}
+
 /// When the Rename resolutions map an id to more than one migration file,
 /// accept_checksum refuses: the configuration is ambiguous.
 #[tokio::test(flavor = "multi_thread")]
