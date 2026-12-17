@@ -437,6 +437,7 @@ impl MigrationFileManager {
         } else {
             String::new()
         };
+        check_down_sql(&down_sql)?;
 
         if !manifest_path.exists() {
             let up_sql = tokio::fs::read_to_string(&up_path)
@@ -644,7 +645,7 @@ fn has_migration_name(path: &Path) -> bool {
 
 /// Refuse a transactional SQL step holding a top-level transaction-control
 /// statement (`BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `ABORT`,
-/// `END`): prax runs the step in its own transaction together with its
+/// `END`, `PREPARE TRANSACTION`): prax runs the step in its own transaction together with its
 /// `StepApplied` event, which such a statement would end or break. See
 /// [`crate::txscan`] for what counts as top-level.
 fn check_transactional_sql(step_name: &str, sql: &str) -> MigrateResult<()> {
@@ -655,6 +656,20 @@ fn check_transactional_sql(step_name: &str, sql: &str) -> MigrateResult<()> {
              (with its StepApplied event), which transaction control would break. Remove \
              the statement, or run the SQL as a step with `transactional = false` in \
              {MANIFEST_FILE}"
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse a `down.sql` holding a top-level transaction-control statement:
+/// rollback runs it in one transaction together with its `RolledBack`
+/// event, which such a statement would end or break.
+fn check_down_sql(sql: &str) -> MigrateResult<()> {
+    if let Some(keyword) = crate::txscan::transaction_control_statement(sql) {
+        return Err(MigrationError::InvalidMigration(format!(
+            "'down.sql' contains a top-level `{keyword}` statement; prax runs it in a \
+             transaction of its own (with its RolledBack event), which transaction control \
+             would break. Remove the statement"
         )));
     }
     Ok(())
@@ -974,6 +989,39 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("COMMIT") && msg.contains("01.sql"), "{msg}");
         assert!(msg.contains("transactional = false"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn down_sql_with_transaction_control_is_refused() {
+        // Rollback runs down.sql in one transaction with its RolledBack event.
+        for manifest in [false, true] {
+            let mut files = vec![
+                ("up.sql", "CREATE TABLE t (id INT);"),
+                ("down.sql", "DROP TABLE t;\nCOMMIT;\n"),
+            ];
+            if manifest {
+                files.push(("migration.toml", "[[steps]]\nsql = \"up.sql\"\n"));
+            }
+            let err = list_one("20240101000000_tx", &files).await.unwrap_err();
+            assert!(
+                matches!(err, MigrationError::InvalidMigration(_)),
+                "{err:?}"
+            );
+            let msg = err.to_string();
+            assert!(msg.contains("down.sql") && msg.contains("COMMIT"), "{msg}");
+            assert!(msg.contains("RolledBack"), "{msg}");
+        }
+        // A clean down.sql loads.
+        let files = list_one(
+            "20240101000000_ok",
+            &[
+                ("up.sql", "CREATE TABLE t (id INT);"),
+                ("down.sql", "DROP TABLE t;"),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(files.len(), 1);
     }
 
     #[tokio::test]
