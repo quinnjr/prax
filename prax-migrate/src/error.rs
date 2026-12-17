@@ -16,6 +16,13 @@ pub enum MigrationError {
     #[error("Database error: {0}")]
     Database(String),
 
+    /// The database could not be reached: connecting (or authenticating)
+    /// failed, so nothing was read or changed. Distinct from
+    /// [`Database`](Self::Database), so callers can tell "no database" from
+    /// a failed query.
+    #[error("Could not connect to the database: {0}")]
+    ConnectionFailed(String),
+
     /// Schema parsing error.
     #[error("Schema error: {0}")]
     Schema(String),

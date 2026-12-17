@@ -833,6 +833,24 @@ async fn build_refuses_a_missing_or_non_directory_migrations_dir() {
     );
 }
 
+/// Needs no database: an unreachable server is a typed `ConnectionFailed`,
+/// so callers (such as `prax migrate dev`) can tell it from other errors.
+#[tokio::test]
+async fn status_against_an_unreachable_database_is_connection_failed() {
+    let temp = tempfile::tempdir().unwrap();
+    let migrator = PgMigrator::builder()
+        .url("postgres://u:p@127.0.0.1:1/db")
+        .migrations_dir(temp.path())
+        .build()
+        .await
+        .expect("build does not connect");
+    let err = migrator.status().await.unwrap_err();
+    assert!(
+        matches!(err, MigrationError::ConnectionFailed(_)),
+        "{err:?}"
+    );
+}
+
 #[tokio::test]
 async fn deploy_and_status_refuse_a_vanished_migrations_dir() {
     let Some(url) = e2e_url() else {

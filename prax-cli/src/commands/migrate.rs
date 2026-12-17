@@ -152,15 +152,47 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 /// which) before the new migration is diffed. With `--create-only` nothing
 /// may be applied, so pending migrations are an error instead.
 ///
-/// A status that cannot be read (no database yet, no `DATABASE_URL`) is
-/// reported and skipped: the diff then falls back as usual.
+/// Runs before anything is written. The status may go unread only when
+/// - no database URL is configured, or
+/// - the database cannot be reached ([`MigrationError::ConnectionFailed`])
+///   and the migrations directory holds no migrations,
+///
+/// and the diff then falls back as usual (a new database). Any other error
+/// (an invalid migration, a refused adoption, an ambiguous `Rename`, a build
+/// without the `postgres` feature, or an unreachable database while
+/// migrations exist, whose DDL the new migration would repeat) stops `dev`.
+///
+/// [`MigrationError::ConnectionFailed`]: prax_migrate::MigrationError::ConnectionFailed
 async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool) -> CliResult<()> {
-    let pending = match pending_migrations(cwd, config).await {
-        Ok(pending) => pending,
-        Err(e) => {
-            output::info(&format!("Could not read migration status: {e}"));
+    let Ok(url) = get_database_url(config) else {
+        output::info("No DATABASE_URL configured; not checking for pending migrations.");
+        return Ok(());
+    };
+    let migrator = pg::build(cwd, config, &url, false).await?;
+    let pending = match migrator.status().await {
+        Ok(status) => status.pending,
+        Err(prax_migrate::MigrationError::ConnectionFailed(msg)) => {
+            let dir = migrations_dir(cwd, config);
+            let files = prax_migrate::MigrationFileManager::new(&dir)
+                .list_migrations()
+                .await
+                .map_err(cli_migrate_error)?;
+            if !files.is_empty() {
+                return Err(CliError::Unreachable(format!(
+                    "{msg}. {} holds {} migration(s) that cannot be checked against the \
+                     database, so a new migration could repeat their DDL; nothing was \
+                     written. Make the database reachable (or fix DATABASE_URL) and run \
+                     `prax migrate dev` again",
+                    dir.display(),
+                    files.len()
+                )));
+            }
+            output::info(&format!(
+                "Database not reachable ({msg}); no migrations yet, so none can be pending."
+            ));
             return Ok(());
         }
+        Err(e) => return Err(cli_migrate_error(e)),
     };
     if pending.is_empty() {
         return Ok(());
@@ -181,8 +213,6 @@ async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool
         )));
     }
     output::info("Applying pending migrations before diffing...");
-    let url = get_database_url(config)?;
-    let migrator = pg::build(cwd, config, &url, false).await?;
     let result = migrator.deploy().await.map_err(cli_migrate_error)?;
     for id in &result.baselined_migrations {
         output::list_item(&format!("Baselined {id}"));
@@ -434,13 +464,6 @@ async fn run_status_in(cwd: &Path) -> CliResult<()> {
     output::kv("Pending", &pending_count.to_string());
 
     Ok(())
-}
-
-/// Ids of the migrations not yet applied, from the event log.
-async fn pending_migrations(cwd: &Path, config: &Config) -> CliResult<Vec<String>> {
-    let url = get_database_url(config)?;
-    let migrator = pg::build(cwd, config, &url, false).await?;
-    Ok(migrator.status().await.map_err(cli_migrate_error)?.pending)
 }
 
 /// `migrate status` for PostgreSQL: applied and pending migrations, read

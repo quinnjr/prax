@@ -14,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `legacy_checksum`; migrations recorded with a legacy checksum still match,
   and legacy `AcceptChecksum` resolutions are still honoured.
 - **migrate**: `MigrationError` is not `#[non_exhaustive]`, and gains the
-  variants `Sql`, `StepFailed` and `RustStepNeedsApplication`. Exhaustive
+  variants `Sql`, `StepFailed`, `RustStepNeedsApplication` and
+  `ConnectionFailed` (the Postgres store's reads and writes report a
+  database that cannot be reached with it, instead of `Database`). Exhaustive
   matches must handle them.
 - **migrate**: `EventType::StepApplied` and `EventData::StepApplied` are new
   variants; exhaustive matches on `EventType` / `EventData` must handle them.
@@ -120,7 +122,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (listing each one applied) before it diffs the schema against the
   database, so the new migration no longer repeats their DDL. With
   `--create-only`, pending migrations are an error asking to apply them
-  first (`prax migrate deploy`); nothing is generated.
+  first (`prax migrate deploy`); nothing is generated. A status that cannot
+  be read stops `dev` before anything is written (an invalid migration
+  directory, a refused adoption, an ambiguous `Rename`, a build without the
+  `postgres` feature, or an unreachable database while migrations exist);
+  it is skipped only when no database URL is configured, or when the
+  database is unreachable and there are no migrations yet.
 - **cli**: PostgreSQL introspection (`prax db pull`, `prax migrate dev`)
   also accepts URLs that only `PgConfig` understands,
   such as `?search_path=app`, so it connects with every URL the migration

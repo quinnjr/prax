@@ -657,6 +657,113 @@ fn test_import_prisma_directory_creates_mirrored_prax_directory() {
 }
 
 // =============================================================================
+// migrate dev before anything is written (no database needed)
+// =============================================================================
+
+const DEV_MODEL: &str = "model Alpha {\n    id   Int    @id @auto\n    name String\n}\n";
+
+/// A PostgreSQL project in a temp dir: `prax.toml` (with `url` when given)
+/// and the schema `DEV_MODEL`.
+fn dev_project(url: Option<&str>) -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let mut config = "[database]\nprovider = \"postgresql\"\n".to_string();
+    if let Some(url) = url {
+        config.push_str(&format!("url = \"{url}\"\n"));
+    }
+    fs::write(dir.path().join("prax.toml"), config).unwrap();
+    fs::create_dir_all(dir.path().join("prax/migrations")).unwrap();
+    fs::write(dir.path().join("prax/schema.prax"), DEV_MODEL).unwrap();
+    dir
+}
+
+/// The migration directories of a `dev_project`, sorted.
+fn dev_migration_dirs(dir: &TempDir) -> Vec<std::path::PathBuf> {
+    let mut dirs: Vec<_> = fs::read_dir(dir.path().join("prax/migrations"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    dirs
+}
+
+fn dev_cmd(dir: &TempDir, args: &[&str]) -> Command {
+    let mut cmd = prax_cmd();
+    cmd.current_dir(dir.path())
+        .env_remove("DATABASE_URL")
+        .args(["migrate", "dev", "--skip-seed"])
+        .args(args);
+    cmd
+}
+
+/// A fresh project with no database URL still gets its first migration.
+#[test]
+fn dev_without_a_database_url_creates_the_first_migration() {
+    let dir = dev_project(None);
+    dev_cmd(&dir, &["--name", "init", "--create-only"])
+        .assert()
+        .success();
+    let dirs = dev_migration_dirs(&dir);
+    assert_eq!(dirs.len(), 1, "{dirs:?}");
+    let up = fs::read_to_string(dirs[0].join("up.sql")).unwrap();
+    assert!(up.contains("Alpha"), "{up}");
+}
+
+/// An unreachable database while migrations exist stops `dev` before
+/// anything is written: the new migration would repeat their DDL.
+#[cfg(feature = "postgres")]
+#[test]
+fn dev_with_an_unreachable_database_and_existing_migrations_writes_nothing() {
+    let dir = dev_project(Some("postgres://u:p@127.0.0.1:1/db"));
+    let existing = dir.path().join("prax/migrations/20240101000000_init");
+    fs::create_dir_all(&existing).unwrap();
+    fs::write(existing.join("up.sql"), "CREATE TABLE \"Alpha\" (id INT);").unwrap();
+    for args in [
+        &["--name", "next"][..],
+        &["--name", "next", "--create-only"][..],
+    ] {
+        dev_cmd(&dir, args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("Database unreachable"))
+            .stderr(predicate::str::contains("nothing was written"));
+        assert_eq!(dev_migration_dirs(&dir), [existing.clone()]);
+    }
+}
+
+/// An unreachable database with no migrations yet is a new database: the
+/// first migration is still created.
+#[cfg(feature = "postgres")]
+#[test]
+fn dev_with_an_unreachable_database_and_no_migrations_creates_one() {
+    let dir = dev_project(Some("postgres://u:p@127.0.0.1:1/db"));
+    dev_cmd(&dir, &["--name", "init", "--create-only"])
+        .assert()
+        .success();
+    assert_eq!(dev_migration_dirs(&dir).len(), 1);
+}
+
+/// An invalid migration directory stops `dev` before anything is written,
+/// even when the database is unreachable.
+#[cfg(feature = "postgres")]
+#[test]
+fn dev_with_an_invalid_migration_and_an_unreachable_database_writes_nothing() {
+    let dir = dev_project(Some("postgres://u:p@127.0.0.1:1/db"));
+    let broken = dir.path().join("prax/migrations/20240101000000_tx");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(
+        broken.join("up.sql"),
+        "BEGIN; CREATE TABLE t (id INT); COMMIT;",
+    )
+    .unwrap();
+    dev_cmd(&dir, &["--name", "next", "--create-only"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("BEGIN"));
+    assert_eq!(dev_migration_dirs(&dir), [broken]);
+}
+
+// =============================================================================
 // migrate deploy / resolve / history / rollback (PRAX_E2E-gated, Postgres)
 // =============================================================================
 
@@ -1412,6 +1519,38 @@ mod migrate_e2e {
             .success()
             .stdout(predicate::str::contains("No migration created"));
         assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+        p.teardown().await;
+    }
+
+    /// An invalid migration (a transactional step with `COMMIT`) stops
+    /// `dev` against a reachable database before anything is written.
+    #[tokio::test]
+    async fn dev_with_an_invalid_migration_writes_nothing() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(MODEL_A);
+        p.migration(
+            "20240101000000_tx",
+            &[("up.sql", "CREATE TABLE t (id INT);\nCOMMIT;\n")],
+        );
+        for args in [
+            &["migrate", "dev", "--name", "a", "--skip-seed"][..],
+            &[
+                "migrate",
+                "dev",
+                "--name",
+                "a",
+                "--skip-seed",
+                "--create-only",
+            ][..],
+        ] {
+            p.prax(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("COMMIT"));
+            assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+        }
+        assert!(!p.table_exists("Alpha").await);
         p.teardown().await;
     }
 

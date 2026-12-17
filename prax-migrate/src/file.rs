@@ -645,9 +645,9 @@ fn has_migration_name(path: &Path) -> bool {
 
 /// Refuse a transactional SQL step holding a top-level transaction-control
 /// statement (`BEGIN`, `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `ABORT`,
-/// `END`, `PREPARE TRANSACTION`): prax runs the step in its own transaction together with its
-/// `StepApplied` event, which such a statement would end or break. See
-/// [`crate::txscan`] for what counts as top-level.
+/// `END`, `PREPARE TRANSACTION`): prax runs the step in its own transaction
+/// together with its `StepApplied` event, which such a statement would end
+/// or break. See [`crate::txscan`] for what counts as top-level.
 fn check_transactional_sql(step_name: &str, sql: &str) -> MigrateResult<()> {
     if let Some(keyword) = crate::txscan::transaction_control_statement(sql) {
         return Err(MigrationError::InvalidMigration(format!(

@@ -30,6 +30,9 @@ pub(crate) fn quote_ident(ident: &str) -> String {
 }
 
 fn db_err(e: prax_query::QueryError) -> MigrationError {
+    if e.is_connection_error() {
+        return MigrationError::ConnectionFailed(e.to_string());
+    }
     MigrationError::Database(e.to_string())
 }
 
