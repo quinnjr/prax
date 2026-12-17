@@ -779,7 +779,7 @@ async fn build_refuses_an_invalid_lock_timeout() {
 fn save_resolutions(dir: &Path, resolutions: Vec<prax_migrate::Resolution>) {
     let mut config = prax_migrate::ResolutionConfig::new();
     for r in resolutions {
-        config.add(r);
+        config.add(r).expect("add resolution");
     }
     let path = dir.join("resolutions.toml");
     tokio::task::block_in_place(|| {
@@ -1467,7 +1467,7 @@ async fn renamed_migration_follows_the_rename_mapping() {
 }
 
 /// When the Rename resolutions map an id to more than one migration file,
-/// accept_checksum refuses and points at resolutions.toml.
+/// accept_checksum refuses: the configuration is ambiguous.
 #[tokio::test(flavor = "multi_thread")]
 async fn accept_checksum_refuses_an_ambiguous_renamed_id() {
     let Some(url) = e2e_url() else {
@@ -1494,7 +1494,9 @@ async fn accept_checksum_refuses_an_ambiguous_renamed_id() {
         .unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("ambiguous"), "{msg}");
-    assert!(msg.contains("AcceptChecksum"), "{msg}");
-    assert!(msg.contains("resolutions.toml"), "{msg}");
+    assert!(msg.contains("20230101000000, 20240101000000"), "{msg}");
+    assert!(msg.contains("fix the duplicate"), "{msg}");
+    // No suggested resolution that would collide with the Rename entry.
+    assert!(!msg.contains("AcceptChecksum"), "{msg}");
     env.teardown().await;
 }

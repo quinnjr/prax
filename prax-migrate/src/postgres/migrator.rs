@@ -691,10 +691,9 @@ impl PgMigrator {
     ///
     /// For a migration renamed by a `Rename` resolution, `id` may be its
     /// file's id or its recorded id: the file is found by its current name
-    /// and the event is recorded under the id the event log uses. When the
-    /// resolutions map `id` to more than one file this is refused; add an
-    /// `AcceptChecksum` entry to `resolutions.toml`, keyed by the file's id,
-    /// instead.
+    /// and the event is recorded under the id the event log uses. When
+    /// more than one file maps to `id` under the resolutions, the
+    /// configuration is ambiguous and this is refused until it is fixed.
     pub async fn accept_checksum(&self, id: &str, reason: &str) -> MigrateResult<()> {
         self.refuse_in_dry_run("accept_checksum")?;
         let id = self.recorded_id(&normalize_migration_id(id)).await?;
@@ -739,8 +738,8 @@ impl PgMigrator {
     /// log records it under. `id` is the file's own id or, for a migration
     /// renamed by a `Rename` resolution, either that or the recorded id.
     ///
-    /// Refused when the `Rename` resolutions map `id` to more than one
-    /// file: the operator then names the file in `resolutions.toml`.
+    /// Refused when more than one file maps to `id` under the `Rename`
+    /// resolutions: the configuration is ambiguous and must be fixed.
     async fn find_file(&self, id: &str) -> MigrateResult<MigrationFile> {
         let mut found = Vec::new();
         for file in self.files.list_migrations().await? {
@@ -753,9 +752,10 @@ impl PgMigrator {
             let files: Vec<String> = found.iter().map(|(f, _)| f.id.clone()).collect();
             return Err(MigrationError::InvalidMigration(format!(
                 "migration id '{id}' is ambiguous: with the Rename resolutions in \
-                 resolutions.toml it names more than one migration file ({}). Record the \
-                 decision in resolutions.toml instead, keyed by the file's id (for a changed \
-                 checksum, an `AcceptChecksum` entry)",
+                 resolutions.toml, more than one migration file ({}) maps to it, so their \
+                 history would be recorded under one id. The configuration is ambiguous; fix \
+                 the duplicate (correct the Rename entry or rename one of the directories) \
+                 and try again",
                 files.join(", ")
             )));
         }

@@ -321,7 +321,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
 
     /// Add a resolution and save.
     pub async fn add_resolution(&mut self, resolution: Resolution) -> MigrateResult<()> {
-        self.resolutions.add(resolution);
+        self.resolutions.add(resolution)?;
         self.save_resolutions().await
     }
 
@@ -1276,10 +1276,12 @@ mod tests {
             ..Default::default()
         };
         let mut resolutions = ResolutionConfig::new();
-        resolutions.add(Resolution::force_apply(
-            "20240101000000",
-            "Re-apply intentionally modified migration",
-        ));
+        resolutions
+            .add(Resolution::force_apply(
+                "20240101000000",
+                "Re-apply intentionally modified migration",
+            ))
+            .unwrap();
         let config = MigrationConfig::new().migrations_dir(temp.path());
         let engine = MigrationEngine::with_resolutions(
             config,
@@ -1311,10 +1313,12 @@ mod tests {
             ..Default::default()
         };
         let mut resolutions = ResolutionConfig::new();
-        resolutions.add(
-            Resolution::force_apply("20240101000000", "Expired force apply")
-                .with_expiration(time::OffsetDateTime::now_utc() - time::Duration::hours(1)),
-        );
+        resolutions
+            .add(
+                Resolution::force_apply("20240101000000", "Expired force apply")
+                    .with_expiration(time::OffsetDateTime::now_utc() - time::Duration::hours(1)),
+            )
+            .unwrap();
         let config = MigrationConfig::new().migrations_dir(temp.path());
         let engine = MigrationEngine::with_resolutions(
             config,
@@ -1366,7 +1370,9 @@ mod tests {
             ..Default::default()
         };
         let mut resolutions = ResolutionConfig::new();
-        resolutions.add(Resolution::force_apply("20240101000000", "Re-apply"));
+        resolutions
+            .add(Resolution::force_apply("20240101000000", "Re-apply"))
+            .unwrap();
         let config = MigrationConfig::new().migrations_dir(temp.path());
         let engine = MigrationEngine::with_resolutions(
             config,
@@ -1397,10 +1403,12 @@ mod tests {
             ..Default::default()
         };
         let mut resolutions = ResolutionConfig::new();
-        resolutions.add(
-            Resolution::force_apply("20240101000000", "Expired force apply")
-                .with_expiration(time::OffsetDateTime::now_utc() - time::Duration::hours(1)),
-        );
+        resolutions
+            .add(
+                Resolution::force_apply("20240101000000", "Expired force apply")
+                    .with_expiration(time::OffsetDateTime::now_utc() - time::Duration::hours(1)),
+            )
+            .unwrap();
         let config = MigrationConfig::new().migrations_dir(temp.path());
         let engine = MigrationEngine::with_resolutions(
             config,
@@ -1435,12 +1443,16 @@ mod tests {
             ..Default::default()
         };
         let mut resolutions = ResolutionConfig::new();
-        resolutions.add(Resolution::skip("20240101000001", "not for this database"));
-        resolutions.add(Resolution::rename(
-            "20240101000002",
-            "20230101000000",
-            "renumbered",
-        ));
+        resolutions
+            .add(Resolution::skip("20240101000001", "not for this database"))
+            .unwrap();
+        resolutions
+            .add(Resolution::rename(
+                "20240101000002",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
         let engine = MigrationEngine::with_resolutions(
             MigrationConfig::new().migrations_dir(temp.path()),
             history,
@@ -1641,12 +1653,14 @@ mod tests {
             ..Default::default()
         };
         let mut resolutions = ResolutionConfig::new();
-        resolutions.add(Resolution::accept_checksum(
-            "20240101000000",
-            "0123456789abcdef",
-            legacy_checksum(up),
-            "Accepted before SHA-256 checksums",
-        ));
+        resolutions
+            .add(Resolution::accept_checksum(
+                "20240101000000",
+                "0123456789abcdef",
+                legacy_checksum(up),
+                "Accepted before SHA-256 checksums",
+            ))
+            .unwrap();
         let config = MigrationConfig::new().migrations_dir(temp.path());
         let engine = MigrationEngine::with_resolutions(
             config.clone(),

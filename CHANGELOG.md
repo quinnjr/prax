@@ -49,6 +49,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is in the legacy form, `actual` also shows the file's legacy form.
 - **migrate**: two migration directories with the same id, and an empty
   `drop_legacy = []` step, are now errors.
+- **migrate**: `ResolutionConfig::add` returns `MigrateResult<()>` and
+  refuses (`ResolutionConflict`) a resolution of a different kind for a
+  migration that already has one, instead of silently replacing it; one of
+  the same kind still replaces it. `ResolutionConfig::load` refuses an entry
+  whose `migration_id` differs from its key.
 - **cli**: `prax migrate` writes `up.sql` and `down.sql` instead of
   `migration.sql`. `migration.sql` is still read, as an alias for `up.sql`.
 - **cli**: on PostgreSQL, `migrate deploy`, `resolve`, `history`,
@@ -93,9 +98,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: a migration renamed by a `Rename` resolution is now applied
   and baselined under the id the resolution records, so the next deploy no
   longer runs it again. `PgMigrator::accept_checksum`, `resolve` and the
-  rollbacks accept its directory's id or its recorded id; an id the
-  resolutions map to more than one file is refused (use an
-  `AcceptChecksum` entry in `resolutions.toml`).
+  rollbacks accept its directory's id or its recorded id; an id that more
+  than one file maps to is refused as an ambiguous configuration.
 - **migrate**: `PgMigrator::reset` / `reset_schema` drop and recreate the
   event log's schema (`PgMigratorBuilder::schema`) on a TLS-aware session
   under the advisory lock. Migration SQL itself runs under the

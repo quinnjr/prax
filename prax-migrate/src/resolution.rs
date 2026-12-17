@@ -20,19 +20,19 @@
 //!     "old_checksum",
 //!     "new_checksum",
 //!     "Fixed typo in column name"
-//! ));
+//! ))?;
 //!
 //! // Skip a migration entirely
 //! resolutions.add(Resolution::skip(
 //!     "20240102_add_legacy_table",
 //!     "Table already exists from legacy system"
-//! ));
+//! ))?;
 //!
 //! // Mark a migration as baseline (applied without running)
 //! resolutions.add(Resolution::baseline(
 //!     "20240103_initial_schema",
 //!     "Schema was imported from existing database"
-//! ));
+//! ))?;
 //!
 //! // Save resolutions to file
 //! resolutions.save("migrations/resolutions.toml").await?;
@@ -89,6 +89,18 @@ impl ResolutionConfig {
             MigrationError::ResolutionFile(format!("Failed to parse resolution file: {}", e))
         })?;
 
+        // Entries are keyed by migration id: an entry whose `migration_id`
+        // differs from its key would give one migration two resolutions.
+        for (key, resolution) in &config.resolutions {
+            if *key != resolution.migration_id {
+                return Err(MigrationError::ResolutionFile(format!(
+                    "entry '{key}' in {} resolves migration '{}'; each entry must be keyed \
+                     by its migration_id, and a migration has one resolution",
+                    path.display(),
+                    resolution.migration_id
+                )));
+            }
+        }
         config.file_path = Some(path.to_path_buf());
         Ok(config)
     }
@@ -127,10 +139,27 @@ impl ResolutionConfig {
         Ok(())
     }
 
-    /// Add a resolution.
-    pub fn add(&mut self, resolution: Resolution) {
+    /// Add a resolution, keyed by its `migration_id`.
+    ///
+    /// A migration has at most one resolution. One of the same kind
+    /// replaces the existing entry (for example a newer `AcceptChecksum`);
+    /// one of a different kind is refused with
+    /// [`MigrationError::ResolutionConflict`] instead of silently replacing
+    /// it. [`remove`](Self::remove) the existing entry first to replace it.
+    pub fn add(&mut self, resolution: Resolution) -> MigrateResult<()> {
+        if let Some(existing) = self.resolutions.get(&resolution.migration_id)
+            && std::mem::discriminant(&existing.action)
+                != std::mem::discriminant(&resolution.action)
+        {
+            return Err(MigrationError::ResolutionConflict(format!(
+                "migration '{}' already has a {:?} resolution; refusing to replace it with \
+                 {:?} (a migration has one resolution; remove the existing one first)",
+                resolution.migration_id, existing.action, resolution.action
+            )));
+        }
         self.resolutions
             .insert(resolution.migration_id.clone(), resolution);
+        Ok(())
     }
 
     /// Remove a resolution.
@@ -786,8 +815,12 @@ mod tests {
     fn test_resolution_config() {
         let mut config = ResolutionConfig::new();
 
-        config.add(Resolution::skip("migration_1", "Skip reason"));
-        config.add(Resolution::baseline("migration_2", "Baseline reason"));
+        config
+            .add(Resolution::skip("migration_1", "Skip reason"))
+            .unwrap();
+        config
+            .add(Resolution::baseline("migration_2", "Baseline reason"))
+            .unwrap();
 
         assert!(config.has_resolution("migration_1"));
         assert!(config.should_skip("migration_1"));
@@ -799,12 +832,14 @@ mod tests {
     fn test_resolution_accepts_checksum() {
         let mut config = ResolutionConfig::new();
 
-        config.add(Resolution::accept_checksum(
-            "migration_1",
-            "old_hash",
-            "new_hash",
-            "Fixed typo",
-        ));
+        config
+            .add(Resolution::accept_checksum(
+                "migration_1",
+                "old_hash",
+                "new_hash",
+                "Fixed typo",
+            ))
+            .unwrap();
 
         assert!(config.accepts_checksum("migration_1", "old_hash", "new_hash"));
         assert!(!config.accepts_checksum("migration_1", "wrong", "new_hash"));
@@ -815,9 +850,11 @@ mod tests {
     fn test_resolution_skipped_list() {
         let mut config = ResolutionConfig::new();
 
-        config.add(Resolution::skip("skip_1", "Reason 1"));
-        config.add(Resolution::skip("skip_2", "Reason 2"));
-        config.add(Resolution::baseline("baseline_1", "Reason 3"));
+        config.add(Resolution::skip("skip_1", "Reason 1")).unwrap();
+        config.add(Resolution::skip("skip_2", "Reason 2")).unwrap();
+        config
+            .add(Resolution::baseline("baseline_1", "Reason 3"))
+            .unwrap();
 
         let skipped = config.skipped();
         assert_eq!(skipped.len(), 2);
@@ -849,10 +886,12 @@ mod tests {
     fn test_resolution_counts() {
         let mut config = ResolutionConfig::new();
 
-        config.add(Resolution::skip("m1", "r"));
-        config.add(Resolution::skip("m2", "r"));
-        config.add(Resolution::baseline("m3", "r"));
-        config.add(Resolution::accept_checksum("m4", "a", "b", "r"));
+        config.add(Resolution::skip("m1", "r")).unwrap();
+        config.add(Resolution::skip("m2", "r")).unwrap();
+        config.add(Resolution::baseline("m3", "r")).unwrap();
+        config
+            .add(Resolution::accept_checksum("m4", "a", "b", "r"))
+            .unwrap();
 
         let counts = config.count_by_type();
         assert_eq!(counts.skipped, 2);
@@ -878,10 +917,12 @@ mod tests {
     fn test_expired_skip_resolution_does_not_skip() {
         let mut config = ResolutionConfig::new();
 
-        config.add(
-            Resolution::skip("migration_1", "Skip reason")
-                .with_expiration(OffsetDateTime::now_utc() - time::Duration::hours(1)),
-        );
+        config
+            .add(
+                Resolution::skip("migration_1", "Skip reason")
+                    .with_expiration(OffsetDateTime::now_utc() - time::Duration::hours(1)),
+            )
+            .unwrap();
 
         assert!(!config.should_skip("migration_1"));
     }
@@ -890,10 +931,12 @@ mod tests {
     fn test_expired_baseline_resolution_does_not_baseline() {
         let mut config = ResolutionConfig::new();
 
-        config.add(
-            Resolution::baseline("migration_1", "Baseline reason")
-                .with_expiration(OffsetDateTime::now_utc() - time::Duration::hours(1)),
-        );
+        config
+            .add(
+                Resolution::baseline("migration_1", "Baseline reason")
+                    .with_expiration(OffsetDateTime::now_utc() - time::Duration::hours(1)),
+            )
+            .unwrap();
 
         assert!(!config.is_baseline("migration_1"));
     }
@@ -902,22 +945,30 @@ mod tests {
     fn test_non_expired_resolutions_unchanged() {
         let mut config = ResolutionConfig::new();
 
-        config.add(
-            Resolution::skip("migration_1", "Skip reason")
-                .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
-        );
-        config.add(
-            Resolution::baseline("migration_2", "Baseline reason")
-                .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
-        );
-        config.add(
-            Resolution::accept_checksum("migration_3", "old_hash", "new_hash", "Fixed typo")
-                .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
-        );
-        config.add(
-            Resolution::force_apply("migration_4", "Force apply reason")
-                .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
-        );
+        config
+            .add(
+                Resolution::skip("migration_1", "Skip reason")
+                    .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            )
+            .unwrap();
+        config
+            .add(
+                Resolution::baseline("migration_2", "Baseline reason")
+                    .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            )
+            .unwrap();
+        config
+            .add(
+                Resolution::accept_checksum("migration_3", "old_hash", "new_hash", "Fixed typo")
+                    .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            )
+            .unwrap();
+        config
+            .add(
+                Resolution::force_apply("migration_4", "Force apply reason")
+                    .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            )
+            .unwrap();
 
         assert!(config.should_skip("migration_1"));
         assert!(config.is_baseline("migration_2"));
@@ -928,9 +979,70 @@ mod tests {
     #[test]
     fn test_get_renamed() {
         let mut config = ResolutionConfig::new();
-        config.add(Resolution::rename("new_id", "old_id", "Renamed"));
+        config
+            .add(Resolution::rename("new_id", "old_id", "Renamed"))
+            .unwrap();
 
         assert_eq!(config.get_renamed("old_id"), Some("new_id"));
         assert_eq!(config.get_renamed("unknown"), None);
+    }
+
+    /// A second resolution of a different kind for the same migration is
+    /// refused instead of silently replacing the first; one of the same
+    /// kind updates it.
+    #[test]
+    fn add_refuses_a_conflicting_resolution_for_the_same_migration() {
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        let err = config
+            .add(Resolution::accept_checksum(
+                "20240101000000",
+                "a",
+                "b",
+                "edited",
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("20240101000000"), "{err}");
+        assert_eq!(config.get_renamed("20230101000000"), Some("20240101000000"));
+
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20220101000000",
+                "renumbered again",
+            ))
+            .unwrap();
+        assert_eq!(config.get_renamed("20220101000000"), Some("20240101000000"));
+    }
+
+    /// The loader refuses an entry whose `migration_id` differs from its
+    /// key: two entries could then resolve one migration.
+    #[tokio::test]
+    async fn load_refuses_an_entry_keyed_by_another_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolutions.toml");
+        let mut config = ResolutionConfig::new();
+        config.add(Resolution::skip("m1", "r")).unwrap();
+        config.add(Resolution::baseline("m2", "r")).unwrap();
+        config.save(&path).await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Point the m2 entry at m1 as well.
+        let edited = text.replace("migration_id = \"m2\"", "migration_id = \"m1\"");
+        assert_ne!(text, edited, "{text}");
+        std::fs::write(&path, edited).unwrap();
+
+        let err = ResolutionConfig::load(&path).await.unwrap_err();
+        assert!(matches!(err, MigrationError::ResolutionFile(_)), "{err:?}");
+        assert!(err.to_string().contains("m1"), "{err}");
     }
 }

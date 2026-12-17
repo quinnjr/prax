@@ -132,19 +132,19 @@
 //!     "old_checksum",
 //!     "new_checksum",
 //!     "Fixed column type",
-//! ));
+//! ))?;
 //!
 //! // Skip a migration
 //! resolutions.add(Resolution::skip(
 //!     "20240102_legacy_table",
 //!     "Already exists in production",
-//! ));
+//! ))?;
 //!
 //! // Mark as baseline (applied without running)
 //! resolutions.add(Resolution::baseline(
 //!     "20240103_initial",
 //!     "Database was imported from backup",
-//! ));
+//! ))?;
 //!
 //! // Save to file
 //! resolutions.save("migrations/resolutions.toml").await?;
