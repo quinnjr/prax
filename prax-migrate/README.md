@@ -125,10 +125,12 @@ drops and recreates that schema (under the advisory lock) and redeploys.
 
 A `resolutions.toml` in the migrations directory is loaded by `build()`, as
 by `MigrationEngine`: skip, baseline, rename, accept-checksum and
-force-apply entries apply to deploy, dry run and status. A migration
-renamed by a `Rename` entry is recorded under the entry's id;
-`accept_checksum`, `resolve` and rollback take either that id or the
-directory's.
+force-apply entries apply to deploy, dry run and status. A `Rename` entry
+(`Resolution::rename(recorded_id, file_id, reason)`) says that the
+migration whose directory has id `from_id` is recorded in the history as
+the entry's `migration_id`: deploy records and looks it up under that id,
+and `accept_checksum`, `resolve`, `rollback_last` and `rollback_to` take
+either id.
 
 When an applied migration's file changes, deploy fails with
 `ChecksumMismatch`. If the change is intended, accept it with

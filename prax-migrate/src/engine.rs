@@ -819,7 +819,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
     /// first event-sourced migration run.
     ///
     /// Resolutions apply as in [`migrate`](Self::migrate): a skipped migration
-    /// is not pending, and a renamed one counts as applied under its old id.
+    /// is not pending, and a renamed one counts as applied under its recorded id.
     pub async fn status(&self) -> MigrateResult<MigrationStatus> {
         let events = self.event_store.get_all_events().await?;
         let files = self.file_manager.list_migrations().await?;
@@ -847,7 +847,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
             applied.iter().map(|r| r.id.as_str()).collect();
 
         // As in `migrate`: skipped migrations are never pending, and a
-        // renamed migration is applied under its old id.
+        // renamed migration is applied under its recorded id.
         let pending: Vec<_> = files
             .iter()
             .filter(|f| !self.resolutions.should_skip(&f.id))

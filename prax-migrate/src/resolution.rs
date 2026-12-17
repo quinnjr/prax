@@ -4,7 +4,8 @@
 //! - Checksum mismatches (when migrations are modified after being applied)
 //! - Conflict resolution (when multiple migrations conflict)
 //! - Baseline migrations (mark existing schema as a baseline)
-//! - Renamed migrations (map old IDs to new ones)
+//! - Renamed migrations (a migration directory whose id differs from the id
+//!   the history recorded it under)
 //! - Skipped migrations (intentionally skip certain migrations)
 //!
 //! # Example
@@ -267,11 +268,13 @@ impl ResolutionConfig {
             .unwrap_or(false)
     }
 
-    /// Get the renamed migration ID if this migration was renamed.
-    pub fn get_renamed(&self, old_id: &str) -> Option<&str> {
+    /// The id the history records the migration whose directory has id
+    /// `file_id` under, if a `Rename` resolution maps it (the resolution's
+    /// `migration_id`; see [`Resolution::rename`]).
+    pub fn get_renamed(&self, file_id: &str) -> Option<&str> {
         self.resolutions.values().find_map(|r| {
             if let ResolutionAction::Rename { from_id } = &r.action
-                && from_id == old_id
+                && from_id == file_id
             {
                 return Some(r.migration_id.as_str());
             }
@@ -421,16 +424,24 @@ impl Resolution {
         }
     }
 
-    /// Create a resolution to rename a migration.
+    /// Create a `Rename` resolution: the migration whose directory has id
+    /// `file_id` is recorded in the history as `recorded_id`.
+    ///
+    /// The resolution's `migration_id` is `recorded_id` (the id the event
+    /// log uses: deploy records it under that id and looks it up there) and
+    /// its `from_id` is `file_id` (the id in the directory name on disk).
+    /// Use it when a migration directory was renumbered after it was
+    /// applied: `recorded_id` is the id it was applied under, `file_id` the
+    /// directory's new id.
     pub fn rename(
-        new_id: impl Into<String>,
-        old_id: impl Into<String>,
+        recorded_id: impl Into<String>,
+        file_id: impl Into<String>,
         reason: impl Into<String>,
     ) -> Self {
         Self {
-            migration_id: new_id.into(),
+            migration_id: recorded_id.into(),
             action: ResolutionAction::Rename {
-                from_id: old_id.into(),
+                from_id: file_id.into(),
             },
             reason: reason.into(),
             created_at: OffsetDateTime::now_utc(),
@@ -515,9 +526,11 @@ pub enum ResolutionAction {
     Skip,
     /// Mark this migration as a baseline (applied without running).
     Baseline,
-    /// Rename a migration (map old ID to new ID).
+    /// The migration whose directory has id `from_id` is recorded in the
+    /// history under the resolution's `migration_id` (see
+    /// [`Resolution::rename`]).
     Rename {
-        /// The old migration ID.
+        /// The id of the migration's directory on disk.
         from_id: String,
     },
     /// Resolve a conflict between migrations.
@@ -548,7 +561,7 @@ pub enum ConflictStrategy {
 /// Warning from resolution validation.
 #[derive(Debug, Clone)]
 pub enum ResolutionWarning {
-    /// Multiple resolutions try to rename from the same ID.
+    /// Several `Rename` resolutions map the same directory id (`from_id`).
     DuplicateRename {
         migration_id: String,
         from_id: String,
@@ -560,7 +573,7 @@ pub enum ResolutionWarning {
     },
     /// A baseline resolution references a migration that doesn't exist.
     BaselineNotFound { migration_id: String },
-    /// A rename resolution's source migration doesn't exist in history.
+    /// No migration directory has a `Rename` resolution's `from_id`.
     RenameSourceNotFound {
         migration_id: String,
         from_id: String,
@@ -576,7 +589,7 @@ impl std::fmt::Display for ResolutionWarning {
             } => {
                 write!(
                     f,
-                    "Multiple resolutions rename from '{}' (found in '{}')",
+                    "Multiple Rename resolutions map directory id '{}' (found in '{}')",
                     from_id, migration_id
                 )
             }
@@ -603,7 +616,7 @@ impl std::fmt::Display for ResolutionWarning {
             } => {
                 write!(
                     f,
-                    "Rename source '{}' not found in history (target: '{}')",
+                    "Rename resolution for '{}': no migration directory has id '{}'",
                     from_id, migration_id
                 )
             }
@@ -684,10 +697,12 @@ impl ResolutionBuilder {
         self
     }
 
-    /// Set the action to rename.
-    pub fn rename_from(mut self, old_id: impl Into<String>) -> Self {
+    /// Set the action to `Rename`: the migration whose directory has id
+    /// `file_id` is recorded under this builder's migration id (see
+    /// [`Resolution::rename`]).
+    pub fn rename_from(mut self, file_id: impl Into<String>) -> Self {
         self.action = Some(ResolutionAction::Rename {
-            from_id: old_id.into(),
+            from_id: file_id.into(),
         });
         self
     }
@@ -799,13 +814,14 @@ mod tests {
     #[test]
     fn test_resolution_rename() {
         let resolution = Resolution::rename(
-            "20240104_new_name",
-            "20240104_old_name",
-            "Renamed for clarity",
+            "20240104_recorded",
+            "20240105_on_disk",
+            "Renumbered the directory",
         );
 
+        assert_eq!(resolution.migration_id, "20240104_recorded");
         if let ResolutionAction::Rename { from_id } = &resolution.action {
-            assert_eq!(from_id, "20240104_old_name");
+            assert_eq!(from_id, "20240105_on_disk");
         } else {
             panic!("Expected Rename action");
         }
@@ -980,10 +996,10 @@ mod tests {
     fn test_get_renamed() {
         let mut config = ResolutionConfig::new();
         config
-            .add(Resolution::rename("new_id", "old_id", "Renamed"))
+            .add(Resolution::rename("recorded_id", "file_id", "Renamed"))
             .unwrap();
 
-        assert_eq!(config.get_renamed("old_id"), Some("new_id"));
+        assert_eq!(config.get_renamed("file_id"), Some("recorded_id"));
         assert_eq!(config.get_renamed("unknown"), None);
     }
 

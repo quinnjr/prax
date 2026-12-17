@@ -100,6 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer runs it again. `PgMigrator::accept_checksum`, `resolve` and the
   rollbacks accept its directory's id or its recorded id; an id that more
   than one file maps to is refused as an ambiguous configuration.
+  `Resolution::rename`'s parameters are now named `recorded_id` and
+  `file_id` (same order), and the `Rename` docs say which is which.
 - **migrate**: `PgMigrator::reset` / `reset_schema` drop and recreate the
   event log's schema (`PgMigratorBuilder::schema`) on a TLS-aware session
   under the advisory lock. Migration SQL itself runs under the

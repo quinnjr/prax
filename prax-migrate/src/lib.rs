@@ -118,7 +118,8 @@
 //! - **Checksum Mismatches**: When a migration is modified after being applied
 //! - **Skipped Migrations**: Intentionally skip migrations (e.g., legacy tables)
 //! - **Baseline Migrations**: Mark migrations as applied without running them
-//! - **Renamed Migrations**: Map old migration IDs to new ones
+//! - **Renamed Migrations**: Map a migration directory's id to the id the
+//!   history recorded it under
 //! - **Conflict Resolution**: Handle conflicts between migrations
 //!
 //! ```rust,ignore
