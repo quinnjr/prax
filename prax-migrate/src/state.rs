@@ -165,6 +165,25 @@ impl MigrationState {
         steps
     }
 
+    /// Steps recorded since the migration last became applied or was
+    /// rolled back (its last `Applied` / `RolledBack` event or applying /
+    /// rolling-back resolution), with their checksums, in ascending order,
+    /// **whether or not the migration is applied**.
+    ///
+    /// For an unapplied migration this is
+    /// [`completed_step_checksums`](Self::completed_step_checksums). For an
+    /// applied one it is what a `ForceApply` re-run completed before it
+    /// failed, so the next re-run resumes after those steps.
+    pub fn steps_since_last_applied(&self, migration_id: &str) -> Vec<(usize, String)> {
+        let mut steps = self
+            .completed_steps
+            .get(migration_id)
+            .cloned()
+            .unwrap_or_default();
+        steps.sort_by_key(|(index, _)| *index);
+        steps
+    }
+
     /// Get status for a migration.
     pub fn get_status(&self, migration_id: &str) -> Option<&MigrationStatus> {
         self.applied_migrations.get(migration_id)

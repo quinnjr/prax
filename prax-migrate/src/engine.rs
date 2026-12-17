@@ -691,12 +691,16 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
     /// matches the step's current content: only steps that have not been
     /// applied may change, so an edited applied step is refused with
     /// [`MigrationError::InvalidMigration`].
+    ///
+    /// For a migration that is applied (so it only runs again under a
+    /// `ForceApply` resolution) these are the steps recorded since its last
+    /// `Applied` event: those a failed earlier re-run completed.
     async fn checked_completed_steps(
         &self,
         migration: &MigrationFile,
     ) -> MigrateResult<Vec<(usize, String)>> {
         let events = self.event_store.get_events(&migration.id).await?;
-        let completed = MigrationState::from_events(events).completed_step_checksums(&migration.id);
+        let completed = MigrationState::from_events(events).steps_since_last_applied(&migration.id);
         check_completed_steps(migration, &completed)?;
         Ok(completed)
     }
@@ -2111,6 +2115,83 @@ mod tests {
                 ("20240101000000".to_string(), 1),
                 ("20240101000000".to_string(), 2),
             ]
+        );
+    }
+
+    /// A ForceApply re-run of an applied migration that failed part-way
+    /// resumes after the steps it completed (its `StepApplied` events since
+    /// the migration's last `Applied` event), instead of restarting at
+    /// step 0.
+    #[tokio::test]
+    async fn force_apply_rerun_resumes_after_its_completed_steps() {
+        let temp = tempfile::tempdir().unwrap();
+        // The file changed after it was applied: ForceApply re-runs it.
+        write_manifest_migration(temp.path(), "20240101000000_a", &["S0;", "S1 new;", "S2;"])
+            .await;
+
+        let event_store = InMemoryEventStore::new();
+        // The original run: two old steps, then `Applied`.
+        for (index, sql) in [(0, "S0;"), (1, "S1;")] {
+            event_store
+                .append_event(
+                    "20240101000000",
+                    EventType::StepApplied,
+                    step_applied(index, crate::file::compute_checksum(sql)),
+                )
+                .await
+                .unwrap();
+        }
+        event_store
+            .append_event(
+                "20240101000000",
+                EventType::Applied,
+                EventData::Applied {
+                    checksum: "old".to_string(),
+                    duration_ms: 1,
+                    applied_by: None,
+                    up_sql_preview: None,
+                    auto_generated: false,
+                },
+            )
+            .await
+            .unwrap();
+        // The failed force re-run completed steps 0 and 1 of the new content.
+        for (index, sql) in [(0, "S0;"), (1, "S1 new;")] {
+            event_store
+                .append_event(
+                    "20240101000000",
+                    EventType::StepApplied,
+                    step_applied(index, crate::file::compute_checksum(sql)),
+                )
+                .await
+                .unwrap();
+        }
+
+        let history = StubHistory {
+            applied: vec![MigrationRecord {
+                checksum: "old".to_string(),
+                ..applied_record("20240101000000")
+            }],
+            ..Default::default()
+        };
+        let mut resolutions = ResolutionConfig::new();
+        resolutions
+            .add(Resolution::force_apply("20240101000000", "re-run"))
+            .unwrap();
+        let executor = Arc::new(RecordingExecutor::default());
+        let engine = MigrationEngine::with_resolutions(
+            MigrationConfig::new().migrations_dir(temp.path()),
+            history,
+            event_store,
+            resolutions,
+        )
+        .with_executor(executor.clone());
+
+        let result = engine.migrate().await.unwrap();
+        assert_eq!(result.applied_count, 1);
+        assert_eq!(
+            *executor.calls.lock().unwrap(),
+            vec![("20240101000000".to_string(), 2)]
         );
     }
 

@@ -1753,3 +1753,49 @@ async fn rollback_refuses_a_migration_changed_since_it_was_applied() {
 
     env.teardown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn force_apply_rerun_resumes_after_a_failure() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    env.create_schema().await;
+    let log = env.t("log");
+    let manifest = "[[steps]]\nsql = \"00.sql\"\n\n[[steps]]\nsql = \"01.sql\"\n\n\
+                    [[steps]]\nsql = \"02.sql\"\n";
+    let write = |one: &str, two: &str| {
+        write_manifest(
+            env.dir.path(),
+            "20240101000000_log",
+            manifest,
+            &[
+                ("00.sql", &format!("CREATE TABLE IF NOT EXISTS {log} (n INT);")),
+                ("01.sql", one),
+                ("02.sql", two),
+            ],
+        );
+    };
+    write(&format!("INSERT INTO {log} VALUES (1);"), "SELECT 1;");
+    env.migrator().build().await.unwrap().deploy().await.unwrap();
+
+    // Change the applied migration and force it to run again; its last step
+    // fails.
+    write(&format!("INSERT INTO {log} VALUES (2);"), "SELECT 1/0;");
+    save_resolutions(
+        env.dir.path(),
+        vec![prax_migrate::Resolution::force_apply("20240101000000", "re-run")],
+    );
+    let err = env.migrator().build().await.unwrap().deploy().await.unwrap_err();
+    assert!(err.to_string().contains("division by zero"), "{err}");
+
+    // Fixed: the re-run resumes at step 2, so step 1 does not insert again.
+    write(&format!("INSERT INTO {log} VALUES (2);"), "SELECT 2;");
+    let result = env.migrator().build().await.unwrap().deploy().await.unwrap();
+    assert_eq!(result.applied_migrations, vec!["20240101000000"]);
+    assert_eq!(
+        env.count(&format!("SELECT count(*)::bigint AS n FROM {log}")).await,
+        2
+    );
+    env.teardown().await;
+}

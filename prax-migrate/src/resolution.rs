@@ -601,6 +601,15 @@ impl Resolution {
     }
 
     /// Create a resolution to force apply a migration.
+    ///
+    /// While unexpired, an applied migration whose file changed is run
+    /// again (every step, from step 0) instead of failing with a checksum
+    /// mismatch. If that re-run fails part-way, the next deploy resumes it
+    /// after the steps the re-run completed (its `StepApplied` events since
+    /// the migration's last `Applied` event); like any resume, it is
+    /// refused if one of those steps changed since. Once the re-run
+    /// succeeds, the new checksum is recorded and the migration is not
+    /// re-run again.
     pub fn force_apply(migration_id: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             migration_id: migration_id.into(),
@@ -669,6 +678,15 @@ pub enum ResolutionAction {
         strategy: ConflictStrategy,
     },
     /// Force apply this migration even if it would normally be blocked.
+    ///
+    /// While unexpired, an applied migration whose file changed is run
+    /// again (every step, from step 0) instead of failing with a checksum
+    /// mismatch. If that re-run fails part-way, the next deploy resumes it
+    /// after the steps the re-run completed (its `StepApplied` events since
+    /// the migration's last `Applied` event); like any resume, it is
+    /// refused if one of those steps changed since. Once the re-run
+    /// succeeds, the new checksum is recorded and the migration is not
+    /// re-run again.
     ForceApply,
 }
 

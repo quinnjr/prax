@@ -63,6 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `./migrations`) fails the same way. Applied migrations with no directory
   on disk add a warning to `deploy`'s result and are logged with the
   `tracing` feature (by `status` too).
+- **migrate**: a `ForceApply` re-run of an applied migration that fails
+  part-way resumes, on the next deploy, after the steps it completed (its
+  `StepApplied` events since the last `Applied` event) instead of starting
+  again at step 0. `MigrationState::steps_since_last_applied` exposes those
+  steps.
 - **migrate**: `PgMigrator::rollback_last` and `rollback_to` (and their
   dry runs) refuse a migration whose file changed since it was applied
   (checksum differs from the recorded one) unless the change was accepted

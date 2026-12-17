@@ -131,7 +131,10 @@ drops and recreates that schema (under the advisory lock) and redeploys.
 
 A `resolutions.toml` in the migrations directory is loaded by `build()`, as
 by `MigrationEngine`: skip, baseline, rename, accept-checksum and
-force-apply entries apply to deploy, dry run and status. A `Rename` entry
+force-apply entries apply to deploy, dry run and status. A force-apply
+entry re-runs a changed applied migration from its first step; if that
+re-run fails part-way, the next deploy resumes it after the steps it
+completed. A `Rename` entry
 (`Resolution::rename(recorded_id, file_id, reason)`) says that the
 migration whose directory has id `from_id` is recorded in the history as
 the entry's `migration_id`: deploy records and looks it up under that id,
