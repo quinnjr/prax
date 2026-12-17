@@ -221,6 +221,13 @@ sql = "up.sql"
           and compares the expressions as written.
         </p>
         <p class="text-muted mb-4">
+          When the migration <code>dev</code> just generated fails to apply (a cast the data
+          rejects, say), <code>dev</code> removes that migration's directory, and only that one,
+          and prints its SQL with the error, so the next <code>dev</code> generates it afresh; the
+          failure stays in the event log without counting as an applied migration. A migration
+          one of whose steps was applied before the failure is kept.
+        </p>
+        <p class="text-muted mb-4">
           <code>reset</code> drops <code>[migrate].schema</code> (with CASCADE, so the event log and
           every object, extension and grant in it go too), recreates it and redeploys, holding the
           advisory lock throughout. Objects migrations created in other schemas are not dropped. It

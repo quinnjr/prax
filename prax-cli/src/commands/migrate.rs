@@ -110,8 +110,18 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
             require_postgres("dev", &config)?;
             let url = get_database_url(&config)?;
             let migrator = pg::build(&cwd, &config, &url, false).await?;
-            let result = migrator.deploy().await.map_err(cli_migrate_error)?;
-            report_deploy(&result, false);
+            match migrator.deploy().await {
+                Ok(result) => report_deploy(&result, false),
+                Err(e) => {
+                    return Err(discard_failed_dev_migration(
+                        &migrator,
+                        &migration_path,
+                        migration_sql,
+                        e,
+                    )
+                    .await);
+                }
+            }
         } else {
             apply_migration(&migration_path, &config).await?;
         }
@@ -157,6 +167,71 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
     output::list_item("Run `prax generate` to update your client");
 
     Ok(())
+}
+
+/// `migrate dev` failed to apply the migration it generated in this run
+/// (`path`, holding `sql`): remove that directory, unless the event log
+/// shows a step of it applied (a non-transactional step committed before
+/// the failure), so the next `dev` generates it afresh rather than finding
+/// a broken migration pending. The error names what happened to the
+/// directory and shows the migration's SQL. The failure the event log
+/// records for a migration never applied does not make its id "applied
+/// but missing on disk".
+async fn discard_failed_dev_migration(
+    migrator: &pg::PgMigrator,
+    path: &Path,
+    sql: &str,
+    error: prax_migrate::MigrationError,
+) -> CliError {
+    let failure = cli_migrate_error(error);
+    let dir_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let id = prax_migrate::normalize_migration_id(&dir_name);
+    let partly_applied = match migrator.history_of(&id).await {
+        Ok(events) => events.iter().any(|e| {
+            matches!(
+                e.event_type,
+                prax_migrate::EventType::Applied | prax_migrate::EventType::StepApplied
+            )
+        }),
+        // Unknown: keep the directory.
+        Err(_) => true,
+    };
+    let what = if partly_applied {
+        format!(
+            "The migration `dev` generated ({}) was kept: part of it may have been applied. \
+             Inspect `prax migrate history`, then fix and deploy it, or roll it back.",
+            path.display()
+        )
+    } else {
+        match std::fs::remove_dir_all(path) {
+            Ok(()) => format!(
+                "The migration `dev` generated was not applied and was removed ({}); fix the \
+                 schema (or the data) and run `prax migrate dev` again.",
+                path.display()
+            ),
+            Err(e) => format!(
+                "The migration `dev` generated was not applied; removing it ({}) failed: {e}. \
+                 Delete it before running `prax migrate dev` again.",
+                path.display()
+            ),
+        }
+    };
+    CliError::Migration(format!(
+        "{}\n\n{what}\n\nIts SQL:\n\n{}",
+        failure_message(failure),
+        sql.trim_end()
+    ))
+}
+
+/// The message of a CLI error, without its variant's prefix.
+fn failure_message(error: CliError) -> String {
+    match error {
+        CliError::Migration(message) => message,
+        other => other.to_string(),
+    }
 }
 
 /// `migrate dev` step 2: when migrations are pending, apply them (and report
@@ -1230,7 +1305,6 @@ mod pg {
         pub async fn status(&self) -> prax_migrate::MigrateResult<prax_migrate::MigrationStatus> {
             unreachable!("Unsupported is never constructed")
         }
-
         pub async fn deploy(&self) -> prax_migrate::MigrateResult<prax_migrate::MigrationResult> {
             unreachable!("Unsupported is never constructed")
         }

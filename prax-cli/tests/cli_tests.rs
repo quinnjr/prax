@@ -4271,4 +4271,57 @@ model Thing {
         assert_eq!(p.migration_dirs().len(), 1);
         p.teardown().await;
     }
+
+    /// When `dev` cannot apply the migration it just generated, it removes
+    /// that directory (only that one) and shows the SQL; `status` and
+    /// `deploy` then do not report the failed id as missing on disk.
+    #[tokio::test]
+    async fn dev_removes_the_migration_it_failed_to_apply() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file("model T {\n  id    Int    @id @auto\n  email String\n}\n");
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO \"{}\".\"T\" (email) VALUES ('not a number')",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let before = p.migration_dirs();
+
+        // `email` to Int: the cast fails on the row above.
+        p.schema_file("model T {\n  id    Int    @id @auto\n  email Int\n}\n");
+        p.prax(&["migrate", "dev", "--name", "retype", "--skip-seed"])
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("invalid input syntax for type integer")
+                    .and(predicate::str::contains("was not applied and was removed"))
+                    .and(predicate::str::contains(
+                        "ALTER TABLE \"T\" ALTER COLUMN \"email\" TYPE INTEGER",
+                    )),
+            );
+        assert_eq!(p.migration_dirs(), before, "only the failed one is removed");
+
+        let missing = || {
+            predicate::str::contains("no migration directory")
+                .or(predicate::str::contains("Missing"))
+                .not()
+        };
+        p.prax(&["migrate", "status"])
+            .assert()
+            .success()
+            .stdout(missing())
+            .stderr(missing());
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .success()
+            .stdout(missing())
+            .stderr(missing());
+        p.teardown().await;
+    }
 }
