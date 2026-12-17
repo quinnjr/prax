@@ -801,9 +801,37 @@ fn dev_with_an_unreachable_database_and_existing_migrations_writes_nothing() {
         dev_cmd(&dir, args)
             .assert()
             .failure()
-            .stderr(predicate::str::contains("Database unreachable"))
+            .stderr(predicate::str::contains(
+                "Could not connect to the database",
+            ))
             .stderr(predicate::str::contains("nothing was written"));
         assert_eq!(dev_migration_dirs(&dir), std::slice::from_ref(&existing));
+    }
+}
+
+/// No server response (nothing listens on the port) reads the same for
+/// every command: "Could not connect to the database".
+#[cfg(feature = "postgres")]
+#[test]
+fn an_unreachable_database_reads_the_same_for_every_command() {
+    let dir = dev_project(Some("postgres://u:p@127.0.0.1:1/db"));
+    fs::create_dir_all(dir.path().join("prax/migrations")).unwrap();
+    for args in [
+        &["migrate", "status"][..],
+        &["migrate", "history"][..],
+        &["migrate", "deploy"][..],
+        &["migrate", "rollback"][..],
+    ] {
+        prax_cmd()
+            .current_dir(dir.path())
+            .env_remove("DATABASE_URL")
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Could not connect to the database",
+            ))
+            .stderr(predicate::str::contains("unreachable").not());
     }
 }
 
@@ -1365,6 +1393,48 @@ mod migrate_e2e {
                 .stderr(predicate::str::contains("28P01"))
                 .stderr(predicate::str::contains("password authentication failed"))
                 .stderr(predicate::str::contains("unreachable").not())
+                .stderr(predicate::str::contains("Could not connect").not());
+        }
+        assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+        p.teardown().await;
+    }
+
+    /// A database that does not exist is a refusal by the server (3D000),
+    /// reported with its message, never as "Could not connect", by every
+    /// command; `dev` writes nothing.
+    #[tokio::test]
+    async fn a_missing_database_reports_the_servers_message() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        p.schema_file(MODEL_A);
+        p.migration("20240101000000_one", &[("up.sql", "SELECT 1;")]);
+        let (base, query) = match url.split_once('?') {
+            Some((b, q)) => (b, format!("?{q}")),
+            None => (url.as_str(), String::new()),
+        };
+        let (server, _db) = base.rsplit_once('/').unwrap();
+        let missing = format!(
+            "{server}/prax_missing_{}{query}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let config = fs::read_to_string(p.dir.path().join("prax.toml")).unwrap();
+        fs::write(
+            p.dir.path().join("prax.toml"),
+            config.replace(&format!("url = \"{url}\""), &format!("url = \"{missing}\"")),
+        )
+        .unwrap();
+        for args in [
+            &["migrate", "status"][..],
+            &["migrate", "history"][..],
+            &["migrate", "deploy"][..],
+            &["migrate", "rollback"][..],
+            &["migrate", "dev", "--name", "a", "--skip-seed"][..],
+        ] {
+            p.prax(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains("3D000"))
+                .stderr(predicate::str::contains("does not exist"))
                 .stderr(predicate::str::contains("Could not connect").not());
         }
         assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());

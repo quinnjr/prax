@@ -39,12 +39,14 @@ pub enum CliError {
     #[diagnostic(code(prax::database))]
     Database(String),
 
-    /// Database unreachable — the connection could not be established
-    /// (host down, refused, timeout, DNS). Distinct from [`CliError::Database`]
-    /// (connected, but a query failed) so callers such as `migrate dev` can
-    /// treat "no database reachable" as a greenfield source while still
-    /// surfacing genuine query/auth errors against a reachable server.
-    #[error("Database unreachable: {0}")]
+    /// No connection could be established and no server answered (host
+    /// down, refused, timeout, DNS, TLS handshake). Distinct from
+    /// [`CliError::Database`] (a server answered: it refused the connection
+    /// with a SQLSTATE, such as a wrong password or a missing database, or a
+    /// query failed) so callers such as `migrate dev` can treat "no database
+    /// reachable" as a greenfield source while still surfacing the server's
+    /// refusals. Worded like `MigrationError::ConnectionFailed`.
+    #[error("Could not connect to the database: {0}")]
     #[diagnostic(code(prax::database_unreachable))]
     Unreachable(String),
 

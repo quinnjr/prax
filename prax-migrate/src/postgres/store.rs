@@ -29,37 +29,64 @@ pub(crate) fn quote_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-/// A store query's error. Only a connection that could not be established
-/// (refused, unreachable, timed out, TLS) is
-/// [`MigrationError::ConnectionFailed`]; a server that answered (a wrong
-/// password, a missing database) or an exhausted pool is a
-/// [`MigrationError::Database`] error carrying the server's message.
-pub(crate) fn db_err(e: prax_query::QueryError) -> MigrationError {
-    use prax_query::ErrorCode;
-    match e.code {
-        ErrorCode::ConnectionFailed | ErrorCode::ConnectionTimeout | ErrorCode::SslError => {
-            MigrationError::ConnectionFailed(e.to_string())
-        }
-        _ => MigrationError::Database(e.to_string()),
+/// Classify a database error by one rule, whichever path it came from (a
+/// pool checkout for a store query, or a dedicated session for the advisory
+/// lock or a reset):
+///
+/// - the server answered and refused with a SQLSTATE (`3D000` missing
+///   database, `53300` too many connections, `57P03` starting up, class
+///   `28` authentication, ...) is [`MigrationError::Database`] with the
+///   server's message;
+/// - no server response at all (refused, unreachable host, timed out, TLS
+///   handshake) is [`MigrationError::ConnectionFailed`];
+/// - anything else is [`MigrationError::Database`].
+///
+/// Losing the connection after an operation connected is turned into
+/// [`MigrationError::ConnectionLost`] by the migrator.
+fn classify(message: String, sqlstate: Option<&str>, no_server_response: bool) -> MigrationError {
+    if sqlstate.is_none() && no_server_response {
+        MigrationError::ConnectionFailed(message)
+    } else {
+        MigrationError::Database(message)
     }
 }
 
-/// An error opening a dedicated session (`context` says what for): only a
-/// connection that could not be established is
-/// [`MigrationError::ConnectionFailed`]; a server that answered and refused
-/// (a wrong password, a missing database) is [`MigrationError::Database`]
-/// with its message.
+/// A store query's error, classified as described at [`classify`]: a pool
+/// checkout the server refused carries its SQLSTATE and is
+/// [`MigrationError::Database`]; only a connection that got no server
+/// response is [`MigrationError::ConnectionFailed`]. An exhausted pool is
+/// `Database`.
+pub(crate) fn db_err(e: prax_query::QueryError) -> MigrationError {
+    use prax_query::ErrorCode;
+    let no_server_response = matches!(
+        e.code,
+        ErrorCode::ConnectionFailed | ErrorCode::ConnectionTimeout | ErrorCode::SslError
+    );
+    let sqlstate = e.sqlstate().map(str::to_owned);
+    classify(e.to_string(), sqlstate.as_deref(), no_server_response)
+}
+
+/// An error opening a dedicated session (`context` says what for),
+/// classified as described at [`classify`].
 pub(crate) fn connect_err(context: &str, e: prax_postgres::PgError) -> MigrationError {
-    let refused_by_server = match &e {
-        prax_postgres::PgError::Postgres(pg) => pg.as_db_error().is_some(),
-        prax_postgres::PgError::Pool(_) => false,
-        _ => true,
+    let message = format!("{context}: {e}");
+    let no_server_response = match &e {
+        prax_postgres::PgError::Postgres(pg) => pg.as_db_error().is_none(),
+        prax_postgres::PgError::Pool(_) => true,
+        _ => false,
     };
-    if refused_by_server {
-        MigrationError::Database(format!("{context}: {e}"))
-    } else {
-        MigrationError::ConnectionFailed(format!("{context}: {e}"))
-    }
+    // A pool error's SQLSTATE (the server refused the connection) is read
+    // through its `QueryError` form.
+    let sqlstate = match &e {
+        prax_postgres::PgError::Postgres(pg) => pg.code().map(|c| c.code().to_owned()),
+        _ => None,
+    };
+    let sqlstate = sqlstate.or_else(|| {
+        prax_query::QueryError::from(e)
+            .sqlstate()
+            .map(str::to_owned)
+    });
+    classify(message, sqlstate.as_deref(), no_server_response)
 }
 
 /// Row shape for event reads.
@@ -594,9 +621,10 @@ mod tests {
     use super::*;
     use prax_query::{ErrorCode, QueryError};
 
-    /// Only a connection that could not be established is
-    /// `ConnectionFailed`; authentication failures and an exhausted pool
-    /// keep their message as `Database`.
+    /// Only a connection that got no server response is
+    /// `ConnectionFailed`; a refusal with a SQLSTATE (whatever its class),
+    /// authentication failures and an exhausted pool keep their message as
+    /// `Database`.
     #[test]
     fn db_err_maps_only_connect_failures_to_connection_failed() {
         for err in [
@@ -609,9 +637,12 @@ mod tests {
                 "connect failure"
             );
         }
-        let auth = db_err(QueryError::authentication_failed(
-            "FATAL 28P01: password authentication failed for user \"app\"",
-        ));
+        let auth = db_err(
+            QueryError::authentication_failed(
+                "FATAL 28P01: password authentication failed for user \"app\"",
+            )
+            .with_sqlstate("28P01"),
+        );
         assert!(matches!(auth, MigrationError::Database(_)), "{auth:?}");
         assert!(auth.to_string().contains("28P01"), "{auth}");
         let exhausted = db_err(QueryError::pool_exhausted(4));
@@ -619,5 +650,56 @@ mod tests {
             matches!(exhausted, MigrationError::Database(_)),
             "{exhausted:?}"
         );
+    }
+
+    /// A pool checkout the server refused (prax-postgres reports it as a
+    /// connection error carrying the SQLSTATE) is `Database`, as the same
+    /// refusal is on the advisory-lock session: missing database, too many
+    /// connections, starting up, and every class-28 code.
+    #[test]
+    fn db_err_classifies_server_refusals_by_sqlstate() {
+        for (code, text) in [
+            ("3D000", "FATAL 3D000: database \"nope\" does not exist"),
+            ("53300", "FATAL 53300: sorry, too many clients already"),
+            ("57P03", "FATAL 57P03: the database system is starting up"),
+            ("28000", "FATAL 28000: no pg_hba.conf entry for host"),
+        ] {
+            let err = db_err(QueryError::connection(text).with_sqlstate(code));
+            assert!(
+                matches!(err, MigrationError::Database(_)),
+                "{code}: {err:?}"
+            );
+            assert!(err.to_string().contains(code), "{err}");
+            assert!(!err.to_string().contains("Could not connect"), "{err}");
+        }
+    }
+
+    /// `classify` is the one rule both paths use.
+    #[test]
+    fn classify_needs_both_no_sqlstate_and_no_server_response_for_connection_failed() {
+        assert!(matches!(
+            classify("x".into(), None, true),
+            MigrationError::ConnectionFailed(_)
+        ));
+        assert!(matches!(
+            classify("x".into(), Some("3D000"), true),
+            MigrationError::Database(_)
+        ));
+        assert!(matches!(
+            classify("x".into(), None, false),
+            MigrationError::Database(_)
+        ));
+    }
+
+    /// A connect error with no server behind it (a config error, an
+    /// unreachable pool) follows the same rule on the dedicated-session
+    /// path.
+    #[test]
+    fn connect_err_without_a_server_response() {
+        let config = connect_err(
+            "connect for advisory lock",
+            prax_postgres::PgError::config("bad"),
+        );
+        assert!(matches!(config, MigrationError::Database(_)), "{config:?}");
     }
 }

@@ -195,7 +195,7 @@ async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool
                 )));
             }
             output::info(&format!(
-                "Database not reachable ({msg}); no migrations yet, so none can be pending."
+                "Could not connect to the database ({msg}); no migrations yet, so none can be pending."
             ));
             return Ok(());
         }
@@ -256,7 +256,7 @@ async fn check_no_applied_without_dir(config: &Config, url: &str, dir: &Path) ->
         Ok(applied) => applied,
         Err(prax_migrate::MigrationError::ConnectionFailed(msg)) => {
             output::info(&format!(
-                "Database not reachable ({msg}); no migrations yet, so none can be pending."
+                "Could not connect to the database ({msg}); no migrations yet, so none can be pending."
             ));
             return Ok(());
         }
@@ -867,7 +867,7 @@ mod pg {
             .config(pg_config)
             .build()
             .await
-            .map_err(|e| prax_migrate::MigrationError::ConnectionFailed(e.to_string()))?;
+            .map_err(|e| prax_migrate::MigrationError::Database(format!("connect: {e}")))?;
         let store = PgMigrationStore::new(prax_postgres::PgEngine::new(pool))
             .with_schema(migrate_schema(config));
         if !store.event_log_exists().await? {
@@ -1216,7 +1216,7 @@ async fn introspect_source_schema(
         // database whose query/permission failed is a real error.
         Err(CliError::Unreachable(msg)) => {
             output::warn(&format!(
-                "Database not reachable ({msg}); treating as a new database. \
+                "Could not connect to the database ({msg}); treating as a new database. \
                  Generated SQL will be full-creation DDL."
             ));
             Ok(None)

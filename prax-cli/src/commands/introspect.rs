@@ -338,7 +338,7 @@ pub mod postgres {
                                 "Failed to connect: connection timed out".to_string(),
                             )
                         })?
-                        .map_err(|e| CliError::Unreachable(format!("Failed to connect: {}", e)))?;
+                        .map_err(connect_err)?;
                 tokio::spawn(async move {
                     if let Err(e) = connection.await {
                         eprintln!("Connection error: {}", e);
@@ -354,7 +354,7 @@ pub mod postgres {
                 .map_err(|_| {
                     CliError::Unreachable("Failed to connect: connection timed out".to_string())
                 })?
-                .map_err(|e| CliError::Unreachable(format!("Failed to connect: {}", e)))?;
+                .map_err(connect_err)?;
                 tokio::spawn(async move {
                     if let Err(e) = connection.await {
                         eprintln!("Connection error: {}", e);
@@ -364,6 +364,24 @@ pub mod postgres {
             };
 
             Ok(client)
+        }
+    }
+
+    /// A failed connect, by the rule the migration runtime uses: a server
+    /// that answered and refused (a SQLSTATE: wrong password, missing
+    /// database, too many connections, starting up) is
+    /// [`CliError::Database`] with its message; no server response at all is
+    /// [`CliError::Unreachable`], which `migrate dev` may treat as a new
+    /// database.
+    pub(super) fn connect_err(e: tokio_postgres::Error) -> CliError {
+        let message = format!(
+            "Failed to connect: {}",
+            prax_postgres::describe_pg_error(&e)
+        );
+        if e.as_db_error().is_some() {
+            CliError::Database(message)
+        } else {
+            CliError::Unreachable(message)
         }
     }
 

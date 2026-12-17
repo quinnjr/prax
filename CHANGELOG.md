@@ -15,14 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and legacy `AcceptChecksum` resolutions are still honoured.
 - **migrate**: `MigrationError` is not `#[non_exhaustive]`, and gains the
   variants `Sql`, `StepFailed`, `RustStepNeedsApplication`,
-  `ConnectionFailed` and `ConnectionLost`. `ConnectionFailed` means no
-  connection could be established when the operation started (refused,
-  unreachable, timed out, TLS), including the advisory-lock session that
-  used to report this as `LockFailed`; a server that answered and refused
-  (wrong password, missing database) or an exhausted pool is `Database`
-  with the server's message. A connection lost after a `PgMigrator`
-  operation took the advisory lock is `ConnectionLost`. Exhaustive matches
-  must handle them.
+  `ConnectionFailed` and `ConnectionLost`. One rule classifies connection
+  errors on every path (a pool checkout for a store query, the advisory-lock
+  session, the reset session): a server that answered and refused with a
+  SQLSTATE (`3D000` missing database, `53300` too many connections, `57P03`
+  starting up, class `28` authentication) is `Database` with the server's
+  message; no server response at all (refused, unreachable, timed out, TLS
+  handshake) is `ConnectionFailed`, including on the advisory-lock session
+  that used to report this as `LockFailed`; a connection lost after a
+  `PgMigrator` operation took the advisory lock is `ConnectionLost`, whose
+  message says that transactional steps commit with their event while a
+  running non-transactional step may have partly run. An exhausted pool is
+  `Database`. `is_recoverable()` is true for `ConnectionFailed` and
+  `ConnectionLost`. Exhaustive matches must handle them.
 - **migrate**: `MigrationStatus` gains `modified: Vec<ModifiedMigration>`
   (applied migrations whose file changed without an accepted checksum
   change); code building a `MigrationStatus` by hand needs the field.
@@ -135,8 +140,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "app"`) instead of tokio-postgres' bare "db error", via the new public
   `describe_pg_error`; a pool checkout refused with SQLSTATE class 28 maps
   to `ErrorCode::AuthenticationFailed` instead of `ConnectionFailed`.
-- **cli**: `prax migrate` reports a wrong password (or another refusal by
-  the server) with the server's message, never as "Database unreachable".
+- **cli**: `prax migrate` (`status`, `history`, `deploy`, `rollback`,
+  `dev`) and `prax db pull` on PostgreSQL report a refusal by the server (a
+  wrong password, a missing database, too many connections) with the
+  server's message and SQLSTATE, and a database that does not answer as
+  "Could not connect to the database: ..."; the separate "Database
+  unreachable" / "Database not reachable" wording is gone. A missing
+  database (`3D000`) on a pool checkout used to read "Could not connect",
+  and `migrate dev` then treated it as a new database.
 - **cli**: colored output honours `NO_COLOR` (and `FORCE_COLOR` /
   `CLICOLOR_FORCE`), and is plain when stdout/stderr is not a terminal.
 - **docs**: the `prax-migrate` README lists the real `prax migrate`
