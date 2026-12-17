@@ -733,6 +733,28 @@ pub fn get_database_url(config: &Config) -> CliResult<String> {
 /// set in neither is an error naming it. Without a `url`, `DATABASE_URL`
 /// is used, from the environment or `.env`.
 pub fn get_database_url_in(config: &Config, dir: &Path) -> CliResult<String> {
+    configured_database_url_in(config, dir)?.ok_or_else(|| {
+        CliError::Config(
+            "Database URL not found. Set DATABASE_URL (in the environment or .env) or \
+             [database] url in prax.toml"
+                .to_string(),
+        )
+    })
+}
+
+/// The database URL for the project in the current directory, `None` when
+/// none is configured at all: see [`configured_database_url_in`].
+pub fn configured_database_url(config: &Config) -> CliResult<Option<String>> {
+    let dir = std::env::current_dir()?;
+    configured_database_url_in(config, &dir)
+}
+
+/// The database URL for the project in `dir`, as [`get_database_url_in`]
+/// resolves it, or `None` when none is configured: prax.toml has no
+/// `[database] url` and `DATABASE_URL` is set neither in the environment
+/// nor in `.env`. A `url` that references a variable set nowhere is a
+/// configuration error, not "no URL": the project does configure one.
+pub fn configured_database_url_in(config: &Config, dir: &Path) -> CliResult<Option<String>> {
     if let Some(ref url) = config.database.url {
         let (expanded, missing) = expand_env_vars(url, |name| crate::env::var_in(dir, name));
         if let Some(name) = missing.first() {
@@ -743,17 +765,10 @@ pub fn get_database_url_in(config: &Config, dir: &Path) -> CliResult<String> {
             )));
         }
         if !expanded.is_empty() {
-            return Ok(expanded);
+            return Ok(Some(expanded));
         }
     }
-
-    crate::env::var_in(dir, "DATABASE_URL").ok_or_else(|| {
-        CliError::Config(
-            "Database URL not found. Set DATABASE_URL (in the environment or .env) or \
-             [database] url in prax.toml"
-                .to_string(),
-        )
-    })
+    Ok(crate::env::var_in(dir, "DATABASE_URL"))
 }
 
 /// The variable a `${...}` reference names: `VAR` for `${VAR}`, and for
@@ -768,39 +783,35 @@ fn reference_name(inner: &str) -> &str {
 }
 
 /// Replace `${VAR}` (also written `${env('VAR')}`) and `$VAR` in `s` with
-/// `lookup(VAR)`. Returns the result and the names of `${VAR}` references
-/// `lookup` could not resolve (an unresolved `$VAR` is left as written: it
-/// may be part of a value).
+/// `lookup(VAR)`, in one pass over `s`: a substituted value is never
+/// expanded again, so a `$` in a password stays. Returns the result and the
+/// names of `${VAR}` references `lookup` could not resolve (an unresolved
+/// `$VAR` is left as written: it may be part of a value).
 fn expand_env_vars(s: &str, lookup: impl Fn(&str) -> Option<String>) -> (String, Vec<String>) {
-    let mut result = s.to_string();
+    let re = regex_lite::Regex::new(r"\$\{([^}]+)\}|\$([A-Z_][A-Z0-9_]*)").unwrap();
+    let mut result = String::with_capacity(s.len());
     let mut missing = Vec::new();
-
-    // Match ${VAR} pattern
-    let re = regex_lite::Regex::new(r"\$\{([^}]+)\}").unwrap();
+    let mut last = 0;
     for cap in re.captures_iter(s) {
-        let var_name = reference_name(&cap[1]);
-        match lookup(var_name) {
-            Some(value) => {
-                result = result.replace(&cap[0], &value);
+        let whole = cap.get(0).expect("a match has group 0");
+        result.push_str(&s[last..whole.start()]);
+        last = whole.end();
+        if let Some(braced) = cap.get(1) {
+            let name = reference_name(braced.as_str());
+            match lookup(name) {
+                Some(value) => result.push_str(&value),
+                None => {
+                    missing.push(name.to_string());
+                    result.push_str(whole.as_str());
+                }
             }
-            None => {
-                missing.push(var_name.to_string());
-            }
+        } else if let Some(value) = cap.get(2).and_then(|name| lookup(name.as_str())) {
+            result.push_str(&value);
+        } else {
+            result.push_str(whole.as_str());
         }
     }
-    if !missing.is_empty() {
-        return (result, missing);
-    }
-
-    // Also match $VAR pattern (no braces)
-    let re2 = regex_lite::Regex::new(r"\$([A-Z_][A-Z0-9_]*)").unwrap();
-    for cap in re2.captures_iter(&result.clone()) {
-        let var_name = &cap[1];
-        if let Some(value) = lookup(var_name) {
-            result = result.replace(&cap[0], &value);
-        }
-    }
-
+    result.push_str(&s[last..]);
     (result, missing)
 }
 
@@ -974,6 +985,59 @@ mod tests {
         assert_eq!(
             expand_env_vars("p$WORD", lookup),
             ("p$WORD".to_string(), vec![])
+        );
+    }
+
+    /// Expansion is one pass over the URL as written: a `$NAME` or
+    /// `${NAME}` inside a substituted value is kept, not expanded again.
+    #[test]
+    fn expand_env_vars_never_expands_a_substituted_value() {
+        let lookup = |name: &str| match name {
+            "URL" => Some("postgres://u:pa$HOME@h/d".to_string()),
+            "BRACED" => Some("x${HOME}y".to_string()),
+            "HOME" => Some("/home/me".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_env_vars("${URL}", lookup),
+            ("postgres://u:pa$HOME@h/d".to_string(), vec![])
+        );
+        assert_eq!(
+            expand_env_vars("$URL", lookup),
+            ("postgres://u:pa$HOME@h/d".to_string(), vec![])
+        );
+        assert_eq!(
+            expand_env_vars("${BRACED}", lookup),
+            ("x${HOME}y".to_string(), vec![])
+        );
+        // What the URL itself says is still expanded.
+        assert_eq!(
+            expand_env_vars("${URL}?home=$HOME", lookup),
+            ("postgres://u:pa$HOME@h/d?home=/home/me".to_string(), vec![])
+        );
+    }
+
+    /// `[database] url` that references an unset variable is a
+    /// configuration error, never "no URL configured"; only a project with
+    /// no `url` and no DATABASE_URL has none.
+    #[test]
+    fn configured_database_url_tells_unset_references_from_no_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default_for_provider("postgresql");
+        assert!(std::env::var("PRAX_SEED_TEST_NEVER_SET").is_err());
+        config.database.url = Some("${PRAX_SEED_TEST_NEVER_SET}".to_string());
+        let err = configured_database_url_in(&config, dir.path()).unwrap_err();
+        assert!(matches!(err, CliError::Config(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(
+            text.contains("PRAX_SEED_TEST_NEVER_SET is not set"),
+            "{text}"
+        );
+        assert!(!text.contains("No DATABASE_URL configured"), "{text}");
+        config.database.url = Some("postgres://literal/db".to_string());
+        assert_eq!(
+            configured_database_url_in(&config, dir.path()).unwrap(),
+            Some("postgres://literal/db".to_string())
         );
     }
 

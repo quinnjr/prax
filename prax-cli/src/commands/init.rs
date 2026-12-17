@@ -7,7 +7,7 @@ use crate::config::{
     CONFIG_FILE_NAME, Config, MIGRATIONS_DIR, PRAX_DIR, SCHEMA_FILE_NAME, SCHEMA_FILE_PATH,
     SEEDS_DIR,
 };
-use crate::error::CliResult;
+use crate::error::{CliError, CliResult};
 use crate::output::{self, confirm, input, select, success};
 
 /// Run the init command
@@ -96,7 +96,8 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
     if !env_path.exists() {
         create_env_file(&env_path, provider, &db_url)?;
     } else if let Some(url) = &db_url {
-        add_database_url(&env_path, url)?;
+        let update = add_database_url(&env_path, url)?;
+        report_env_update(&env_path, &update);
     }
     ignore_env_file(&project_path.join(".gitignore"))?;
 
@@ -390,13 +391,16 @@ fn create_env_file(path: &Path, provider: DatabaseProvider, url: &Option<String>
     };
 
     let line = match url.as_deref() {
-        Some(url) => format!("DATABASE_URL={url}"),
+        Some(url) => database_url_line(url)?,
         None => format!("# DATABASE_URL={default_url}"),
     };
 
     let content = format!(
         r#"# Database connection URL (prax.toml's url = "${{DATABASE_URL}}" reads it;
 # a DATABASE_URL set in the environment wins). Keep this file out of git.
+# A value in single quotes is taken literally. Unquoted and double-quoted
+# values expand $VAR and ${{VAR}} (an unset one becomes empty) and treat \ as
+# an escape, so quote a URL whose password has $, \, ', ", # or a space.
 {}
 
 # Shadow database for migrations (optional, PostgreSQL/MySQL only)
@@ -412,26 +416,154 @@ fn create_env_file(path: &Path, provider: DatabaseProvider, url: &Option<String>
     Ok(())
 }
 
-/// Add `DATABASE_URL=<url>` to an existing `.env`, unless it already sets
-/// DATABASE_URL: then it is left alone, with a warning if it differs.
-fn add_database_url(path: &Path, url: &str) -> CliResult<()> {
-    if let Some(existing) = crate::env::dotenv_var(path, "DATABASE_URL") {
-        if existing != url {
-            output::warn(&format!(
-                "{} already sets DATABASE_URL; left unchanged (the URL given with -u was \
-                 not written). Edit it there to use the new URL.",
-                path.display()
-            ));
+/// `value` written as a `.env` value that reads back exactly: in single
+/// quotes (taken literally) when it allows, otherwise in double quotes with
+/// `\`, `"` and `$` escaped. Single quotes cannot hold a `'`, and a `\`
+/// right before the closing quote would escape it.
+fn dotenv_quote(value: &str) -> CliResult<String> {
+    if value.contains(['\n', '\r']) {
+        return Err(CliError::Config(
+            "the database URL contains a line break, which .env cannot hold".to_string(),
+        ));
+    }
+    if !value.contains('\'') && !value.ends_with('\\') {
+        return Ok(format!("'{value}'"));
+    }
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for c in value.chars() {
+        if matches!(c, '\\' | '"' | '$') {
+            quoted.push('\\');
         }
-        return Ok(());
+        quoted.push(c);
     }
+    quoted.push('"');
+    Ok(quoted)
+}
+
+/// The `.env` line setting DATABASE_URL to `url`, quoted so it reads back
+/// exactly.
+fn database_url_line(url: &str) -> CliResult<String> {
+    Ok(format!("DATABASE_URL={}", dotenv_quote(url)?))
+}
+
+/// What [`add_database_url`] did to an existing `.env`.
+#[derive(Debug, PartialEq, Eq)]
+enum EnvUpdate {
+    /// DATABASE_URL was not set: a line was appended.
+    Added,
+    /// An empty `DATABASE_URL=` line was replaced.
+    Replaced,
+    /// DATABASE_URL is already set to the URL.
+    Unchanged,
+    /// DATABASE_URL is set to another URL (as read): left alone.
+    /// `unquoted_same` says the line holds the URL as written but unquoted,
+    /// so it reads differently.
+    Differs {
+        line: Option<usize>,
+        unquoted_same: bool,
+    },
+    /// A DATABASE_URL line does not parse: left alone.
+    Unparseable { line: Option<usize> },
+}
+
+/// Set DATABASE_URL to `url` in an existing `.env`, unless it already sets
+/// it (then it is left alone; see [`EnvUpdate`]). Never adds a second
+/// DATABASE_URL line.
+fn add_database_url(path: &Path, url: &str) -> CliResult<EnvUpdate> {
+    let line = database_url_line(url)?;
+    let file = crate::env::read_dotenv(path).unwrap_or_default();
+    if let Some(issue) = file
+        .issues
+        .iter()
+        .find(|i| i.key.as_deref() == Some("DATABASE_URL"))
+    {
+        return Ok(EnvUpdate::Unparseable { line: issue.line });
+    }
+    let existing = file.entries.iter().rev().find(|e| e.key == "DATABASE_URL");
     let mut content = std::fs::read_to_string(path)?;
-    if !content.is_empty() && !content.ends_with('\n') {
-        content.push('\n');
+    match existing {
+        Some(entry) if entry.value == url => Ok(EnvUpdate::Unchanged),
+        Some(entry) if entry.value.is_empty() => {
+            // Replace the empty assignment in place (a one-line one; a
+            // multi-line empty value is left alone).
+            let index = entry.line.map(|l| l - 1);
+            let mut lines: Vec<&str> = content.split_inclusive('\n').collect();
+            match index {
+                Some(i) if !entry.raw.contains('\n') && i < lines.len() => {
+                    let ending = if lines[i].ends_with("\r\n") {
+                        "\r\n"
+                    } else if lines[i].ends_with('\n') {
+                        "\n"
+                    } else {
+                        ""
+                    };
+                    let replacement = format!("{line}{ending}");
+                    lines[i] = &replacement;
+                    std::fs::write(path, lines.concat())?;
+                    Ok(EnvUpdate::Replaced)
+                }
+                _ => Ok(EnvUpdate::Differs {
+                    line: entry.line,
+                    unquoted_same: false,
+                }),
+            }
+        }
+        Some(entry) => {
+            let written = entry
+                .raw
+                .trim_start()
+                .trim_start_matches("export ")
+                .trim_start()
+                .strip_prefix("DATABASE_URL")
+                .map(|rest| rest.trim_start().trim_start_matches('=').trim());
+            Ok(EnvUpdate::Differs {
+                line: entry.line,
+                unquoted_same: written == Some(url),
+            })
+        }
+        None => {
+            if !content.is_empty() && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str(&line);
+            content.push('\n');
+            std::fs::write(path, content)?;
+            Ok(EnvUpdate::Added)
+        }
     }
-    content.push_str(&format!("DATABASE_URL={url}\n"));
-    std::fs::write(path, content)?;
-    Ok(())
+}
+
+/// Tell the user what [`add_database_url`] did to `path`, when it did not
+/// write the URL as asked.
+fn report_env_update(path: &Path, update: &EnvUpdate) {
+    let at = |line: &Option<usize>| match line {
+        Some(line) => format!("{}:{line}", path.display()),
+        None => path.display().to_string(),
+    };
+    match update {
+        EnvUpdate::Added | EnvUpdate::Replaced | EnvUpdate::Unchanged => {}
+        EnvUpdate::Differs {
+            line,
+            unquoted_same: true,
+        } => output::warn(&format!(
+            "{} already sets DATABASE_URL to this URL, but unquoted, so its $, \\ or quotes \
+             are expanded and it reads as a different URL; left unchanged (the URL given \
+             with -u was not written). Quote it there: single quotes keep it literal.",
+            at(line)
+        )),
+        EnvUpdate::Differs { line, .. } => output::warn(&format!(
+            "{} already sets DATABASE_URL; left unchanged (the URL given with -u was \
+             not written). Edit it there to use the new URL.",
+            at(line)
+        )),
+        EnvUpdate::Unparseable { line } => output::warn(&format!(
+            "{} sets DATABASE_URL, but the line cannot be parsed; left unchanged (the URL \
+             given with -u was not written, and no second DATABASE_URL line was added). \
+             Fix that line: single quotes keep a URL literal.",
+            at(line)
+        )),
+    }
 }
 
 /// Make sure the `.gitignore` at `path` ignores `.env` (it holds the
@@ -454,4 +586,129 @@ fn ignore_env_file(path: &Path) -> CliResult<()> {
     content.push_str(".env\n");
     std::fs::write(path, content)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// URLs whose password holds characters `.env` would otherwise expand,
+    /// escape or choke on.
+    const TRICKY_URLS: &[&str] = &[
+        "postgres://u:pa$word@h:5432/d",
+        "postgres://u:pa${HOME}x@h/d",
+        "postgres://u:pa\\ss@h/d",
+        "postgres://u:ends-with\\",
+        "postgres://u:it's@h/d",
+        "postgres://u:say\"hi\"@h/d",
+        "postgres://u:hash#tag@h/d",
+        "postgres://u:with space@h/d",
+        "postgres://u:a'$b\\\"c# d\\@h/d",
+        "postgres://u:plain@h/d",
+    ];
+
+    /// Every URL `prax init -u` writes to a new `.env` reads back exactly.
+    #[test]
+    fn a_new_env_file_round_trips_the_url() {
+        for url in TRICKY_URLS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(".env");
+            create_env_file(&path, DatabaseProvider::Postgresql, &Some(url.to_string())).unwrap();
+            let file = crate::env::read_dotenv(&path).unwrap();
+            assert!(file.issues.is_empty(), "{url}: {:?}", file.issues);
+            assert_eq!(file.value("DATABASE_URL"), Some(*url), "{url}");
+        }
+    }
+
+    /// Adding the URL to an existing `.env` round-trips it too, and a second
+    /// run leaves the file alone.
+    #[test]
+    fn an_added_url_round_trips_and_is_not_added_twice() {
+        for url in TRICKY_URLS {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(".env");
+            std::fs::write(&path, "OTHER=1").unwrap();
+            assert_eq!(add_database_url(&path, url).unwrap(), EnvUpdate::Added);
+            assert_eq!(add_database_url(&path, url).unwrap(), EnvUpdate::Unchanged);
+            let content = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(content.matches("DATABASE_URL=").count(), 1, "{content}");
+            assert!(content.starts_with("OTHER=1\n"), "{content}");
+            assert_eq!(
+                crate::env::dotenv_var(&path, "DATABASE_URL").as_deref(),
+                Some(*url)
+            );
+        }
+    }
+
+    /// A DATABASE_URL line that does not parse is reported, never shadowed
+    /// by a second line.
+    #[test]
+    fn an_unparseable_database_url_line_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        let original = "A=1\nDATABASE_URL=postgres://u:pa\\ss@h/d\n";
+        std::fs::write(&path, original).unwrap();
+        assert_eq!(
+            add_database_url(&path, "postgres://u:x@h/d").unwrap(),
+            EnvUpdate::Unparseable { line: Some(2) }
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    /// The URL as written but unquoted reads as another URL: reported as
+    /// such, not rewritten and not duplicated.
+    #[test]
+    fn an_unquoted_copy_of_the_url_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        let url = "postgres://u:pa$word@h/d";
+        let original = format!("DATABASE_URL={url}\n");
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(
+            add_database_url(&path, url).unwrap(),
+            EnvUpdate::Differs {
+                line: Some(1),
+                unquoted_same: true
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::write(&path, "X=1\nDATABASE_URL='postgres://other@h/d'\n").unwrap();
+        assert_eq!(
+            add_database_url(&path, url).unwrap(),
+            EnvUpdate::Differs {
+                line: Some(2),
+                unquoted_same: false
+            }
+        );
+    }
+
+    /// An empty `DATABASE_URL=` is replaced in place.
+    #[test]
+    fn an_empty_database_url_is_replaced_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        std::fs::write(&path, "A=1\nDATABASE_URL=\nB=2\n").unwrap();
+        assert_eq!(
+            add_database_url(&path, "postgres://u:p$w@h/d").unwrap(),
+            EnvUpdate::Replaced
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "A=1\nDATABASE_URL='postgres://u:p$w@h/d'\nB=2\n"
+        );
+    }
+
+    /// The `.env` header explains quoting and `$VAR` expansion.
+    #[test]
+    fn the_env_header_documents_quoting() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".env");
+        create_env_file(&path, DatabaseProvider::Postgresql, &None).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            content.contains("single quotes is taken literally"),
+            "{content}"
+        );
+        assert!(content.contains("expand $VAR"), "{content}");
+    }
 }
