@@ -50,11 +50,6 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
         }
         Err(errors) => {
             output::error("Schema validation failed!");
-            output::newline();
-            output::section("Errors");
-            for error in &errors {
-                output::list_item(&format!("❌ {}", error));
-            }
             if !config_warnings.is_empty() {
                 output::newline();
                 output::section("Warnings");
@@ -62,10 +57,9 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
                     warn(warning);
                 }
             }
-            return Err(CliError::Validation(format!(
-                "Found {} validation errors",
-                errors.len()
-            )));
+            // The error itself (on stderr) lists every problem, so a
+            // script or CI log sees them with the exit code.
+            return Err(CliError::Validation(validation_message(&errors)));
         }
     }
 
@@ -102,6 +96,17 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
     output::kv("Relations", &relations.to_string());
 
     Ok(())
+}
+
+/// "Found N validation error(s):" and each error on a line of its own.
+fn validation_message(errors: &[String]) -> String {
+    let noun = if errors.len() == 1 { "error" } else { "errors" };
+    let mut message = format!("Found {} validation {noun}:", errors.len());
+    for error in errors {
+        message.push_str("\n  - ");
+        message.push_str(error);
+    }
+    message
 }
 
 fn validate_schema(schema: &prax_schema::ast::Schema) -> Result<(), Vec<String>> {

@@ -454,6 +454,49 @@ model User {
         .failure();
 }
 
+/// `validate` failing (exit 3) prints every error in its message (on
+/// stderr), with the count pluralised: "1 validation error", "2 validation
+/// errors". Two models' primary keys may not share a name.
+#[test]
+fn validate_prints_each_error() {
+    let temp = TempDir::new().unwrap();
+    fs::write(
+        temp.path().join("prax.toml"),
+        "[database]\nprovider = \"postgresql\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(temp.path().join("prax")).unwrap();
+    let keys = "model A {\n  id Int @id(map: \"pk\")\n}\nmodel B {\n  id Int @id(map: \"pk\")\n}\n";
+    fs::write(temp.path().join("prax/schema.prax"), keys).unwrap();
+    prax_cmd()
+        .current_dir(temp.path())
+        .args(["validate"])
+        .assert()
+        .failure()
+        .code(3)
+        .stderr(
+            predicate::str::contains("Found 1 validation error:")
+                .and(predicate::str::contains("the primary key of model A"))
+                .and(predicate::str::contains("the primary key of model B")),
+        );
+    fs::write(
+        temp.path().join("prax/schema.prax"),
+        format!("{keys}model C {{\n  id Int @id(map: \"B\")\n}}\n"),
+    )
+    .unwrap();
+    prax_cmd()
+        .current_dir(temp.path())
+        .args(["validate"])
+        .assert()
+        .failure()
+        .code(3)
+        .stderr(
+            predicate::str::contains("Found 2 validation errors:")
+                .and(predicate::str::contains("the primary key of model A"))
+                .and(predicate::str::contains("the table of model B")),
+        );
+}
+
 /// Two indexes deriving one name (`idx_Tag_name`) stop `migrate diff` and
 /// `validate`, naming both declarations; nothing is written.
 #[test]
@@ -501,7 +544,7 @@ fn clashing_index_names_are_an_error() {
         .assert()
         .failure()
         .code(3)
-        .stdout(names_both());
+        .stderr(names_both());
 }
 
 /// An explicit name PostgreSQL would cut (over 63 bytes) is a schema
@@ -551,7 +594,7 @@ fn an_explicit_name_over_63_bytes_is_an_error() {
         .assert()
         .failure()
         .code(3)
-        .stdout(names_it());
+        .stderr(names_it());
 }
 
 /// A relation referencing a field that is neither the primary key nor
@@ -599,7 +642,7 @@ fn a_relation_must_reference_a_unique_key() {
         .assert()
         .failure()
         .code(3)
-        .stdout(names_it());
+        .stderr(names_it());
 }
 
 #[test]
