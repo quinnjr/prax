@@ -352,8 +352,10 @@ pub struct ModelAlterDiff {
     pub rename_indexes: Vec<IndexChange>,
     /// Foreign keys to add.
     pub add_foreign_keys: Vec<ForeignKeyDiff>,
-    /// Foreign keys to drop (by constraint name).
-    pub drop_foreign_keys: Vec<String>,
+    /// Foreign keys to drop, as the database has them. Not destructive (a
+    /// foreign key holds no data): the down adds each back when its
+    /// columns and the ones it references still exist.
+    pub drop_foreign_keys: Vec<ForeignKeyDiff>,
 }
 
 /// An index recreated with a new definition.
@@ -2530,6 +2532,14 @@ fn check_no_foreign_key_depends(changes: &[IndexChange], source: &Schema) -> Mig
     Ok(())
 }
 
+/// The foreign keys of `model` (of `schema`): one per relation field that
+/// holds the foreign key columns (`@relation(fields: ..., references:
+/// ...)`), with the database's column names.
+#[must_use]
+pub fn foreign_keys_of(model: &Model, schema: &Schema) -> Vec<ForeignKeyDiff> {
+    extract_foreign_keys(model, schema)
+}
+
 /// Extract foreign key constraints from a model's relation fields.
 fn extract_foreign_keys(model: &Model, schema: &Schema) -> Vec<ForeignKeyDiff> {
     let mut fks = Vec::new();
@@ -3424,10 +3434,10 @@ fn diff_models(
         .map(|fk| fk.constraint_name.as_str())
         .collect();
 
-    let drop_foreign_keys: Vec<String> = source_fks
+    let drop_foreign_keys: Vec<ForeignKeyDiff> = source_fks
         .iter()
         .filter(|fk| !target_fk_names.contains(fk.constraint_name.as_str()))
-        .map(|fk| fk.constraint_name.clone())
+        .cloned()
         .collect();
     let add_foreign_keys: Vec<ForeignKeyDiff> = target_fks
         .into_iter()

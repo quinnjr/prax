@@ -76,6 +76,12 @@ impl Paired {
 
 /// A one-line summary of a statement for the irreversible list: its first
 /// line, trimmed.
+/// Whether every column of dropped foreign key `fk` is kept by `alter` (its
+/// table's alter), so the down can add it back.
+fn foreign_key_columns_kept(fk: &ForeignKeyDiff, alter: &ModelAlterDiff) -> bool {
+    !fk.columns.iter().any(|c| alter.drop_fields.contains(c))
+}
+
 fn statement_summary(sql: &str) -> String {
     let first = sql.trim().lines().next().unwrap_or_default().trim();
     if sql.trim().lines().nth(1).is_some() {
@@ -349,16 +355,13 @@ impl PostgresSqlGenerator {
         // taken) and before the creates (a name a renamed index frees can
         // be taken by a new one).
         type Phase = fn(&PostgresSqlGenerator, &ModelAlterDiff) -> Vec<Paired>;
-        let drops: [Phase; 2] = [
-            Self::alter_table_drop_foreign_keys,
-            Self::alter_table_drop_indexes,
-        ];
         let rest: [Phase; 2] = [Self::alter_table_columns, Self::alter_table_create_indexes];
         let mut steps = Vec::new();
-        for phase in drops {
-            for alter in &diff.alter_models {
-                steps.extend(phase(self, alter));
-            }
+        for alter in &diff.alter_models {
+            steps.extend(self.alter_table_drop_foreign_keys(alter, diff));
+        }
+        for alter in &diff.alter_models {
+            steps.extend(self.alter_table_drop_indexes(alter));
         }
         steps.extend(self.rename_index_steps(&diff.alter_models));
         for phase in rest {
@@ -677,7 +680,7 @@ impl PostgresSqlGenerator {
     /// creates, foreign keys.
     #[cfg(test)]
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
-        let mut stmts = self.alter_table_drop_foreign_keys(alter);
+        let mut stmts = self.alter_table_drop_foreign_keys(alter, &SchemaDiff::default());
         stmts.extend(self.alter_table_drop_indexes(alter));
         stmts.extend(self.rename_index_steps(std::slice::from_ref(alter)));
         stmts.extend(self.alter_table_columns(alter));
@@ -686,17 +689,48 @@ impl PostgresSqlGenerator {
         stmts
     }
 
-    /// The first phase of `alter`: drop its foreign keys (only the name is
-    /// known).
-    fn alter_table_drop_foreign_keys(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+    /// The first phase of `alter`: drop its foreign keys, each added back
+    /// by the down (a foreign key holds no data) when its columns and the
+    /// ones it references still exist after the migration, else
+    /// irreversible: `diff` (the whole migration) says which tables and
+    /// columns it drops.
+    fn alter_table_drop_foreign_keys(
+        &self,
+        alter: &ModelAlterDiff,
+        diff: &SchemaDiff,
+    ) -> Vec<Paired> {
+        let referenced_kept = |fk: &ForeignKeyDiff| {
+            !diff.drop_models.contains(&fk.referenced_table)
+                && !diff
+                    .alter_models
+                    .iter()
+                    .filter(|a| a.table_name == fk.referenced_table)
+                    .any(|a| {
+                        fk.referenced_columns
+                            .iter()
+                            .any(|c| a.drop_fields.contains(c))
+                    })
+        };
         alter
             .drop_foreign_keys
             .iter()
-            .map(|name| {
-                Paired::irreversible(format!(
+            .map(|fk| {
+                let drop = format!(
                     "ALTER TABLE \"{}\" DROP CONSTRAINT IF EXISTS \"{}\";",
-                    alter.table_name, name
-                ))
+                    alter.table_name, fk.constraint_name
+                );
+                if foreign_key_columns_kept(fk, alter) && referenced_kept(fk) {
+                    Paired::reversible(
+                        drop,
+                        format!(
+                            "ALTER TABLE \"{}\" ADD {};",
+                            alter.table_name,
+                            self.foreign_key_constraint(fk)
+                        ),
+                    )
+                } else {
+                    Paired::irreversible(drop)
+                }
             })
             .collect()
     }
@@ -1381,16 +1415,7 @@ impl MySqlGenerator {
             ));
         }
 
-        // Drop foreign keys
-        for name in &alter.drop_foreign_keys {
-            stmts.push(Paired::irreversible(format!(
-                "ALTER TABLE `{}` DROP FOREIGN KEY `{}`;",
-                table, name
-            )));
-        }
-
-        // Add foreign keys
-        for fk in &alter.add_foreign_keys {
+        let add_foreign_key = |fk: &ForeignKeyDiff| {
             let cols: Vec<String> = fk.columns.iter().map(|c| format!("`{}`", c)).collect();
             let ref_cols: Vec<String> = fk
                 .referenced_columns
@@ -1412,6 +1437,27 @@ impl MySqlGenerator {
                 clause.push_str(&format!(" ON UPDATE {}", action));
             }
             clause.push(';');
+            clause
+        };
+
+        // Drop foreign keys: added back by the down (`DROP FOREIGN KEY`
+        // leaves the index behind, which the constraint then uses again),
+        // unless one of its columns is dropped too.
+        for fk in &alter.drop_foreign_keys {
+            let drop = format!(
+                "ALTER TABLE `{}` DROP FOREIGN KEY `{}`;",
+                table, fk.constraint_name
+            );
+            stmts.push(if foreign_key_columns_kept(fk, alter) {
+                Paired::reversible(drop, add_foreign_key(fk))
+            } else {
+                Paired::irreversible(drop)
+            });
+        }
+
+        // Add foreign keys
+        for fk in &alter.add_foreign_keys {
+            let clause = add_foreign_key(fk);
             // Irreversible: unless an index on the table already supports
             // the foreign key, MySQL creates one (named after the
             // constraint), and `DROP FOREIGN KEY` leaves it behind. Whether
@@ -2297,16 +2343,7 @@ impl MssqlGenerator {
             ));
         }
 
-        // Drop foreign keys
-        for name in &alter.drop_foreign_keys {
-            stmts.push(Paired::irreversible(format!(
-                "ALTER TABLE [{}] DROP CONSTRAINT [{}];",
-                table, name
-            )));
-        }
-
-        // Add foreign keys
-        for fk in &alter.add_foreign_keys {
+        let add_foreign_key = |fk: &ForeignKeyDiff| {
             let cols: Vec<String> = fk.columns.iter().map(|c| format!("[{}]", c)).collect();
             let ref_cols: Vec<String> = fk
                 .referenced_columns
@@ -2328,8 +2365,27 @@ impl MssqlGenerator {
                 clause.push_str(&format!(" ON UPDATE {}", action));
             }
             clause.push(';');
+            clause
+        };
+
+        // Drop foreign keys: added back by the down, unless one of its
+        // columns is dropped too.
+        for fk in &alter.drop_foreign_keys {
+            let drop = format!(
+                "ALTER TABLE [{}] DROP CONSTRAINT [{}];",
+                table, fk.constraint_name
+            );
+            stmts.push(if foreign_key_columns_kept(fk, alter) {
+                Paired::reversible(drop, add_foreign_key(fk))
+            } else {
+                Paired::irreversible(drop)
+            });
+        }
+
+        // Add foreign keys
+        for fk in &alter.add_foreign_keys {
             stmts.push(Paired::reversible(
-                clause,
+                add_foreign_key(fk),
                 format!(
                     "ALTER TABLE [{}] DROP CONSTRAINT [{}];",
                     table, fk.constraint_name
@@ -2833,10 +2889,10 @@ impl DuckDbSqlGenerator {
         }
 
         // Drop foreign keys
-        for name in &alter.drop_foreign_keys {
+        for fk in &alter.drop_foreign_keys {
             stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE \"{}\" DROP CONSTRAINT \"{}\";",
-                table, name
+                table, fk.constraint_name
             )));
         }
 
@@ -3642,7 +3698,7 @@ mod tests {
             name: "Member".into(),
             table_name: "Member".into(),
             drop_fields: vec!["orgCode".into()],
-            drop_foreign_keys: vec!["member_org_fk".into()],
+            drop_foreign_keys: vec![foreign_key("member_org_fk", "orgCode", "Org", "code")],
             ..Default::default()
         });
         let up = g.generate(&diff).up;
@@ -3660,6 +3716,82 @@ mod tests {
         assert!(drop_unique < retype && drop_old < retype, "{up}");
         assert!(drop_fk < drop_column, "{up}");
         assert!(retype < create_new, "{up}");
+    }
+
+    fn foreign_key(name: &str, column: &str, table: &str, referenced: &str) -> ForeignKeyDiff {
+        ForeignKeyDiff {
+            constraint_name: name.into(),
+            columns: vec![column.into()],
+            referenced_table: table.into(),
+            referenced_columns: vec![referenced.into()],
+            on_delete: Some("CASCADE".into()),
+            on_update: None,
+        }
+    }
+
+    /// A dropped foreign key loses no data: the down adds it back, with
+    /// its actions, when its columns and the ones it references still
+    /// exist; when one of them is dropped too, it is irreversible.
+    #[test]
+    fn dropped_foreign_keys_are_added_back_by_the_down() {
+        let member = |drop_fields: Vec<String>| ModelAlterDiff {
+            name: "Member".into(),
+            table_name: "Member".into(),
+            drop_fields,
+            drop_foreign_keys: vec![foreign_key("member_org_fk", "orgSlug", "Org", "slug")],
+            ..Default::default()
+        };
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(member(Vec::new()));
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE \"Member\" DROP CONSTRAINT IF EXISTS \"member_org_fk\";"
+        );
+        assert_eq!(
+            sql.down,
+            "ALTER TABLE \"Member\" ADD CONSTRAINT \"member_org_fk\" FOREIGN KEY (\"orgSlug\") \
+             REFERENCES \"Org\" (\"slug\") ON DELETE CASCADE;"
+        );
+        assert!(sql.irreversible.is_empty());
+        let mssql = MssqlGenerator.generate(&diff);
+        assert!(
+            mssql.down.contains("ADD CONSTRAINT [member_org_fk]"),
+            "{}",
+            mssql.down
+        );
+        let mysql = MySqlGenerator.generate(&diff);
+        assert!(
+            mysql.down.contains("ADD CONSTRAINT `member_org_fk`"),
+            "{}",
+            mysql.down
+        );
+
+        // Its column is dropped: irreversible.
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(member(vec!["orgSlug".into()]));
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert!(
+            sql.irreversible.iter().any(|s| s.contains("member_org_fk")),
+            "{:?}",
+            sql.irreversible
+        );
+        // The referenced table, or the referenced column, is dropped.
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(member(Vec::new()));
+        diff.drop_models.push("Org".into());
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert!(sql.irreversible.iter().any(|s| s.contains("member_org_fk")));
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(member(Vec::new()));
+        diff.alter_models.push(ModelAlterDiff {
+            name: "Org".into(),
+            table_name: "Org".into(),
+            drop_fields: vec!["slug".into()],
+            ..Default::default()
+        });
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert!(sql.irreversible.iter().any(|s| s.contains("member_org_fk")));
     }
 
     #[test]
@@ -6475,12 +6607,6 @@ mod down_inverse_tests {
         });
         d.alter_models.push(a);
         cases.push(("TYPE BIGINT", d));
-
-        let mut d = SchemaDiff::default();
-        let mut a = alter("users");
-        a.drop_foreign_keys.push("users_org_fkey".to_string());
-        d.alter_models.push(a);
-        cases.push(("DROP CONSTRAINT", d));
 
         let mut d = SchemaDiff::default();
         d.drop_views.push("report".to_string());

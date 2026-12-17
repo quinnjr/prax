@@ -2002,7 +2002,8 @@ fn one_line_safe(notes: Vec<String>) -> Vec<String> {
 /// the skipped notes and warnings for reporting.
 ///
 /// When `allow_destructive` is false (the default), drops (tables, columns,
-/// enums, foreign keys, enum-value removals; not indexes, which hold no data) and gated TimescaleDB
+/// enums, enum-value removals; not indexes or foreign keys, which hold no
+/// data) and gated TimescaleDB
 /// changes are stripped from the diff before generation so a stale schema
 /// never silently destroys data. The source's TimescaleDB catalog is handed to
 /// the differ, which ignores it unless `schema` opts in.
@@ -2040,6 +2041,9 @@ pub fn generate_migration_sql(
     // The differ owns the TimescaleDB opt-in and minimum-version policy, so
     // pass it whatever the source carries.
     let mut differ = SchemaDiffer::new(schema.clone()).with_backend(backend);
+    // Kept to hold back what depends on a drop `strip_destructive` holds
+    // back.
+    let source_schema = source.as_ref().map(|src| src.schema.clone());
     if let Some(src) = source {
         differ = differ.with_source(src.schema);
         if let Some(forms) = src.canonical {
@@ -2064,7 +2068,7 @@ pub fn generate_migration_sql(
     let skipped = if allow_destructive {
         Vec::new()
     } else {
-        one_line_safe(strip_destructive(&mut diff))
+        one_line_safe(strip_destructive(&mut diff, source_schema.as_ref()))
     };
 
     let migration = SqlDialect::for_backend(backend).generate_migration(&diff);
@@ -2111,21 +2115,78 @@ pub fn generate_migration_sql(
 /// Remove every destructive operation from a `SchemaDiff` in place, leaving
 /// only additive/altering changes. Column *type/nullability/default* alters
 /// are kept (they are not drops); dropped columns, tables, enums, enum values,
-/// foreign keys, extensions, procedures, and triggers are removed, followed
-/// by gated TimescaleDB changes. Returns one note per removed item.
+/// extensions, procedures, and triggers are removed, followed by gated
+/// TimescaleDB changes. Returns one note per removed item.
 ///
-/// Index (and UNIQUE constraint) drops are **kept**: an index holds no data
-/// of its own, and the down migration recreates it from the database's
-/// definition.
+/// Index (and UNIQUE constraint) and foreign key drops are **kept**: they
+/// hold no data of their own, and the down migration recreates them from
+/// the database's definition.
+///
+/// Whatever depends on something held back is held back with it, so the
+/// migration never fails on a dependency it leaves in place: a table kept
+/// keeps its foreign keys (read from `source`, the database's schema), so a
+/// unique index one of them references is not dropped either.
 ///
 /// `alter_views` is intentionally **kept**: a view alter recreates the view
 /// (drop + create), but views hold no data, so recreation is non-destructive
 /// and safe under the additive-only default.
-fn strip_destructive(diff: &mut prax_migrate::SchemaDiff) -> Vec<String> {
+fn strip_destructive(
+    diff: &mut prax_migrate::SchemaDiff,
+    source: Option<&prax_schema::ast::Schema>,
+) -> Vec<String> {
     let mut notes = Vec::new();
 
-    for name in std::mem::take(&mut diff.drop_models) {
+    let kept_tables = std::mem::take(&mut diff.drop_models);
+    for name in &kept_tables {
         notes.push(format!("Drop table \"{name}\""));
+    }
+    // The foreign keys of the tables kept: (referenced table, sorted
+    // referenced columns) -> (foreign key, its table).
+    let mut kept_foreign_keys: Vec<(String, Vec<String>, String, String)> = Vec::new();
+    if let Some(source) = source {
+        for model in source.models.values() {
+            if !kept_tables.iter().any(|t| t == model.table_name()) {
+                continue;
+            }
+            for fk in prax_migrate::foreign_keys_of(model, source) {
+                let mut columns = fk.referenced_columns.clone();
+                columns.sort();
+                kept_foreign_keys.push((
+                    fk.referenced_table,
+                    columns,
+                    fk.constraint_name,
+                    model.table_name().to_string(),
+                ));
+            }
+        }
+    }
+    let referenced_by_kept = |index: &prax_migrate::IndexDiff| {
+        if !index.unique || index.predicate.is_some() {
+            return None;
+        }
+        let mut columns = index.columns.clone();
+        columns.sort();
+        kept_foreign_keys
+            .iter()
+            .find(|(table, referenced, _, _)| *table == index.table_name && *referenced == columns)
+            .map(|(_, _, fk, table)| (fk.clone(), table.clone()))
+    };
+    let hold_back = |indexes: &mut Vec<prax_migrate::IndexDiff>, notes: &mut Vec<String>| {
+        indexes.retain(|index| match referenced_by_kept(index) {
+            None => true,
+            Some((fk, table)) => {
+                notes.push(format!(
+                    "Drop unique index \"{}\" on table \"{}\" (foreign key \"{fk}\" of table \
+                     \"{table}\", which is kept, references it)",
+                    index.name, index.table_name
+                ));
+                false
+            }
+        });
+    };
+    hold_back(&mut diff.drop_indexes, &mut notes);
+    for alter in &mut diff.alter_models {
+        hold_back(&mut alter.drop_indexes, &mut notes);
     }
     for name in std::mem::take(&mut diff.drop_enums) {
         notes.push(format!("Drop enum \"{name}\""));
@@ -2141,12 +2202,6 @@ fn strip_destructive(diff: &mut prax_migrate::SchemaDiff) -> Vec<String> {
         for column in std::mem::take(&mut alter.drop_fields) {
             notes.push(format!(
                 "Drop column \"{column}\" from table \"{}\"",
-                alter.table_name
-            ));
-        }
-        for fk in std::mem::take(&mut alter.drop_foreign_keys) {
-            notes.push(format!(
-                "Drop foreign key \"{fk}\" on table \"{}\"",
                 alter.table_name
             ));
         }
@@ -2554,11 +2609,10 @@ mod tests {
     }
 
     #[test]
-    fn destructive_emits_fk_drops_stripped_by_default() {
+    fn fk_and_index_drops_are_not_destructive() {
         // Source declares an FK and a named index that the target drops.
-        // Additive-only must strip the FK's DROP CONSTRAINT but keep the
-        // DROP INDEX (an index holds no data, and the down recreates it);
-        // --allow-destructive must emit both.
+        // Neither holds data: additive-only keeps both drops, and the down
+        // adds them back (the foreign key last, as it was dropped first).
         let source = parse(
             r#"
             model User {
@@ -2595,17 +2649,19 @@ mod tests {
             generate_migration_sql(&target, Some(source.clone().into()), &pg_config(), false)
                 .unwrap();
         let up = statements_only(&additive.sql);
-        assert!(
-            !up.contains("DROP CONSTRAINT"),
-            "additive-only must strip the FK drop: {}",
-            additive.sql
+        assert_eq!(
+            up.trim(),
+            "ALTER TABLE \"posts\" DROP CONSTRAINT IF EXISTS \"post_author_fk\";\n\n\
+             DROP INDEX IF EXISTS \"post_title_idx\";"
         );
-        assert_eq!(up.trim(), "DROP INDEX IF EXISTS \"post_title_idx\";");
+        assert!(additive.skipped.is_empty(), "{:?}", additive.skipped);
         assert_eq!(
             additive.down_sql.as_deref(),
             Some(
                 "-- Down migration generated by Prax\n\n\
-                 CREATE INDEX \"post_title_idx\" ON \"posts\"(\"title\");\n"
+                 CREATE INDEX \"post_title_idx\" ON \"posts\"(\"title\");\n\n\
+                 ALTER TABLE \"posts\" ADD CONSTRAINT \"post_author_fk\" FOREIGN KEY \
+                 (\"author_id\") REFERENCES \"users\" (\"id\");\n"
             )
         );
 
@@ -2633,7 +2689,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        strip_destructive(&mut diff);
+        strip_destructive(&mut diff, None);
         // With only drops, the procedure diff is emptied and cleared entirely.
         assert!(
             diff.procedures.is_none(),
@@ -2895,6 +2951,59 @@ mod tests {
         assert!(!sql.contains("CREATE EXTENSION"), "sql: {sql}");
     }
 
+    fn foreign_key(name: &str) -> prax_migrate::ForeignKeyDiff {
+        prax_migrate::ForeignKeyDiff {
+            constraint_name: name.into(),
+            columns: vec!["c".into()],
+            referenced_table: "t".into(),
+            referenced_columns: vec!["id".into()],
+            on_delete: None,
+            on_update: None,
+        }
+    }
+
+    /// A table kept (its drop held back) keeps its foreign keys, so the
+    /// unique one of them references is not dropped either; the note
+    /// names both. The same drop goes ahead with --allow-destructive.
+    #[test]
+    fn a_unique_a_kept_table_references_is_held_back() {
+        let source = parse(
+            "model Org {\n  id Int @id @auto\n  code String @unique\n  members Member[]\n}\n\
+             model Member {\n  id Int @id @auto\n  orgCode String\n  \
+             org Org @relation(fields: [orgCode], references: [code], map: \"member_org_fk\")\n}\n",
+        );
+        let target = parse("model Org {\n  id Int @id @auto\n  code String\n}\n");
+        let mut diff = prax_migrate::SchemaDiffer::new(target.clone())
+            .with_source(source.clone())
+            .diff()
+            .unwrap();
+        assert_eq!(diff.alter_models[0].drop_indexes[0].name, "Org_code_key");
+        let notes = strip_destructive(&mut diff, Some(&source));
+        assert!(
+            diff.alter_models.iter().all(|a| a.drop_indexes.is_empty()),
+            "{diff:?}"
+        );
+        assert!(
+            notes.contains(&"Drop table \"Member\"".to_string()),
+            "{notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("\"Org_code_key\"")
+                && n.contains("\"member_org_fk\"")
+                && n.contains("\"Member\"")),
+            "{notes:?}"
+        );
+
+        // A unique no kept table references is dropped as before.
+        let source = parse("model Org {\n  id Int @id @auto\n  code String @unique\n}\n");
+        let mut diff = prax_migrate::SchemaDiffer::new(target)
+            .with_source(source.clone())
+            .diff()
+            .unwrap();
+        strip_destructive(&mut diff, Some(&source));
+        assert_eq!(diff.alter_models[0].drop_indexes[0].name, "Org_code_key");
+    }
+
     #[test]
     fn strip_destructive_clears_all_drop_channels() {
         use prax_migrate::{EnumAlterDiff, ModelAlterDiff, SchemaDiff};
@@ -2923,22 +3032,25 @@ mod tests {
                 change_indexes: Vec::new(),
                 rename_indexes: Vec::new(),
                 add_foreign_keys: Vec::new(),
-                drop_foreign_keys: vec!["fk_old".into()],
+                drop_foreign_keys: vec![foreign_key("fk_old")],
             }],
             ..Default::default()
         };
 
-        strip_destructive(&mut diff);
+        strip_destructive(&mut diff, None);
 
         assert!(diff.drop_models.is_empty());
         assert!(diff.drop_enums.is_empty());
         assert!(diff.drop_views.is_empty());
         assert!(diff.drop_extensions.is_empty());
-        // Of the alter_model's drops only the index drop, which loses no
-        // data, is left.
+        // Of the alter_model's drops only the index and foreign key drops,
+        // which lose no data, are left.
         assert_eq!(diff.alter_models.len(), 1);
         assert!(diff.alter_models[0].drop_fields.is_empty());
-        assert!(diff.alter_models[0].drop_foreign_keys.is_empty());
+        assert_eq!(
+            diff.alter_models[0].drop_foreign_keys[0].constraint_name,
+            "fk_old"
+        );
         assert_eq!(diff.alter_models[0].drop_indexes[0].name, "idx_old");
         // The alter_enum had only removals -> pruned entirely.
         assert!(diff.alter_enums.is_empty());
@@ -3071,7 +3183,7 @@ mod tests {
                 change_indexes: Vec::new(),
                 rename_indexes: Vec::new(),
                 add_foreign_keys: Vec::new(),
-                drop_foreign_keys: vec!["fk".into()],
+                drop_foreign_keys: vec![foreign_key("fk")],
             }],
             procedures: Some(ProcedureDiff {
                 drop: vec!["p".into()],
@@ -3080,10 +3192,12 @@ mod tests {
             }),
             ..Default::default()
         };
-        let notes = strip_destructive(&mut diff);
-        // Index drops lose no data (and roll back): they stay.
+        let notes = strip_destructive(&mut diff, None);
+        // Index and foreign key drops lose no data (and roll back): they
+        // stay.
         assert_eq!(diff.drop_indexes.len(), 1);
         assert_eq!(diff.alter_models[0].drop_indexes.len(), 1);
+        assert_eq!(diff.alter_models[0].drop_foreign_keys.len(), 1);
         assert_eq!(
             notes,
             vec![
@@ -3092,7 +3206,6 @@ mod tests {
                 "Drop view \"v\"",
                 "Drop extension \"x\"",
                 "Drop column \"c\" from table \"t2\"",
-                "Drop foreign key \"fk\" on table \"t2\"",
                 "Remove value \"val\" from enum \"e2\"",
                 "Drop procedure \"p\"",
                 "Drop trigger \"tr\"",

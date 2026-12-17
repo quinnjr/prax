@@ -191,7 +191,7 @@ pub use dialect::{MigrationDialect, SqlBackend, SqlDialect};
 pub use diff::{
     EnumAlterDiff, EnumDiff, ExtensionDiff, FieldAlterDiff, FieldDiff, ForeignKeyDiff, IndexChange,
     IndexDiff, ModelAlterDiff, ModelDiff, SchemaDiff, SchemaDiffer, UniqueConstraint, ViewDiff,
-    extensions_created_by, index_name_conflicts, relation_reference_problems,
+    extensions_created_by, foreign_keys_of, index_name_conflicts, relation_reference_problems,
 };
 pub use engine::{
     DevResult, MigrationConfig, MigrationEngine, MigrationPlan, MigrationResult, MigrationStatus,

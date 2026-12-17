@@ -4781,6 +4781,116 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A relation and the `@unique` it references removed together: the
+    /// foreign key drop is not destructive (nor is the unique's), so `dev`
+    /// without `--allow-destructive` drops both, foreign key first; the
+    /// next `dev` is a no-op, and rollback restores both. Removing only
+    /// the `@unique` is a schema error (exit 3) naming the relation.
+    #[tokio::test]
+    async fn a_relation_and_its_unique_drop_without_allow_destructive() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let with_both = "model Org {\n  id      Int      @id @auto\n  slug    String   @unique\n  \
+             members Member[]\n}\n\n\
+             model Member {\n  id      Int    @id @auto\n  orgSlug String\n  \
+             org     Org    @relation(fields: [orgSlug], references: [slug], map: \"member_org_fk\")\n}\n";
+        p.schema_file(with_both);
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let constraints = || async {
+            p.client()
+                .await
+                .query(
+                    "SELECT conname::text, contype::text FROM pg_constraint \
+                     WHERE connamespace = $1::text::regnamespace AND contype IN ('u', 'f') \
+                     ORDER BY 1",
+                    &[&p.schema],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+                .collect::<Vec<_>>()
+        };
+        let both = vec![
+            ("Org_slug_key".to_string(), "u".to_string()),
+            ("member_org_fk".to_string(), "f".to_string()),
+        ];
+        assert_eq!(constraints().await, both);
+
+        // Only the @unique removed: the relation still references slug.
+        p.schema_file(&with_both.replace("String   @unique", "String"));
+        p.prax(&["migrate", "dev", "--name", "half", "--skip-seed"])
+            .assert()
+            .code(3)
+            .stderr(predicate::str::contains(
+                "relation Member.org references Org.slug",
+            ));
+        assert_eq!(p.migration_dirs().len(), 1);
+
+        p.schema_file(
+            "model Org {\n  id   Int    @id @auto\n  slug String\n}\n\n\
+             model Member {\n  id      Int    @id @auto\n  orgSlug String\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "unrelate", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("SKIPPED").not());
+        assert!(constraints().await.is_empty());
+        dev_no_op(&p);
+        assert_eq!(p.migration_dirs().len(), 2);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(constraints().await, both);
+        p.teardown().await;
+    }
+
+    /// A table whose drop is held back (no `--allow-destructive`) keeps
+    /// its foreign key, so the unique it references is held back too:
+    /// `dev` writes nothing rather than a migration that fails on the
+    /// dependency; with the flag, both go.
+    #[tokio::test]
+    async fn a_unique_a_kept_table_references_is_held_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(
+            "model Org {\n  id      Int      @id @auto\n  code    String   @unique\n  \
+             members Member[]\n}\n\n\
+             model Member {\n  id      Int    @id @auto\n  orgCode String\n  \
+             org     Org    @relation(fields: [orgCode], references: [code], map: \"member_org_fk\")\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file("model Org {\n  id   Int    @id @auto\n  code String\n}\n");
+        p.prax(&["migrate", "dev", "--name", "drop", "--skip-seed"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("Drop table \"Member\"").and(
+                predicate::str::contains(
+                    "Drop unique index \"Org_code_key\" on table \"Org\" (foreign key \
+                     \"member_org_fk\" of table \"Member\"",
+                ),
+            ))
+            .stderr(predicate::str::contains(
+                "2 changes need --allow-destructive",
+            ));
+        assert_eq!(p.migration_dirs().len(), 1);
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "drop",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// One `dev` adds `slug @unique` to an existing `Org` and a new
     /// `Member` referencing it: the foreign key is added after the unique,
     /// the next `dev` is a no-op, and rollback undoes it all.
