@@ -420,6 +420,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   adds every foreign key last, after column adds and index/unique creates
   (the down drops them first).
 
+- **migrate**: `ModelAlterDiff` gains `rename_foreign_keys:
+  Vec<ForeignKeyRename>` and `primary_key: Option<PrimaryKeyChange>`, and
+  `ModelDiff` gains `primary_key_name: Option<String>`
+  (`ForeignKeyRename`, `PrimaryKeyChange` and `PrimaryKeyDiff` are new).
+  `SchemaDiffer::diff` fails on a schema with an explicit PostgreSQL name
+  over 63 bytes (see `identifier_length_problems`).
+
 ### Added
 
 - **migrate**: `relation_reference_problems` and `foreign_keys_of` are
@@ -712,6 +719,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **cli**: `prax db push` is listed as not yet available (in its help, the
   CLI README and the migrations docs), and its error points at `prax migrate
   dev` instead of external tools.
+
+- **migrate**: foreign keys are diffed on their whole definition (columns,
+  referenced table and columns, `onDelete`/`onUpdate`, `NoAction` being the
+  same as none): a changed one is dropped and added, reversibly, and one the
+  database has under another name is renamed (`RENAME CONSTRAINT` on
+  PostgreSQL) instead of recreated.
+- **migrate**: primary keys are diffed: a moved key is dropped and added in
+  one `dev` (foreign keys that reference it are dropped first and added
+  again after), a renamed one is renamed, reversibly; `@id` columns are
+  always `NOT NULL`. `dev` without `--allow-destructive` holds back a key
+  change a kept table's foreign key references.
+- **migrate**: names are compared and created as PostgreSQL keeps them (cut
+  to 63 bytes, never inside a character), so a long derived foreign key,
+  index or table name no longer changes on every `dev`. An explicit name
+  over 63 bytes is a schema error (exit code 3) from `validate`,
+  `migrate dev` and `migrate diff`, naming it and its length. Foreign key
+  and mapped primary key names are part of the name clash check.
+- **migrate**: relation references are checked on SQLite and SQL Server as
+  on PostgreSQL (a unique key or the primary key); on MySQL the referenced
+  columns need only be indexed.
+- **migrate**: dropping a partial unique index emits only `DROP INDEX`.
+- **cli**: `db pull` writes a unique index it cannot declare as it is
+  (`DESC`, a collation, storage parameters) as `@@unique(..., map:)` when a
+  foreign key references it, so the pulled schema validates.
+- **cli**: the warning for an index a schema cannot declare no longer
+  repeats its reason.
 
 ## [0.15.0] - 2026-12-12
 
