@@ -781,7 +781,9 @@ impl PgMigrator {
     /// `down.sql`, in one transaction with its `RolledBack` event.
     ///
     /// Returns the migration's id, or `None` when nothing is applied. In
-    /// dry-run mode the id is returned without running anything.
+    /// dry-run mode the id is returned without running anything. If the
+    /// advisory-lock session died before the rollback, it stops with
+    /// [`MigrationError::LockFailed`].
     pub async fn rollback_last(&self) -> MigrateResult<Option<String>> {
         self.rollback_last_with(RollbackOptions::default()).await
     }
@@ -792,7 +794,7 @@ impl PgMigrator {
         &self,
         options: RollbackOptions,
     ) -> MigrateResult<Option<String>> {
-        let _lock = self.lock().await?;
+        let lock = self.lock().await?;
         self.prepare_locked_without_adoption(!self.dry_run).await?;
         if self.dry_run && !self.store.event_log_exists().await? {
             return Ok(None);
@@ -804,12 +806,16 @@ impl PgMigrator {
         if self.dry_run {
             return Ok(Some(last.id));
         }
+        // Stop, rather than run without the lock, if its session died.
+        lock.check_alive()?;
         self.run_rollback(&file, &last.checksum, &options).await?;
         Ok(Some(last.id))
     }
 
     /// Roll back applied migrations, newest first, until `target` is the
-    /// last applied migration. `target` itself stays applied.
+    /// last applied migration. `target` itself stays applied. For a
+    /// migration renamed by a `Rename` resolution, `target` may be its
+    /// directory's id or its recorded id; returned ids are recorded ids.
     ///
     /// Everything is checked before the first rollback: `target` must be
     /// applied, and each migration in the way must have a `down.sql` and
@@ -839,6 +845,9 @@ impl PgMigrator {
             completed: Vec::new(),
             source,
         };
+        // A migration renamed by a `Rename` resolution: either id names it.
+        let target = self.recorded_id(target).await.map_err(early)?;
+        let target = target.as_str();
         let lock = self.lock().await.map_err(early)?;
         self.prepare_locked_without_adoption(!self.dry_run)
             .await

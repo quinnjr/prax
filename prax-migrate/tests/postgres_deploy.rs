@@ -1434,6 +1434,30 @@ async fn renamed_migration_follows_the_rename_mapping() {
     assert_eq!(resolved.len(), 2);
     assert!(resolved.iter().all(|e| e.migration_id == recorded_id));
 
+    // rollback_to takes either id as its target.
+    write_manifest(
+        env.dir.path(),
+        "20240201000000_after",
+        "[[steps]]\nsql = \"up.sql\"\n",
+        &[("up.sql", "SELECT 1;"), ("down.sql", "SELECT 1;")],
+    );
+    assert_eq!(migrator.deploy().await.unwrap().applied_count, 1);
+    assert_eq!(
+        migrator
+            .rollback_to(file_id, Default::default())
+            .await
+            .unwrap(),
+        vec!["20240201000000"]
+    );
+    assert!(
+        migrator
+            .rollback_to(recorded_id, Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::remove_dir_all(env.dir.path().join("20240201000000_after")).unwrap();
+
     assert_eq!(
         migrator.rollback_last().await.unwrap().as_deref(),
         Some(recorded_id)
