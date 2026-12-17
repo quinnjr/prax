@@ -749,6 +749,107 @@ pub struct ViewFieldDiff {
     pub nullable: bool,
 }
 
+/// The extensions `sql` creates (`CREATE EXTENSION [IF NOT EXISTS] name`,
+/// keywords in any case, the name quoted or not), lowercased, in the order
+/// they appear. Comments and string literals are skipped.
+///
+/// [`SchemaDiffer::with_migrated_extensions`] takes these, read from every
+/// migration file, so a declared extension is written into a migration
+/// unless an earlier one already creates it.
+#[must_use]
+pub fn extensions_created_by(sql: &str) -> Vec<String> {
+    #[derive(PartialEq)]
+    enum Token {
+        Word(String),
+        Quoted(String),
+        Other,
+    }
+    let mut tokens = Vec::new();
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_whitespace() {
+            continue;
+        }
+        if c == '-' && chars.peek() == Some(&'-') {
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut prev = ' ';
+            for c in chars.by_ref() {
+                if prev == '*' && c == '/' {
+                    break;
+                }
+                prev = c;
+            }
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            let mut text = String::new();
+            while let Some(d) = chars.next() {
+                if d == c {
+                    if chars.peek() == Some(&c) {
+                        chars.next();
+                        text.push(c);
+                        continue;
+                    }
+                    break;
+                }
+                text.push(d);
+            }
+            tokens.push(if c == '"' {
+                Token::Quoted(text)
+            } else {
+                Token::Other
+            });
+            continue;
+        }
+        if c.is_alphanumeric() || c == '_' {
+            let mut word = String::from(c);
+            while let Some(&d) = chars.peek() {
+                if d.is_alphanumeric() || d == '_' || d == '$' {
+                    word.push(d);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            tokens.push(Token::Word(word.to_ascii_lowercase()));
+            continue;
+        }
+        tokens.push(Token::Other);
+    }
+
+    let word = |t: Option<&Token>, w: &str| matches!(t, Some(Token::Word(x)) if x == w);
+    let mut names = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if word(tokens.get(i), "create") && word(tokens.get(i + 1), "extension") {
+            let mut j = i + 2;
+            if word(tokens.get(j), "if")
+                && word(tokens.get(j + 1), "not")
+                && word(tokens.get(j + 2), "exists")
+            {
+                j += 3;
+            }
+            match tokens.get(j) {
+                Some(Token::Word(name)) | Some(Token::Quoted(name)) => {
+                    names.push(name.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+            i = j;
+        }
+        i += 1;
+    }
+    names
+}
+
 /// Schema differ for comparing schemas.
 pub struct SchemaDiffer {
     /// Source schema (current database state).
@@ -757,6 +858,8 @@ pub struct SchemaDiffer {
     target: Schema,
     /// Extensions known to be installed in the database, if introspected.
     installed_extensions: Option<Vec<String>>,
+    /// Extensions the project's existing migration files create, if read.
+    migrated_extensions: Option<Vec<String>>,
     /// The database's TimescaleDB state, if introspected.
     timescale_catalog: Option<TimescaleCatalog>,
     /// The backend the diff is generated for, if known.
@@ -772,6 +875,7 @@ impl SchemaDiffer {
             source: None,
             target,
             installed_extensions: None,
+            migrated_extensions: None,
             timescale_catalog: None,
             backend: None,
             canonical: CanonicalForms::new(),
@@ -824,6 +928,22 @@ impl SchemaDiffer {
         self
     }
 
+    /// Set the extensions the project's existing migration files create
+    /// (see [`extensions_created_by`]): the files, not the database, are
+    /// then the source of truth for extensions.
+    ///
+    /// When set, [`diff`](Self::diff) adds a `create_extensions` entry for
+    /// every extension the target's datasource declares that none of
+    /// `names` is, whether or not the database has it installed, so a
+    /// database built from the migration files alone (a fresh one, or one
+    /// `migrate reset` emptied) gets it too. The installed extensions still
+    /// count as available to the columns being created.
+    #[must_use]
+    pub fn with_migrated_extensions(mut self, names: Vec<String>) -> Self {
+        self.migrated_extensions = Some(names);
+        self
+    }
+
     /// Set the database's TimescaleDB state.
     ///
     /// The catalog, not the source schema, is the source of Timescale state;
@@ -840,8 +960,10 @@ impl SchemaDiffer {
     /// Compute the diff between schemas.
     ///
     /// Extensions are create-only: every extension the target's datasource
-    /// declares that is not installed becomes a `create_extensions` entry.
-    /// "Installed" means the list passed to
+    /// declares that is not present becomes a `create_extensions` entry.
+    /// "Present" means created by the migration files, when
+    /// [`with_migrated_extensions`](Self::with_migrated_extensions) was
+    /// given; else installed: the list passed to
     /// [`with_installed_extensions`](Self::with_installed_extensions), or else
     /// the source schema's datasource `extensions`, or else nothing. Pass the
     /// installed extensions when the source is introspected, or each
@@ -884,10 +1006,23 @@ impl SchemaDiffer {
                 .collect(),
             (None, None) => HashSet::new(),
         };
+        // With the migration files read, they decide: an extension no file
+        // creates is created, installed or not.
+        let created_by_files: Option<HashSet<String>> =
+            self.migrated_extensions.as_ref().map(|names| {
+                names
+                    .iter()
+                    .map(|n| prax_schema::ast::canonical_extension_name(n).to_ascii_lowercase())
+                    .collect()
+            });
         if let Some(ds) = &self.target.datasource {
             for ext in &ds.extensions {
                 let name = prax_schema::ast::canonical_extension_name(&ext.name);
-                if !installed.contains(&name) {
+                let present = match &created_by_files {
+                    Some(files) => files.contains(&name.to_ascii_lowercase()),
+                    None => installed.contains(&name),
+                };
+                if !present {
                     result.create_extensions.push(ExtensionDiff {
                         name,
                         schema: ext.schema.as_ref().map(|s| s.to_string()),
@@ -3489,6 +3624,58 @@ mod tests {
             .diff()
             .unwrap();
         assert_eq!(create_names(&diff), vec!["timescaledb"]);
+    }
+
+    #[test]
+    fn extensions_created_by_reads_create_extension_in_any_form() {
+        let sql = "-- CREATE EXTENSION commented_out;\n\
+                   /* create extension also_not */\n\
+                   SELECT 'CREATE EXTENSION in_a_string';\n\
+                   CREATE EXTENSION IF NOT EXISTS \"vector\" SCHEMA \"public\";\n\
+                   create extension Pg_Trgm;\n\
+                   Create Extension \"uuid-ossp\" VERSION '1.1';\n\
+                   CREATE TABLE t (id int);";
+        assert_eq!(
+            extensions_created_by(sql),
+            vec!["vector", "pg_trgm", "uuid-ossp"]
+        );
+    }
+
+    #[test]
+    fn migration_files_decide_which_extensions_to_create() {
+        // Installed in the database, but no migration file creates them:
+        // they are written into the migration all the same.
+        let diff = SchemaDiffer::new(ext_schema("pg_trgm, pgvector"))
+            .with_installed_extensions(vec!["vector".into(), "pg_trgm".into()])
+            .with_migrated_extensions(Vec::new())
+            .diff()
+            .unwrap();
+        assert_eq!(create_names(&diff), vec!["pg_trgm", "vector"]);
+
+        // An earlier migration creates `vector` (any case): only pg_trgm.
+        let diff = SchemaDiffer::new(ext_schema("pg_trgm, pgvector"))
+            .with_installed_extensions(vec!["vector".into(), "pg_trgm".into()])
+            .with_migrated_extensions(vec!["VECTOR".into()])
+            .diff()
+            .unwrap();
+        assert_eq!(create_names(&diff), vec!["pg_trgm"]);
+    }
+
+    #[test]
+    fn a_migrated_extension_keeps_its_schema_and_version() {
+        let target = prax_schema::parse_schema(
+            "datasource db {\n  provider = \"postgresql\"\n  url = \"postgres://x\"\n  \
+             extensions = [vector(schema: \"ext\", version: \"0.8.0\")]\n}\n",
+        )
+        .unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_installed_extensions(vec!["vector".into()])
+            .with_migrated_extensions(Vec::new())
+            .diff()
+            .unwrap();
+        assert_eq!(diff.create_extensions.len(), 1);
+        assert_eq!(diff.create_extensions[0].schema.as_deref(), Some("ext"));
+        assert_eq!(diff.create_extensions[0].version.as_deref(), Some("0.8.0"));
     }
 
     #[test]

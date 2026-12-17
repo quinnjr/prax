@@ -77,7 +77,12 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 
     // Resolve the current database structure as the diff source (introspected),
     // or None when no database is reachable (greenfield → full-creation DDL).
-    let source = resolve_source_schema(&config, &schema).await?;
+    let source = with_migrated_extensions(
+        resolve_source_schema(&config, &schema).await?,
+        &config,
+        &migrations_dir,
+    )
+    .await?;
     let generated = generate_migration_sql(&schema, source, &config, args.allow_destructive)?;
 
     // 4. Generate migration
@@ -920,7 +925,12 @@ async fn run_diff(args: crate::cli::MigrateDiffArgs) -> CliResult<()> {
         None
     } else {
         output::step(2, 2, "Comparing schema to database...");
-        resolve_source_schema(&config, &schema).await?
+        with_migrated_extensions(
+            resolve_source_schema(&config, &schema).await?,
+            &config,
+            &migrations_dir(&cwd, &config),
+        )
+        .await?
     };
     let generated = generate_migration_sql(&schema, source, &config, args.allow_destructive)?;
     let ddl_sql = generated.statements_sql().unwrap_or_default();
@@ -1511,6 +1521,42 @@ async fn resolve_source_schema(
     Ok(Some(source))
 }
 
+/// `source` with the extensions the migration files in `dir` create
+/// ([`prax_migrate::extensions_created_by`] over every SQL step), for
+/// PostgreSQL: the files, not the database, decide which declared
+/// extensions a new migration creates, so a database built from them alone
+/// (a fresh one, or one `migrate reset` emptied) has every extension.
+async fn with_migrated_extensions(
+    source: Option<DiffSource>,
+    config: &Config,
+    dir: &Path,
+) -> CliResult<Option<DiffSource>> {
+    let Some(mut source) = source else {
+        return Ok(None);
+    };
+    if is_postgres_provider(&config.database.provider) {
+        source.migrated_extensions = Some(migrated_extensions(dir).await?);
+    }
+    Ok(Some(source))
+}
+
+/// The extensions the SQL steps of the migrations in `dir` create.
+async fn migrated_extensions(dir: &Path) -> CliResult<Vec<String>> {
+    let files = prax_migrate::MigrationFileManager::new(dir)
+        .list_migrations()
+        .await
+        .map_err(cli_migrate_error)?;
+    let mut names = Vec::new();
+    for file in &files {
+        for step in &file.steps {
+            if let prax_migrate::MigrationStep::Sql { sql, .. } = step {
+                names.extend(prax_migrate::extensions_created_by(sql));
+            }
+        }
+    }
+    Ok(names)
+}
+
 /// The introspected diff source: the database structure plus, for Postgres,
 /// the installed extensions and (when the target opts in) the TimescaleDB
 /// catalog.
@@ -1526,6 +1572,11 @@ pub struct DiffSource {
     /// PostgreSQL's form of the target's SQL expressions (`None` when not
     /// read: they are compared as written).
     pub canonical: Option<prax_migrate::CanonicalForms>,
+    /// The extensions the project's migration files create (`None` when
+    /// not read: the installed ones count instead). When read, every
+    /// declared extension none of them creates is written into the new
+    /// migration, installed or not.
+    pub migrated_extensions: Option<Vec<String>>,
 }
 
 impl From<prax_schema::ast::Schema> for DiffSource {
@@ -1534,6 +1585,7 @@ impl From<prax_schema::ast::Schema> for DiffSource {
             schema,
             catalog: None,
             canonical: None,
+            migrated_extensions: None,
         }
     }
 }
@@ -1585,6 +1637,7 @@ async fn introspect_source_schema(
                 schema: result.schema,
                 catalog,
                 canonical: None,
+                migrated_extensions: None,
             }))
         }
         // Only "no database reachable", or a backend whose introspection
@@ -1973,6 +2026,9 @@ pub fn generate_migration_sql(
         differ = differ.with_source(src.schema);
         if let Some(forms) = src.canonical {
             differ = differ.with_canonical_forms(forms);
+        }
+        if let Some(names) = src.migrated_extensions {
+            differ = differ.with_migrated_extensions(names);
         }
         if let Some(catalog) = src.catalog {
             differ = differ.with_installed_extensions(catalog.extensions);
@@ -2621,6 +2677,7 @@ mod tests {
             schema: parse(""),
             catalog: Some(ts_catalog("2.17.2")),
             canonical: None,
+            migrated_extensions: None,
         };
         let err = generate_migration_sql(&target, Some(source), &pg_config(), false).unwrap_err();
         let msg = err.to_string();
@@ -2650,6 +2707,7 @@ mod tests {
             schema: parse(""),
             catalog: Some(ts_catalog("2.17.2")),
             canonical: None,
+            migrated_extensions: None,
         };
         let msg = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_err()
@@ -2664,6 +2722,7 @@ mod tests {
             schema: parse(PLAIN_METRIC),
             catalog: Some(ts_catalog("2.17.2")),
             canonical: None,
+            migrated_extensions: None,
         };
         let generated = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -2751,6 +2810,7 @@ mod tests {
             schema: parse(PLAIN_METRIC),
             catalog: Some(hypertable_catalog()),
             canonical: None,
+            migrated_extensions: None,
         };
         let generated = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -2771,6 +2831,7 @@ mod tests {
             schema: parse(PLAIN_METRIC),
             catalog: Some(hypertable_catalog()),
             canonical: None,
+            migrated_extensions: None,
         };
         let msg = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_err()
@@ -2800,6 +2861,7 @@ mod tests {
                 timescale: None,
             }),
             canonical: None,
+            migrated_extensions: None,
         };
         let sql = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap()
@@ -2938,6 +3000,7 @@ mod tests {
             schema: parse(source_prax),
             catalog: Some(catalog),
             canonical: None,
+            migrated_extensions: None,
         };
         let generated =
             generate_migration_sql(&parse(target_prax), Some(source), &pg_config(), false).unwrap();
@@ -3048,6 +3111,7 @@ mod tests {
             schema: source_schema,
             catalog: Some(catalog),
             canonical: None,
+            migrated_extensions: None,
         };
         let generated = generate_migration_sql(&target, Some(source), &pg_config(), false).unwrap();
         assert!(!generated.has_statements, "sql: {}", generated.sql);

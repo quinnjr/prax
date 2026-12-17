@@ -3788,6 +3788,180 @@ model Doc {{
             .collect()
     }
 
+    /// A database of its own, dropped (with `FORCE`) when it goes out of
+    /// scope, even if the test panics.
+    struct ScratchDb {
+        admin_url: String,
+        name: String,
+        url: String,
+    }
+
+    impl ScratchDb {
+        async fn create(url: &str) -> Self {
+            let name = format!("prax_db_{}", uuid::Uuid::new_v4().simple());
+            let (client, conn) = tokio_postgres::connect(url, NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client
+                .batch_execute(&format!("CREATE DATABASE \"{name}\""))
+                .await
+                .unwrap();
+            let (base, query) = match url.split_once('?') {
+                Some((base, query)) => (base, format!("?{query}")),
+                None => (url, String::new()),
+            };
+            let (server, _) = base.rsplit_once('/').unwrap();
+            Self {
+                admin_url: url.to_owned(),
+                url: format!("{server}/{name}{query}"),
+                name,
+            }
+        }
+
+        async fn client(&self) -> tokio_postgres::Client {
+            let (client, conn) = tokio_postgres::connect(&self.url, NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client
+        }
+    }
+
+    impl Drop for ScratchDb {
+        fn drop(&mut self) {
+            let url = std::mem::take(&mut self.admin_url);
+            let sql = format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", self.name);
+            let _ = std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async move {
+                    if let Ok((client, conn)) = tokio_postgres::connect(&url, NoTls).await {
+                        let driver = tokio::spawn(conn);
+                        let _ = client.batch_execute(&sql).await;
+                        drop(client);
+                        let _ = driver.await;
+                    }
+                });
+            })
+            .join();
+        }
+    }
+
+    /// A project on `db` whose migrate schema is `public`, the default.
+    fn public_project(db: &ScratchDb) -> TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_key = uuid::Uuid::new_v4().as_u64_pair().0 as i64;
+        fs::write(
+            dir.path().join("prax.toml"),
+            format!(
+                "[database]\nurl = \"{}\"\n\n[migrate]\nlock_key = {lock_key}\n",
+                db.url
+            ),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("prax")).unwrap();
+        dir
+    }
+
+    fn prax_in(dir: &std::path::Path, args: &[&str]) -> Command {
+        let mut cmd = prax_cmd();
+        cmd.current_dir(dir).env_remove("DATABASE_URL").args(args);
+        cmd
+    }
+
+    /// The datasource's extensions are written into the migration even when
+    /// the development database already has them (installed by hand), so
+    /// `migrate reset` (which drops the schema, and the extensions in it)
+    /// and a fresh database rebuild from the files alone; once a migration
+    /// creates them, later ones do not again.
+    #[tokio::test]
+    async fn declared_extensions_are_written_even_when_installed() {
+        let Some(url) = e2e_url() else { return };
+        let dev_db = ScratchDb::create(&url).await;
+        dev_db
+            .client()
+            .await
+            .batch_execute("CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;")
+            .await
+            .unwrap();
+        let dir = public_project(&dev_db);
+        let schema = include_str!("docs_index_examples.prax");
+        fs::write(dir.path().join("prax/schema.prax"), schema).unwrap();
+        prax_in(
+            dir.path(),
+            &["migrate", "dev", "--name", "init", "--skip-seed"],
+        )
+        .assert()
+        .success();
+        let migrations = dir.path().join("prax/migrations");
+        let mut dirs: Vec<_> = fs::read_dir(&migrations)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        dirs.sort();
+        let up = fs::read_to_string(dirs[0].join("up.sql")).unwrap();
+        assert!(
+            up.contains("CREATE EXTENSION IF NOT EXISTS \"pg_trgm\""),
+            "{up}"
+        );
+        assert!(
+            up.contains("CREATE EXTENSION IF NOT EXISTS \"vector\""),
+            "{up}"
+        );
+        let first_use = up.find("CREATE TABLE").unwrap();
+        assert!(up.find("\"vector\"").unwrap() < first_use, "{up}");
+
+        prax_in(dir.path(), &["migrate", "reset", "--force"])
+            .assert()
+            .success();
+
+        // Already created by the first migration: not again.
+        fs::write(
+            dir.path().join("prax/schema.prax"),
+            format!("{schema}\nmodel Extra {{\n    id Int @id @auto\n}}\n"),
+        )
+        .unwrap();
+        prax_in(
+            dir.path(),
+            &["migrate", "dev", "--name", "extra", "--skip-seed"],
+        )
+        .assert()
+        .success();
+        let mut dirs: Vec<_> = fs::read_dir(&migrations)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        dirs.sort();
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        let up = fs::read_to_string(dirs[1].join("up.sql")).unwrap();
+        assert!(!up.contains("CREATE EXTENSION"), "{up}");
+        assert!(up.contains("CREATE TABLE \"Extra\""), "{up}");
+
+        // A fresh database deploys from the files.
+        let fresh = ScratchDb::create(&url).await;
+        let config = fs::read_to_string(dir.path().join("prax.toml")).unwrap();
+        fs::write(
+            dir.path().join("prax.toml"),
+            config.replace(&dev_db.url, &fresh.url),
+        )
+        .unwrap();
+        prax_in(dir.path(), &["migrate", "deploy"])
+            .assert()
+            .success();
+        let installed: Vec<String> = fresh
+            .client()
+            .await
+            .query("SELECT extname::text FROM pg_extension ORDER BY 1", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert!(installed.contains(&"vector".to_string()), "{installed:?}");
+        assert!(installed.contains(&"pg_trgm".to_string()), "{installed:?}");
+    }
+
     /// The docs' index examples (`docs/src/pages/schema/attributes.astro`:
     /// `SearchDocument`, `Document`, `ImageSearch`, `AdvancedSearch`,
     /// verbatim) are created and converge: two indexes on one column (a
