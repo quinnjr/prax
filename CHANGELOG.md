@@ -126,6 +126,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   table is always `_prax_migrations`). Any other value is now a
   configuration error naming the fixed table; `prax init` no longer writes
   the key, and its `[migrate]` table documents every key in comments.
+- **query**: new `postgres_column_type(data_type, udt_name)` turns
+  PostgreSQL's array udt names (`_int4`, `_Role`) into `element[]`, so
+  `normalize_type` reads an array column as an array of its element
+  (user-defined element names keep their case); `prax db pull` uses it, so
+  array columns come out as `Int[]` instead of `Unsupported<_int4>`. The
+  unreachable `[]` branch inside the PostgreSQL built-in mapping is gone.
 - **migrate**: ids an operator types (`PgMigrator::resolve`,
   `accept_checksum`, `rollback_to`, `history_of`; `prax migrate resolve`,
   `rollback --to`, `history --migration`) are matched by full directory

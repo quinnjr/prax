@@ -14,7 +14,7 @@ use prax_query::introspection::{DatabaseSchema, RenderExtras, generate_prax_sche
 ))]
 use prax_query::introspection::{
     ColumnInfo, ForeignKeyInfo, IndexColumn, IndexInfo, ReferentialAction, SortOrder, TableInfo,
-    normalize_type, queries,
+    normalize_type, postgres_column_type, queries,
 };
 // `ViewInfo` is only constructed by the PostgreSQL introspector (the other
 // backends build views differently or not at all); `EnumInfo`/`NormalizedType`
@@ -828,9 +828,10 @@ pub mod postgres {
                     let comment: Option<String> = col_row.try_get(8).ok();
                     let auto_increment: bool = col_row.try_get(9).unwrap_or(false);
 
+                    // An array's udt name is `_element`.
                     let normalized = normalize_type(
                         DatabaseType::PostgreSQL,
-                        &udt_name,
+                        &postgres_column_type(&data_type, &udt_name),
                         max_length,
                         precision,
                         scale,

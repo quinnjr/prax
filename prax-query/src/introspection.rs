@@ -731,6 +731,18 @@ pub mod queries {
 // Type Mapping
 // ============================================================================
 
+/// The type name to pass to [`normalize_type`] for a PostgreSQL column read
+/// from `information_schema.columns`: its `udt_name`, except that an array
+/// column (`data_type = "ARRAY"`), whose udt name is the element type's
+/// prefixed with `_` (`_int4`, `_Role`), becomes `element[]` (`int4[]`,
+/// `Role[]`), which `normalize_type` reads as an array of the element.
+pub fn postgres_column_type(data_type: &str, udt_name: &str) -> String {
+    match udt_name.strip_prefix('_') {
+        Some(element) if data_type.eq_ignore_ascii_case("ARRAY") => format!("{element}[]"),
+        _ => udt_name.to_string(),
+    }
+}
+
 /// Map database types to normalized types.
 ///
 /// ⚠️ MySQL `enum(...)` columns are NOT resolved here: synthesizing the
@@ -754,6 +766,8 @@ pub fn normalize_type(
 
     match db_type {
         DatabaseType::PostgreSQL => {
+            // `element[]`: see `postgres_column_type` for the `_element`
+            // udt names `information_schema` reports for arrays.
             if let Some(element) = type_name.strip_suffix("[]") {
                 let element = normalize_type(db_type, element, None, None, None);
                 return NormalizedType::Array(Box::new(element));
@@ -803,10 +817,7 @@ fn normalize_postgres_type(
         }
         "json" | "jsonb" => NormalizedType::Json,
         "uuid" => NormalizedType::Uuid,
-        t if t.ends_with("[]") => {
-            let inner = normalize_postgres_type(&t[..t.len() - 2], None, None, None);
-            NormalizedType::Array(Box::new(inner))
-        }
+        // `element[]` is handled by `normalize_type` before this.
         t => NormalizedType::Unknown(t.to_string()),
     }
 }
@@ -1688,6 +1699,49 @@ mod tests {
         assert_eq!(
             normalize_type(DatabaseType::PostgreSQL, "INT4", None, None, None),
             NormalizedType::Int
+        );
+    }
+
+    /// PostgreSQL reports an array column as `data_type = "ARRAY"` with the
+    /// array type's udt name, the element's name prefixed by `_` (`_int4`,
+    /// `_Role`): it normalizes to an array of the element, user-defined
+    /// element names keeping their case. A user-defined type whose own name
+    /// starts with `_` is not an array.
+    #[test]
+    fn test_postgres_array_udt_names_normalize_to_arrays() {
+        let normalize = |data_type: &str, udt: &str| {
+            normalize_type(
+                DatabaseType::PostgreSQL,
+                &postgres_column_type(data_type, udt),
+                None,
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            normalize("ARRAY", "_int4"),
+            NormalizedType::Array(Box::new(NormalizedType::Int))
+        );
+        assert_eq!(
+            normalize("ARRAY", "_text"),
+            NormalizedType::Array(Box::new(NormalizedType::Text))
+        );
+        assert_eq!(
+            normalize("ARRAY", "_Role"),
+            NormalizedType::Array(Box::new(NormalizedType::Unknown("Role".to_string())))
+        );
+        assert_eq!(
+            normalize("ARRAY", "__status"),
+            NormalizedType::Array(Box::new(NormalizedType::Unknown("_status".to_string())))
+        );
+        assert_eq!(
+            normalize("USER-DEFINED", "_status"),
+            NormalizedType::Unknown("_status".to_string())
+        );
+        assert_eq!(normalize("integer", "int4"), NormalizedType::Int);
+        assert_eq!(
+            NormalizedType::Array(Box::new(NormalizedType::Int)).to_prax_type(),
+            "Int[]"
         );
     }
 
