@@ -83,6 +83,7 @@ pub struct ShadowConfig {
 /// How long [`ShadowDatabase`]'s `Drop` waits for its auto-cleanup
 /// (connect plus `DROP DATABASE`): 10 seconds, independent of
 /// [`ShadowConfig::timeout_seconds`] (1 second in this crate's unit tests).
+#[cfg(feature = "postgres")]
 const DROP_CLEANUP_TIMEOUT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_secs(1)
 } else {
