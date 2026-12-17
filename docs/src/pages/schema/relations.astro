@@ -531,6 +531,18 @@ model Order {
             </tbody>
           </table>
         </div>
+        <h3 class="text-xl font-semibold mt-8 mb-3">Deferrable foreign keys (PostgreSQL)</h3>
+        <p class="text-muted mb-4">
+          A schema cannot declare when a foreign key is checked: prax creates foreign keys
+          <code>NOT DEFERRABLE</code>. One made <code>DEFERRABLE</code> (or
+          <code>DEFERRABLE INITIALLY DEFERRED</code>) by hand, for example with
+          <code>ALTER TABLE ... ALTER CONSTRAINT ... DEFERRABLE</code> in a migration of your own, is
+          left as it is. <code>prax migrate dev</code> reads it from the database, and when it must
+          drop and add the foreign key again (a changed <code>onDelete</code> or
+          <code>onUpdate</code>, or a primary key it references that moves) it adds it back with the
+          same deferral; rollback restores it as it was. Deferral is not compared, so changing it
+          is never a migration prax writes, and <code>prax db pull</code> does not show it.
+        </p>
       </section>
 
       <!-- Composite Relations -->

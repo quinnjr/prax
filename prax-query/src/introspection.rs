@@ -207,6 +207,13 @@ pub struct ForeignKeyInfo {
     pub on_delete: ReferentialAction,
     /// ON UPDATE action.
     pub on_update: ReferentialAction,
+    /// `DEFERRABLE` (PostgreSQL): the check can be deferred to commit.
+    #[serde(default)]
+    pub deferrable: bool,
+    /// `INITIALLY DEFERRED` (PostgreSQL): the check is deferred to commit
+    /// unless a transaction says otherwise. Only with `deferrable`.
+    #[serde(default)]
+    pub initially_deferred: bool,
 }
 
 /// Referential action for foreign keys.
@@ -1762,6 +1769,7 @@ mod tests {
             referenced_columns: referenced.iter().map(|c| c.to_string()).collect(),
             on_delete: ReferentialAction::NoAction,
             on_update: ReferentialAction::NoAction,
+            ..Default::default()
         };
         let db = DatabaseSchema {
             name: "db".into(),

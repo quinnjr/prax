@@ -188,6 +188,10 @@ pub struct ConstraintInfo {
     pub on_delete: Option<String>,
     /// On update action (for foreign keys).
     pub on_update: Option<String>,
+    /// When a foreign key is checked (PostgreSQL's `DEFERRABLE`); written
+    /// on the relation as `deferrable:`, which the differ carries to the
+    /// foreign key the schema declares in its place.
+    pub deferrability: crate::diff::Deferrability,
 }
 
 /// Raw enum information from the database.
@@ -814,6 +818,13 @@ impl SchemaBuilder {
         })
         .collect();
 
+        let deferrability = fk.deferrability.as_argument().map(|value| {
+            AttributeArg::named(
+                Ident::new("deferrable", span),
+                AttributeValue::Ident(value.into()),
+                span,
+            )
+        });
         let attributes = vec![Attribute::new(
             Ident::new("relation", span),
             vec![
@@ -850,6 +861,7 @@ impl SchemaBuilder {
             ]
             .into_iter()
             .chain(actions)
+            .chain(deferrability)
             .collect(),
             span,
         )];
@@ -1879,6 +1891,7 @@ mod tests {
             referenced_columns: None,
             on_delete: None,
             on_update: None,
+            deferrability: Default::default(),
         }
     }
 
@@ -1930,6 +1943,7 @@ mod tests {
                         referenced_columns: Some(vec!["id".to_string()]),
                         on_delete: None,
                         on_update: None,
+                        deferrability: Default::default(),
                     },
                 ],
             )
@@ -2078,6 +2092,63 @@ mod tests {
             model_unique("docs_pair").get_arg("constraint"),
             Some(AttributeValue::Boolean(true))
         ));
+    }
+
+    /// A deferrable foreign key's relation carries `deferrable:` (read by
+    /// the differ, which keeps it on a foreign key it rebuilds).
+    #[test]
+    fn a_deferrable_foreign_key_is_carried_on_its_relation() {
+        let mut fk = ConstraintInfo {
+            name: "m_org".to_string(),
+            constraint_type: "FOREIGN KEY".to_string(),
+            table_name: "member".to_string(),
+            columns: vec!["org_id".to_string()],
+            referenced_table: Some("org".to_string()),
+            referenced_columns: Some(vec!["id".to_string()]),
+            on_delete: None,
+            on_update: None,
+            deferrability: crate::diff::Deferrability::Deferred,
+        };
+        let build = |fk: ConstraintInfo| {
+            SchemaBuilder::new(IntrospectionConfig::default())
+                .with_tables(vec![
+                    table("org", "BASE TABLE"),
+                    table("member", "BASE TABLE"),
+                ])
+                .with_columns("org", vec![column("id", "int4", "integer", false)])
+                .with_columns(
+                    "member",
+                    vec![
+                        column("id", "int4", "integer", false),
+                        column("org_id", "int4", "integer", false),
+                    ],
+                )
+                .with_constraints("org", vec![primary_key("org", &["id"])])
+                .with_constraints("member", vec![primary_key("member", &["id"]), fk])
+                .build()
+                .unwrap()
+                .schema
+        };
+        let schema = build(fk.clone());
+        let relation = schema
+            .get_model("Member")
+            .and_then(|m| m.get_field("org"))
+            .and_then(|f| f.get_attribute("relation"))
+            .unwrap()
+            .clone();
+        assert!(matches!(
+            relation.get_arg("deferrable"),
+            Some(AttributeValue::Ident(v)) if v.as_str() == "Deferred"
+        ));
+        fk.deferrability = crate::diff::Deferrability::NotDeferrable;
+        let schema = build(fk);
+        let relation = schema
+            .get_model("Member")
+            .and_then(|m| m.get_field("org"))
+            .and_then(|f| f.get_attribute("relation"))
+            .unwrap()
+            .clone();
+        assert!(relation.get_arg("deferrable").is_none());
     }
 
     /// A composite primary key is the model's `@@id` (its fields are not
@@ -2367,6 +2438,7 @@ mod tests {
                         referenced_columns: Some(vec!["id".to_string()]),
                         on_delete: None,
                         on_update: None,
+                        deferrability: Default::default(),
                     },
                 ],
             );

@@ -4952,6 +4952,104 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A foreign key made `DEFERRABLE INITIALLY DEFERRED` by hand (a
+    /// schema cannot declare it) keeps that when `dev` rebuilds it for a
+    /// changed `onDelete`, and rollback restores it as it was, deferral
+    /// included.
+    #[tokio::test]
+    async fn a_rebuilt_foreign_key_keeps_its_deferral() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |action: &str| {
+            format!(
+                "model Org {{\n  id      Int      @id @auto\n  members Member[]\n}}\n\n\
+                 model Member {{\n  id    Int  @id @auto\n  orgId Int?\n  \
+                 org   Org? @relation(fields: [orgId], references: [id], onDelete: {action}, \
+                 map: \"member_org_fk\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema("Cascade"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "ALTER TABLE \"{}\".\"Member\" ALTER CONSTRAINT member_org_fk \
+                 DEFERRABLE INITIALLY DEFERRED",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let deferred = vec![(
+            "member_org_fk".to_string(),
+            "FOREIGN KEY (\"orgId\") REFERENCES \"Org\"(id) ON DELETE CASCADE \
+             DEFERRABLE INITIALLY DEFERRED"
+                .to_string(),
+        )];
+        assert_eq!(foreign_key_defs(&p).await, deferred);
+        dev_no_op(&p);
+
+        p.schema_file(&schema("SetNull"));
+        p.prax(&["migrate", "dev", "--name", "set_null", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(
+            foreign_key_defs(&p).await,
+            vec![(
+                "member_org_fk".to_string(),
+                "FOREIGN KEY (\"orgId\") REFERENCES \"Org\"(id) ON DELETE SET NULL \
+                 DEFERRABLE INITIALLY DEFERRED"
+                    .to_string(),
+            )]
+        );
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(foreign_key_defs(&p).await, deferred);
+        p.teardown().await;
+    }
+
+    /// A `DEFERRABLE` foreign key that references a primary key that moves
+    /// is dropped and added again `DEFERRABLE`, and rollback keeps it so.
+    #[tokio::test]
+    async fn a_foreign_key_rebuilt_for_a_moved_primary_key_keeps_its_deferral() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let member = "model Member {\n  id    Int @id @auto\n  orgId Int\n  \
+                      org   Org @relation(fields: [orgId], references: [id], map: \"member_org_fk\")\n}\n";
+        p.schema_file(&format!(
+            "model Org {{\n  id      Int      @id @auto\n  members Member[]\n}}\n\n{member}"
+        ));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "ALTER TABLE \"{}\".\"Member\" ALTER CONSTRAINT member_org_fk DEFERRABLE",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let fk = vec![(
+            "member_org_fk".to_string(),
+            "FOREIGN KEY (\"orgId\") REFERENCES \"Org\"(id) DEFERRABLE".to_string(),
+        )];
+        assert_eq!(foreign_key_defs(&p).await, fk);
+        p.schema_file(&format!(
+            "model Org {{\n  id      Int      @unique @auto\n  \
+             uid     String   @id @default(uuid())\n  members Member[]\n}}\n\n{member}"
+        ));
+        p.prax(&["migrate", "dev", "--name", "uid", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(foreign_key_defs(&p).await, fk);
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(foreign_key_defs(&p).await, fk);
+        p.teardown().await;
+    }
+
     /// A database built from raw SQL names its foreign keys
     /// `<table>_<column>_fkey`: a schema relation with the same definition
     /// renames it to the schema's name (not a drop and add); the next

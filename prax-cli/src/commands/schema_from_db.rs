@@ -232,6 +232,7 @@ fn map_constraints(table: &TableInfo) -> Vec<ConstraintInfo> {
             referenced_columns: None,
             on_delete: None,
             on_update: None,
+            deferrability: Default::default(),
         });
     }
 
@@ -245,6 +246,7 @@ fn map_constraints(table: &TableInfo) -> Vec<ConstraintInfo> {
             referenced_columns: None,
             on_delete: None,
             on_update: None,
+            deferrability: Default::default(),
         });
     }
 
@@ -268,6 +270,10 @@ fn map_foreign_key(fk: &ForeignKeyInfo, table_name: &str) -> ConstraintInfo {
         referenced_columns: Some(fk.referenced_columns.clone()),
         on_delete: referential_action_sql(fk.on_delete),
         on_update: referential_action_sql(fk.on_update),
+        deferrability: prax_migrate::Deferrability::from_flags(
+            fk.deferrable,
+            fk.initially_deferred,
+        ),
     }
 }
 
@@ -542,6 +548,8 @@ mod tests {
                         referenced_columns: vec!["id".to_string()],
                         on_delete: ReferentialAction::Cascade,
                         on_update: ReferentialAction::NoAction,
+                        deferrable: false,
+                        initially_deferred: false,
                     }],
                     ..Default::default()
                 },
@@ -865,6 +873,8 @@ mod tests {
                         referenced_columns: vec!["id".to_string()],
                         on_delete: ReferentialAction::NoAction,
                         on_update: ReferentialAction::NoAction,
+                        deferrable: false,
+                        initially_deferred: false,
                     }],
                     ..Default::default()
                 },
@@ -1496,6 +1506,8 @@ mod tests {
                         referenced_columns: vec!["code".to_string()],
                         on_delete: ReferentialAction::NoAction,
                         on_update: ReferentialAction::NoAction,
+                        deferrable: false,
+                        initially_deferred: false,
                     }],
                     ..Default::default()
                 },

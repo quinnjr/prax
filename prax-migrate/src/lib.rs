@@ -189,10 +189,11 @@ pub use cql::{
 };
 pub use dialect::{MigrationDialect, SqlBackend, SqlDialect};
 pub use diff::{
-    EnumAlterDiff, EnumDiff, ExtensionDiff, FieldAlterDiff, FieldDiff, ForeignKeyDiff,
-    ForeignKeyRename, IndexChange, IndexDiff, ModelAlterDiff, ModelDiff, PrimaryKeyChange,
-    PrimaryKeyDiff, SchemaDiff, SchemaDiffer, UniqueConstraint, ViewDiff, extensions_created_by,
-    foreign_keys_of, identifier_length_problems, index_name_conflicts, relation_reference_problems,
+    Deferrability, EnumAlterDiff, EnumDiff, ExtensionDiff, FieldAlterDiff, FieldDiff,
+    ForeignKeyDiff, ForeignKeyRename, IndexChange, IndexDiff, ModelAlterDiff, ModelDiff,
+    PrimaryKeyChange, PrimaryKeyDiff, SchemaDiff, SchemaDiffer, UniqueConstraint, ViewDiff,
+    extensions_created_by, foreign_keys_of, identifier_length_problems, index_name_conflicts,
+    relation_reference_problems,
 };
 pub use engine::{
     DevResult, MigrationConfig, MigrationEngine, MigrationPlan, MigrationResult, MigrationStatus,

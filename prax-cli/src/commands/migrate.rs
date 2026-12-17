@@ -3056,6 +3056,7 @@ mod tests {
             referenced_columns: vec!["id".into()],
             on_delete: None,
             on_update: None,
+            deferrability: Default::default(),
         }
     }
 

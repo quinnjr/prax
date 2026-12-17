@@ -403,6 +403,7 @@ fn test_duckdb_foreign_key_unenforced_warning() {
             referenced_columns: vec!["id".to_string()],
             on_delete: Some("CASCADE".to_string()),
             on_update: None,
+            deferrability: Default::default(),
         }],
         drop_foreign_keys: vec![],
         rename_foreign_keys: Vec::new(),

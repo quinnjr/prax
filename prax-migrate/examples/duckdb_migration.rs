@@ -329,6 +329,7 @@ fn example_warnings(generator: &DuckDbSqlGenerator) {
             referenced_columns: vec!["id".to_string()],
             on_delete: Some("SET NULL".to_string()),
             on_update: None,
+            deferrability: Default::default(),
         }],
         drop_foreign_keys: vec![],
         rename_foreign_keys: Vec::new(),

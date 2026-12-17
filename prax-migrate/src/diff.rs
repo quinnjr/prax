@@ -460,6 +460,102 @@ pub struct ForeignKeyDiff {
     pub on_delete: Option<String>,
     /// On update action.
     pub on_update: Option<String>,
+    /// When the constraint is checked (PostgreSQL's `DEFERRABLE`). A schema
+    /// cannot declare it: it is read from the database, so a foreign key
+    /// the migration drops and adds again (a changed action, a primary key
+    /// that moves) keeps it, and the down restores it.
+    pub deferrability: Deferrability,
+}
+
+/// When a foreign key is checked: PostgreSQL's `NOT DEFERRABLE` (the
+/// default), `DEFERRABLE` (`INITIALLY IMMEDIATE`) or `DEFERRABLE INITIALLY
+/// DEFERRED`.
+///
+/// A prax schema has no attribute for it. Introspection reads it (the
+/// source's `@relation` carries it as `deferrable: Immediate` or
+/// `deferrable: Deferred`), and the differ carries it from the database's
+/// foreign key to the one the schema declares in its place: the same name,
+/// or else the same columns and referenced table and columns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Deferrability {
+    /// `NOT DEFERRABLE`: checked after each statement.
+    #[default]
+    NotDeferrable,
+    /// `DEFERRABLE INITIALLY IMMEDIATE`: checked after each statement
+    /// unless a transaction defers it (`SET CONSTRAINTS ... DEFERRED`).
+    Immediate,
+    /// `DEFERRABLE INITIALLY DEFERRED`: checked at commit.
+    Deferred,
+}
+
+impl Deferrability {
+    /// The clause PostgreSQL adds to the constraint (with a leading
+    /// space), or `""` for the default.
+    #[must_use]
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            Self::NotDeferrable => "",
+            Self::Immediate => " DEFERRABLE",
+            Self::Deferred => " DEFERRABLE INITIALLY DEFERRED",
+        }
+    }
+
+    /// From PostgreSQL's `condeferrable` and `condeferred`.
+    #[must_use]
+    pub fn from_flags(deferrable: bool, initially_deferred: bool) -> Self {
+        match (deferrable, initially_deferred) {
+            (false, _) => Self::NotDeferrable,
+            (true, false) => Self::Immediate,
+            (true, true) => Self::Deferred,
+        }
+    }
+
+    /// The value of the `deferrable:` argument introspection writes on
+    /// the source's `@relation` (`None` for the default).
+    #[must_use]
+    pub fn as_argument(self) -> Option<&'static str> {
+        match self {
+            Self::NotDeferrable => None,
+            Self::Immediate => Some("Immediate"),
+            Self::Deferred => Some("Deferred"),
+        }
+    }
+
+    /// The deferrability `@relation(deferrable: ...)` gives.
+    fn of_relation(field: &Field) -> Self {
+        let value = field
+            .get_attribute("relation")
+            .and_then(|a| a.get_arg("deferrable"));
+        match value {
+            Some(prax_schema::ast::AttributeValue::Ident(v)) if v.as_str() == "Deferred" => {
+                Self::Deferred
+            }
+            Some(prax_schema::ast::AttributeValue::Ident(v)) if v.as_str() == "Immediate" => {
+                Self::Immediate
+            }
+            _ => Self::NotDeferrable,
+        }
+    }
+}
+
+/// Give each of the schema's foreign keys (`target`) the deferrability of
+/// the database's foreign key it stands for (`source`): the one of its
+/// name, or else the one with its columns and referenced table and
+/// columns. A schema cannot declare it, so what the database has is kept.
+fn carry_deferrability(source: &[ForeignKeyDiff], target: &mut [ForeignKeyDiff]) {
+    for fk in target {
+        let same = source
+            .iter()
+            .find(|s| s.constraint_name == fk.constraint_name)
+            .or_else(|| {
+                source.iter().find(|s| {
+                    s.columns == fk.columns
+                        && s.referenced_table == fk.referenced_table
+                        && s.referenced_columns == fk.referenced_columns
+                })
+            });
+        fk.deferrability = same.map_or(Deferrability::NotDeferrable, |s| s.deferrability);
+    }
 }
 
 /// Diff for a field.
@@ -2276,7 +2372,10 @@ fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
 
     let primary_key = primary_key_columns(model);
 
-    let foreign_keys = extract_foreign_keys(model, schema);
+    // A new table's foreign keys are `NOT DEFERRABLE`: a schema cannot
+    // declare otherwise.
+    let mut foreign_keys = extract_foreign_keys(model, schema);
+    carry_deferrability(&[], &mut foreign_keys);
 
     // Extract indexes from @@index/@@unique attributes; a @@unique that
     // fits a constraint ([`IndexDiff::fits_a_constraint`]) becomes a unique
@@ -3143,6 +3242,7 @@ fn extract_foreign_keys(model: &Model, schema: &Schema) -> Vec<ForeignKeyDiff> {
             referenced_columns,
             on_delete: rel.on_delete.map(|a| a.as_str().to_string()),
             on_update: rel.on_update.map(|a| a.as_str().to_string()),
+            deferrability: Deferrability::of_relation(field),
         });
     }
 
@@ -3958,7 +4058,8 @@ fn diff_models(
     // the introspected source's PascalCase relation targets (`Users`)
     // resolve there, while the target's (`User`) resolve in the target.
     let source_fks = extract_foreign_keys(source, source_schema);
-    let target_fks = extract_foreign_keys(target, target_schema);
+    let mut target_fks = extract_foreign_keys(target, target_schema);
+    carry_deferrability(&source_fks, &mut target_fks);
     let mysql = checks.backend == Some(SqlBackend::MySql)
         || matches!(
             target_schema.datasource.as_ref().map(|d| &d.provider),
@@ -4992,6 +5093,73 @@ mod tests {
         assert_eq!(inline, vec!["f"]);
     }
 
+    /// A foreign key's deferrability, read from the database (the source's
+    /// `@relation(deferrable: ...)`), is carried to the foreign key the
+    /// schema declares in its place, so one dropped and added again keeps
+    /// it (and the down restores the database's); a new table's foreign
+    /// keys are `NOT DEFERRABLE`, as a schema cannot declare otherwise.
+    #[test]
+    fn deferrability_is_carried_from_the_database() {
+        let schema = |action: &str, extra: &str| {
+            format!(
+                "model Org {{\n  id Int @id\n  members Member[]\n}}\n\
+                 model Member {{\n  id Int @id\n  orgId Int?\n  \
+                 org Org? @relation(fields: [orgId], references: [id], onDelete: {action}, \
+                 map: \"member_org_fk\"{extra})\n}}\n"
+            )
+        };
+        let source =
+            prax_schema::parse_schema(&schema("Cascade", ", deferrable: Deferred")).unwrap();
+        let target = prax_schema::parse_schema(&schema("SetNull", "")).unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        let member = &diff.alter_models[0];
+        assert_eq!(
+            member.drop_foreign_keys[0].deferrability,
+            Deferrability::Deferred
+        );
+        assert_eq!(
+            member.add_foreign_keys[0].deferrability,
+            Deferrability::Deferred
+        );
+        let sql = crate::sql::PostgresSqlGenerator.generate(&diff);
+        assert!(
+            sql.up
+                .contains("ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED;"),
+            "{}",
+            sql.up
+        );
+        assert!(
+            sql.down
+                .contains("ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;"),
+            "{}",
+            sql.down
+        );
+
+        let created = SchemaDiffer::new(
+            prax_schema::parse_schema(&schema("Cascade", ", deferrable: Immediate")).unwrap(),
+        )
+        .diff()
+        .unwrap();
+        assert!(
+            created
+                .create_models
+                .iter()
+                .flat_map(|m| &m.foreign_keys)
+                .all(|fk| fk.deferrability == Deferrability::NotDeferrable)
+        );
+        assert_eq!(
+            Deferrability::from_flags(true, false).as_sql(),
+            " DEFERRABLE"
+        );
+        assert_eq!(
+            Deferrability::from_flags(false, true),
+            Deferrability::NotDeferrable
+        );
+    }
+
     #[test]
     fn test_composite_id_becomes_primary_key() {
         // A model-level @@id([a, b]) must produce a composite primary key in
@@ -5062,6 +5230,7 @@ mod tests {
             referenced_columns: None,
             on_delete: None,
             on_update: None,
+            deferrability: Default::default(),
         };
 
         let source = SchemaBuilder::new(IntrospectionConfig::default())
@@ -5085,6 +5254,7 @@ mod tests {
                         referenced_columns: Some(vec!["id".to_string()]),
                         on_delete: Some("CASCADE".to_string()),
                         on_update: None,
+                        deferrability: Default::default(),
                     },
                 ],
             )
@@ -5388,6 +5558,7 @@ mod tests {
                     referenced_columns: vec!["id".to_string()],
                     on_delete: None,
                     on_update: None,
+                    deferrability: Default::default(),
                 })
                 .collect(),
         }

@@ -993,7 +993,9 @@ pub mod postgres {
                     CASE c.confupdtype WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE' \
                         WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' \
                         ELSE 'NO ACTION' END AS update_rule, \
-                    t.relname::text AS table_name \
+                    t.relname::text AS table_name, \
+                    c.condeferrable AS deferrable, \
+                    c.condeferred AS initially_deferred \
                  FROM pg_constraint c \
                  JOIN pg_class t ON t.oid = c.conrelid \
                  JOIN pg_namespace n ON n.oid = t.relnamespace \
@@ -1149,6 +1151,8 @@ pub mod postgres {
                     let ref_column: String = fk_row.get(4);
                     let delete_rule: String = fk_row.get(5);
                     let update_rule: String = fk_row.get(6);
+                    let deferrable: bool = fk_row.get(8);
+                    let initially_deferred: bool = fk_row.get(9);
 
                     let fk =
                         fk_map
@@ -1161,6 +1165,8 @@ pub mod postgres {
                                 referenced_columns: Vec::new(),
                                 on_delete: ReferentialAction::from_str(&delete_rule),
                                 on_update: ReferentialAction::from_str(&update_rule),
+                                deferrable,
+                                initially_deferred,
                             });
 
                     fk.columns.push(column_name);
@@ -1764,6 +1770,8 @@ pub mod mysql {
                     on_update: ReferentialAction::from_str(
                         &json_str(row, "update_rule").unwrap_or_default(),
                     ),
+                    deferrable: false,
+                    initially_deferred: false,
                 }
             });
             if let Some(col) = json_str(row, "column_name") {
@@ -2208,6 +2216,8 @@ pub mod sqlite {
                 on_update: ReferentialAction::from_str(
                     &json_str(row, "on_update").unwrap_or_default(),
                 ),
+                deferrable: false,
+                initially_deferred: false,
             });
             if let Some(from) = json_str(row, "from") {
                 fk.columns.push(from);
@@ -2492,6 +2502,8 @@ pub mod mssql {
                             on_update: ReferentialAction::from_str(
                                 &row_str(row, "update_rule").unwrap_or_default(),
                             ),
+                            deferrable: false,
+                            initially_deferred: false,
                         }
                     });
                     if let Some(col) = row_str(row, "column_name") {

@@ -692,6 +692,7 @@ impl PostgresSqlGenerator {
         if let Some(action) = &fk.on_update {
             clause.push_str(&format!(" ON UPDATE {}", action));
         }
+        clause.push_str(fk.deferrability.as_sql());
 
         clause
     }
@@ -4073,6 +4074,7 @@ mod tests {
             referenced_columns: vec![referenced.into()],
             on_delete: Some("CASCADE".into()),
             on_update: None,
+            deferrability: Default::default(),
         }
     }
 
@@ -6068,6 +6070,7 @@ mod tests {
                     referenced_columns: vec!["id".to_string()],
                     on_delete: None,
                     on_update: None,
+                    deferrability: Default::default(),
                 })
                 .collect(),
         }
@@ -6821,6 +6824,7 @@ mod duckdb_tests {
                 referenced_columns: vec!["id".to_string()],
                 on_delete: None,
                 on_update: None,
+                deferrability: Default::default(),
             }],
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
@@ -6859,6 +6863,7 @@ mod duckdb_tests {
                 referenced_columns: vec!["id".to_string()],
                 on_delete: Some("CASCADE".to_string()),
                 on_update: None,
+                deferrability: Default::default(),
             }],
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
@@ -7113,6 +7118,7 @@ mod down_inverse_tests {
             referenced_columns: vec!["id".to_string()],
             on_delete: None,
             on_update: None,
+            deferrability: Default::default(),
         }
     }
 
