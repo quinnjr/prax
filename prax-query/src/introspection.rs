@@ -754,7 +754,18 @@ pub fn normalize_type(
 
     match db_type {
         DatabaseType::PostgreSQL => {
-            normalize_postgres_type(&type_lower, max_length, precision, scale)
+            if let Some(element) = type_name.strip_suffix("[]") {
+                let element = normalize_type(db_type, element, None, None, None);
+                return NormalizedType::Array(Box::new(element));
+            }
+            match normalize_postgres_type(&type_lower, max_length, precision, scale) {
+                // A user-defined type (enum, domain, composite) is named as
+                // Postgres stores it: `"Role"` and `role` are different
+                // types, and enums are matched by exact name. Built-in
+                // names are matched case-insensitively.
+                NormalizedType::Unknown(_) => NormalizedType::Unknown(type_name.to_string()),
+                other => other,
+            }
         }
         DatabaseType::MySQL => normalize_mysql_type(&type_lower, max_length, precision, scale),
         DatabaseType::SQLite => normalize_sqlite_type(&type_lower),
@@ -1653,6 +1664,30 @@ mod tests {
         assert_eq!(
             normalize_postgres_type("uuid", None, None, None),
             NormalizedType::Uuid
+        );
+    }
+
+    /// A user-defined Postgres type (enum, domain, composite) keeps the
+    /// case Postgres stores it in: `"Role"` and `role` are different types,
+    /// and introspected enums are matched by their exact name.
+    #[test]
+    fn test_normalize_postgres_type_keeps_user_defined_case() {
+        assert_eq!(
+            normalize_type(DatabaseType::PostgreSQL, "Role", None, None, None),
+            NormalizedType::Unknown("Role".to_string())
+        );
+        assert_eq!(
+            normalize_type(DatabaseType::PostgreSQL, "role", None, None, None),
+            NormalizedType::Unknown("role".to_string())
+        );
+        assert_eq!(
+            normalize_type(DatabaseType::PostgreSQL, "Role[]", None, None, None),
+            NormalizedType::Array(Box::new(NormalizedType::Unknown("Role".to_string())))
+        );
+        // Built-in names still match case-insensitively.
+        assert_eq!(
+            normalize_type(DatabaseType::PostgreSQL, "INT4", None, None, None),
+            NormalizedType::Int
         );
     }
 

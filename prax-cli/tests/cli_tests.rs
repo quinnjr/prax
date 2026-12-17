@@ -1381,6 +1381,40 @@ mod migrate_e2e {
         p.teardown().await;
     }
 
+    /// The schema `prax init --provider postgresql` writes.
+    fn init_example_schema() -> String {
+        let tmp = TempDir::new().unwrap();
+        prax_cmd()
+            .current_dir(tmp.path())
+            .args(["init", "example", "--yes", "--provider", "postgresql"])
+            .assert()
+            .success();
+        fs::read_to_string(tmp.path().join("example/prax/schema.prax")).unwrap()
+    }
+
+    /// `prax init`'s example schema (whose enum `Role` is created as the
+    /// mixed-case type "Role") round-trips: a second `migrate dev` with no
+    /// change creates no migration.
+    #[tokio::test]
+    async fn dev_twice_on_the_init_example_schema_is_a_no_op() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = init_example_schema();
+        assert!(schema.contains("enum Role"), "{schema}");
+        p.schema_file(&schema);
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(p.migration_dirs().len(), 1);
+        assert!(p.table_exists("users").await);
+        p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No migration created"));
+        assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+        p.teardown().await;
+    }
+
     /// `migrate dev` diffs `[migrate].schema` and never proposes to drop the
     /// event log or the adoption rename target.
     #[tokio::test]

@@ -125,6 +125,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also accepts URLs that only `PgConfig` understands,
   such as `?search_path=app`, so it connects with every URL the migration
   runtime connects with.
+- **query**: `normalize_type` keeps the case of a PostgreSQL type it does
+  not know (an enum, domain or composite type, also as an array element):
+  `NormalizedType::Unknown("Role")`, no longer `Unknown("role")`. Built-in
+  type names still match case-insensitively. `prax migrate dev` therefore
+  resolves columns of a mixed-case enum (`prax init`'s example `Role`,
+  created as `"Role"`), which it used to leave out of the diff source, so
+  every later `dev` re-added the column and failed.
 - **cli**: on PostgreSQL, `prax migrate dev` introspects `[migrate].schema`
   (default `public`) instead of always `public`, and leaves the adoption
   rename target (`[migrate.adopt].rename_to`) out of the comparison, so it

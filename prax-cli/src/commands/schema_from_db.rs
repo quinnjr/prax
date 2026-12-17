@@ -505,6 +505,51 @@ mod tests {
         assert!(matches!(&role.field_type, FieldType::Enum(_)));
     }
 
+    /// A mixed-case Postgres enum (`CREATE TYPE "Role"`, as `prax init`'s
+    /// example schema creates) resolves its columns: the udt name the
+    /// introspector reads goes through `normalize_type` with its case kept,
+    /// and matches the introspected enum `Role`.
+    #[test]
+    fn mixed_case_postgres_enum_columns_resolve() {
+        let normalized = prax_query::introspection::normalize_type(
+            prax_query::sql::DatabaseType::PostgreSQL,
+            "Role",
+            None,
+            None,
+            None,
+        );
+        let db = DatabaseSchema {
+            name: "db".to_string(),
+            schema: Some("public".to_string()),
+            tables: vec![TableInfo {
+                name: "users".to_string(),
+                columns: vec![
+                    column("id", NormalizedType::BigInt, false),
+                    column("role", normalized, false),
+                ],
+                primary_key: vec!["id".to_string()],
+                ..Default::default()
+            }],
+            enums: vec![EnumInfo {
+                name: "Role".to_string(),
+                schema: Some("public".to_string()),
+                values: vec!["ADMIN".to_string(), "USER".to_string()],
+            }],
+            ..Default::default()
+        };
+
+        let result = schema_from_database(&db, IntrospectionConfig::default()).unwrap();
+        let role_enum = result.schema.get_enum("Role").expect("Role enum");
+        assert_eq!(role_enum.database_name(), "Role");
+        let users = result.schema.get_model("Users").expect("Users model");
+        let role = users.get_field("role").expect("role column kept");
+        assert!(
+            matches!(&role.field_type, FieldType::Enum(name) if name.as_str() == "Role"),
+            "{:?}",
+            role.field_type
+        );
+    }
+
     #[test]
     fn enum_variant_needing_sanitization_pins_its_real_value_with_map() {
         let db = DatabaseSchema {
