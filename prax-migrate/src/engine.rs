@@ -1041,6 +1041,8 @@ pub(crate) fn directory_name(file: &MigrationFile) -> String {
 ///   recorded under the id and another directory has it as its own id (a
 ///   rename chain), the input is ambiguous and refused: the operator must
 ///   pass the full directory name.
+// Operator input is taken by the PostgreSQL runtime only.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
 pub(crate) fn file_for_input<'a>(
     files: &'a [MigrationFile],
     resolutions: &ResolutionConfig,
