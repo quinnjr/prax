@@ -1357,4 +1357,87 @@ mod tests {
         );
         assert_eq!(index_opclasses(&[col(None, true)]), (v(&[]), v(&[])));
     }
+
+    /// Each reason an index cannot be declared reads as one sentence in
+    /// the warning `migrate dev` prints about it.
+    #[test]
+    fn each_unmanaged_index_warning_reads_once() {
+        use prax_query::introspection::{NullsOrder, SortOrder};
+        let key = |name: &str| IndexColumn {
+            name: name.to_string(),
+            ..Default::default()
+        };
+        let index = |name: &str| IndexInfo {
+            name: name.to_string(),
+            columns: vec![key("a")],
+            index_type: Some("btree".to_string()),
+            ..Default::default()
+        };
+        let mut expression = index("t_expr");
+        expression.has_expressions = true;
+        expression.columns.clear();
+        let mut include = index("t_include");
+        include.include = vec!["b".to_string()];
+        let mut desc = index("t_desc");
+        desc.columns[0].order = SortOrder::Desc;
+        let mut nulls_first = index("t_nulls");
+        nulls_first.columns[0].nulls = NullsOrder::First;
+        let mut collated = index("t_collate");
+        collated.columns[0].collation = Some("C".to_string());
+        let mut stored = index("t_fill");
+        stored.options = vec!["fillfactor=70".to_string()];
+        let mut bloom = index("t_bloom");
+        bloom.index_type = Some("bloom".to_string());
+        let db = DatabaseSchema {
+            name: "db".to_string(),
+            schema: Some("public".to_string()),
+            tables: vec![TableInfo {
+                name: "t".to_string(),
+                columns: vec![
+                    column("a", NormalizedType::Int, false),
+                    column("b", NormalizedType::Int, false),
+                ],
+                indexes: vec![
+                    bloom,
+                    collated,
+                    desc,
+                    expression,
+                    stored,
+                    include,
+                    nulls_first,
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let warnings = postgres_schema_from_database(&db, IntrospectionConfig::default())
+            .unwrap()
+            .warnings;
+        let tail = "which a prax schema cannot declare: migrations leave it as it is";
+        assert_eq!(
+            warnings,
+            vec![
+                format!("index \"t_bloom\" on \"t\" has method `bloom`, {tail}"),
+                format!(
+                    "index \"t_collate\" on \"t\" has a column with a non-default collation, \
+                     {tail}"
+                ),
+                format!(
+                    "index \"t_desc\" on \"t\" has a column sorted DESC or NULLS FIRST, {tail}"
+                ),
+                format!("index \"t_expr\" on \"t\" has a key that is an expression, {tail}"),
+                format!(
+                    "index \"t_fill\" on \"t\" has storage parameters other than `m`, \
+                     `ef_construction` and `lists`, {tail}"
+                ),
+                format!("index \"t_include\" on \"t\" has INCLUDE columns, {tail}"),
+                format!(
+                    "index \"t_nulls\" on \"t\" has a column sorted DESC or NULLS FIRST, {tail}"
+                ),
+            ]
+        );
+        for warning in &warnings {
+            assert_eq!(warning.matches("cannot declare").count(), 1, "{warning}");
+        }
+    }
 }

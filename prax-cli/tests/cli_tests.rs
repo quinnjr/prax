@@ -5085,7 +5085,8 @@ model Thing {
                 "index \"doc_collate\" on \"Doc\" has a column with a non-default collation",
             ))
             .and(predicate::str::contains(
-                "index \"doc_fill\" on \"Doc\" has storage parameters a schema cannot declare",
+                "index \"doc_fill\" on \"Doc\" has storage parameters other than `m`, \
+                 `ef_construction` and `lists`, which a prax schema cannot declare",
             ))
         };
         for _ in 0..2 {

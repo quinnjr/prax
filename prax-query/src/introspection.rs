@@ -310,7 +310,7 @@ impl IndexInfo {
         } else if self.columns.iter().any(|c| c.collation.is_some()) {
             Some("a column with a non-default collation")
         } else if !self.options.iter().all(declarable) {
-            Some("storage parameters a schema cannot declare")
+            Some("storage parameters other than `m`, `ef_construction` and `lists`")
         } else {
             None
         }
@@ -1736,7 +1736,7 @@ mod tests {
             stored.options = vec!["m=16".into(), option.into()];
             assert_eq!(
                 stored.unsupported_reason(),
-                Some("storage parameters a schema cannot declare"),
+                Some("storage parameters other than `m`, `ef_construction` and `lists`"),
                 "{option}"
             );
         }
