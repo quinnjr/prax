@@ -1696,3 +1696,60 @@ async fn deploy_refuses_a_rename_onto_an_existing_directory_id() {
     assert!(migrator.history().await.unwrap().is_empty());
     env.teardown().await;
 }
+
+#[tokio::test]
+async fn rollback_refuses_a_migration_changed_since_it_was_applied() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    let write = |dir: &str, table: &str, extra: &str| {
+        let d = env.dir.path().join(dir);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("up.sql"),
+            format!("CREATE TABLE {} (id INT);{extra}", env.t(table)),
+        )
+        .unwrap();
+        std::fs::write(d.join("down.sql"), format!("DROP TABLE {};", env.t(table))).unwrap();
+    };
+    write("20240101000000_a", "a", "");
+    write("20240102000000_b", "b", "");
+    let migrator = env.migrator().build().await.unwrap();
+    migrator.deploy().await.unwrap();
+
+    // `b` changes after it was applied.
+    write("20240102000000_b", "b", "\n-- edited");
+    let dry = env.migrator().dry_run(true).build().await.unwrap();
+    let errors = [
+        migrator.rollback_last().await.unwrap_err(),
+        dry.rollback_last().await.unwrap_err(),
+        migrator
+            .rollback_to("20240101000000", Default::default())
+            .await
+            .unwrap_err()
+            .source,
+        dry.rollback_to("20240101000000", Default::default())
+            .await
+            .unwrap_err()
+            .source,
+    ];
+    for err in errors {
+        let msg = err.to_string();
+        assert!(msg.contains("20240102000000"), "{msg}");
+        assert!(msg.contains("changed since it was applied"), "{msg}");
+        assert!(msg.contains("accept"), "{msg}");
+    }
+    assert!(env.table_exists("b").await);
+    assert!(of_type(&migrator.history().await.unwrap(), EventType::RolledBack).is_empty());
+
+    // Accepting the new content allows the rollback.
+    migrator.accept_checksum("20240102000000", "edited").await.unwrap();
+    assert_eq!(
+        migrator.rollback_last().await.unwrap(),
+        Some("20240102000000".to_string())
+    );
+    assert!(!env.table_exists("b").await);
+
+    env.teardown().await;
+}

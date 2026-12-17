@@ -190,7 +190,7 @@ const migrationFiles = `prax/
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate rollback</code></td>
-                <td class="py-3 px-4">Roll back the last applied migration, or all newer than <code>--to</code>; records <code>--reason</code> and <code>--user</code></td>
+                <td class="py-3 px-4">Roll back the last applied migration, or all newer than <code>--to</code>; records <code>--reason</code> and <code>--user</code>. Refuses a migration changed since it was applied until the change is accepted (<code>resolve --checksum</code>)</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate reset</code></td>

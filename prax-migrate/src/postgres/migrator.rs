@@ -854,6 +854,10 @@ impl PgMigrator {
     /// Roll back the most recently applied migration by running its
     /// `down.sql`, in one transaction with its `RolledBack` event.
     ///
+    /// Refused (in a dry run too) when the migration's file changed since
+    /// it was applied, unless the change was accepted (`accept_checksum` or
+    /// an `AcceptChecksum` resolution).
+    ///
     /// Returns the migration's id, or `None` when nothing is applied. In
     /// dry-run mode the id is returned without running anything. If the
     /// advisory-lock session died before the rollback, it stops with
@@ -876,7 +880,7 @@ impl PgMigrator {
         let Some(last) = self.store.get_last_applied().await? else {
             return Ok(None);
         };
-        let file = self.check_rollback(&last.id).await?;
+        let file = self.check_rollback(&last.id, &last.checksum).await?;
         if self.dry_run {
             return Ok(Some(last.id));
         }
@@ -892,8 +896,9 @@ impl PgMigrator {
     /// directory's id or its recorded id; returned ids are recorded ids.
     ///
     /// Everything is checked before the first rollback: `target` must be
-    /// applied, and each migration in the way must have a `down.sql` and
-    /// must not be a baselined or adopted one. Returns the ids rolled back,
+    /// applied, and each migration in the way must have a `down.sql`, must
+    /// not be a baselined or adopted one, and must not have changed since it
+    /// was applied (unless the change was accepted). Returns the ids rolled back,
     /// newest first (empty when `target` is already last). In dry-run mode
     /// the ids are returned without running anything.
     ///
@@ -939,7 +944,10 @@ impl PgMigrator {
 
         let mut plan = Vec::new();
         for record in applied[position + 1..].iter().rev() {
-            let file = self.check_rollback(&record.id).await.map_err(early)?;
+            let file = self
+                .check_rollback(&record.id, &record.checksum)
+                .await
+                .map_err(early)?;
             plan.push((file, record.checksum.clone()));
         }
         let ids: Vec<String> = plan.iter().map(|(f, _)| f.id.clone()).collect();
@@ -960,14 +968,38 @@ impl PgMigrator {
         Ok(completed)
     }
 
-    /// Whether migration `id` can be rolled back: it was run by prax and
-    /// has a `down.sql`. Returns its file.
-    async fn check_rollback(&self, id: &str) -> MigrateResult<MigrationFile> {
+    /// Whether migration `id`, applied with checksum `recorded`, can be
+    /// rolled back: it was run by prax, has a `down.sql`, and its file is
+    /// the one that was applied. Returns its file. Runs in a dry run too.
+    ///
+    /// A file whose checksum no longer matches `recorded` is refused unless
+    /// an `AcceptChecksum` resolution covers the change (`accept_checksum`
+    /// records the new checksum, so it then matches): its `down.sql` may not
+    /// undo what was actually applied. The checksum covers the up SQL (and
+    /// a manifest's steps), not `down.sql`, so fixing a `down.sql` is
+    /// allowed.
+    async fn check_rollback(&self, id: &str, recorded: &str) -> MigrateResult<MigrationFile> {
         let events = self.store.get_events(id).await?;
         // A baselined or adopted migration was never run by prax: refuse,
         // in a dry run too.
         refuse_rollback_of_unrun(&events, id)?;
-        let file = self.find_file(id).await?;
+        let (file, dir_id) = self.find_file_with_dir_id(id).await?;
+        let accepted = file.checksum_matches(recorded)
+            || file.current_checksums().iter().any(|to| {
+                self.resolutions().accepts_checksum(&dir_id, recorded, to)
+                    || self.resolutions().accepts_checksum(&file.id, recorded, to)
+            });
+        if !accepted {
+            return Err(MigrationError::InvalidMigration(format!(
+                "migration '{id}' has changed since it was applied (recorded checksum \
+                 {recorded}, file now {}); its down.sql may not undo what was applied, so it \
+                 is not rolled back. Restore the applied version of the migration, or, if \
+                 the change is intended, accept it first (`prax migrate resolve {id} \
+                 --checksum` / `PgMigrator::accept_checksum`, or an `AcceptChecksum` entry \
+                 in resolutions.toml)",
+                crate::engine::current_checksum_for(&file, recorded)
+            )));
+        }
         if file.down_sql.trim().is_empty() {
             return Err(MigrationError::NoDownMigration(id.to_string()));
         }

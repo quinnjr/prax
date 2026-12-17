@@ -145,7 +145,10 @@ When an applied migration's file changes, deploy fails with
 `PgMigrator::accept_checksum(id, reason)` (CLI: `prax migrate resolve <id>
 --checksum`), or with an `AcceptChecksum` entry in `resolutions.toml`, which
 works with every engine; baselined and adopted migrations stay protected
-from rollback.
+from rollback. `rollback_last` and `rollback_to` (dry runs too) refuse a
+migration whose file changed since it was applied until the change is
+accepted that way, since its `down.sql` may not undo what was applied. The
+checksum covers the up SQL and manifest steps, not `down.sql`.
 
 ### Migration directories and `migration.toml`
 

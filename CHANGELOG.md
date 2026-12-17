@@ -63,6 +63,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `./migrations`) fails the same way. Applied migrations with no directory
   on disk add a warning to `deploy`'s result and are logged with the
   `tracing` feature (by `status` too).
+- **migrate**: `PgMigrator::rollback_last` and `rollback_to` (and their
+  dry runs) refuse a migration whose file changed since it was applied
+  (checksum differs from the recorded one) unless the change was accepted
+  with `accept_checksum` / `prax migrate resolve --checksum` or an
+  `AcceptChecksum` resolution; they used to run the current `down.sql`.
 - **migrate**: `MigrationEngine::migrate`, `plan` and `status`, and
   `PgMigrator::deploy` (dry run included) and `status`, refuse a
   `Rename` resolution whose recorded id is another migration directory's
