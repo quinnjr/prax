@@ -211,6 +211,46 @@ fn mssql_drop_default(table: &str, column: &str) -> String {
     )
 }
 
+/// Rename every object of `renames` — `(scope, current name, wanted
+/// name)`, names unique within a scope (a table's constraints) — each
+/// undone by renaming it back, with `rename(scope, from, to)`. A rename
+/// whose new name another rename of its scope still frees waits for it;
+/// names that swap go through a temporary name.
+fn rename_steps<'a>(
+    renames: impl IntoIterator<Item = (&'a str, String, String)>,
+    rename: impl Fn(&str, &str, &str) -> String,
+) -> Vec<Paired> {
+    let mut pending: Vec<(&str, String, String)> = renames.into_iter().collect();
+    let mut stmts = Vec::new();
+    while !pending.is_empty() {
+        let free = pending.iter().position(|(scope, _, to)| {
+            !pending
+                .iter()
+                .any(|(other, from, _)| other == scope && from == to)
+        });
+        match free {
+            Some(i) => {
+                let (scope, from, to) = pending.remove(i);
+                stmts.push(Paired::reversible(
+                    rename(scope, &from, &to),
+                    rename(scope, &to, &from),
+                ));
+            }
+            None => {
+                // A cycle: move the first out of the way.
+                let (scope, from, _) = &mut pending[0];
+                let temporary = format!("{from}_prax_rename");
+                stmts.push(Paired::reversible(
+                    rename(scope, from, &temporary),
+                    rename(scope, &temporary, from),
+                ));
+                *from = temporary;
+            }
+        }
+    }
+    stmts
+}
+
 pub struct PostgresSqlGenerator;
 
 impl SupportsGeneratedColumns for PostgresSqlGenerator {}
@@ -360,6 +400,20 @@ impl PostgresSqlGenerator {
         for alter in &diff.alter_models {
             steps.extend(self.alter_table_drop_foreign_keys(alter, diff));
         }
+        steps.extend(rename_steps(
+            diff.alter_models.iter().flat_map(|a| {
+                a.rename_foreign_keys.iter().map(|r| {
+                    (
+                        a.table_name.as_str(),
+                        r.old.constraint_name.clone(),
+                        r.new.constraint_name.clone(),
+                    )
+                })
+            }),
+            |table, from, to| {
+                format!("ALTER TABLE \"{table}\" RENAME CONSTRAINT \"{from}\" TO \"{to}\";")
+            },
+        ));
         for alter in &diff.alter_models {
             steps.extend(self.alter_table_drop_indexes(alter));
         }
@@ -681,6 +735,18 @@ impl PostgresSqlGenerator {
     #[cfg(test)]
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let mut stmts = self.alter_table_drop_foreign_keys(alter, &SchemaDiff::default());
+        stmts.extend(rename_steps(
+            alter.rename_foreign_keys.iter().map(|r| {
+                (
+                    alter.table_name.as_str(),
+                    r.old.constraint_name.clone(),
+                    r.new.constraint_name.clone(),
+                )
+            }),
+            |table, from, to| {
+                format!("ALTER TABLE \"{table}\" RENAME CONSTRAINT \"{from}\" TO \"{to}\";")
+            },
+        ));
         stmts.extend(self.alter_table_drop_indexes(alter));
         stmts.extend(self.rename_index_steps(std::slice::from_ref(alter)));
         stmts.extend(self.alter_table_columns(alter));
@@ -1457,6 +1523,21 @@ impl MySqlGenerator {
             });
         }
 
+        // Renamed foreign keys: MySQL cannot rename one, so it is dropped
+        // and added under its new name. Reversible: the index the old one
+        // used is kept and supports the new one, so adding it creates none.
+        for rename in &alter.rename_foreign_keys {
+            let drop = |name: &str| format!("ALTER TABLE `{table}` DROP FOREIGN KEY `{name}`;");
+            stmts.push(Paired::reversible(
+                drop(&rename.old.constraint_name),
+                add_foreign_key(&rename.old),
+            ));
+            stmts.push(Paired::reversible(
+                add_foreign_key(&rename.new),
+                drop(&rename.new.constraint_name),
+            ));
+        }
+
         // Add foreign keys
         for fk in &alter.add_foreign_keys {
             let clause = add_foreign_key(fk);
@@ -1662,6 +1743,13 @@ impl SqliteGenerator {
                     "Adding foreign key '{}' to table '{}' requires a table rebuild - \
                      SQLite cannot add constraints to an existing table",
                     fk.constraint_name, alter.table_name
+                ));
+            }
+            for rename in &alter.rename_foreign_keys {
+                warnings.push(format!(
+                    "Renaming foreign key '{}' of table '{}' to '{}' requires a table rebuild - \
+                     SQLite cannot alter the constraints of an existing table",
+                    rename.old.constraint_name, alter.table_name, rename.new.constraint_name
                 ));
             }
 
@@ -2384,6 +2472,19 @@ impl MssqlGenerator {
             });
         }
 
+        // Renamed foreign keys: dropped and added under the new name.
+        for rename in &alter.rename_foreign_keys {
+            let drop = |name: &str| format!("ALTER TABLE [{table}] DROP CONSTRAINT [{name}];");
+            stmts.push(Paired::reversible(
+                drop(&rename.old.constraint_name),
+                add_foreign_key(&rename.old),
+            ));
+            stmts.push(Paired::reversible(
+                add_foreign_key(&rename.new),
+                drop(&rename.new.constraint_name),
+            ));
+        }
+
         // Add foreign keys
         for fk in &alter.add_foreign_keys {
             stmts.push(Paired::reversible(
@@ -2898,6 +2999,19 @@ impl DuckDbSqlGenerator {
             )));
         }
 
+        // Renamed foreign keys: dropped and added under the new name.
+        for rename in &alter.rename_foreign_keys {
+            stmts.push(Paired::irreversible(format!(
+                "ALTER TABLE \"{}\" DROP CONSTRAINT \"{}\";",
+                table, rename.old.constraint_name
+            )));
+            stmts.push(Paired::irreversible(format!(
+                "ALTER TABLE \"{}\" ADD {};",
+                table,
+                self.foreign_key_constraint(&rename.new)
+            )));
+        }
+
         // Add foreign keys
         for fk in &alter.add_foreign_keys {
             stmts.push(Paired::irreversible(format!(
@@ -3049,6 +3163,7 @@ mod tests {
                 rename_indexes: Vec::new(),
                 add_foreign_keys: vec![],
                 drop_foreign_keys: vec![],
+                rename_foreign_keys: Vec::new(),
             });
             diff.timescale.changes.push(TimescaleChange::ungated(
                 TimescaleChangeKind::ReplaceRetentionPolicy {
@@ -3396,6 +3511,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         };
 
         let stmts = generator.alter_table(&alter);
@@ -3466,6 +3582,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
         let sql = PostgresSqlGenerator.generate(&diff);
         assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
@@ -3762,6 +3879,109 @@ mod tests {
         }
     }
 
+    /// A foreign key whose definition changes is dropped and added again
+    /// under its name, and the down restores the old one; one renamed is
+    /// renamed (and renamed back by the down), swaps through a temporary
+    /// name.
+    #[test]
+    fn changed_and_renamed_foreign_keys_roll_back() {
+        let old = foreign_key("member_org_fk", "orgId", "Org", "id");
+        let new = ForeignKeyDiff {
+            on_delete: Some("SET NULL".into()),
+            ..old.clone()
+        };
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "Member".into(),
+            table_name: "Member".into(),
+            drop_foreign_keys: vec![old.clone()],
+            add_foreign_keys: vec![new],
+            ..Default::default()
+        });
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE \"Member\" DROP CONSTRAINT IF EXISTS \"member_org_fk\";\n\n\
+             ALTER TABLE \"Member\" ADD CONSTRAINT \"member_org_fk\" FOREIGN KEY (\"orgId\") \
+             REFERENCES \"Org\" (\"id\") ON DELETE SET NULL;"
+        );
+        assert_eq!(
+            sql.down,
+            "ALTER TABLE \"Member\" DROP CONSTRAINT IF EXISTS \"member_org_fk\";\n\n\
+             ALTER TABLE \"Member\" ADD CONSTRAINT \"member_org_fk\" FOREIGN KEY (\"orgId\") \
+             REFERENCES \"Org\" (\"id\") ON DELETE CASCADE;"
+        );
+
+        let renamed = |from: &str, to: &str| crate::diff::ForeignKeyRename {
+            old: ForeignKeyDiff {
+                constraint_name: from.into(),
+                ..old.clone()
+            },
+            new: ForeignKeyDiff {
+                constraint_name: to.into(),
+                ..old.clone()
+            },
+        };
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "Member".into(),
+            table_name: "Member".into(),
+            rename_foreign_keys: vec![renamed("Member_orgId_fkey", "fk_Member_orgId")],
+            ..Default::default()
+        });
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE \"Member\" RENAME CONSTRAINT \"Member_orgId_fkey\" TO \"fk_Member_orgId\";"
+        );
+        assert_eq!(
+            sql.down,
+            "ALTER TABLE \"Member\" RENAME CONSTRAINT \"fk_Member_orgId\" TO \"Member_orgId_fkey\";"
+        );
+        assert!(sql.irreversible.is_empty());
+
+        // Two names swapped.
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "Member".into(),
+            table_name: "Member".into(),
+            rename_foreign_keys: vec![renamed("a", "b"), renamed("b", "a")],
+            ..Default::default()
+        });
+        let up = PostgresSqlGenerator.generate(&diff).up;
+        assert_eq!(
+            up,
+            "ALTER TABLE \"Member\" RENAME CONSTRAINT \"a\" TO \"a_prax_rename\";\n\n\
+             ALTER TABLE \"Member\" RENAME CONSTRAINT \"b\" TO \"a\";\n\n\
+             ALTER TABLE \"Member\" RENAME CONSTRAINT \"a_prax_rename\" TO \"b\";"
+        );
+
+        // The other dialects drop it and add it under its new name.
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "Member".into(),
+            table_name: "Member".into(),
+            rename_foreign_keys: vec![renamed("Member_orgId_fkey", "fk_Member_orgId")],
+            ..Default::default()
+        });
+        let mysql = MySqlGenerator.generate(&diff);
+        assert!(
+            mysql.up.contains("DROP FOREIGN KEY `Member_orgId_fkey`")
+                && mysql.up.contains("ADD CONSTRAINT `fk_Member_orgId`"),
+            "{}",
+            mysql.up
+        );
+        assert!(mysql.irreversible.is_empty(), "{:?}", mysql.irreversible);
+        let mssql = MssqlGenerator.generate(&diff);
+        assert!(
+            mssql.up.contains("DROP CONSTRAINT [Member_orgId_fkey]")
+                && mssql.up.contains("ADD CONSTRAINT [fk_Member_orgId]"),
+            "{}",
+            mssql.up
+        );
+        assert!(mssql.irreversible.is_empty(), "{:?}", mssql.irreversible);
+    }
+
     /// A dropped foreign key loses no data: the down adds it back, with
     /// its actions, when its columns and the ones it references still
     /// exist; when one of them is dropped too, it is irreversible.
@@ -3867,6 +4087,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
         let sql = g.generate(&diff);
         assert_eq!(
@@ -3920,6 +4141,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
         let sql = PostgresSqlGenerator.generate(&diff);
         assert!(sql.down.ends_with(create), "{}", sql.down);
@@ -4380,6 +4602,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -4428,6 +4651,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -4468,6 +4692,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -4495,6 +4720,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -4581,6 +4807,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -5035,6 +5262,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -5083,6 +5311,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -5124,6 +5353,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -5184,6 +5414,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -5232,6 +5463,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -5273,6 +5505,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -5321,6 +5554,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -5369,6 +5603,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -5410,6 +5645,7 @@ mod tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -6005,6 +6241,7 @@ mod duckdb_tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         };
 
         let statements = generator.alter_table(&alter);
@@ -6028,6 +6265,7 @@ mod duckdb_tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let migration = generator.generate(&diff);
@@ -6062,6 +6300,7 @@ mod duckdb_tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let migration = generator.generate(&diff);
@@ -6188,6 +6427,7 @@ mod duckdb_tests {
                 on_update: None,
             }],
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         });
 
         let migration = generator.generate(&diff);
@@ -6224,6 +6464,7 @@ mod duckdb_tests {
                 on_update: None,
             }],
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         };
 
         let stmts = generator.alter_table(&alter);
@@ -6441,6 +6682,7 @@ mod down_inverse_tests {
             rename_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
         }
     }
 

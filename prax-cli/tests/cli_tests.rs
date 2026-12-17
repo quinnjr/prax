@@ -4781,6 +4781,127 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The project schema's foreign keys: name to definition, as
+    /// PostgreSQL prints it.
+    async fn foreign_key_defs(p: &Project) -> Vec<(String, String)> {
+        p.client()
+            .await
+            .query(
+                "SELECT conname::text, replace(pg_get_constraintdef(oid), $1::text || '.', '') \
+                 FROM pg_constraint \
+                 WHERE connamespace = $1::text::regnamespace AND contype = 'f' ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect()
+    }
+
+    /// The newest migration's up.sql.
+    fn latest_up(p: &Project) -> String {
+        let dirs = p.migration_dirs();
+        fs::read_to_string(dirs.last().unwrap().join("up.sql")).unwrap()
+    }
+
+    /// A relation's `onDelete` changed: `dev` drops the foreign key and
+    /// adds it again with the new action (it said the database matched),
+    /// the next `dev` is a no-op, and rollback restores the old action.
+    #[tokio::test]
+    async fn a_changed_referential_action_is_applied_and_rolls_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |action: &str| {
+            format!(
+                "model Org {{\n  id      Int      @id @auto\n  members Member[]\n}}\n\n\
+                 model Member {{\n  id    Int  @id @auto\n  orgId Int?\n  \
+                 org   Org? @relation(fields: [orgId], references: [id], onDelete: {action}, \
+                 map: \"member_org_fk\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema("Cascade"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let cascade = vec![(
+            "member_org_fk".to_string(),
+            "FOREIGN KEY (\"orgId\") REFERENCES \"Org\"(id) ON DELETE CASCADE".to_string(),
+        )];
+        assert_eq!(foreign_key_defs(&p).await, cascade);
+        dev_no_op(&p);
+
+        p.schema_file(&schema("SetNull"));
+        p.prax(&["migrate", "dev", "--name", "set_null", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No changes").not());
+        assert_eq!(
+            foreign_key_defs(&p).await,
+            vec![(
+                "member_org_fk".to_string(),
+                "FOREIGN KEY (\"orgId\") REFERENCES \"Org\"(id) ON DELETE SET NULL".to_string(),
+            )]
+        );
+        dev_no_op(&p);
+        assert_eq!(p.migration_dirs().len(), 2);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(foreign_key_defs(&p).await, cascade);
+        p.teardown().await;
+    }
+
+    /// A database built from raw SQL names its foreign keys
+    /// `<table>_<column>_fkey`: a schema relation with the same definition
+    /// renames it to the schema's name (not a drop and add); the next
+    /// `dev` is a no-op, and rollback renames it back.
+    #[tokio::test]
+    async fn a_raw_sql_foreign_key_is_renamed_not_recreated() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.migration(
+            "20240101000000_raw",
+            &[(
+                "up.sql",
+                "CREATE TABLE \"Org\" (\"id\" SERIAL PRIMARY KEY);\n\
+                 CREATE TABLE \"Member\" (\"id\" SERIAL PRIMARY KEY, \
+                 \"orgId\" INTEGER NOT NULL REFERENCES \"Org\" (\"id\") ON DELETE CASCADE);\n",
+            )],
+        );
+        p.schema_file(
+            "model Org {\n  id      Int      @id @auto\n  members Member[]\n}\n\n\
+             model Member {\n  id    Int @id @auto\n  orgId Int\n  \
+             org   Org @relation(fields: [orgId], references: [id], onDelete: Cascade)\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "adopt", "--skip-seed"])
+            .assert()
+            .success();
+        let up = latest_up(&p);
+        assert!(
+            up.contains(
+                "ALTER TABLE \"Member\" RENAME CONSTRAINT \"Member_orgId_fkey\" TO \
+                 \"fk_Member_orgId\";"
+            ),
+            "{up}"
+        );
+        assert!(!up.contains("DROP CONSTRAINT"), "{up}");
+        assert!(!up.contains("ADD CONSTRAINT"), "{up}");
+        let definition =
+            "FOREIGN KEY (\"orgId\") REFERENCES \"Org\"(id) ON DELETE CASCADE".to_string();
+        assert_eq!(
+            foreign_key_defs(&p).await,
+            vec![("fk_Member_orgId".to_string(), definition.clone())]
+        );
+        dev_no_op(&p);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(
+            foreign_key_defs(&p).await,
+            vec![("Member_orgId_fkey".to_string(), definition)]
+        );
+        p.teardown().await;
+    }
+
     /// A relation and the `@unique` it references removed together: the
     /// foreign key drop is not destructive (nor is the unique's), so `dev`
     /// without `--allow-destructive` drops both, foreign key first; the

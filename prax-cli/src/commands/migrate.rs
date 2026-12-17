@@ -3033,6 +3033,7 @@ mod tests {
                 rename_indexes: Vec::new(),
                 add_foreign_keys: Vec::new(),
                 drop_foreign_keys: vec![foreign_key("fk_old")],
+                rename_foreign_keys: Vec::new(),
             }],
             ..Default::default()
         };
@@ -3184,6 +3185,7 @@ mod tests {
                 rename_indexes: Vec::new(),
                 add_foreign_keys: Vec::new(),
                 drop_foreign_keys: vec![foreign_key("fk")],
+                rename_foreign_keys: Vec::new(),
             }],
             procedures: Some(ProcedureDiff {
                 drop: vec!["p".into()],

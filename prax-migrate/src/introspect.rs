@@ -758,6 +758,31 @@ impl SchemaBuilder {
             TypeModifier::Required
         };
 
+        // The referential actions, as a schema writes them (`Cascade`);
+        // `NO ACTION`, the default, is left out.
+        let action = |sql: Option<&str>| match sql.map(|a| a.trim().to_ascii_uppercase()) {
+            Some(a) if a == "CASCADE" => Some("Cascade"),
+            Some(a) if a == "RESTRICT" => Some("Restrict"),
+            Some(a) if a == "SET NULL" => Some("SetNull"),
+            Some(a) if a == "SET DEFAULT" => Some("SetDefault"),
+            _ => None,
+        };
+        let actions: Vec<AttributeArg> = [
+            ("onDelete", action(fk.on_delete.as_deref())),
+            ("onUpdate", action(fk.on_update.as_deref())),
+        ]
+        .into_iter()
+        .filter_map(|(name, action)| {
+            action.map(|a| {
+                AttributeArg::named(
+                    Ident::new(name, span),
+                    AttributeValue::Ident(a.into()),
+                    span,
+                )
+            })
+        })
+        .collect();
+
         let attributes = vec![Attribute::new(
             Ident::new("relation", span),
             vec![
@@ -791,7 +816,10 @@ impl SchemaBuilder {
                     AttributeValue::String(fk.name.clone()),
                     span,
                 ),
-            ],
+            ]
+            .into_iter()
+            .chain(actions)
+            .collect(),
             span,
         )];
 

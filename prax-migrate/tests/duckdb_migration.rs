@@ -123,6 +123,7 @@ fn test_duckdb_generate_drop_operations_with_warnings() {
         rename_indexes: Vec::new(),
         add_foreign_keys: vec![],
         drop_foreign_keys: vec![],
+        rename_foreign_keys: Vec::new(),
     });
 
     let migration = generator.generate(&diff);
@@ -400,6 +401,7 @@ fn test_duckdb_foreign_key_unenforced_warning() {
             on_update: None,
         }],
         drop_foreign_keys: vec![],
+        rename_foreign_keys: Vec::new(),
     });
 
     let migration = generator.generate(&diff);

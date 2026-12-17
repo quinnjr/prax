@@ -328,6 +328,7 @@ fn example_warnings(generator: &DuckDbSqlGenerator) {
             on_update: None,
         }],
         drop_foreign_keys: vec![],
+        rename_foreign_keys: Vec::new(),
     });
 
     let migration = generator.generate(&diff);

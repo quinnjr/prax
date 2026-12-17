@@ -354,8 +354,23 @@ pub struct ModelAlterDiff {
     pub add_foreign_keys: Vec<ForeignKeyDiff>,
     /// Foreign keys to drop, as the database has them. Not destructive (a
     /// foreign key holds no data): the down adds each back when its
-    /// columns and the ones it references still exist.
+    /// columns and the ones it references still exist. A foreign key whose
+    /// definition changes (columns, referenced table or columns, actions)
+    /// is dropped here and added again in `add_foreign_keys`.
     pub drop_foreign_keys: Vec<ForeignKeyDiff>,
+    /// Foreign keys the schema names differently, with the same
+    /// definition: renamed (`ALTER TABLE ... RENAME CONSTRAINT`),
+    /// reversibly. `old` carries the database's name, `new` the schema's.
+    pub rename_foreign_keys: Vec<ForeignKeyRename>,
+}
+
+/// A foreign key renamed, its definition unchanged.
+#[derive(Debug, Clone)]
+pub struct ForeignKeyRename {
+    /// The foreign key as the database has it.
+    pub old: ForeignKeyDiff,
+    /// The foreign key as the schema declares it.
+    pub new: ForeignKeyDiff,
 }
 
 /// An index recreated with a new definition.
@@ -380,6 +395,7 @@ impl ModelAlterDiff {
             && self.rename_indexes.is_empty()
             && self.add_foreign_keys.is_empty()
             && self.drop_foreign_keys.is_empty()
+            && self.rename_foreign_keys.is_empty()
     }
 }
 
@@ -3508,30 +3524,19 @@ fn diff_models(
         pair_indexes(&source_indexes, &target_indexes, canonical);
     check_no_foreign_key_depends(&change_indexes, source_schema)?;
 
-    // Diff foreign keys. Each side resolves against its own schema so the
-    // introspected source's PascalCase relation targets (`Users`) resolve
-    // there, while the target's (`User`) resolve in the target.
+    // Diff foreign keys on their whole definition (see
+    // [`pair_foreign_keys`]). Each side resolves against its own schema so
+    // the introspected source's PascalCase relation targets (`Users`)
+    // resolve there, while the target's (`User`) resolve in the target.
     let source_fks = extract_foreign_keys(source, source_schema);
     let target_fks = extract_foreign_keys(target, target_schema);
-
-    let source_fk_names: std::collections::HashSet<&str> = source_fks
-        .iter()
-        .map(|fk| fk.constraint_name.as_str())
-        .collect();
-    let target_fk_names: std::collections::HashSet<&str> = target_fks
-        .iter()
-        .map(|fk| fk.constraint_name.as_str())
-        .collect();
-
-    let drop_foreign_keys: Vec<ForeignKeyDiff> = source_fks
-        .iter()
-        .filter(|fk| !target_fk_names.contains(fk.constraint_name.as_str()))
-        .cloned()
-        .collect();
-    let add_foreign_keys: Vec<ForeignKeyDiff> = target_fks
-        .into_iter()
-        .filter(|fk| !source_fk_names.contains(fk.constraint_name.as_str()))
-        .collect();
+    let mysql = checks.backend == Some(SqlBackend::MySql)
+        || matches!(
+            target_schema.datasource.as_ref().map(|d| &d.provider),
+            Some(&prax_schema::ast::DatabaseProvider::MySQL)
+        );
+    let (add_foreign_keys, drop_foreign_keys, rename_foreign_keys) =
+        pair_foreign_keys(&source_fks, &target_fks, mysql);
 
     if add_fields.is_empty()
         && drop_fields.is_empty()
@@ -3542,6 +3547,7 @@ fn diff_models(
         && rename_indexes.is_empty()
         && add_foreign_keys.is_empty()
         && drop_foreign_keys.is_empty()
+        && rename_foreign_keys.is_empty()
     {
         Ok(None)
     } else {
@@ -3557,8 +3563,98 @@ fn diff_models(
             rename_indexes,
             add_foreign_keys,
             drop_foreign_keys,
+            rename_foreign_keys,
         }))
     }
+}
+
+/// A referential action as the database applies it: an unspecified one is
+/// `NO ACTION`, the default of every dialect; on MySQL (InnoDB) `RESTRICT`
+/// is `NO ACTION` too.
+fn effective_action(action: Option<&str>, mysql: bool) -> String {
+    let action = action.unwrap_or("NO ACTION").trim().to_ascii_uppercase();
+    if mysql && action == "RESTRICT" {
+        "NO ACTION".to_string()
+    } else {
+        action
+    }
+}
+
+/// Whether foreign keys `a` and `b` have the same definition: columns,
+/// referenced table and columns (in order), and actions (see
+/// [`effective_action`]). Their names are not compared. Deferrability is
+/// not modelled (every foreign key prax creates is `NOT DEFERRABLE`).
+fn foreign_key_matches(a: &ForeignKeyDiff, b: &ForeignKeyDiff, mysql: bool) -> bool {
+    a.columns == b.columns
+        && a.referenced_table == b.referenced_table
+        && a.referenced_columns == b.referenced_columns
+        && effective_action(a.on_delete.as_deref(), mysql)
+            == effective_action(b.on_delete.as_deref(), mysql)
+        && effective_action(a.on_update.as_deref(), mysql)
+            == effective_action(b.on_update.as_deref(), mysql)
+}
+
+/// Pair the database's foreign keys (`source`) with the schema's
+/// (`target`), one to one, on their whole definition
+/// ([`foreign_key_matches`]):
+///
+/// 1. the same definition and name: nothing to do;
+/// 2. the same definition under another name: renamed to the schema's name
+///    (derived or explicit: a database built from raw SQL names its foreign
+///    keys `<table>_<column>_fkey`);
+/// 3. the rest: the database's are dropped and the schema's added, so a
+///    foreign key whose definition changes (an action, the referenced
+///    table or columns) is dropped and added again, under its name.
+///
+/// Returns `(add, drop, rename)`, each sorted by name.
+fn pair_foreign_keys(
+    source: &[ForeignKeyDiff],
+    target: &[ForeignKeyDiff],
+    mysql: bool,
+) -> (
+    Vec<ForeignKeyDiff>,
+    Vec<ForeignKeyDiff>,
+    Vec<ForeignKeyRename>,
+) {
+    let mut sources: Vec<Option<&ForeignKeyDiff>> = {
+        let mut v: Vec<&ForeignKeyDiff> = source.iter().collect();
+        v.sort_by(|a, b| a.constraint_name.cmp(&b.constraint_name));
+        v.into_iter().map(Some).collect()
+    };
+    let mut targets: Vec<Option<&ForeignKeyDiff>> = {
+        let mut v: Vec<&ForeignKeyDiff> = target.iter().collect();
+        v.sort_by(|a, b| a.constraint_name.cmp(&b.constraint_name));
+        v.into_iter().map(Some).collect()
+    };
+    let mut renames = Vec::new();
+    for same_name in [true, false] {
+        for slot in &mut targets {
+            let Some(target) = *slot else {
+                continue;
+            };
+            let found = sources.iter_mut().find(|s| {
+                s.is_some_and(|source| {
+                    (!same_name || source.constraint_name == target.constraint_name)
+                        && foreign_key_matches(source, target, mysql)
+                })
+            });
+            if let Some(source_slot) = found
+                && let Some(source) = source_slot.take()
+            {
+                if source.constraint_name != target.constraint_name {
+                    renames.push(ForeignKeyRename {
+                        old: source.clone(),
+                        new: target.clone(),
+                    });
+                }
+                *slot = None;
+            }
+        }
+    }
+    let adds: Vec<ForeignKeyDiff> = targets.into_iter().flatten().cloned().collect();
+    let drops: Vec<ForeignKeyDiff> = sources.into_iter().flatten().cloned().collect();
+    renames.sort_by(|a, b| a.new.constraint_name.cmp(&b.new.constraint_name));
+    (adds, drops, renames)
 }
 
 /// Convert a view to a diff for creation.
@@ -4132,6 +4228,7 @@ mod tests {
                 rename_indexes: Vec::new(),
                 add_foreign_keys: vec![],
                 drop_foreign_keys: vec![],
+                rename_foreign_keys: Vec::new(),
             }
         }
 
@@ -5568,6 +5665,113 @@ mod tests {
                 mysql(org_member("  @@index([id, slug])\n", "", "slug")).len(),
                 1
             );
+        }
+    }
+
+    mod foreign_key_pairing {
+        use super::*;
+
+        fn member(relation: &str) -> String {
+            format!(
+                "model Org {{\n  id Int @id @auto\n  code String @unique\n  members Member[]\n}}\n\
+                 model Member {{\n  id Int @id @auto\n  orgId Int\n  orgCode String\n  \
+                 org Org @relation({relation})\n}}\n"
+            )
+        }
+
+        fn alter(source: &str, target: &str) -> Option<ModelAlterDiff> {
+            SchemaDiffer::new(prax_schema::parse_schema(&member(target)).unwrap())
+                .with_source(prax_schema::parse_schema(&member(source)).unwrap())
+                .diff()
+                .unwrap()
+                .alter_models
+                .into_iter()
+                .find(|a| a.table_name == "Member")
+        }
+
+        fn names(fks: &[ForeignKeyDiff]) -> Vec<&str> {
+            fks.iter().map(|f| f.constraint_name.as_str()).collect()
+        }
+
+        /// A changed action (or referenced table or columns) is dropped
+        /// and added again, under the same name.
+        #[test]
+        fn a_changed_definition_is_dropped_and_added() {
+            let base = "fields: [orgId], references: [id], map: \"member_org_fk\"";
+            for (source, target) in [
+                (
+                    format!("{base}, onDelete: Cascade"),
+                    format!("{base}, onDelete: SetNull"),
+                ),
+                (format!("{base}, onUpdate: Cascade"), base.to_string()),
+                (
+                    base.to_string(),
+                    "fields: [orgCode], references: [code], map: \"member_org_fk\"".to_string(),
+                ),
+            ] {
+                let alter = alter(&source, &target).expect("a change");
+                assert_eq!(
+                    names(&alter.drop_foreign_keys),
+                    ["member_org_fk"],
+                    "{target}"
+                );
+                assert_eq!(
+                    names(&alter.add_foreign_keys),
+                    ["member_org_fk"],
+                    "{target}"
+                );
+                assert!(alter.rename_foreign_keys.is_empty());
+            }
+            let alter = alter(
+                &format!("{base}, onDelete: Cascade"),
+                &format!("{base}, onDelete: SetNull"),
+            )
+            .unwrap();
+            assert_eq!(
+                alter.add_foreign_keys[0].on_delete.as_deref(),
+                Some("SET NULL")
+            );
+            assert_eq!(
+                alter.drop_foreign_keys[0].on_delete.as_deref(),
+                Some("CASCADE")
+            );
+        }
+
+        /// `NoAction` is what an unspecified action is.
+        #[test]
+        fn no_action_is_the_default() {
+            let base = "fields: [orgId], references: [id], map: \"member_org_fk\"";
+            assert!(
+                alter(
+                    base,
+                    &format!("{base}, onDelete: NoAction, onUpdate: NoAction")
+                )
+                .is_none()
+            );
+        }
+
+        /// The same definition under another name is renamed to the
+        /// schema's name, derived (`fk_<table>_<columns>`) or not.
+        #[test]
+        fn the_same_definition_under_another_name_is_renamed() {
+            let alter = alter(
+                "fields: [orgId], references: [id], map: \"Member_orgId_fkey\"",
+                "fields: [orgId], references: [id]",
+            )
+            .expect("a rename");
+            assert!(alter.drop_foreign_keys.is_empty());
+            assert!(alter.add_foreign_keys.is_empty());
+            let renames: Vec<(&str, &str)> = alter
+                .rename_foreign_keys
+                .iter()
+                .map(|r| {
+                    (
+                        r.old.constraint_name.as_str(),
+                        r.new.constraint_name.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(renames, [("Member_orgId_fkey", "fk_Member_orgId")]);
         }
     }
 

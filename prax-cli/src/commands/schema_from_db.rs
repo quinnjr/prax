@@ -19,7 +19,8 @@
 //! ## Round-trip fidelity
 //!
 //! The differ compares fields by name (SQL type, nullability, default),
-//! foreign keys by constraint name, and indexes by name. For a database that
+//! foreign keys by their whole definition (columns, referenced table and
+//! columns, actions), and indexes by definition. For a database that
 //! already matches its `.prax` schema to diff to *empty* (the "no spurious
 //! churn" property), the mapped source must reproduce the same constructs the
 //! target schema produces. Two mismatches are inherent to reverse-engineering
@@ -32,8 +33,10 @@
 //!   throughout) round-trip cleanly.
 //! - **Foreign-key constraint names.** The target auto-derives `fk_<table>_<cols>`
 //!   unless the relation carries `@relation(map: "...")`. Introspection reports
-//!   the *real* database constraint name. When they differ the differ proposes
-//!   dropping/adding the FK; pin the name with `@relation(map: ...)` to avoid it.
+//!   the *real* database constraint name (and its `ON DELETE`/`ON UPDATE`
+//!   actions). A foreign key with the same definition under another name is
+//!   renamed to the schema's name; pin the database's name with
+//!   `@relation(map: ...)` to keep it.
 
 use prax_migrate::{
     ColumnInfo as MigrateColumn, ConstraintInfo, EnumInfo as MigrateEnum,
