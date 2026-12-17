@@ -303,6 +303,8 @@ pub enum IndexType {
     FullText,
     /// BRIN index (PostgreSQL - Block Range Index).
     Brin,
+    /// SP-GiST index (PostgreSQL - space-partitioned GiST).
+    SpGist,
     /// HNSW index for vector similarity search (pgvector).
     Hnsw,
     /// IVFFlat index for vector similarity search (pgvector).
@@ -320,6 +322,7 @@ impl IndexType {
             "gin" => Some(Self::Gin),
             "fulltext" => Some(Self::FullText),
             "brin" => Some(Self::Brin),
+            "spgist" => Some(Self::SpGist),
             "hnsw" => Some(Self::Hnsw),
             "ivfflat" => Some(Self::IvfFlat),
             _ => None,
@@ -340,6 +343,7 @@ impl IndexType {
             Self::Gin => "GIN",
             Self::FullText => "GIN", // Full-text uses GIN in PostgreSQL
             Self::Brin => "BRIN",
+            Self::SpGist => "SPGIST",
             Self::Hnsw => "hnsw",
             Self::IvfFlat => "ivfflat",
         }
@@ -704,6 +708,13 @@ mod tests {
     fn test_index_type_from_str_brin() {
         assert_eq!(IndexType::from_str("brin"), Some(IndexType::Brin));
         assert_eq!(IndexType::from_str("BRIN"), Some(IndexType::Brin));
+    }
+
+    #[test]
+    fn test_index_type_from_str_spgist() {
+        assert_eq!(IndexType::from_str("SpGist"), Some(IndexType::SpGist));
+        assert_eq!(IndexType::from_str("spgist"), Some(IndexType::SpGist));
+        assert_eq!(IndexType::SpGist.as_sql(), "SPGIST");
     }
 
     #[test]

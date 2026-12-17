@@ -341,10 +341,23 @@ pub struct ModelAlterDiff {
     pub add_indexes: Vec<IndexDiff>,
     /// Indexes to drop.
     pub drop_indexes: Vec<String>,
+    /// Indexes whose definition (method, operator class, predicate,
+    /// `NULLS NOT DISTINCT`, storage parameters) changes: dropped and
+    /// created again. Not destructive (no data is lost), and reversible.
+    pub change_indexes: Vec<IndexChange>,
     /// Foreign keys to add.
     pub add_foreign_keys: Vec<ForeignKeyDiff>,
     /// Foreign keys to drop (by constraint name).
     pub drop_foreign_keys: Vec<String>,
+}
+
+/// An index recreated with a new definition.
+#[derive(Debug, Clone)]
+pub struct IndexChange {
+    /// The index as the database has it.
+    pub old: IndexDiff,
+    /// The index as the schema declares it.
+    pub new: IndexDiff,
 }
 
 impl ModelAlterDiff {
@@ -356,6 +369,7 @@ impl ModelAlterDiff {
             && self.alter_fields.is_empty()
             && self.add_indexes.is_empty()
             && self.drop_indexes.is_empty()
+            && self.change_indexes.is_empty()
             && self.add_foreign_keys.is_empty()
             && self.drop_foreign_keys.is_empty()
     }
@@ -499,6 +513,18 @@ pub struct IndexDiff {
     pub hnsw_ef_construction: Option<u32>,
     /// IVFFlat lists parameter.
     pub ivfflat_lists: Option<u32>,
+    /// Operator class applied to every column (`ops:`): a pgvector
+    /// distance (`Cosine` is `vector_cosine_ops`) or any operator class
+    /// name (`jsonb_path_ops`, `gin_trgm_ops`).
+    pub opclass: Option<String>,
+    /// The operator class an introspected index uses when it is its
+    /// column type's default (no `ops:` needed); an explicit `ops:` naming
+    /// it matches. Set by introspection only.
+    pub default_opclass: Option<String>,
+    /// Partial index predicate (`where:`), SQL.
+    pub predicate: Option<String>,
+    /// `NULLS NOT DISTINCT` (`nulls: NotDistinct`, unique indexes only).
+    pub nulls_not_distinct: bool,
 }
 
 impl IndexDiff {
@@ -518,7 +544,55 @@ impl IndexDiff {
             hnsw_m: None,
             hnsw_ef_construction: None,
             ivfflat_lists: None,
+            opclass: None,
+            default_opclass: None,
+            predicate: None,
+            nulls_not_distinct: false,
         }
+    }
+
+    /// Set the operator class applied to every column.
+    pub fn with_opclass(mut self, opclass: impl Into<String>) -> Self {
+        self.opclass = Some(opclass.into());
+        self
+    }
+
+    /// Make this a partial index with `predicate`.
+    pub fn with_predicate(mut self, predicate: impl Into<String>) -> Self {
+        self.predicate = Some(predicate.into());
+        self
+    }
+
+    /// Treat NULLs as equal (`NULLS NOT DISTINCT`).
+    pub fn nulls_not_distinct(mut self) -> Self {
+        self.nulls_not_distinct = true;
+        self
+    }
+
+    /// The operator class every column gets: `opclass`, else the pgvector
+    /// distance's (`vector_ops`), else, for a vector index (HNSW,
+    /// IVFFlat), `vector_cosine_ops`.
+    pub fn effective_opclass(&self) -> Option<String> {
+        self.opclass
+            .clone()
+            .or_else(|| self.vector_ops.map(|o| o.as_ops_class().to_string()))
+            .or_else(|| {
+                self.is_vector_index()
+                    .then(|| VectorOps::Cosine.as_ops_class().to_string())
+            })
+    }
+
+    /// Whether the index has an option beyond its columns and uniqueness:
+    /// a method other than B-tree, an operator class, a predicate,
+    /// `NULLS NOT DISTINCT` or a storage parameter.
+    pub fn has_options(&self) -> bool {
+        !matches!(self.index_type, None | Some(IndexType::BTree))
+            || self.effective_opclass().is_some()
+            || self.predicate.is_some()
+            || self.nulls_not_distinct
+            || self.hnsw_m.is_some()
+            || self.hnsw_ef_construction.is_some()
+            || self.ivfflat_lists.is_some()
     }
 
     /// Set as unique index.
@@ -782,13 +856,24 @@ impl SchemaDiffer {
             extensions: &available_extensions,
         };
 
+        // Every index option must be one the backend can honour.
+        if let Some(backend) = self.backend {
+            let mut models: Vec<&Model> = self.target.models.values().collect();
+            models.sort_by_key(|m| m.name());
+            for model in models {
+                for index in extract_index_diffs(model)? {
+                    check_index_support(backend, model.name(), &index)?;
+                }
+            }
+        }
+
         // Find models to create
         for (name, model) in &target_models {
             if !source_models.contains_key(name) {
                 for field in model.fields.values().filter(|f| !f.is_relation()) {
                     checks.check(model.name(), field)?;
                 }
-                let model_diff = model_to_diff(model, &self.target);
+                let model_diff = model_to_diff(model, &self.target)?;
                 // Populate create_indexes from the model's indexes
                 result.create_indexes.extend(model_diff.indexes.clone());
                 result.create_models.push(model_diff);
@@ -1059,7 +1144,7 @@ impl SchemaDiffer {
 }
 
 /// Convert a model to a diff for creation.
-fn model_to_diff(model: &Model, schema: &Schema) -> ModelDiff {
+fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
     let fields: Vec<FieldDiff> = model
         .fields
         .values()
@@ -1071,13 +1156,14 @@ fn model_to_diff(model: &Model, schema: &Schema) -> ModelDiff {
 
     let foreign_keys = extract_foreign_keys(model, schema);
 
-    // Extract indexes from @@index/@@unique attributes; @@unique becomes a
-    // unique constraint in CREATE TABLE rather than a separate index.
+    // Extract indexes from @@index/@@unique attributes; a plain @@unique
+    // becomes a unique constraint in CREATE TABLE rather than a separate
+    // index (one with options, e.g. a predicate, stays an index).
     let mut indexes = Vec::new();
     let mut unique_constraints = Vec::new();
 
-    for index in extract_index_diffs(model) {
-        if index.unique {
+    for index in extract_index_diffs(model)? {
+        if index.unique && !index.has_options() {
             unique_constraints.push(UniqueConstraint {
                 name: Some(index.name),
                 columns: index.columns,
@@ -1087,7 +1173,7 @@ fn model_to_diff(model: &Model, schema: &Schema) -> ModelDiff {
         }
     }
 
-    ModelDiff {
+    Ok(ModelDiff {
         name: model.name().to_string(),
         table_name: model.table_name().to_string(),
         fields,
@@ -1095,7 +1181,7 @@ fn model_to_diff(model: &Model, schema: &Schema) -> ModelDiff {
         indexes,
         unique_constraints,
         foreign_keys,
-    }
+    })
 }
 
 /// Resolve a model's primary-key **column** names.
@@ -1160,7 +1246,9 @@ pub(crate) fn index_column_name(model: &Model, field_name: &str) -> String {
 ///
 /// `@@unique` attributes are returned as `IndexDiff` with `unique: true`;
 /// callers that need constraint form (e.g. CREATE TABLE) split on that flag.
-fn extract_index_diffs(model: &Model) -> Vec<IndexDiff> {
+/// The index options are read too (see [`read_index_options`]); one that is
+/// malformed or does not apply is an error naming the model and the index.
+fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
     let mut indexes = Vec::new();
 
     for attr in &model.attributes {
@@ -1211,20 +1299,169 @@ fn extract_index_diffs(model: &Model) -> Vec<IndexDiff> {
             )
         });
 
-        indexes.push(IndexDiff {
-            name: index_name,
-            table_name: model.table_name().to_string(),
-            columns: column_names,
-            unique: attr_name == "unique",
-            index_type: None,
-            vector_ops: None,
-            hnsw_m: None,
-            hnsw_ef_construction: None,
-            ivfflat_lists: None,
-        });
+        let mut index = IndexDiff::new(index_name, model.table_name(), column_names);
+        index.unique = attr_name == "unique";
+        read_index_options(attr, &mut index).map_err(|problem| {
+            MigrationError::InvalidMigration(format!(
+                "@@{attr_name} \"{}\" on model {}: {problem}",
+                index.name,
+                model.name()
+            ))
+        })?;
+        indexes.push(index);
     }
 
-    indexes
+    Ok(indexes)
+}
+
+/// Read the options of an `@@index`/`@@unique` attribute into `index`:
+///
+/// - `type:` the method (`BTree`, `Hash`, `Gin`, `Gist`, `SpGist`, `Brin`,
+///   `Hnsw`, `IvfFlat`; `FullText` for MySQL);
+/// - `ops:` the operator class of every column: a pgvector distance
+///   (`Cosine`, `L2`, `InnerProduct`) for an HNSW or IVFFlat index, or any
+///   operator class name (`jsonb_path_ops`, `gin_trgm_ops`); a vector index
+///   without one uses `Cosine`, as the generator does;
+/// - `where:` a partial index's predicate (SQL, a string);
+/// - `nulls:` `NotDistinct` (or `Distinct`, the default), `@@unique` only;
+/// - `m:` and `ef_construction:` (HNSW) and `lists:` (IVFFlat);
+/// - `defaultOps:` the default operator class an introspected index uses
+///   (written by introspection, not by schemas).
+fn read_index_options(
+    attr: &prax_schema::ast::Attribute,
+    index: &mut IndexDiff,
+) -> Result<(), String> {
+    use prax_schema::ast::AttributeValue;
+    let word = |name: &str| -> Result<Option<String>, String> {
+        match attr.get_arg(name) {
+            None => Ok(None),
+            Some(AttributeValue::Ident(s)) => Ok(Some(s.to_string())),
+            Some(AttributeValue::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("`{name}:` must be a name")),
+        }
+    };
+    let number = |name: &str| -> Result<Option<u32>, String> {
+        match attr.get_arg(name) {
+            None => Ok(None),
+            Some(AttributeValue::Int(n)) if *n > 0 => u32::try_from(*n)
+                .map(Some)
+                .map_err(|_| format!("`{name}:` is too large")),
+            Some(_) => Err(format!("`{name}:` must be a positive integer")),
+        }
+    };
+
+    if let Some(method) = word("type")? {
+        index.index_type = Some(IndexType::from_str(&method).ok_or_else(|| {
+            format!(
+                "unknown index type `{method}` (expected BTree, Hash, Gin, Gist, SpGist, Brin, \
+                 Hnsw, IvfFlat or FullText)"
+            )
+        })?);
+    }
+    if let Some(ops) = word("ops")? {
+        match VectorOps::from_str(&ops) {
+            Some(distance) if index.is_vector_index() => index.vector_ops = Some(distance),
+            Some(_) if ops.ends_with("_ops") => index.opclass = Some(ops),
+            Some(_) => {
+                return Err(format!(
+                    "`ops: {ops}` is a vector distance: it needs `type: Hnsw` or `type: IvfFlat`"
+                ));
+            }
+            None => index.opclass = Some(ops),
+        }
+    }
+    index.default_opclass = word("defaultOps")?;
+    match attr.get_arg("where") {
+        None => {}
+        Some(AttributeValue::String(predicate)) if !predicate.trim().is_empty() => {
+            index.predicate = Some(predicate.trim().to_string());
+        }
+        Some(_) => return Err("`where:` must be a non-empty SQL string".to_string()),
+    }
+    if let Some(nulls) = word("nulls")? {
+        index.nulls_not_distinct = match nulls.to_ascii_lowercase().as_str() {
+            "notdistinct" => true,
+            "distinct" => false,
+            _ => {
+                return Err(format!(
+                    "unknown `nulls: {nulls}` (expected NotDistinct or Distinct)"
+                ));
+            }
+        };
+        if index.nulls_not_distinct && !index.unique {
+            return Err("`nulls: NotDistinct` applies to @@unique only".to_string());
+        }
+    }
+    let hnsw = index.index_type == Some(IndexType::Hnsw);
+    let ivfflat = index.index_type == Some(IndexType::IvfFlat);
+    for (name, applies, slot) in [
+        ("m", hnsw, &mut index.hnsw_m),
+        ("ef_construction", hnsw, &mut index.hnsw_ef_construction),
+        ("lists", ivfflat, &mut index.ivfflat_lists),
+    ] {
+        if let Some(value) = number(name)? {
+            if !applies {
+                let method = if name == "lists" { "IvfFlat" } else { "Hnsw" };
+                return Err(format!("`{name}:` needs `type: {method}`"));
+            }
+            *slot = Some(value);
+        }
+    }
+    // A vector index without an operator class is created with
+    // `vector_cosine_ops`; say so, so it compares as created. (An
+    // introspected one names its operator class, default or not.)
+    if index.is_vector_index()
+        && index.opclass.is_none()
+        && index.vector_ops.is_none()
+        && index.default_opclass.is_none()
+    {
+        index.vector_ops = Some(VectorOps::Cosine);
+    }
+    Ok(())
+}
+
+/// Check that `backend` can create `index` of model `model` as declared:
+/// PostgreSQL honours every option but `type: FullText` (a MySQL index);
+/// MySQL only `type: FullText` (and B-tree); the other backends none. An
+/// option a backend cannot honour is an error naming the model and the
+/// index, never a silent fallback.
+fn check_index_support(backend: SqlBackend, model: &str, index: &IndexDiff) -> MigrateResult<()> {
+    let method = index.index_type.unwrap_or(IndexType::BTree);
+    let unsupported: Option<String> = match backend {
+        SqlBackend::Postgres => (method == IndexType::FullText).then(|| {
+            "`type: FullText` (PostgreSQL full-text search indexes a tsvector: use `type: Gin` \
+             on a `@db.TsVector` column, or `type: Gin, ops: gin_trgm_ops` with pg_trgm)"
+                .to_string()
+        }),
+        _ => {
+            let plain = IndexDiff {
+                index_type: None,
+                ..index.clone()
+            };
+            let method_ok = match backend {
+                SqlBackend::MySql => matches!(method, IndexType::BTree | IndexType::FullText),
+                _ => method == IndexType::BTree,
+            };
+            if !method_ok {
+                Some(format!("`type: {method:?}`"))
+            } else if plain.has_options() {
+                Some(
+                    "index options other than `type:` (`ops:`, `where:`, `nulls:`, `m:`, \
+                     `ef_construction:`, `lists:`)"
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        }
+    };
+    match unsupported {
+        None => Ok(()),
+        Some(what) => Err(MigrationError::InvalidMigration(format!(
+            "index \"{}\" on model {model}: {what} is not supported on {backend:?}",
+            index.name
+        ))),
+    }
 }
 
 /// The first column of `index` (on `model`'s table) whose type prax cannot
@@ -1242,16 +1479,40 @@ fn unmanaged_index_column(model: &Model, index: &IndexDiff) -> Option<(String, S
     })
 }
 
-/// Structural equality for two index definitions keyed by the same name.
-fn index_def_eq(a: &IndexDiff, b: &IndexDiff) -> bool {
-    a.table_name == b.table_name
-        && a.columns == b.columns
-        && a.unique == b.unique
-        && a.index_type == b.index_type
-        && a.vector_ops == b.vector_ops
-        && a.hnsw_m == b.hnsw_m
-        && a.hnsw_ef_construction == b.hnsw_ef_construction
-        && a.ivfflat_lists == b.ivfflat_lists
+/// Whether database index `source` is target index `target` (same shape)
+/// as declared: same method (none is B-tree), operator class (an explicit
+/// one matches the database's default one it names), predicate (compared in
+/// PostgreSQL's form when it was read, see [`crate::canonical`]),
+/// `NULLS NOT DISTINCT` and storage parameters.
+fn index_matches(source: &IndexDiff, target: &IndexDiff, canonical: &CanonicalForms) -> bool {
+    let method = |i: &IndexDiff| i.index_type.unwrap_or(IndexType::BTree);
+    let opclass = match target.effective_opclass() {
+        None => source.effective_opclass().is_none(),
+        Some(wanted) => {
+            source.effective_opclass().as_deref() == Some(wanted.as_str())
+                || source.default_opclass.as_deref() == Some(wanted.as_str())
+        }
+    };
+    let predicate = match (&source.predicate, &target.predicate) {
+        (None, None) => true,
+        (Some(have), Some(wanted)) => {
+            let wanted = canonical
+                .predicate_of(&target.table_name, wanted)
+                .unwrap_or(wanted);
+            have.trim() == wanted.trim()
+        }
+        _ => false,
+    };
+    source.table_name == target.table_name
+        && source.columns == target.columns
+        && source.unique == target.unique
+        && method(source) == method(target)
+        && opclass
+        && predicate
+        && source.nulls_not_distinct == target.nulls_not_distinct
+        && source.hnsw_m == target.hnsw_m
+        && source.hnsw_ef_construction == target.hnsw_ef_construction
+        && source.ivfflat_lists == target.ivfflat_lists
 }
 
 /// Extract foreign key constraints from a model's relation fields.
@@ -2070,9 +2331,9 @@ fn diff_models(
     // An index covering a column of a type prax cannot manage is managed
     // on neither side, as the column is not: introspection leaves the
     // database's out, and the schema's is reported, not created.
-    let mut source_indexes = extract_index_diffs(source);
+    let mut source_indexes = extract_index_diffs(source)?;
     source_indexes.retain(|i| unmanaged_index_column(source, i).is_none());
-    let mut target_indexes = extract_index_diffs(target);
+    let mut target_indexes = extract_index_diffs(target)?;
     target_indexes.retain(|i| match unmanaged_index_column(target, i) {
         None => true,
         Some((column, sql_type)) => {
@@ -2105,6 +2366,7 @@ fn diff_models(
 
     let mut add_indexes = Vec::new();
     let mut drop_indexes = Vec::new();
+    let mut change_indexes = Vec::new();
 
     for (sig, target_index) in &target_by_sig {
         match source_by_sig.get(sig) {
@@ -2112,10 +2374,13 @@ fn diff_models(
             None => add_indexes.push((*target_index).clone()),
             // An index of the same shape already exists (any name). Recreate
             // only when a non-shape property the differ tracks actually
-            // differs; a pure name difference is left alone.
-            Some(source_index) if !index_def_eq(source_index, target_index) => {
-                drop_indexes.push(source_index.name.clone());
-                add_indexes.push((*target_index).clone());
+            // differs (method, operator class, predicate, ...); a pure name
+            // difference is left alone.
+            Some(source_index) if !index_matches(source_index, target_index, canonical) => {
+                change_indexes.push(IndexChange {
+                    old: (*source_index).clone(),
+                    new: (*target_index).clone(),
+                });
             }
             _ => {}
         }
@@ -2156,6 +2421,7 @@ fn diff_models(
         && alter_fields.is_empty()
         && add_indexes.is_empty()
         && drop_indexes.is_empty()
+        && change_indexes.is_empty()
         && add_foreign_keys.is_empty()
         && drop_foreign_keys.is_empty()
     {
@@ -2169,6 +2435,7 @@ fn diff_models(
             alter_fields,
             add_indexes,
             drop_indexes,
+            change_indexes,
             add_foreign_keys,
             drop_foreign_keys,
         }))
@@ -2347,6 +2614,27 @@ pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<Canoni
                 },
                 expression: target_default,
             });
+        }
+        // Each partial index predicate that differs, as written, from the
+        // database's index of the same shape.
+        let source_indexes = extract_index_diffs(source_model).unwrap_or_default();
+        for index in extract_index_diffs(target_model).unwrap_or_default() {
+            let Some(predicate) = index.predicate else {
+                continue;
+            };
+            let unchanged = source_indexes.iter().any(|s| {
+                s.unique == index.unique
+                    && s.columns == index.columns
+                    && s.predicate.as_deref() == Some(predicate.as_str())
+            });
+            if !unchanged {
+                requests.push(CanonicalRequest {
+                    kind: CanonicalKind::Predicate {
+                        table: table.to_string(),
+                    },
+                    expression: predicate,
+                });
+            }
         }
     }
     requests
@@ -2721,6 +3009,7 @@ mod tests {
                 alter_fields: vec![],
                 add_indexes: vec![],
                 drop_indexes: vec![],
+                change_indexes: Vec::new(),
                 add_foreign_keys: vec![],
                 drop_foreign_keys: vec![],
             }
@@ -3818,6 +4107,281 @@ mod tests {
             alter.add_indexes[0].columns,
             vec!["title".to_string(), "slug".to_string()]
         );
+    }
+
+    /// `@@index` / `@@unique` options: method, operator class, predicate,
+    /// `NULLS NOT DISTINCT`, storage parameters.
+    mod index_options {
+        use super::*;
+
+        fn schema(src: &str) -> Schema {
+            prax_schema::validate_schema(src).unwrap()
+        }
+
+        const COLUMNS: &str = "id Int @id\n tags String[]\n doc Json\n email String\n \
+                               active Boolean\n emb Vector @dim(3)\n";
+
+        fn model(attrs: &str) -> Schema {
+            schema(&format!("model T {{\n {COLUMNS} {attrs}\n}}\n"))
+        }
+
+        fn indexes(attrs: &str) -> Vec<IndexDiff> {
+            extract_index_diffs(model(attrs).models.get("T").unwrap()).unwrap()
+        }
+
+        fn error(attrs: &str) -> String {
+            let target =
+                prax_schema::parse_schema(&format!("model T {{\n {COLUMNS} {attrs}\n}}\n"))
+                    .unwrap();
+            extract_index_diffs(target.models.get("T").unwrap())
+                .unwrap_err()
+                .to_string()
+        }
+
+        #[test]
+        fn every_documented_option_is_read() {
+            let i = &indexes("@@index([email], type: Hash)")[0];
+            assert_eq!(i.index_type, Some(IndexType::Hash));
+            let i = &indexes("@@index([doc], type: Gin, ops: jsonb_path_ops)")[0];
+            assert_eq!(i.index_type, Some(IndexType::Gin));
+            assert_eq!(i.effective_opclass().as_deref(), Some("jsonb_path_ops"));
+            let i = &indexes("@@index([tags], type: GIN)")[0];
+            assert_eq!(i.index_type, Some(IndexType::Gin));
+            assert_eq!(i.effective_opclass(), None);
+            let i = &indexes("@@index([emb], type: Hnsw, ops: L2, m: 32, ef_construction: 128)")[0];
+            assert_eq!(i.effective_opclass().as_deref(), Some("vector_l2_ops"));
+            assert_eq!((i.hnsw_m, i.hnsw_ef_construction), (Some(32), Some(128)));
+            let i = &indexes("@@index([emb], type: IvfFlat, ops: InnerProduct, lists: 100)")[0];
+            assert_eq!(i.effective_opclass().as_deref(), Some("vector_ip_ops"));
+            assert_eq!(i.ivfflat_lists, Some(100));
+            // A vector index without `ops:` is created with Cosine.
+            let i = &indexes("@@index([emb], type: Hnsw)")[0];
+            assert_eq!(i.effective_opclass().as_deref(), Some("vector_cosine_ops"));
+            let i = &indexes("@@index([email], where: \"active = true\")")[0];
+            assert_eq!(i.predicate.as_deref(), Some("active = true"));
+            let i = &indexes("@@unique([email], where: \"active\", nulls: NotDistinct)")[0];
+            assert!(i.unique && i.nulls_not_distinct);
+            assert_eq!(i.predicate.as_deref(), Some("active"));
+            let i = &indexes("@@index([email], type: SpGist)")[0];
+            assert_eq!(i.index_type, Some(IndexType::SpGist));
+        }
+
+        #[test]
+        fn a_malformed_or_misplaced_option_is_an_error_naming_model_and_index() {
+            for (attrs, problem) in [
+                (
+                    "@@index([email], type: Bogus)",
+                    "unknown index type `Bogus`",
+                ),
+                (
+                    "@@index([doc], type: Gin, ops: Cosine)",
+                    "needs `type: Hnsw`",
+                ),
+                ("@@index([email], m: 16)", "`m:` needs `type: Hnsw`"),
+                (
+                    "@@index([emb], type: Hnsw, lists: 10)",
+                    "`lists:` needs `type: IvfFlat`",
+                ),
+                ("@@index([email], nulls: NotDistinct)", "@@unique only"),
+                (
+                    "@@unique([email], nulls: Sometimes)",
+                    "unknown `nulls: Sometimes`",
+                ),
+                ("@@index([email], where: active)", "`where:` must be"),
+                ("@@index([email], where: \"\")", "`where:` must be"),
+            ] {
+                let err = error(attrs);
+                assert!(
+                    err.contains("model T") && (err.contains("idx_T_") || err.contains("uq_T_")),
+                    "{attrs}: {err}"
+                );
+                assert!(err.contains(problem), "{attrs}: {err}");
+            }
+        }
+
+        fn diff_for(backend: SqlBackend, attrs: &str) -> MigrateResult<SchemaDiff> {
+            SchemaDiffer::new(model(attrs)).with_backend(backend).diff()
+        }
+
+        #[test]
+        fn an_option_the_backend_cannot_honour_is_an_error() {
+            let err = diff_for(
+                SqlBackend::MySql,
+                "@@index([doc], type: Gin, map: \"t_doc\")",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("\"t_doc\"") && err.contains("model T") && err.contains("Gin"),
+                "{err}"
+            );
+            for backend in [SqlBackend::Sqlite, SqlBackend::Mssql, SqlBackend::DuckDb] {
+                let err = diff_for(backend, "@@index([email], where: \"active\")")
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("`where:`"), "{backend:?}: {err}");
+            }
+            let err = diff_for(SqlBackend::Postgres, "@@index([email], type: FullText)")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("FullText") && err.contains("model T"), "{err}");
+            // What each backend honours passes.
+            diff_for(SqlBackend::MySql, "@@index([email], type: FullText)").unwrap();
+            diff_for(
+                SqlBackend::Postgres,
+                "@@index([emb], type: Hnsw, ops: Cosine)\n @@unique([email], where: \"active\")",
+            )
+            .unwrap();
+        }
+
+        #[test]
+        fn a_partial_unique_is_created_as_an_index() {
+            let diff = SchemaDiffer::new(model("@@unique([email], where: \"active\")"))
+                .diff()
+                .unwrap();
+            assert!(diff.create_models[0].unique_constraints.is_empty());
+            assert_eq!(diff.create_indexes.len(), 1);
+            assert!(diff.create_indexes[0].unique);
+        }
+
+        /// The database's index (as introspection describes it) against the
+        /// schema's.
+        fn changes(source: &str, target: &str, forms: CanonicalForms) -> Vec<IndexChange> {
+            let source =
+                prax_schema::parse_schema(&format!("model T {{\n {COLUMNS} {source}\n}}\n"))
+                    .unwrap();
+            SchemaDiffer::new(model(target))
+                .with_source(source)
+                .with_canonical_forms(forms)
+                .diff()
+                .unwrap()
+                .alter_models
+                .into_iter()
+                .flat_map(|a| {
+                    assert!(
+                        a.add_indexes.is_empty() && a.drop_indexes.is_empty(),
+                        "{a:?}"
+                    );
+                    a.change_indexes
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_definition_change_is_a_recreate_and_no_change_is_none() {
+            let none = CanonicalForms::new;
+            // Method.
+            let c = changes(
+                "@@index([email], type: hash, map: \"t_email\")",
+                "@@index([email])",
+                none(),
+            );
+            assert_eq!(c.len(), 1);
+            assert_eq!(c[0].old.name, "t_email");
+            assert_eq!(c[0].old.index_type, Some(IndexType::Hash));
+            assert_eq!(c[0].new.index_type, None);
+            assert!(
+                changes("@@index([email], type: btree)", "@@index([email])", none()).is_empty()
+            );
+            assert!(
+                changes(
+                    "@@index([email], type: hash)",
+                    "@@index([email], type: Hash)",
+                    none()
+                )
+                .is_empty()
+            );
+            // Operator class: an explicit default one matches; another does not.
+            let introspected = "@@index([doc], type: gin, defaultOps: \"jsonb_ops\")";
+            assert!(changes(introspected, "@@index([doc], type: Gin)", none()).is_empty());
+            assert!(
+                changes(
+                    introspected,
+                    "@@index([doc], type: Gin, ops: jsonb_ops)",
+                    none()
+                )
+                .is_empty()
+            );
+            assert_eq!(
+                changes(
+                    introspected,
+                    "@@index([doc], type: Gin, ops: jsonb_path_ops)",
+                    none()
+                )
+                .len(),
+                1
+            );
+            assert!(
+                changes(
+                    "@@index([emb], type: hnsw, ops: \"vector_cosine_ops\")",
+                    "@@index([emb], type: Hnsw, ops: Cosine)",
+                    none()
+                )
+                .is_empty()
+            );
+            assert_eq!(
+                changes(
+                    "@@index([emb], type: hnsw, ops: \"vector_cosine_ops\")",
+                    "@@index([emb], type: Hnsw, ops: L2)",
+                    none()
+                )
+                .len(),
+                1
+            );
+            // Storage parameters and NULLS NOT DISTINCT.
+            assert_eq!(
+                changes(
+                    "@@index([emb], type: hnsw, ops: \"vector_cosine_ops\")",
+                    "@@index([emb], type: Hnsw, m: 32)",
+                    none()
+                )
+                .len(),
+                1
+            );
+            assert_eq!(
+                changes(
+                    "@@unique([email, active])",
+                    "@@unique([email, active], nulls: NotDistinct)",
+                    none()
+                )
+                .len(),
+                1
+            );
+        }
+
+        #[test]
+        fn predicates_compare_in_postgres_form() {
+            let source = "@@index([email], where: \"(active = true)\")";
+            let target = "@@index([email], where: \"active = true\")";
+            assert_eq!(changes(source, target, CanonicalForms::new()).len(), 1);
+            let request = CanonicalRequest {
+                kind: CanonicalKind::Predicate { table: "T".into() },
+                expression: "active = true".into(),
+            };
+            let source_schema =
+                prax_schema::parse_schema(&format!("model T {{\n {COLUMNS} {source}\n}}\n"))
+                    .unwrap();
+            assert_eq!(
+                canonical_requests(&source_schema, &model(target)),
+                vec![request.clone()]
+            );
+            let mut forms = CanonicalForms::new();
+            forms.insert(&request, "(active = true)");
+            assert!(changes(source, target, forms.clone()).is_empty());
+            // A real predicate change is a change.
+            let mut other = CanonicalForms::new();
+            let request = CanonicalRequest {
+                expression: "active = false".into(),
+                ..request
+            };
+            other.insert(&request, "(active = false)");
+            assert_eq!(
+                changes(source, "@@index([email], where: \"active = false\")", other).len(),
+                1
+            );
+            // Unchanged as written: nothing to render.
+            assert!(canonical_requests(&model(target), &model(target)).is_empty());
+        }
     }
 
     /// Column types: introspected types prax has no mapping for, native

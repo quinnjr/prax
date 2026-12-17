@@ -907,6 +907,10 @@ pub mod postgres {
                 fks_by_table.entry(table_name).or_default().push(fk_row);
             }
 
+            // Each key column's operator class (`indclass` is indexed like
+            // `indkey`) and whether it is its type's default; the storage
+            // parameters; and `NULLS NOT DISTINCT` (PostgreSQL 15+: read
+            // through `to_jsonb` so older servers report false).
             let idx_sql = "SELECT \
                     i.relname as index_name, \
                     a.attname as column_name, \
@@ -914,13 +918,20 @@ pub mod postgres {
                     ix.indisprimary as is_primary, \
                     am.amname as index_type, \
                     pg_get_expr(ix.indpred, ix.indrelid) as filter, \
-                    t.relname as table_name \
+                    t.relname as table_name, \
+                    oc.opcname::text as opclass, \
+                    COALESCE(oc.opcdefault, true) as opclass_is_default, \
+                    COALESCE(array_to_string(i.reloptions, ','), '') as options, \
+                    COALESCE((to_jsonb(ix) ->> 'indnullsnotdistinct')::boolean, false) \
+                        as nulls_not_distinct \
                  FROM pg_index ix \
                  JOIN pg_class t ON t.oid = ix.indrelid \
                  JOIN pg_class i ON i.oid = ix.indexrelid \
                  JOIN pg_namespace n ON n.oid = t.relnamespace \
                  JOIN pg_am am ON i.relam = am.oid \
                  JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) \
+                 LEFT JOIN pg_opclass oc \
+                    ON oc.oid = ix.indclass[array_position(ix.indkey, a.attnum)] \
                  WHERE n.nspname = $1 \
                  ORDER BY t.relname, i.relname, array_position(ix.indkey, a.attnum)";
             let idx_rows = client
@@ -1039,7 +1050,11 @@ pub mod postgres {
                     let is_unique: bool = idx_row.get(2);
                     let is_primary: bool = idx_row.get(3);
                     let idx_type: Option<String> = idx_row.try_get(4).ok();
-                    let filter: Option<String> = idx_row.try_get(5).ok();
+                    let filter: Option<String> = idx_row.try_get(5).ok().flatten();
+                    let opclass: Option<String> = idx_row.try_get(7).ok().flatten();
+                    let opclass_is_default: bool = idx_row.try_get(8).unwrap_or(true);
+                    let options: String = idx_row.try_get(9).unwrap_or_default();
+                    let nulls_not_distinct: bool = idx_row.try_get(10).unwrap_or(false);
 
                     let idx = idx_map
                         .entry(idx_name.clone())
@@ -1050,11 +1065,19 @@ pub mod postgres {
                             is_primary,
                             index_type: idx_type,
                             filter,
+                            nulls_not_distinct,
+                            options: options
+                                .split(',')
+                                .filter(|o| !o.is_empty())
+                                .map(str::to_string)
+                                .collect(),
                         });
 
                     idx.columns.push(IndexColumn {
                         name: col_name,
                         order: SortOrder::Asc,
+                        opclass,
+                        opclass_is_default,
                         ..Default::default()
                     });
                 }
@@ -1590,6 +1613,7 @@ pub mod mysql {
                     is_primary: json_bool(row, "is_primary"),
                     index_type: json_str(row, "index_type"),
                     filter: json_str(row, "filter"),
+                    ..Default::default()
                 }
             });
             if let Some(col) = json_str(row, "column_name") {
@@ -2053,6 +2077,7 @@ pub mod sqlite {
                 is_primary,
                 index_type: None,
                 filter: None,
+                ..Default::default()
             });
         }
 
@@ -2318,6 +2343,7 @@ pub mod mssql {
                             is_primary: row_bool(row, "is_primary"),
                             index_type: row_str(row, "index_type"),
                             filter: row_str(row, "filter"),
+                            ..Default::default()
                         }
                     });
                     if let Some(col) = row_str(row, "column_name") {

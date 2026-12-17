@@ -202,7 +202,7 @@ pub struct EnumInfo {
 }
 
 /// Raw index information from the database.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct IndexInfo {
     /// Index name.
     pub name: String,
@@ -216,6 +216,19 @@ pub struct IndexInfo {
     pub is_primary: bool,
     /// Index method (btree, hash, etc.).
     pub index_method: String,
+    /// Operator class of the columns when it is not their type's default
+    /// (several, differing, are listed comma-separated).
+    pub opclass: Option<String>,
+    /// The operator class every column uses when it is their type's
+    /// default (and the same for all).
+    pub default_opclass: Option<String>,
+    /// Partial index predicate, as PostgreSQL prints it
+    /// (`pg_get_expr(indpred, indrelid)`).
+    pub predicate: Option<String>,
+    /// Whether NULLs compare equal (`NULLS NOT DISTINCT`).
+    pub nulls_not_distinct: bool,
+    /// Storage parameters (`WITH (...)`), as `name=value`.
+    pub options: Vec<String>,
 }
 
 /// Trait for database introspection.
@@ -358,7 +371,7 @@ impl SchemaBuilder {
                 continue;
             }
 
-            match self.build_model(table) {
+            match self.build_model(table, &mut warnings) {
                 Ok(model) => {
                     schema.add_model(model);
                 }
@@ -427,7 +440,7 @@ impl SchemaBuilder {
     }
 
     /// Build a model from table info.
-    fn build_model(&self, table: &TableInfo) -> MigrateResult<Model> {
+    fn build_model(&self, table: &TableInfo, warnings: &mut Vec<String>) -> MigrateResult<Model> {
         let span = Span::new(0, 0);
         let name = Ident::new(to_pascal_case(&table.name), span);
         let mut model = Model::new(name, span);
@@ -498,6 +511,19 @@ impl SchemaBuilder {
                 continue;
             }
 
+            // An index whose method prax does not know (an extension's
+            // `bloom`, ...) cannot be declared: leave it out, as an index on
+            // a column prax cannot manage is.
+            let method = index.index_method.to_ascii_lowercase();
+            if prax_schema::ast::IndexType::from_str(&method).is_none() {
+                warnings.push(format!(
+                    "index \"{}\" on \"{}\" uses method `{method}`, which prax does not \
+                     manage; it is left as is",
+                    index.name, table.name
+                ));
+                continue;
+            }
+
             // Index attributes reference *field* names (diff.rs maps them
             // back to column names via @map); skip columns that produced no
             // field (e.g. expression indexes) and drop empty indexes.
@@ -520,9 +546,17 @@ impl SchemaBuilder {
                 continue;
             }
 
+            let options = index_option_args(index, &method, span);
+            // `defaultOps:` only says which operator class an explicit
+            // `ops:` would match: it does not set the index apart.
+            let plain = options
+                .iter()
+                .all(|a| a.name.as_ref().is_some_and(|n| n.as_str() == "defaultOps"));
+
             // Single-column unique indexes map to field-level @unique,
-            // matching how single-column UNIQUE constraints are emitted.
-            if index.is_unique && field_names.len() == 1 {
+            // matching how single-column UNIQUE constraints are emitted
+            // (unless they have options, e.g. a predicate).
+            if index.is_unique && field_names.len() == 1 && plain {
                 if let Some(field) = model.fields.get_mut(field_names[0].as_str())
                     && !field.has_attribute("unique")
                 {
@@ -550,7 +584,10 @@ impl SchemaBuilder {
                         AttributeValue::String(index.name.clone()),
                         span,
                     ),
-                ],
+                ]
+                .into_iter()
+                .chain(options)
+                .collect(),
                 span,
             ));
         }
@@ -979,6 +1016,41 @@ fn is_numeric_cast(cast: &str) -> bool {
             | "float4"
             | "float8"
     )
+}
+
+/// The `@@index` / `@@unique` options describing `index` (whose method,
+/// lowercased, is `method`): `type:` unless B-tree, `ops:` (a non-default
+/// operator class) or `defaultOps:` (the default one, which an explicit
+/// `ops:` naming it matches), `where:`, `nulls: NotDistinct`, and the
+/// storage parameters `m:`, `ef_construction:` and `lists:`.
+fn index_option_args(index: &IndexInfo, method: &str, span: Span) -> Vec<AttributeArg> {
+    let named = |name: &str, value: AttributeValue| {
+        AttributeArg::named(Ident::new(name, span), value, span)
+    };
+    let mut args = Vec::new();
+    if method != "btree" {
+        args.push(named("type", AttributeValue::Ident(method.into())));
+    }
+    if let Some(opclass) = &index.opclass {
+        args.push(named("ops", AttributeValue::String(opclass.clone())));
+    } else if let Some(opclass) = &index.default_opclass {
+        args.push(named("defaultOps", AttributeValue::String(opclass.clone())));
+    }
+    if let Some(predicate) = &index.predicate {
+        args.push(named("where", AttributeValue::String(predicate.clone())));
+    }
+    if index.nulls_not_distinct {
+        args.push(named("nulls", AttributeValue::Ident("NotDistinct".into())));
+    }
+    for option in &index.options {
+        if let Some((name, value)) = option.split_once('=')
+            && matches!(name.trim(), "m" | "ef_construction" | "lists")
+            && let Ok(value) = value.trim().parse::<i64>()
+        {
+            args.push(named(name.trim(), AttributeValue::Int(value)));
+        }
+    }
+    args
 }
 
 /// Parse a default value expression into an AttributeValue.
@@ -1717,6 +1789,7 @@ mod tests {
                         is_unique: true,
                         is_primary: true,
                         index_method: "btree".to_string(),
+                        ..Default::default()
                     },
                     IndexInfo {
                         name: "idx_posts_title".to_string(),
@@ -1725,6 +1798,7 @@ mod tests {
                         is_unique: false,
                         is_primary: false,
                         index_method: "btree".to_string(),
+                        ..Default::default()
                     },
                     IndexInfo {
                         name: "uq_posts_author_title".to_string(),
@@ -1733,6 +1807,7 @@ mod tests {
                         is_unique: true,
                         is_primary: false,
                         index_method: "btree".to_string(),
+                        ..Default::default()
                     },
                 ],
             );
@@ -1774,6 +1849,113 @@ mod tests {
             .expect("@relation attribute present");
         assert_eq!(rel.fields, ["author_id"]);
         assert_eq!(rel.references, ["id"]);
+    }
+
+    /// An index's method, operator class, predicate, `NULLS NOT DISTINCT`
+    /// and storage parameters are emitted as `@@index` / `@@unique`
+    /// options; an index of an unknown method is left out with a warning.
+    #[test]
+    fn test_build_model_emits_index_options() {
+        let index = |name: &str, column: &str, method: &str| IndexInfo {
+            name: name.to_string(),
+            table_name: "docs".to_string(),
+            columns: vec![column.to_string()],
+            index_method: method.to_string(),
+            ..Default::default()
+        };
+        let builder = SchemaBuilder::new(IntrospectionConfig::default())
+            .with_tables(vec![table("docs", "BASE TABLE")])
+            .with_columns(
+                "docs",
+                vec![
+                    column("id", "int8", "bigint", false),
+                    column("meta", "jsonb", "jsonb", false),
+                    column("email", "text", "text", false),
+                    column("code", "text", "text", false),
+                ],
+            )
+            .with_constraints("docs", vec![primary_key("docs", &["id"])])
+            .with_indexes(
+                "docs",
+                vec![
+                    IndexInfo {
+                        default_opclass: Some("jsonb_ops".into()),
+                        ..index("docs_meta", "meta", "gin")
+                    },
+                    IndexInfo {
+                        opclass: Some("vector_cosine_ops".into()),
+                        options: vec!["m=16".into(), "fillfactor=90".into()],
+                        ..index("docs_emb", "code", "hnsw")
+                    },
+                    IndexInfo {
+                        predicate: Some("(code IS NOT NULL)".into()),
+                        is_unique: true,
+                        nulls_not_distinct: true,
+                        ..index("docs_email", "email", "btree")
+                    },
+                    index("docs_bloom", "code", "bloom"),
+                    IndexInfo {
+                        is_unique: true,
+                        default_opclass: Some("text_ops".into()),
+                        ..index("docs_code_key", "code", "btree")
+                    },
+                ],
+            );
+        let result = builder.build().unwrap();
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("\"docs_bloom\"") && w.contains("`bloom`")),
+            "{:?}",
+            result.warnings
+        );
+        let docs = result.schema.get_model("Docs").expect("Docs model built");
+        let named = |attr: &prax_schema::ast::Attribute, map: &str| {
+            attr.get_arg("map").and_then(|v| v.as_string()) == Some(map)
+        };
+        let attr = |kind: &str, map: &str| {
+            docs.attributes
+                .iter()
+                .find(|a| a.name() == kind && named(a, map))
+                .unwrap_or_else(|| panic!("@@{kind} {map}: {:?}", docs.attributes))
+                .clone()
+        };
+        let meta = attr("index", "docs_meta");
+        assert!(
+            matches!(meta.get_arg("type"), Some(AttributeValue::Ident(m)) if m.as_str() == "gin")
+        );
+        assert_eq!(
+            meta.get_arg("defaultOps").and_then(|v| v.as_string()),
+            Some("jsonb_ops")
+        );
+        assert!(meta.get_arg("ops").is_none());
+        let emb = attr("index", "docs_emb");
+        assert_eq!(
+            emb.get_arg("ops").and_then(|v| v.as_string()),
+            Some("vector_cosine_ops")
+        );
+        assert!(matches!(emb.get_arg("m"), Some(AttributeValue::Int(16))));
+        assert!(emb.get_arg("fillfactor").is_none());
+        // A single-column unique with options stays @@unique.
+        let email = attr("unique", "docs_email");
+        assert_eq!(
+            email.get_arg("where").and_then(|v| v.as_string()),
+            Some("(code IS NOT NULL)")
+        );
+        assert!(
+            matches!(email.get_arg("nulls"), Some(AttributeValue::Ident(n)) if n.as_str() == "NotDistinct")
+        );
+        assert!(docs.attributes.iter().all(|a| !named(a, "docs_bloom")));
+        // A plain single-column unique (its operator class the default)
+        // stays a field-level @unique.
+        assert!(docs.attributes.iter().all(|a| !named(a, "docs_code_key")));
+        assert!(
+            docs.get_field("code")
+                .is_some_and(|f| f.has_attribute("unique")),
+            "{:?}",
+            docs.get_field("code")
+        );
     }
 
     #[test]

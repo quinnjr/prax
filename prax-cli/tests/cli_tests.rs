@@ -1278,6 +1278,22 @@ mod migrate_e2e {
             p
         }
 
+        /// [`Self::with_search_path`], with `public` (where the test
+        /// database's extensions, e.g. pgvector, live) searched after the
+        /// project's schema.
+        fn with_search_path_and_public(url: &str) -> Self {
+            let p = Self::new(url);
+            let sep = if url.contains('?') { '&' } else { '?' };
+            let config = fs::read_to_string(p.dir.path().join("prax.toml")).unwrap();
+            let scoped = format!("{url}{sep}options=-csearch_path%3D{}%2Cpublic", p.schema);
+            fs::write(
+                p.dir.path().join("prax.toml"),
+                config.replace(&format!("url = \"{url}\""), &format!("url = \"{scoped}\"")),
+            )
+            .unwrap();
+            p
+        }
+
         fn schema_file(&self, content: &str) {
             fs::create_dir_all(self.dir.path().join("prax")).unwrap();
             fs::write(self.dir.path().join("prax/schema.prax"), content).unwrap();
@@ -2725,6 +2741,146 @@ model Native {
             .unwrap()
             .get(0);
         assert_eq!(leftovers, 0);
+        p.teardown().await;
+    }
+
+    /// The `@@index` / `@@unique` options the docs list are created as
+    /// declared (GIN on `text[]` and `jsonb`, an operator class, Hash, HNSW
+    /// cosine on a vector, a partial index and a partial unique, `NULLS NOT
+    /// DISTINCT`) and converge; changing a method, operator class or
+    /// predicate recreates the index, and rolling that back restores it.
+    #[tokio::test]
+    async fn dev_creates_and_converges_index_options() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path_and_public(&url);
+        let schema = |code: &str, meta2: &str, predicate: &str| {
+            format!(
+                "datasource db {{
+    provider   = \"postgresql\"
+    extensions = [vector]
+}}
+
+model Doc {{
+    id     Int      @id @auto
+    tags   String[]
+    meta   Json
+    meta2  Json
+    email  String
+    code   String
+    active Boolean
+    emb    Vector   @dim(3)
+
+    @@index([tags], type: Gin)
+    @@index([meta], type: Gin)
+    @@index([meta2], type: Gin, ops: {meta2})
+    @@index([code], {code}, map: \"doc_code_idx\")
+    @@index([emb], type: Hnsw, ops: Cosine, m: 16)
+    @@index([email], where: \"{predicate}\", map: \"doc_email_active\")
+    @@unique([code], where: \"active\", map: \"doc_code_active\")
+    @@unique([email, code], nulls: NotDistinct)
+}}
+"
+            )
+        };
+        let no_op = |p: &Project| {
+            p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(
+                    "No changes: the database already matches the schema",
+                ));
+        };
+        let defs = |rows: Vec<tokio_postgres::Row>| -> std::collections::HashMap<String, String> {
+            rows.into_iter()
+                .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+                .collect()
+        };
+        let index_defs = || async {
+            let c = p.client().await;
+            defs(
+                c.query(
+                    "SELECT indexname::text, indexdef FROM pg_indexes WHERE schemaname = $1",
+                    &[&p.schema],
+                )
+                .await
+                .unwrap(),
+            )
+        };
+
+        p.schema_file(&schema("type: Hash", "jsonb_path_ops", "active = true"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let created = index_defs().await;
+        let def = |name: &str| {
+            created
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| panic!("{name}: {created:#?}"))
+        };
+        assert!(
+            def("idx_Doc_tags").contains("USING gin (tags)"),
+            "{created:#?}"
+        );
+        assert!(
+            def("idx_Doc_meta").contains("USING gin (meta)"),
+            "{created:#?}"
+        );
+        assert!(
+            def("idx_Doc_meta2").contains("USING gin (meta2 jsonb_path_ops)"),
+            "{created:#?}"
+        );
+        assert!(
+            def("doc_code_idx").contains("USING hash (code)"),
+            "{created:#?}"
+        );
+        assert!(
+            def("idx_Doc_emb").contains("USING hnsw (emb vector_cosine_ops) WITH (m='16')"),
+            "{created:#?}"
+        );
+        assert!(
+            def("doc_email_active").contains("WHERE (active = true)"),
+            "{created:#?}"
+        );
+        assert!(
+            def("doc_code_active").starts_with("CREATE UNIQUE INDEX")
+                && def("doc_code_active").contains("WHERE active"),
+            "{created:#?}"
+        );
+        assert!(
+            def("uq_Doc_email_code").contains("NULLS NOT DISTINCT"),
+            "{created:#?}"
+        );
+        no_op(&p);
+        no_op(&p);
+        assert_eq!(p.migration_dirs().len(), 1, "{:?}", p.migration_dirs());
+
+        // Method, operator class and predicate changes recreate the indexes.
+        p.schema_file(&schema("type: BTree", "jsonb_ops", "active = false"));
+        p.prax(&["migrate", "dev", "--name", "change", "--skip-seed"])
+            .assert()
+            .success();
+        let dirs = p.migration_dirs();
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        assert!(
+            dirs[1].join("down.sql").exists(),
+            "the recreate is reversible"
+        );
+        let changed = index_defs().await;
+        assert!(!changed["doc_code_idx"].contains("hash"), "{changed:#?}");
+        assert!(
+            !changed["idx_Doc_meta2"].contains("jsonb_path_ops"),
+            "{changed:#?}"
+        );
+        assert!(
+            changed["doc_email_active"].contains("WHERE (active = false)"),
+            "{changed:#?}"
+        );
+        no_op(&p);
+
+        // Rolling back restores the old definitions.
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(index_defs().await, created);
         p.teardown().await;
     }
 

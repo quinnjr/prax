@@ -260,6 +260,12 @@ pub struct IndexInfo {
     pub index_type: Option<String>,
     /// Filter condition (partial index).
     pub filter: Option<String>,
+    /// Whether NULLs compare equal (PostgreSQL 15+ `NULLS NOT DISTINCT`).
+    #[serde(default)]
+    pub nulls_not_distinct: bool,
+    /// Storage parameters (`WITH (...)`), as `name=value`.
+    #[serde(default)]
+    pub options: Vec<String>,
 }
 
 /// A column in an index.
@@ -271,6 +277,13 @@ pub struct IndexColumn {
     pub order: SortOrder,
     /// Nulls position.
     pub nulls: NullsOrder,
+    /// Operator class (PostgreSQL), when read.
+    #[serde(default)]
+    pub opclass: Option<String>,
+    /// Whether `opclass` is the default for the column's type and the
+    /// index method.
+    #[serde(default)]
+    pub opclass_is_default: bool,
 }
 
 /// Sort order for index columns.

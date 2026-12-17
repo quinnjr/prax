@@ -41,8 +41,8 @@ use prax_migrate::{
     TableInfo as MigrateTable,
 };
 use prax_query::introspection::{
-    ColumnInfo, DatabaseSchema, ForeignKeyInfo, IndexInfo, NormalizedType, ReferentialAction,
-    TableInfo,
+    ColumnInfo, DatabaseSchema, ForeignKeyInfo, IndexColumn, IndexInfo, NormalizedType,
+    ReferentialAction, TableInfo,
 };
 
 use crate::error::CliResult;
@@ -296,18 +296,56 @@ fn map_indexes(indexes: &[IndexInfo], table_name: &str) -> Vec<MigrateIndex> {
     // already existed. Keep them.
     indexes
         .iter()
-        .map(|idx| MigrateIndex {
-            name: idx.name.clone(),
-            table_name: table_name.to_string(),
-            columns: idx.columns.iter().map(|c| c.name.clone()).collect(),
-            is_unique: idx.is_unique,
-            is_primary: idx.is_primary,
-            index_method: idx
-                .index_type
-                .clone()
-                .unwrap_or_else(|| "btree".to_string()),
+        .map(|idx| {
+            let (opclass, default_opclass) = index_opclasses(&idx.columns);
+            MigrateIndex {
+                name: idx.name.clone(),
+                table_name: table_name.to_string(),
+                columns: idx.columns.iter().map(|c| c.name.clone()).collect(),
+                is_unique: idx.is_unique,
+                is_primary: idx.is_primary,
+                index_method: idx
+                    .index_type
+                    .clone()
+                    .unwrap_or_else(|| "btree".to_string()),
+                opclass,
+                default_opclass,
+                predicate: idx.filter.clone(),
+                nulls_not_distinct: idx.nulls_not_distinct,
+                options: idx.options.clone(),
+            }
         })
         .collect()
+}
+
+/// An index's operator classes as `(opclass, default_opclass)`: the
+/// non-default ones (comma-separated when the columns differ), else the
+/// default one every column uses, when it is the same for all. Columns
+/// without a known operator class (other backends) yield neither.
+fn index_opclasses(columns: &[IndexColumn]) -> (Option<String>, Option<String>) {
+    let named: Vec<(&str, bool)> = columns
+        .iter()
+        .filter_map(|c| c.opclass.as_deref().map(|o| (o, c.opclass_is_default)))
+        .collect();
+    if named.len() != columns.len() || named.is_empty() {
+        return (None, None);
+    }
+    let uniform = |names: &[&str]| -> String {
+        let mut distinct = names.to_vec();
+        distinct.dedup();
+        distinct.join(", ")
+    };
+    if named.iter().any(|(_, default)| !default) {
+        let names: Vec<&str> = named.iter().map(|(n, _)| *n).collect();
+        return (Some(uniform(&names)), None);
+    }
+    let names: Vec<&str> = named.iter().map(|(n, _)| *n).collect();
+    let all = uniform(&names);
+    if all.contains(", ") {
+        (None, None)
+    } else {
+        (None, Some(all))
+    }
 }
 
 /// Map enum types, carrying the schema-qualified name through.
@@ -703,6 +741,7 @@ mod tests {
                     is_primary: false,
                     index_type: Some("btree".to_string()),
                     filter: None,
+                    ..Default::default()
                 }],
                 ..Default::default()
             }],
@@ -799,6 +838,7 @@ mod tests {
                         is_primary: false,
                         index_type: Some("btree".to_string()),
                         filter: None,
+                        ..Default::default()
                     }],
                     ..Default::default()
                 },
@@ -1277,5 +1317,37 @@ mod tests {
         assert_eq!(alter.add_fields.len(), 1);
         assert_eq!(alter.add_fields[0].column_name, "bio");
         assert!(alter.drop_fields.is_empty());
+    }
+
+    /// Operator classes map to `opclass` when any is not the column type's
+    /// default, else to the shared default one.
+    #[test]
+    fn index_opclasses_split_default_and_explicit() {
+        let col = |opclass: Option<&str>, default: bool| IndexColumn {
+            name: "c".into(),
+            opclass: opclass.map(str::to_string),
+            opclass_is_default: default,
+            ..Default::default()
+        };
+        assert_eq!(
+            index_opclasses(&[col(Some("jsonb_ops"), true)]),
+            (None, Some("jsonb_ops".into()))
+        );
+        assert_eq!(
+            index_opclasses(&[col(Some("jsonb_path_ops"), false)]),
+            (Some("jsonb_path_ops".into()), None)
+        );
+        assert_eq!(
+            index_opclasses(&[col(Some("text_ops"), true), col(Some("int4_ops"), true)]),
+            (None, None)
+        );
+        assert_eq!(
+            index_opclasses(&[
+                col(Some("gin_trgm_ops"), false),
+                col(Some("gin_trgm_ops"), false)
+            ]),
+            (Some("gin_trgm_ops".into()), None)
+        );
+        assert_eq!(index_opclasses(&[col(None, true)]), (None, None));
     }
 }

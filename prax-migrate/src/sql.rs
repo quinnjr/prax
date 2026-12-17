@@ -672,6 +672,19 @@ impl PostgresSqlGenerator {
             )));
         }
 
+        // Changed indexes: drop the database's and create the schema's;
+        // undone by dropping the new one and creating the old one again.
+        for change in &alter.change_indexes {
+            stmts.push(Paired::reversible(
+                self.drop_index_of(&change.old),
+                self.create_index(&change.old),
+            ));
+            stmts.push(Paired::reversible(
+                self.create_index(&change.new),
+                self.drop_index_of(&change.new),
+            ));
+        }
+
         // Drop foreign keys: only the name is known.
         for name in &alter.drop_foreign_keys {
             stmts.push(Paired::irreversible(format!(
@@ -746,88 +759,69 @@ impl PostgresSqlGenerator {
         stmts
     }
 
-    /// Generate CREATE INDEX statement.
+    /// Generate CREATE INDEX statement: `CREATE [UNIQUE] INDEX "name" ON
+    /// "table" [USING method]("col" [opclass], ...) [NULLS NOT DISTINCT]
+    /// [WITH (storage parameters)] [WHERE predicate];`.
     fn create_index(&self, index: &IndexDiff) -> String {
         let unique = if index.unique { "UNIQUE " } else { "" };
-
-        // Handle vector indexes (HNSW, IVFFlat)
-        if index.is_vector_index() {
-            return self.create_vector_index(index);
-        }
-
-        // Standard index with optional type
-        let using_clause = match &index.index_type {
-            Some(idx_type) => format!(" USING {}", idx_type.as_sql()),
+        let using = match &index.index_type {
+            Some(method) => format!(" USING {}", method.as_sql()),
             None => String::new(),
         };
-
-        let cols: Vec<String> = index.columns.iter().map(|c| format!("\"{}\"", c)).collect();
+        let opclass = index
+            .effective_opclass()
+            .map(|o| format!(" {o}"))
+            .unwrap_or_default();
+        let cols: Vec<String> = index
+            .columns
+            .iter()
+            .map(|c| format!("\"{c}\"{opclass}"))
+            .collect();
+        let nulls = if index.nulls_not_distinct {
+            " NULLS NOT DISTINCT"
+        } else {
+            ""
+        };
+        let mut params = Vec::new();
+        if let Some(m) = index.hnsw_m {
+            params.push(format!("m = {m}"));
+        }
+        if let Some(ef) = index.hnsw_ef_construction {
+            params.push(format!("ef_construction = {ef}"));
+        }
+        if let Some(lists) = index.ivfflat_lists {
+            params.push(format!("lists = {lists}"));
+        }
+        let with = if params.is_empty() {
+            String::new()
+        } else {
+            format!(" WITH ({})", params.join(", "))
+        };
+        let predicate = index
+            .predicate
+            .as_ref()
+            .map(|p| format!(" WHERE {p}"))
+            .unwrap_or_default();
         format!(
-            "CREATE {}INDEX \"{}\" ON \"{}\"{}({});",
-            unique,
+            "CREATE {unique}INDEX \"{}\" ON \"{}\"{using}({}){nulls}{with}{predicate};",
             index.name,
             index.table_name,
-            using_clause,
             cols.join(", ")
         )
     }
 
-    /// Generate CREATE INDEX for vector indexes (HNSW/IVFFlat).
-    fn create_vector_index(&self, index: &IndexDiff) -> String {
-        let index_type = index.index_type.as_ref().unwrap();
-        let ops_class = index
-            .vector_ops
-            .as_ref()
-            .map(|o| o.as_ops_class())
-            .unwrap_or("vector_cosine_ops");
-
-        // Build column expression with operator class
-        let col_expr = if index.columns.len() == 1 {
-            format!("\"{}\" {}", index.columns[0], ops_class)
+    /// Drop `index`, which may back a unique constraint (a `@@unique`
+    /// created in CREATE TABLE), which `DROP INDEX` cannot drop.
+    fn drop_index_of(&self, index: &IndexDiff) -> String {
+        let drop = self.drop_index(&index.name, &index.table_name);
+        if index.unique {
+            format!(
+                "ALTER TABLE \"{}\" DROP CONSTRAINT IF EXISTS \"{}\";\n{drop}",
+                index.table_name, index.name
+            )
         } else {
-            // Multi-column vector index (rare but possible)
-            index
-                .columns
-                .iter()
-                .map(|c| format!("\"{}\" {}", c, ops_class))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-
-        // Build WITH clause for index parameters
-        let with_clause = match index_type {
-            prax_schema::ast::IndexType::Hnsw => {
-                let mut params = Vec::new();
-                if let Some(m) = index.hnsw_m {
-                    params.push(format!("m = {}", m));
-                }
-                if let Some(ef) = index.hnsw_ef_construction {
-                    params.push(format!("ef_construction = {}", ef));
-                }
-                if params.is_empty() {
-                    String::new()
-                } else {
-                    format!(" WITH ({})", params.join(", "))
-                }
-            }
-            prax_schema::ast::IndexType::IvfFlat => {
-                if let Some(lists) = index.ivfflat_lists {
-                    format!(" WITH (lists = {})", lists)
-                } else {
-                    String::new()
-                }
-            }
-            _ => String::new(),
-        };
-
-        format!(
-            "CREATE INDEX \"{}\" ON \"{}\" USING {} ({}){};",
-            index.name,
-            index.table_name,
-            index_type.as_sql(),
-            col_expr,
-            with_clause
-        )
+            drop
+        }
     }
 
     /// Generate DROP INDEX statement.
@@ -1185,6 +1179,28 @@ impl MySqlGenerator {
                     .into_iter()
                     .map(Paired::irreversible),
             );
+        }
+
+        // Indexes: added ones are dropped by the down; dropped ones (only
+        // the name is known) cannot be restored; changed ones are recreated.
+        for index in &alter.add_indexes {
+            stmts.push(Paired::reversible(
+                self.create_index(index),
+                self.drop_index(&index.name, &index.table_name),
+            ));
+        }
+        for name in &alter.drop_indexes {
+            stmts.push(Paired::irreversible(self.drop_index(name, table)));
+        }
+        for change in &alter.change_indexes {
+            stmts.push(Paired::reversible(
+                self.drop_index(&change.old.name, &change.old.table_name),
+                self.create_index(&change.old),
+            ));
+            stmts.push(Paired::reversible(
+                self.create_index(&change.new),
+                self.drop_index(&change.new.name, &change.new.table_name),
+            ));
         }
 
         // Drop foreign keys
@@ -1672,6 +1688,28 @@ impl SqliteGenerator {
             )));
         }
 
+        // Indexes: added ones are dropped by the down; dropped ones (only
+        // the name is known) cannot be restored; changed ones are recreated.
+        for index in &alter.add_indexes {
+            stmts.push(Paired::reversible(
+                self.create_index(index),
+                self.drop_index(&index.name),
+            ));
+        }
+        for name in &alter.drop_indexes {
+            stmts.push(Paired::irreversible(self.drop_index(name)));
+        }
+        for change in &alter.change_indexes {
+            stmts.push(Paired::reversible(
+                self.drop_index(&change.old.name),
+                self.create_index(&change.old),
+            ));
+            stmts.push(Paired::reversible(
+                self.create_index(&change.new),
+                self.drop_index(&change.new.name),
+            ));
+        }
+
         stmts
     }
 
@@ -2051,6 +2089,28 @@ impl MssqlGenerator {
                     .into_iter()
                     .map(Paired::irreversible),
             );
+        }
+
+        // Indexes: added ones are dropped by the down; dropped ones (only
+        // the name is known) cannot be restored; changed ones are recreated.
+        for index in &alter.add_indexes {
+            stmts.push(Paired::reversible(
+                self.create_index(index),
+                self.drop_index(&index.name, &index.table_name),
+            ));
+        }
+        for name in &alter.drop_indexes {
+            stmts.push(Paired::irreversible(self.drop_index(name, table)));
+        }
+        for change in &alter.change_indexes {
+            stmts.push(Paired::reversible(
+                self.drop_index(&change.old.name, &change.old.table_name),
+                self.create_index(&change.old),
+            ));
+            stmts.push(Paired::reversible(
+                self.create_index(&change.new),
+                self.drop_index(&change.new.name, &change.new.table_name),
+            ));
         }
 
         // Drop foreign keys
@@ -2574,6 +2634,18 @@ impl DuckDbSqlGenerator {
             stmts.push(Paired::irreversible(self.drop_index(name)));
         }
 
+        // Changed indexes: recreated.
+        for change in &alter.change_indexes {
+            stmts.push(Paired::reversible(
+                self.drop_index(&change.old.name),
+                self.create_index(&change.old),
+            ));
+            stmts.push(Paired::reversible(
+                self.create_index(&change.new),
+                self.drop_index(&change.new.name),
+            ));
+        }
+
         // Drop foreign keys
         for name in &alter.drop_foreign_keys {
             stmts.push(Paired::irreversible(format!(
@@ -2729,6 +2801,7 @@ mod tests {
                 alter_fields: vec![],
                 add_indexes: vec![],
                 drop_indexes: vec![],
+                change_indexes: Vec::new(),
                 add_foreign_keys: vec![],
                 drop_foreign_keys: vec![],
             });
@@ -3074,6 +3147,7 @@ mod tests {
             alter_fields: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         };
@@ -3082,6 +3156,88 @@ mod tests {
         assert_eq!(stmts.len(), 1);
         assert!(stmts[0].contains("ADD COLUMN"));
         assert!(stmts[0].contains("age"));
+    }
+
+    /// Index options render in PostgreSQL's syntax.
+    #[test]
+    fn test_postgres_create_index_with_options() {
+        let generator = PostgresSqlGenerator;
+        let idx =
+            |cols: &[&str]| IndexDiff::new("i", "t", cols.iter().map(|c| c.to_string()).collect());
+        assert_eq!(
+            generator.create_index(
+                &idx(&["doc"])
+                    .with_type(prax_schema::ast::IndexType::Gin)
+                    .with_opclass("jsonb_path_ops")
+            ),
+            "CREATE INDEX \"i\" ON \"t\" USING GIN(\"doc\" jsonb_path_ops);"
+        );
+        assert_eq!(
+            generator.create_index(&idx(&["email"]).with_type(prax_schema::ast::IndexType::Hash)),
+            "CREATE INDEX \"i\" ON \"t\" USING HASH(\"email\");"
+        );
+        assert_eq!(
+            generator.create_index(
+                &idx(&["emb"])
+                    .with_type(prax_schema::ast::IndexType::Hnsw)
+                    .with_vector_ops(prax_schema::ast::VectorOps::Cosine)
+                    .with_hnsw_m(16)
+                    .with_hnsw_ef_construction(64)
+            ),
+            "CREATE INDEX \"i\" ON \"t\" USING hnsw(\"emb\" vector_cosine_ops) WITH (m = 16, \
+             ef_construction = 64);"
+        );
+        assert_eq!(
+            generator.create_index(
+                &idx(&["a", "b"])
+                    .unique()
+                    .nulls_not_distinct()
+                    .with_predicate("a > 1")
+            ),
+            "CREATE UNIQUE INDEX \"i\" ON \"t\"(\"a\", \"b\") NULLS NOT DISTINCT WHERE a > 1;"
+        );
+    }
+
+    /// A changed index is dropped and created again; the down drops the
+    /// new one and creates the old one. A unique one may back a
+    /// constraint, which DROP INDEX cannot drop.
+    #[test]
+    fn test_postgres_changed_index_is_recreated_reversibly() {
+        use crate::diff::IndexChange;
+        let old = IndexDiff::new("t_email", "t", vec!["email".into()])
+            .with_type(prax_schema::ast::IndexType::Hash);
+        let new = IndexDiff::new("t_email", "t", vec!["email".into()]);
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(ModelAlterDiff {
+            name: "T".into(),
+            table_name: "t".into(),
+            add_fields: Vec::new(),
+            drop_fields: Vec::new(),
+            alter_fields: Vec::new(),
+            add_indexes: Vec::new(),
+            drop_indexes: Vec::new(),
+            change_indexes: vec![IndexChange { old, new }],
+            add_foreign_keys: Vec::new(),
+            drop_foreign_keys: Vec::new(),
+        });
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        assert_eq!(
+            sql.up,
+            "DROP INDEX IF EXISTS \"t_email\";\n\n\
+             CREATE INDEX \"t_email\" ON \"t\"(\"email\");"
+        );
+        assert_eq!(
+            sql.down,
+            "DROP INDEX IF EXISTS \"t_email\";\n\n\
+             CREATE INDEX \"t_email\" ON \"t\" USING HASH(\"email\");"
+        );
+
+        let unique = IndexDiff::new("t_u", "t", vec!["email".into()]).unique();
+        assert_eq!(
+            PostgresSqlGenerator.drop_index_of(&unique),
+            "ALTER TABLE \"t\" DROP CONSTRAINT IF EXISTS \"t_u\";\nDROP INDEX IF EXISTS \"t_u\";"
+        );
     }
 
     /// A type change on a column with a default drops the default first
@@ -3535,6 +3691,7 @@ mod tests {
             alter_fields: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -3581,6 +3738,7 @@ mod tests {
             ],
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -3619,6 +3777,7 @@ mod tests {
             alter_fields: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -3644,6 +3803,7 @@ mod tests {
             alter_fields: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -3728,6 +3888,7 @@ mod tests {
             }],
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4180,6 +4341,7 @@ mod tests {
             alter_fields: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4226,6 +4388,7 @@ mod tests {
             ],
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4265,6 +4428,7 @@ mod tests {
             }],
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4323,6 +4487,7 @@ mod tests {
             alter_fields: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4369,6 +4534,7 @@ mod tests {
             ],
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4408,6 +4574,7 @@ mod tests {
             }],
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4454,6 +4621,7 @@ mod tests {
             alter_fields: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4500,6 +4668,7 @@ mod tests {
             ],
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -4539,6 +4708,7 @@ mod tests {
             }],
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -5132,6 +5302,7 @@ mod duckdb_tests {
             alter_fields: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         };
@@ -5153,6 +5324,7 @@ mod duckdb_tests {
             alter_fields: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -5185,6 +5357,7 @@ mod duckdb_tests {
             }],
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         });
@@ -5302,6 +5475,7 @@ mod duckdb_tests {
             alter_fields: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: vec![ForeignKeyDiff {
                 constraint_name: "fk_posts_user".to_string(),
                 columns: vec!["user_id".to_string()],
@@ -5336,6 +5510,7 @@ mod duckdb_tests {
             alter_fields: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: vec![ForeignKeyDiff {
                 constraint_name: "fk_posts_user".to_string(),
                 columns: vec!["user_id".to_string()],
@@ -5558,6 +5733,7 @@ mod down_inverse_tests {
             alter_fields: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
         }
@@ -5826,6 +6002,69 @@ mod down_inverse_tests {
         }
     }
 
+    /// MySQL, SQLite and SQL Server create the indexes an alter adds and
+    /// recreate the ones it changes, reversibly.
+    #[test]
+    fn other_dialects_create_and_recreate_altered_indexes() {
+        use crate::diff::IndexChange;
+        let mut users = alter("users");
+        users
+            .add_indexes
+            .push(IndexDiff::new("users_a_idx", "users", vec!["a".into()]));
+        users.drop_indexes.push("users_gone_idx".into());
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(users);
+        let sql = MySqlGenerator.generate(&diff);
+        assert!(
+            sql.up
+                .contains("CREATE INDEX `users_a_idx` ON `users`(`a`);"),
+            "{}",
+            sql.up
+        );
+        assert!(
+            sql.up.contains("DROP INDEX `users_gone_idx` ON `users`;"),
+            "{}",
+            sql.up
+        );
+        assert_eq!(sql.irreversible.len(), 1, "{:?}", sql.irreversible);
+
+        let mut users = alter("users");
+        users.change_indexes.push(IndexChange {
+            old: IndexDiff::new("users_b", "users", vec!["b".into()]),
+            new: IndexDiff::new("users_b", "users", vec!["b".into()])
+                .with_type(prax_schema::ast::IndexType::FullText),
+        });
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(users);
+        let sql = MySqlGenerator.generate(&diff);
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        assert_eq!(
+            statements(&sql.up, "\n\n"),
+            vec![
+                "DROP INDEX `users_b` ON `users`;",
+                "CREATE FULLTEXT INDEX `users_b` ON `users`(`b`);",
+            ]
+        );
+        assert_eq!(
+            statements(&sql.down, "\n\n"),
+            vec![
+                "DROP INDEX `users_b` ON `users`;",
+                "CREATE INDEX `users_b` ON `users`(`b`);",
+            ]
+        );
+        for sql in [
+            SqliteGenerator.generate(&diff),
+            MssqlGenerator.generate(&diff),
+        ] {
+            assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+            assert!(
+                sql.up.contains("users_b") && sql.down.contains("users_b"),
+                "{}",
+                sql.up
+            );
+        }
+    }
+
     #[test]
     fn mysql_down_inverts_reversible_changes_and_refuses_irreversible_ones() {
         // Without the added foreign key, the column and the new table are
@@ -5839,6 +6078,7 @@ mod down_inverse_tests {
         assert_eq!(
             statements(&sql.down, "\n\n"),
             vec![
+                "DROP INDEX `users_tag_id_idx` ON `users`;",
                 "ALTER TABLE `users` DROP COLUMN `tag_id`;",
                 "DROP TABLE IF EXISTS `tags`;",
             ]
@@ -5932,6 +6172,7 @@ mod down_inverse_tests {
         assert_eq!(
             statements(&sql.down, "\n\n"),
             vec![
+                "DROP INDEX IF EXISTS \"users_tag_id_idx\";",
                 "ALTER TABLE \"users\" DROP COLUMN \"tag_id\";",
                 "DROP TABLE IF EXISTS \"tags\";",
             ]
@@ -5964,6 +6205,7 @@ mod down_inverse_tests {
             statements(&sql.down, "\n\nGO\n\n"),
             vec![
                 "ALTER TABLE [users] DROP CONSTRAINT [users_tag_id_fkey];",
+                "DROP INDEX [users_tag_id_idx] ON [users];",
                 "ALTER TABLE [users] DROP COLUMN [tag_id];",
                 "DROP TABLE IF EXISTS [tags];",
             ]
