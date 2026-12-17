@@ -4781,6 +4781,59 @@ model Thing {
         p.teardown().await;
     }
 
+    /// One `dev` adds `slug @unique` to an existing `Org` and a new
+    /// `Member` referencing it: the foreign key is added after the unique,
+    /// the next `dev` is a no-op, and rollback undoes it all.
+    #[tokio::test]
+    async fn a_new_table_can_reference_a_unique_added_in_the_same_migration() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file("model Org {\n  id   Int    @id @auto\n  slug String\n}\n");
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file(
+            "model Org {\n  id      Int      @id @auto\n  slug    String   @unique\n  \
+             members Member[]\n}\n\n\
+             model Member {\n  id      Int    @id @auto\n  orgSlug String\n  \
+             org     Org    @relation(fields: [orgSlug], references: [slug], map: \"member_org_fk\")\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "members", "--skip-seed"])
+            .assert()
+            .success();
+        dev_no_op(&p);
+        let constraints = || async {
+            p.client()
+                .await
+                .query(
+                    "SELECT conname::text FROM pg_constraint \
+                     WHERE connamespace = $1::text::regnamespace AND contype IN ('u', 'f') \
+                     ORDER BY 1",
+                    &[&p.schema],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.get::<_, String>(0))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(constraints().await, vec!["Org_slug_key", "member_org_fk"]);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert!(constraints().await.is_empty());
+        let member: Option<String> = p
+            .client()
+            .await
+            .query_one(
+                "SELECT to_regclass(format('%I.%I', $1::text, 'Member'))::text",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(member, None);
+        p.teardown().await;
+    }
+
     /// The database has `foo(x)` and `bar(y)`; the schema names the index
     /// on `x` `bar` and leaves the one on `y` its derived name: `bar` is
     /// renamed out of the way first, and the next `dev` is a no-op.

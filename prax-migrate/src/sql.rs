@@ -291,12 +291,16 @@ impl PostgresSqlGenerator {
             }
         }
 
-        // Create models in FK-dependency order (referenced tables first).
+        // Create models in FK-dependency order (referenced tables first),
+        // without their foreign keys: those are added last, with the
+        // altered tables' (a new table may reference a column or unique
+        // this migration adds to an existing one).
         // Their inverses drop without CASCADE: `down` runs in exact reverse
         // order, so everything this migration made that depends on a table
         // is already gone when it drops, and anything else still depending
         // on it fails the rollback loudly instead of being dropped with it.
-        for model in diff.ordered_create_models() {
+        let created = diff.ordered_create_models();
+        for model in &created {
             up.push(self.create_table(model));
             down.undo(format!("DROP TABLE IF EXISTS \"{}\";", model.table_name));
         }
@@ -335,10 +339,12 @@ impl PostgresSqlGenerator {
             }
         }
         // Across every altered table: drop indexes and foreign keys first,
-        // change columns, then create indexes and foreign keys. An index
-        // that would not fit a column's new type is gone before the type
-        // changes, and a relation dropped with the unique it referenced (in
-        // another table) is gone before the unique.
+        // change columns, then create indexes, and add every foreign key
+        // (the new tables' too) last. An index that would not fit a
+        // column's new type is gone before the type changes, a relation
+        // dropped with the unique it referenced (in another table) is gone
+        // before the unique, and a foreign key is added once the columns
+        // and uniques it references exist.
         // Renames run after the drops (a name a dropped index frees can be
         // taken) and before the creates (a name a renamed index frees can
         // be taken by a new one).
@@ -347,11 +353,7 @@ impl PostgresSqlGenerator {
             Self::alter_table_drop_foreign_keys,
             Self::alter_table_drop_indexes,
         ];
-        let rest: [Phase; 3] = [
-            Self::alter_table_columns,
-            Self::alter_table_create_indexes,
-            Self::alter_table_add_foreign_keys,
-        ];
+        let rest: [Phase; 2] = [Self::alter_table_columns, Self::alter_table_create_indexes];
         let mut steps = Vec::new();
         for phase in drops {
             for alter in &diff.alter_models {
@@ -364,21 +366,33 @@ impl PostgresSqlGenerator {
                 steps.extend(phase(self, alter));
             }
         }
-        for step in steps {
-            down.record(&step);
-            up.push(step.up);
-        }
 
-        // Create indexes
+        // The new tables' indexes.
         for index in &diff.create_indexes {
-            up.push(self.create_index(index));
-            down.undo(self.drop_index(&index.name, &index.table_name));
+            steps.push(Paired::reversible(
+                self.create_index(index),
+                self.drop_index(&index.name, &index.table_name),
+            ));
         }
 
         // Drop indexes: recreated by the down from their definition.
         for index in &diff.drop_indexes {
-            up.push(self.drop_index_of(index));
-            down.undo(self.create_index_of(index));
+            steps.push(Paired::reversible(
+                self.drop_index_of(index),
+                self.create_index_of(index),
+            ));
+        }
+
+        // Foreign keys, last: the altered tables', then the new tables'.
+        for alter in &diff.alter_models {
+            steps.extend(self.alter_table_add_foreign_keys(alter));
+        }
+        for model in &created {
+            steps.extend(self.add_foreign_key_steps(&model.table_name, &model.foreign_keys));
+        }
+        for step in steps {
+            down.record(&step);
+            up.push(step.up);
         }
 
         // Create views (after tables they depend on)
@@ -503,7 +517,8 @@ impl PostgresSqlGenerator {
         stmts
     }
 
-    /// Generate CREATE TABLE statement.
+    /// Generate CREATE TABLE statement, without the foreign keys (added
+    /// by `generate` once every table, column and unique exists).
     fn create_table(&self, model: &ModelDiff) -> String {
         let mut columns = Vec::new();
 
@@ -541,10 +556,8 @@ impl PostgresSqlGenerator {
             columns.push(constraint);
         }
 
-        // Add foreign key constraints
-        for fk in &model.foreign_keys {
-            columns.push(self.foreign_key_constraint(fk));
-        }
+        // Foreign keys are added after every table, column and unique the
+        // migration creates (see `generate`).
 
         format!(
             "CREATE TABLE \"{}\" (\n    {}\n);",
@@ -818,9 +831,13 @@ impl PostgresSqlGenerator {
     /// The last phase of `alter`: add its foreign keys, each undone by
     /// dropping it.
     fn alter_table_add_foreign_keys(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
-        let table = &alter.table_name;
+        self.add_foreign_key_steps(&alter.table_name, &alter.add_foreign_keys)
+    }
+
+    /// Add `foreign_keys` to `table`, each undone by dropping it.
+    fn add_foreign_key_steps(&self, table: &str, foreign_keys: &[ForeignKeyDiff]) -> Vec<Paired> {
         let mut stmts = Vec::new();
-        for fk in &alter.add_foreign_keys {
+        for fk in foreign_keys {
             stmts.push(Paired::reversible(
                 format!(
                     "ALTER TABLE \"{}\" ADD {};",
@@ -3520,6 +3537,71 @@ mod tests {
     /// whose old index does not fit the new type, and a relation dropped
     /// with the unique it referenced (in another table, altered first),
     /// both apply.
+    /// A new table referencing a column and unique added to an existing
+    /// table in the same migration: tables are created without their
+    /// foreign keys, which are added once columns, uniques and indexes
+    /// exist; the down drops them first and the tables last.
+    #[test]
+    fn foreign_keys_are_added_after_columns_and_uniques() {
+        let schema = |src: &str| prax_schema::validate_schema(src).unwrap();
+        let target = || {
+            schema(
+                "model Org {\n  id Int @id @auto\n  slug String @unique\n  members Member[]\n}\n\
+                 model Member {\n  id Int @id @auto\n  orgSlug String\n  \
+                 org Org @relation(fields: [orgSlug], references: [slug], map: \"member_org_fk\")\n}\n",
+            )
+        };
+        let at = |text: &str, needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle} not in:\n{text}"))
+        };
+        // The referenced column is new (its UNIQUE inline), or exists and
+        // gains its UNIQUE constraint.
+        for (source, unique, undo_unique) in [
+            (
+                "model Org {\n  id Int @id @auto\n}\n",
+                "ADD COLUMN \"slug\" TEXT NOT NULL UNIQUE",
+                "DROP COLUMN IF EXISTS \"slug\"",
+            ),
+            (
+                "model Org {\n  id Int @id @auto\n  slug String\n}\n",
+                "ADD CONSTRAINT \"Org_slug_key\" UNIQUE",
+                "DROP CONSTRAINT IF EXISTS \"Org_slug_key\"",
+            ),
+        ] {
+            let diff = crate::diff::SchemaDiffer::new(target())
+                .with_source(schema(source))
+                .diff()
+                .unwrap();
+            let sql = PostgresSqlGenerator.generate(&diff);
+            let create = at(&sql.up, "CREATE TABLE \"Member\"");
+            let create_end = create + sql.up[create..].find(");").unwrap();
+            assert!(
+                !sql.up[create..create_end].contains("FOREIGN KEY"),
+                "{}",
+                sql.up
+            );
+            let unique = at(&sql.up, unique);
+            let fk = at(
+                &sql.up,
+                "ALTER TABLE \"Member\" ADD CONSTRAINT \"member_org_fk\" FOREIGN KEY",
+            );
+            assert!(create < unique && unique < fk, "{}", sql.up);
+
+            let drop_fk = at(
+                &sql.down,
+                "ALTER TABLE \"Member\" DROP CONSTRAINT IF EXISTS \"member_org_fk\"",
+            );
+            let undo_unique = at(&sql.down, undo_unique);
+            let drop_table = at(&sql.down, "DROP TABLE IF EXISTS \"Member\"");
+            assert!(
+                drop_fk < undo_unique && undo_unique < drop_table,
+                "{}",
+                sql.down
+            );
+        }
+    }
+
     #[test]
     fn alters_drop_indexes_first_and_create_them_last() {
         use crate::diff::{FieldAlterDiff, IndexChange};
