@@ -1,6 +1,6 @@
 //! Schema diffing for generating migrations.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use prax_schema::Schema;
 use prax_schema::ast::{Field, FieldType, GeneratedAttribute, IndexType, Model, VectorOps, View};
@@ -54,6 +54,11 @@ pub struct SchemaDiff {
     /// [`SqlDialect::generate_migration`](crate::SqlDialect::generate_migration)
     /// carries them into [`MigrationSql::warnings`](crate::MigrationSql::warnings).
     pub warnings: Vec<String>,
+    /// What the database's existing views read, when known
+    /// ([`SchemaDiffer::with_view_dependencies`]): the views dropped (and
+    /// the old form of those recreated) are dropped in an order where a
+    /// view goes before the views it reads, none with `CASCADE`.
+    pub view_dependencies: Vec<ViewDependency>,
 }
 
 /// Diff for PostgreSQL extensions.
@@ -920,6 +925,20 @@ pub struct ViewDiff {
     /// The text of the view's comment that is not prax's record of it
     /// (someone's `COMMENT ON VIEW`): kept when the view is recreated.
     pub comment: Option<String>,
+}
+
+/// A relation an existing view (or materialized view) reads, as the
+/// database records it (PostgreSQL: `pg_depend` of the view's rewrite
+/// rule).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewDependency {
+    /// The view's database name.
+    pub view: String,
+    /// The table or view it reads (its database name).
+    pub relation: String,
+    /// The column of `relation` it reads; `None` for the relation as a
+    /// whole (no column of it in particular).
+    pub column: Option<String>,
 }
 
 /// Field in a view diff (for documentation purposes).
@@ -2183,6 +2202,8 @@ pub struct SchemaDiffer {
     backend: Option<SqlBackend>,
     /// PostgreSQL's form of the target's expressions, when read.
     canonical: CanonicalForms,
+    /// What the database's existing views read, when introspected.
+    view_dependencies: Option<Vec<ViewDependency>>,
 }
 
 impl SchemaDiffer {
@@ -2196,7 +2217,24 @@ impl SchemaDiffer {
             timescale_catalog: None,
             backend: None,
             canonical: CanonicalForms::new(),
+            view_dependencies: None,
         }
+    }
+
+    /// Set what the database's existing views read (PostgreSQL: from
+    /// `pg_depend`). [`diff`](Self::diff) then recreates every existing
+    /// view a change reaches: one reading a column retyped or dropped, or
+    /// a table dropped, and every view reading one of those (or a view
+    /// altered or dropped), directly or not, materialized ones too. One the
+    /// schema declares is recreated from its SQL; one it does not is
+    /// dropped (as every view it does not declare). A declared view whose
+    /// SQL is unchanged but reads a column or table the schema drops is an
+    /// error. Without them, only views whose SQL names an altered view are
+    /// recreated.
+    #[must_use]
+    pub fn with_view_dependencies(mut self, dependencies: Vec<ViewDependency>) -> Self {
+        self.view_dependencies = Some(dependencies);
+        self
     }
 
     /// Compare the target's SQL expressions (column defaults) in
@@ -2309,6 +2347,93 @@ impl SchemaDiffer {
             return self.diff_against(&target);
         }
         self.diff_against(target)
+    }
+
+    /// Recreate (into `result.alter_views`) every existing view a change
+    /// in `result` reaches, by the database's `dependencies`: a view
+    /// reading a column retyped or dropped or a table dropped, and every
+    /// view reading one of those or a view altered or dropped, directly or
+    /// not. A view the target does not declare is already dropped. One it
+    /// declares with the SQL the database has, reading a column or table
+    /// the target drops, cannot be recreated: an error naming both.
+    fn recreate_reached_views(
+        &self,
+        result: &mut SchemaDiff,
+        dependencies: &[ViewDependency],
+        source_views: &HashMap<&str, &View>,
+        target_views: &HashMap<&str, &View>,
+        target: &Schema,
+    ) -> MigrateResult<()> {
+        // The view a change reaches directly -> what it reads that the
+        // target drops, if anything (else a column retyped).
+        let mut reached: BTreeMap<&str, Option<String>> = BTreeMap::new();
+        for dep in dependencies {
+            let hit: Option<Option<String>> = if result.drop_models.contains(&dep.relation) {
+                Some(Some(format!("table \"{}\"", dep.relation)))
+            } else {
+                result
+                    .alter_models
+                    .iter()
+                    .find(|a| a.table_name == dep.relation)
+                    .and_then(|alter| {
+                        let column = dep.column.as_deref()?;
+                        if alter.drop_fields.iter().any(|c| c == column) {
+                            Some(Some(format!(
+                                "column \"{column}\" of table \"{}\"",
+                                dep.relation
+                            )))
+                        } else if alter
+                            .alter_fields
+                            .iter()
+                            .any(|f| f.column_name == column && f.new_type.is_some())
+                        {
+                            Some(None)
+                        } else {
+                            None
+                        }
+                    })
+            };
+            if let Some(dropped) = hit {
+                let entry = reached.entry(dep.view.as_str()).or_default();
+                if entry.is_none() {
+                    *entry = dropped;
+                }
+            }
+        }
+        // Then every view reading a view reached, altered or dropped.
+        let mut changed: HashSet<&str> = reached.keys().copied().collect();
+        changed.extend(result.alter_views.iter().map(|v| v.view_name.as_str()));
+        changed.extend(result.drop_views.iter().map(String::as_str));
+        loop {
+            let next = dependencies.iter().find(|d| {
+                changed.contains(d.relation.as_str()) && !changed.contains(d.view.as_str())
+            });
+            let Some(dep) = next else {
+                break;
+            };
+            changed.insert(dep.view.as_str());
+            reached.entry(dep.view.as_str()).or_default();
+        }
+        for (name, dropped) in reached {
+            if !source_views.contains_key(name)
+                || result.alter_views.iter().any(|a| a.view_name == name)
+            {
+                continue;
+            }
+            let Some(view) = target_views.get(name) else {
+                continue;
+            };
+            if let Some(dropped) = dropped {
+                return Err(MigrationError::InvalidMigration(format!(
+                    "view \"{name}\" reads {dropped}, which the schema drops; change the \
+                     view's SQL (`@@sql`) so it no longer reads it, or remove the view"
+                )));
+            }
+            if let Some(view_diff) = view_to_diff(view, target) {
+                result.alter_views.push(view_diff);
+            }
+        }
+        Ok(())
     }
 
     /// [`Self::diff`] against `target` (the target schema, its derived
@@ -2728,26 +2853,38 @@ impl SchemaDiffer {
                 }
             }
         }
-        // An altered view is dropped (with `CASCADE`) and recreated, so
-        // every kept view reading it, directly or not, is recreated too.
-        loop {
-            let dependant = ordered_target_views.iter().find(|v| {
-                source_views.contains_key(v.view_name())
-                    && !result
-                        .alter_views
-                        .iter()
-                        .any(|a| a.view_name == v.view_name())
-                    && v.resolved_sql(target).is_some_and(|sql| {
-                        result
+        match &self.view_dependencies {
+            Some(dependencies) => {
+                self.recreate_reached_views(
+                    &mut result,
+                    dependencies,
+                    &source_views,
+                    &target_views,
+                    target,
+                )?;
+                result.view_dependencies = dependencies.clone();
+            }
+            // Not known: a kept view whose SQL names an altered one,
+            // directly or not, is recreated too.
+            None => loop {
+                let dependant = ordered_target_views.iter().find(|v| {
+                    source_views.contains_key(v.view_name())
+                        && !result
                             .alter_views
                             .iter()
-                            .any(|a| crate::sql::sql_references(sql, &a.view_name))
-                    })
-            });
-            let Some(view_diff) = dependant.and_then(|v| view_to_diff(v, target)) else {
-                break;
-            };
-            result.alter_views.push(view_diff);
+                            .any(|a| a.view_name == v.view_name())
+                        && v.resolved_sql(target).is_some_and(|sql| {
+                            result
+                                .alter_views
+                                .iter()
+                                .any(|a| crate::sql::sql_references(sql, &a.view_name))
+                        })
+                });
+                let Some(view_diff) = dependant.and_then(|v| view_to_diff(v, target)) else {
+                    break;
+                };
+                result.alter_views.push(view_diff);
+            },
         }
         // A recreated view keeps the text of its comment that is not
         // prax's record.
@@ -6785,6 +6922,202 @@ mod tests {
             .map(|v| v.view_name.as_str())
             .collect();
         assert_eq!(altered, ["base", "top"]);
+    }
+
+    /// The database's dependencies (`pg_depend`) of the existing views,
+    /// as `(view, relation, column)`.
+    fn view_dependencies(deps: &[(&str, &str, Option<&str>)]) -> Vec<ViewDependency> {
+        deps.iter()
+            .map(|(view, relation, column)| ViewDependency {
+                view: (*view).to_string(),
+                relation: (*relation).to_string(),
+                column: column.map(str::to_string),
+            })
+            .collect()
+    }
+
+    /// A view on `people` (`@@map`), materialized or not.
+    fn people_view(name: &str, sql: &str, materialized: bool) -> String {
+        let kind = if materialized {
+            "  @@materialized\n"
+        } else {
+            ""
+        };
+        format!(
+            "view {name} {{\n  id Int @unique\n  @@map(\"{name}\")\n{kind}  @@sql(\"{sql}\")\n}}\n"
+        )
+    }
+
+    /// With the database's view dependencies, a column retyped (or
+    /// dropped) recreates every existing view reading it, directly or
+    /// through another view, materialized ones too, and no other; one
+    /// the schema does not declare is dropped (as before).
+    #[test]
+    fn test_a_retyped_column_recreates_the_views_reading_it() {
+        let people = |age: &str| {
+            format!(
+                "model Person {{\n  id Int @id\n  age {age}\n  name String\n  @@map(\"people\")\n}}\n"
+            )
+        };
+        let views = format!(
+            "{}{}{}{}",
+            people_view("adults", "SELECT id FROM people WHERE age > 17", false),
+            people_view("names", "SELECT id FROM people WHERE name <> ''", false),
+            people_view("top", "SELECT id FROM adults", false),
+            people_view("stats", "SELECT max(age)::int AS id FROM people", true),
+        );
+        let source = prax_schema::parse_schema(&format!(
+            "{}{views}{}",
+            people("Int"),
+            people_view("hand", "SELECT id FROM people WHERE age < 5", false)
+        ))
+        .unwrap();
+        let target = prax_schema::parse_schema(&format!("{}{views}", people("BigInt"))).unwrap();
+        let deps = view_dependencies(&[
+            ("adults", "people", Some("id")),
+            ("adults", "people", Some("age")),
+            ("names", "people", Some("id")),
+            ("names", "people", Some("name")),
+            ("top", "adults", Some("id")),
+            ("stats", "people", Some("age")),
+            ("hand", "people", Some("age")),
+        ]);
+        let diff = SchemaDiffer::new(target.clone())
+            .with_source(source.clone())
+            .with_view_dependencies(deps.clone())
+            .diff()
+            .unwrap();
+        let mut altered: Vec<&str> = diff
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        altered.sort_unstable();
+        assert_eq!(altered, ["adults", "stats", "top"]);
+        assert_eq!(diff.drop_views, ["hand"]);
+        assert_eq!(diff.view_dependencies, deps);
+        // Without them, nothing is known of what reads the column.
+        let blind = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(blind.alter_views.is_empty(), "{:?}", blind.alter_views);
+        assert!(blind.view_dependencies.is_empty());
+    }
+
+    /// A column dropped under a view that reads it: the view is recreated
+    /// from the schema's new SQL; with its SQL unchanged (it still reads
+    /// the column) the diff fails, naming the view and the column. A view
+    /// reading the table but not the column is left alone.
+    #[test]
+    fn test_a_dropped_column_under_a_view_reading_it() {
+        let people = |extra: &str| {
+            format!("model Person {{\n  id Int @id\n  age Int\n{extra}  @@map(\"people\")\n}}\n")
+        };
+        let source = prax_schema::parse_schema(&format!(
+            "{}{}{}",
+            people("  name String\n"),
+            people_view("names", "SELECT id FROM people WHERE name <> ''", false),
+            people_view("ages", "SELECT id FROM people WHERE age > 1", false),
+        ))
+        .unwrap();
+        let deps = view_dependencies(&[
+            ("names", "people", Some("id")),
+            ("names", "people", Some("name")),
+            ("ages", "people", Some("id")),
+            ("ages", "people", Some("age")),
+        ]);
+        let unchanged = prax_schema::parse_schema(&format!(
+            "{}{}{}",
+            people(""),
+            people_view("names", "SELECT id FROM people WHERE name <> ''", false),
+            people_view("ages", "SELECT id FROM people WHERE age > 1", false),
+        ))
+        .unwrap();
+        let error = SchemaDiffer::new(unchanged)
+            .with_source(source.clone())
+            .with_view_dependencies(deps.clone())
+            .diff()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "view \"names\" reads column \"name\" of table \"people\", which the schema drops"
+            ),
+            "{error}"
+        );
+        let rewritten = prax_schema::parse_schema(&format!(
+            "{}{}{}",
+            people(""),
+            people_view("names", "SELECT id FROM people", false),
+            people_view("ages", "SELECT id FROM people WHERE age > 1", false),
+        ))
+        .unwrap();
+        let diff = SchemaDiffer::new(rewritten)
+            .with_source(source)
+            .with_view_dependencies(deps)
+            .diff()
+            .unwrap();
+        let altered: Vec<&str> = diff
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        assert_eq!(altered, ["names"]);
+        assert_eq!(diff.alter_models[0].drop_fields, ["name"]);
+    }
+
+    /// A table dropped under a view the schema still declares, unchanged,
+    /// is refused, naming both; a view reading one it reads (not the
+    /// table) is recreated with it when the reading view's SQL changes.
+    #[test]
+    fn test_a_dropped_table_under_a_declared_view() {
+        let people = "model Person {\n  id Int @id\n  @@map(\"people\")\n}\n";
+        let source = prax_schema::parse_schema(&format!(
+            "{people}{}{}",
+            people_view("everyone", "SELECT id FROM people", false),
+            people_view("top", "SELECT id FROM everyone", false),
+        ))
+        .unwrap();
+        let deps = view_dependencies(&[
+            ("everyone", "people", Some("id")),
+            ("top", "everyone", Some("id")),
+        ]);
+        let unchanged = prax_schema::parse_schema(&format!(
+            "{}{}",
+            people_view("everyone", "SELECT id FROM people", false),
+            people_view("top", "SELECT id FROM everyone", false),
+        ))
+        .unwrap();
+        let error = SchemaDiffer::new(unchanged)
+            .with_source(source.clone())
+            .with_view_dependencies(deps.clone())
+            .diff()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("view \"everyone\" reads table \"people\", which the schema drops"),
+            "{error}"
+        );
+        let rewritten = prax_schema::parse_schema(&format!(
+            "{}{}",
+            people_view("everyone", "SELECT 1 AS id", false),
+            people_view("top", "SELECT id FROM everyone", false),
+        ))
+        .unwrap();
+        let diff = SchemaDiffer::new(rewritten)
+            .with_source(source)
+            .with_view_dependencies(deps)
+            .diff()
+            .unwrap();
+        assert_eq!(diff.drop_models, ["people"]);
+        let mut altered: Vec<&str> = diff
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        altered.sort_unstable();
+        assert_eq!(altered, ["everyone", "top"]);
     }
 
     #[test]

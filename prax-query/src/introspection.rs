@@ -397,6 +397,19 @@ pub struct ViewInfo {
     /// prax's record of it (the record itself is not part of it).
     #[serde(default)]
     pub comment: Option<String>,
+    /// The relations of its schema it reads, as the database records them
+    /// (PostgreSQL: `pg_depend`).
+    #[serde(default)]
+    pub dependencies: Vec<ViewDependencyInfo>,
+}
+
+/// A relation a view reads, as the database records it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDependencyInfo {
+    /// The table or view it reads.
+    pub relation: String,
+    /// The column of it read; `None` for the relation as a whole.
+    pub column: Option<String>,
 }
 
 /// Information about an enum type.

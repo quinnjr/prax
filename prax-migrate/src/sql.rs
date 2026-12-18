@@ -3,7 +3,7 @@
 use crate::dialect::SupportsGeneratedColumns;
 use crate::diff::{
     EnumAlterDiff, EnumDiff, ExtensionDiff, FieldAlterDiff, FieldDiff, ForeignKeyDiff, IndexDiff,
-    ModelAlterDiff, ModelDiff, SchemaDiff, ViewDiff,
+    ModelAlterDiff, ModelDiff, SchemaDiff, ViewDependency, ViewDiff,
 };
 use crate::procedure::{DatabaseType as ProcedureDbType, ProcedureSqlGenerator};
 use crate::timescale::sql as timescale_sql;
@@ -588,6 +588,33 @@ pub(crate) fn view_dependency_order(views: &[(&str, &str)]) -> Vec<usize> {
     order
 }
 
+/// `names` (views to drop) in an order where a view goes before every
+/// other one of `names` the database records it reading (`dependencies`),
+/// ties (and cycles) in the given order.
+fn view_drop_order<'a>(names: &[&'a str], dependencies: &[ViewDependency]) -> Vec<&'a str> {
+    let reads = |reader: &str, read: &str| {
+        dependencies
+            .iter()
+            .any(|d| d.view == reader && d.relation == read)
+    };
+    let mut placed = vec![false; names.len()];
+    let mut order = Vec::with_capacity(names.len());
+    while order.len() < names.len() {
+        let ready = (0..names.len())
+            .find(|&i| {
+                !placed[i]
+                    && (0..names.len()).all(|j| placed[j] || j == i || !reads(names[j], names[i]))
+            })
+            .or_else(|| (0..names.len()).find(|&i| !placed[i]));
+        let Some(i) = ready else {
+            break;
+        };
+        placed[i] = true;
+        order.push(names[i]);
+    }
+    order
+}
+
 /// An enum label as a SQL string literal (`'it''s'`).
 fn enum_label(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
@@ -672,30 +699,30 @@ impl PostgresSqlGenerator {
 
         // Views dropped, and the old form of altered views, before any
         // table changes: a view over a column holds the column (and its
-        // type) in place. Their definitions are gone.
-        for name in &diff.drop_views {
-            // Only the name is known: dropped as what the database has.
-            let stmt = self.drop_view_of_either_kind(name);
-            down.irreversible(&stmt);
-            up.push(stmt);
-        }
-        // The views created and recreated, in dependency order: a view
-        // after the ones it reads. Dropped in reverse.
+        // type) in place. Their definitions are gone. The views created
+        // and recreated are in dependency order (a view after the ones its
+        // SQL reads); the old forms are dropped in reverse, after the views
+        // dropped, all in an order where a view goes before the views the
+        // database records it reading, when known. Only the name is known:
+        // each is dropped as what the database has, without `CASCADE`.
         let new_views: Vec<&ViewDiff> = diff.create_views.iter().chain(&diff.alter_views).collect();
         let named: Vec<(&str, &str)> = new_views
             .iter()
             .map(|v| (v.view_name.as_str(), v.sql_query.as_str()))
             .collect();
         let view_order = view_dependency_order(&named);
-        for &i in view_order.iter().rev() {
-            let view = new_views[i];
-            if i < diff.create_views.len() {
-                continue;
-            }
-            // Its old kind is not known (it may be changing).
-            let drop = self.drop_view_of_either_kind(&view.view_name);
-            down.irreversible(&drop);
-            up.push(drop);
+        let mut view_drops: Vec<&str> = diff.drop_views.iter().map(String::as_str).collect();
+        view_drops.extend(
+            view_order
+                .iter()
+                .rev()
+                .filter(|&&i| i >= diff.create_views.len())
+                .map(|&i| new_views[i].view_name.as_str()),
+        );
+        for name in view_drop_order(&view_drops, &diff.view_dependencies) {
+            let stmt = self.drop_view_of_either_kind(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Drop models: their rows are gone. Before the new tables are
@@ -2038,13 +2065,15 @@ END
     }
 
     /// Drop view `name`, a materialized one or not (`DROP VIEW` refuses a
-    /// materialized view): whichever the database has, with `CASCADE`.
+    /// materialized view): whichever the database has. Without `CASCADE`:
+    /// what reads it is dropped first, and a view left reading it fails
+    /// the migration rather than being dropped with it.
     fn drop_view_of_either_kind(&self, name: &str) -> String {
         let quoted = crate::timescale::quote_ident(name);
         format!(
             "DO $prax$ BEGIN IF (SELECT relkind FROM pg_class WHERE oid = to_regclass({})) = 'm' \
-             THEN DROP MATERIALIZED VIEW {quoted} CASCADE; ELSE DROP VIEW IF EXISTS {quoted} \
-             CASCADE; END IF; END $prax$;",
+             THEN DROP MATERIALIZED VIEW {quoted}; ELSE DROP VIEW IF EXISTS {quoted}; END IF; \
+             END $prax$;",
             crate::timescale::regclass_literal(name)
         )
     }
@@ -5429,8 +5458,9 @@ mod tests {
         let generator = PostgresSqlGenerator;
 
         let sql = generator.drop_view_of_either_kind("user_stats");
-        assert!(sql.contains("DROP VIEW IF EXISTS \"user_stats\" CASCADE"));
-        assert!(sql.contains("DROP MATERIALIZED VIEW \"user_stats\" CASCADE"));
+        assert!(sql.contains("DROP VIEW IF EXISTS \"user_stats\";"));
+        assert!(sql.contains("DROP MATERIALIZED VIEW \"user_stats\";"));
+        assert!(!sql.contains("CASCADE"));
     }
 
     #[test]
@@ -6630,9 +6660,35 @@ mod tests {
         assert_eq!(
             up,
             "DO $prax$ BEGIN IF (SELECT relkind FROM pg_class WHERE oid = \
-             to_regclass('\"to\"\"tals\"')) = 'm' THEN DROP MATERIALIZED VIEW \"to\"\"tals\" \
-             CASCADE; ELSE DROP VIEW IF EXISTS \"to\"\"tals\" CASCADE; END IF; END $prax$;"
+             to_regclass('\"to\"\"tals\"')) = 'm' THEN DROP MATERIALIZED VIEW \"to\"\"tals\"; \
+             ELSE DROP VIEW IF EXISTS \"to\"\"tals\"; END IF; END $prax$;"
         );
+    }
+
+    /// With the database's view dependencies, the views dropped and the
+    /// old form of those recreated are dropped together, each before the
+    /// views it reads (an undeclared view a recreated one reads goes
+    /// after it), and none with `CASCADE`: a dependant left behind fails
+    /// the migration instead of being dropped with it.
+    #[test]
+    fn test_postgres_view_drops_follow_the_database_dependencies() {
+        let mut diff = SchemaDiff::default();
+        diff.drop_views.push("base".to_string());
+        diff.alter_views.push(ViewDiff {
+            name: "Top".to_string(),
+            view_name: "top".to_string(),
+            sql_query: "SELECT 1 AS id".to_string(),
+            ..Default::default()
+        });
+        diff.view_dependencies = vec![ViewDependency {
+            view: "top".to_string(),
+            relation: "base".to_string(),
+            column: Some("id".to_string()),
+        }];
+        let up = PostgresSqlGenerator.generate(&diff).up;
+        let at = |needle: &str| up.find(needle).unwrap_or_else(|| panic!("{needle}: {up}"));
+        assert!(at("DROP VIEW IF EXISTS \"top\"") < at("DROP VIEW IF EXISTS \"base\""));
+        assert!(!up.contains("CASCADE"), "{up}");
     }
 
     #[test]

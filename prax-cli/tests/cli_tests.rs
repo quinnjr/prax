@@ -6540,6 +6540,225 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The type of column `column` of table `table` in the project schema.
+    async fn column_type(p: &Project, table: &str, column: &str) -> String {
+        p.client()
+            .await
+            .query_one(
+                "SELECT data_type::text FROM information_schema.columns \
+                 WHERE table_schema = $1 AND table_name = $2 AND column_name = $3",
+                &[&p.schema, &table, &column],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    /// `people` with `age` of type `age_type` and the `extra` fields, and
+    /// the views of the dependency tests.
+    fn people_schema(age_type: &str, extra: &str, views: &str) -> String {
+        format!(
+            "model Person {{\n  id Int @id @auto\n  age {age_type}\n{extra}\n  \
+             @@map(\"people\")\n}}\n\n{views}"
+        )
+    }
+
+    /// A view named `name` (`@@map`) with field `id` and the `extra`
+    /// attribute lines, defined by `sql`.
+    fn view_block(name: &str, extra: &str, sql: &str) -> String {
+        format!(
+            "view V{name} {{\n  id Int @unique\n\n  @@map(\"{name}\")\n{extra}  \
+             @@sql(\"{sql}\")\n}}\n\n"
+        )
+    }
+
+    /// Retyping a column (`Int` to `BigInt`) that unchanged views read:
+    /// `dev` drops the view reading it, the view reading that one (a
+    /// chain view -> view -> table) and the materialized view over it, in
+    /// dependency order, changes the type, and recreates them from the
+    /// schema; a view reading the table but not the column is left alone.
+    /// PostgreSQL refused the change (0A000) before.
+    #[tokio::test]
+    async fn retyping_a_column_recreates_the_views_reading_it() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let views = format!(
+            "{}{}{}{}",
+            view_block("adults", "", "SELECT id, age FROM people WHERE age > 17"),
+            view_block("seniors", "", "SELECT id FROM adults WHERE age > 64"),
+            view_block(
+                "oldest",
+                "  @@materialized\n",
+                "SELECT max(age)::int AS id FROM people"
+            ),
+            view_block("names", "", "SELECT id, name FROM people"),
+        );
+        p.schema_file(&people_schema("Int", "  name String", &views));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        dev_no_op(&p);
+        let names = view_definition(&p, "names").await;
+
+        p.schema_file(&people_schema("BigInt", "  name String", &views));
+        p.prax(&["migrate", "dev", "--name", "bigger", "--skip-seed"])
+            .assert()
+            .success();
+        let up = latest_up(&p);
+        let at = |needle: &str| up.find(needle).unwrap_or_else(|| panic!("{needle}: {up}"));
+        assert!(at("DROP VIEW IF EXISTS \"seniors\"") < at("DROP VIEW IF EXISTS \"adults\""));
+        assert!(
+            at("DROP VIEW IF EXISTS \"adults\"") < at("TYPE BIGINT"),
+            "{up}"
+        );
+        assert!(
+            at("DROP MATERIALIZED VIEW \"oldest\"") < at("TYPE BIGINT"),
+            "{up}"
+        );
+        assert!(at("TYPE BIGINT") < at("VIEW \"adults\" AS"));
+        assert!(at("VIEW \"adults\" AS") < at("VIEW \"seniors\" AS"));
+        assert!(at("TYPE BIGINT") < at("MATERIALIZED VIEW \"oldest\" AS"));
+        assert!(!up.contains("\"names\"") && !up.contains("CASCADE"), "{up}");
+        assert_eq!(column_type(&p, "people", "age").await, "bigint");
+        assert_eq!(view_count(&p).await, 4);
+        assert_eq!(view_definition(&p, "names").await, names);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// Dropping a column: a view that does not read it is left alone; one
+    /// that reads it is recreated from the schema's new SQL; one whose SQL
+    /// the schema leaves reading it is refused, naming the view and the
+    /// column, before anything is written.
+    #[tokio::test]
+    async fn dropping_a_column_under_views() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let ages = view_block("ages", "", "SELECT id FROM people WHERE age > 1");
+        let names = |sql: &str| view_block("names", "", sql);
+        p.schema_file(&people_schema(
+            "Int",
+            "  name String",
+            &format!("{ages}{}", names("SELECT id FROM people WHERE name <> ''")),
+        ));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let ages_def = view_definition(&p, "ages").await;
+
+        p.schema_file(&people_schema(
+            "Int",
+            "",
+            &format!("{ages}{}", names("SELECT id FROM people WHERE name <> ''")),
+        ));
+        let refused = p
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "drop_name",
+                "--skip-seed",
+                "--allow-destructive",
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            !refused.status.success()
+                && stderr.contains(
+                    "view \"names\" reads column \"name\" of table \"people\", which the schema \
+                     drops"
+                ),
+            "{stderr}"
+        );
+        assert_eq!(p.migration_dirs().len(), 1);
+
+        p.schema_file(&people_schema(
+            "Int",
+            "",
+            &format!("{ages}{}", names("SELECT id FROM people")),
+        ));
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "drop_name",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        let up = latest_up(&p);
+        assert!(
+            up.contains("DROP COLUMN IF EXISTS \"name\"") && up.contains("VIEW \"names\" AS"),
+            "{up}"
+        );
+        assert!(!up.contains("\"ages\""), "{up}");
+        assert_eq!(view_definition(&p, "ages").await, ages_def);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A view the schema does not declare reading a retyped column is
+    /// dropped only with `--allow-destructive`: without it the type change
+    /// is held back with the drop (listed as skipped; `dev` exits non-zero
+    /// with nothing applied), never `CASCADE`d away; with it, the view is
+    /// dropped and the column retyped.
+    #[tokio::test]
+    async fn an_undeclared_view_reading_a_retyped_column_needs_allow_destructive() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(&people_schema("Int", "", ""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE VIEW \"{s}\".hand AS SELECT id, age FROM \"{s}\".people",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        p.schema_file(&people_schema("BigInt", "", ""));
+        let gated = p
+            .prax(&["migrate", "dev", "--name", "bigger", "--skip-seed"])
+            .output()
+            .unwrap();
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&gated.stdout),
+            String::from_utf8_lossy(&gated.stderr)
+        );
+        assert!(!gated.status.success(), "{out}");
+        assert!(out.contains("Drop view \"hand\""), "{out}");
+        assert!(
+            out.contains(
+                "Change the type of column \"age\" of table \"people\" (view \"hand\", which is \
+                 kept, reads it)"
+            ),
+            "{out}"
+        );
+        assert_eq!(p.migration_dirs().len(), 1);
+        assert_eq!(column_type(&p, "people", "age").await, "integer");
+        assert_eq!(view_count(&p).await, 1);
+
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "bigger",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        assert_eq!(column_type(&p, "people", "age").await, "bigint");
+        assert_eq!(view_count(&p).await, 0);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// The number of views (plain and materialized) in the project schema.
     async fn view_count(p: &Project) -> i64 {
         p.client()

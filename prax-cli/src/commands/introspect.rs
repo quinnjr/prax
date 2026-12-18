@@ -26,7 +26,7 @@ use prax_query::introspection::EnumInfo;
 #[cfg(feature = "mysql")]
 use prax_query::introspection::NormalizedType;
 #[cfg(feature = "postgres")]
-use prax_query::introspection::{NullsOrder, ViewInfo};
+use prax_query::introspection::{NullsOrder, ViewDependencyInfo, ViewInfo};
 use prax_query::sql::DatabaseType;
 
 use crate::config::Config;
@@ -1476,9 +1476,43 @@ pub mod postgres {
                         schema: Some(schema_name.to_string()),
                         definition,
                         is_materialized,
-                        columns: Vec::new(),
                         comment: read.text,
+                        ..Default::default()
                     });
+                }
+
+                // What each view reads of the schema, exactly, as its
+                // rewrite rule's dependencies record it: the relation, and
+                // the column when it reads one (a view over another view
+                // reads that one).
+                let dependency_rows = client
+                    .query(
+                        "SELECT DISTINCT v.relname::text, t.relname::text, a.attname::text \
+                         FROM pg_rewrite r \
+                         JOIN pg_class v ON v.oid = r.ev_class \
+                         JOIN pg_namespace vn ON vn.oid = v.relnamespace \
+                         JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass \
+                            AND d.objid = r.oid AND d.refclassid = 'pg_class'::regclass \
+                            AND d.refobjid <> v.oid \
+                         JOIN pg_class t ON t.oid = d.refobjid \
+                         JOIN pg_namespace tn ON tn.oid = t.relnamespace \
+                         LEFT JOIN pg_attribute a ON a.attrelid = t.oid \
+                            AND a.attnum = d.refobjsubid AND d.refobjsubid > 0 \
+                         WHERE vn.nspname = $1 AND tn.nspname = $1 \
+                            AND v.relkind IN ('v', 'm') \
+                         ORDER BY 1, 2, 3",
+                        &[&schema_name],
+                    )
+                    .await
+                    .map_err(|e| db_err("view dependencies", e))?;
+                for row in dependency_rows {
+                    let view_name: String = row.get(0);
+                    if let Some(view) = db_schema.views.iter_mut().find(|v| v.name == view_name) {
+                        view.dependencies.push(ViewDependencyInfo {
+                            relation: row.get(1),
+                            column: row.get(2),
+                        });
+                    }
                 }
             }
 

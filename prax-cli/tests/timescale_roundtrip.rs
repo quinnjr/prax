@@ -298,6 +298,7 @@ impl Ts {
             catalog: Some(catalog),
             canonical: None,
             migrated_extensions: None,
+            view_dependencies: None,
         };
         let config = Config::default_for_provider(PROVIDER);
         let migration = generate_migration_sql(&target, Some(source), &config, allow_destructive)

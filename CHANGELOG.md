@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **migrate**: `SchemaDiff` gains `view_dependencies`
+  (`ViewDependency`, from `SchemaDiffer::with_view_dependencies`); the
+  PostgreSQL generator drops views without `CASCADE`.
+  `prax_query::introspection::ViewInfo` gains `dependencies`
+  (`ViewDependencyInfo`).
 - **migrate**: `ViewDiff` derives `Default` and gains `comment` (the
   view's comment text kept when it is recreated);
   `prax_migrate::sql::view_record`/`parse_view_record` are
@@ -644,6 +649,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: retyping or dropping a column (or dropping a table) an
+  unchanged view reads no longer fails (`0A000 cannot alter type of a
+  column used by a view`, `2BP01`). `migrate dev`/`diff` read what each
+  existing view reads from `pg_depend` and drop every view the change
+  reaches (directly or through other views, materialized ones included)
+  before it, in dependency order, and recreate the declared ones from the
+  schema after; a view reading the table but not the column is left
+  alone. A view the schema does not declare is dropped only with
+  `--allow-destructive`: without it, the type change it stands in the way
+  of (and a recreation of a view it reads) is held back with it, listed as
+  skipped. A declared view whose unchanged SQL reads a column or table the
+  schema drops is refused, naming both. Views are dropped without
+  `CASCADE` (what reads one is dropped first), so nothing is dropped
+  silently.
 - **migrate/cli**: the comment of a PostgreSQL view prax creates keeps
   someone's comment text: prax's record follows it, after a
   `prax:view:v2` marker line, and a recreated view gets the text back.

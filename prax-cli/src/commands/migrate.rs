@@ -1990,6 +1990,10 @@ pub struct DiffSource {
     /// declared extension none of them creates is written into the new
     /// migration, installed or not.
     pub migrated_extensions: Option<Vec<String>>,
+    /// What the database's views read (PostgreSQL; `None` when not read):
+    /// a change reaching a view recreates it (see
+    /// [`prax_migrate::SchemaDiffer::with_view_dependencies`]).
+    pub view_dependencies: Option<Vec<prax_migrate::ViewDependency>>,
 }
 
 impl From<prax_schema::ast::Schema> for DiffSource {
@@ -1999,6 +2003,7 @@ impl From<prax_schema::ast::Schema> for DiffSource {
             catalog: None,
             canonical: None,
             migrated_extensions: None,
+            view_dependencies: None,
         }
     }
 }
@@ -2045,9 +2050,10 @@ async fn introspect_source_schema(
             } else {
                 schema_from_database(&db_schema, introspection)?
             };
-            if is_postgres_provider(&config.database.provider) {
+            let view_dependencies = is_postgres_provider(&config.database.provider).then(|| {
                 add_database_views(&mut result.schema, &db_schema.views);
-            }
+                database_view_dependencies(&db_schema.views)
+            });
             for warning in &result.warnings {
                 output::warn(warning);
             }
@@ -2056,6 +2062,7 @@ async fn introspect_source_schema(
                 catalog,
                 canonical: None,
                 migrated_extensions: None,
+                view_dependencies,
             }))
         }
         // Only "no database reachable", or a backend whose introspection
@@ -2140,6 +2147,24 @@ fn add_database_views(
         }
         schema.add_view(view);
     }
+}
+
+/// What the database's `views` read, as the differ takes it.
+fn database_view_dependencies(
+    views: &[prax_query::introspection::ViewInfo],
+) -> Vec<prax_migrate::ViewDependency> {
+    views
+        .iter()
+        .flat_map(|view| {
+            view.dependencies
+                .iter()
+                .map(|dep| prax_migrate::ViewDependency {
+                    view: view.name.clone(),
+                    relation: dep.relation.clone(),
+                    column: dep.column.clone(),
+                })
+        })
+        .collect()
 }
 
 /// Which introspected tables `migrate dev` diffs against: everything but
@@ -2533,6 +2558,9 @@ pub fn generate_migration_sql(
         if let Some(names) = src.migrated_extensions {
             differ = differ.with_migrated_extensions(names);
         }
+        if let Some(dependencies) = src.view_dependencies {
+            differ = differ.with_view_dependencies(dependencies);
+        }
         if let Some(catalog) = src.catalog {
             differ = differ.with_installed_extensions(catalog.extensions);
             if let Some(ts) = catalog.timescale {
@@ -2668,7 +2696,9 @@ fn split_enum_values(
 /// migration never fails on a dependency it leaves in place: a table kept
 /// keeps its foreign keys (read from `source`, the database's schema), so a
 /// unique index one of them references is not dropped either, nor a
-/// primary key one of them references changed.
+/// primary key one of them references changed. A view kept (not dropped)
+/// keeps what it reads (by the database's view dependencies): a view
+/// recreated that it reads is not, nor does a column it reads change type.
 ///
 /// `alter_views` is intentionally **kept**: a view alter recreates the view
 /// (drop + create), but views hold no data, so recreation is non-destructive
@@ -2829,9 +2859,11 @@ fn strip_destructive(
     for name in std::mem::take(&mut diff.drop_enums) {
         notes.push(format!("Drop enum \"{name}\""));
     }
-    for name in std::mem::take(&mut diff.drop_views) {
+    let kept_views = std::mem::take(&mut diff.drop_views);
+    for name in &kept_views {
         notes.push(format!("Drop view \"{name}\""));
     }
+    hold_back_under_kept_views(diff, kept_views, &mut notes);
     for name in std::mem::take(&mut diff.drop_extensions) {
         notes.push(format!("Drop extension \"{name}\""));
     }
@@ -2876,6 +2908,63 @@ fn strip_destructive(
 
     notes.extend(diff.strip_timescale_gated());
     notes
+}
+
+/// Hold back what the views `kept` (not dropped) stand in the way of, by
+/// what the database records them reading (`diff.view_dependencies`): a
+/// view recreated that one of them reads (directly or through another view
+/// held back) cannot be dropped under it, nor can a column it reads change
+/// type. One note each.
+fn hold_back_under_kept_views(
+    diff: &mut prax_migrate::SchemaDiff,
+    kept: Vec<String>,
+    notes: &mut Vec<String>,
+) {
+    if kept.is_empty() || diff.view_dependencies.is_empty() {
+        return;
+    }
+    let dependencies = diff.view_dependencies.clone();
+    let mut kept: std::collections::HashSet<String> = kept.into_iter().collect();
+    let reader_of = |kept: &std::collections::HashSet<String>, relation: &str| {
+        dependencies
+            .iter()
+            .find(|d| kept.contains(&d.view) && d.relation == relation)
+            .map(|d| d.view.clone())
+    };
+    while let Some((i, reader)) = diff
+        .alter_views
+        .iter()
+        .enumerate()
+        .find_map(|(i, v)| reader_of(&kept, &v.view_name).map(|r| (i, r)))
+    {
+        let view = diff.alter_views.remove(i);
+        notes.push(format!(
+            "Recreate view \"{}\" (view \"{reader}\", which is kept, reads it)",
+            view.view_name
+        ));
+        kept.insert(view.view_name);
+    }
+    for alter in &mut diff.alter_models {
+        let table = alter.table_name.clone();
+        alter.alter_fields.retain(|field| {
+            if field.new_type.is_none() {
+                return true;
+            }
+            let Some(reader) = dependencies.iter().find(|d| {
+                kept.contains(&d.view)
+                    && d.relation == table
+                    && d.column.as_deref() == Some(field.column_name.as_str())
+            }) else {
+                return true;
+            };
+            notes.push(format!(
+                "Change the type of column \"{}\" of table \"{table}\" (view \"{}\", which \
+                 is kept, reads it)",
+                field.column_name, reader.view
+            ));
+            false
+        });
+    }
 }
 
 /// Apply a migration for a provider `PgMigrator` does not serve (MySQL,
@@ -3469,6 +3558,75 @@ mod tests {
         );
     }
 
+    /// A view not dropped (it needs `--allow-destructive`) keeps what it
+    /// reads: the view it reads is not recreated under it, nor does a
+    /// column it reads (directly, or through that view) change type; what
+    /// it does not read goes ahead.
+    #[test]
+    fn a_view_kept_holds_back_what_it_reads() {
+        let mut diff = prax_migrate::SchemaDiff::default();
+        diff.drop_views.push("hand".to_string());
+        for name in ["adults", "other"] {
+            diff.alter_views.push(prax_migrate::ViewDiff {
+                name: name.to_string(),
+                view_name: name.to_string(),
+                sql_query: "SELECT 1".to_string(),
+                ..Default::default()
+            });
+        }
+        let retype = |column: &str| prax_migrate::FieldAlterDiff {
+            name: column.to_string(),
+            column_name: column.to_string(),
+            old_type: Some("INTEGER".to_string()),
+            new_type: Some("BIGINT".to_string()),
+            old_nullable: None,
+            new_nullable: None,
+            old_default: None,
+            new_default: None,
+        };
+        diff.alter_models.push(prax_migrate::ModelAlterDiff {
+            name: "Person".to_string(),
+            table_name: "people".to_string(),
+            alter_fields: vec![retype("age"), retype("score"), retype("size")],
+            ..Default::default()
+        });
+        let dep = |view: &str, relation: &str, column: &str| prax_migrate::ViewDependency {
+            view: view.to_string(),
+            relation: relation.to_string(),
+            column: Some(column.to_string()),
+        };
+        diff.view_dependencies = vec![
+            dep("hand", "adults", "id"),
+            dep("hand", "people", "score"),
+            dep("adults", "people", "age"),
+            dep("other", "people", "size"),
+        ];
+        let notes = strip_destructive(&mut diff, None);
+        assert_eq!(
+            notes,
+            [
+                "Drop view \"hand\"",
+                "Recreate view \"adults\" (view \"hand\", which is kept, reads it)",
+                "Change the type of column \"age\" of table \"people\" (view \"adults\", \
+                 which is kept, reads it)",
+                "Change the type of column \"score\" of table \"people\" (view \"hand\", \
+                 which is kept, reads it)",
+            ]
+        );
+        let altered: Vec<&str> = diff
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        assert_eq!(altered, ["other"]);
+        let retyped: Vec<&str> = diff.alter_models[0]
+            .alter_fields
+            .iter()
+            .map(|f| f.column_name.as_str())
+            .collect();
+        assert_eq!(retyped, ["size"]);
+    }
+
     #[test]
     fn strip_destructive_clears_procedure_and_trigger_drops() {
         use prax_migrate::{ProcedureDiff, SchemaDiff};
@@ -3552,6 +3710,7 @@ mod tests {
             catalog: Some(ts_catalog("2.17.2")),
             canonical: None,
             migrated_extensions: None,
+            view_dependencies: None,
         };
         let err = generate_migration_sql(&target, Some(source), &pg_config(), false).unwrap_err();
         let msg = err.to_string();
@@ -3582,6 +3741,7 @@ mod tests {
             catalog: Some(ts_catalog("2.17.2")),
             canonical: None,
             migrated_extensions: None,
+            view_dependencies: None,
         };
         let msg = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_err()
@@ -3597,6 +3757,7 @@ mod tests {
             catalog: Some(ts_catalog("2.17.2")),
             canonical: None,
             migrated_extensions: None,
+            view_dependencies: None,
         };
         let generated = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -3686,6 +3847,7 @@ mod tests {
             catalog: Some(hypertable_catalog()),
             canonical: None,
             migrated_extensions: None,
+            view_dependencies: None,
         };
         let generated = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -3707,6 +3869,7 @@ mod tests {
             catalog: Some(hypertable_catalog()),
             canonical: None,
             migrated_extensions: None,
+            view_dependencies: None,
         };
         let msg = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_err()
@@ -3738,6 +3901,7 @@ mod tests {
             }),
             canonical: None,
             migrated_extensions: None,
+            view_dependencies: None,
         };
         let sql = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap()
@@ -4163,6 +4327,7 @@ mod tests {
             catalog: Some(catalog),
             canonical: None,
             migrated_extensions: None,
+            view_dependencies: None,
         };
         let generated =
             generate_migration_sql(&parse(target_prax), Some(source), &pg_config(), false).unwrap();
@@ -4341,6 +4506,7 @@ mod tests {
             catalog: Some(catalog),
             canonical: None,
             migrated_extensions: None,
+            view_dependencies: None,
         };
         let generated = generate_migration_sql(&target, Some(source), &pg_config(), false).unwrap();
         assert!(!generated.has_statements, "sql: {}", generated.sql);
