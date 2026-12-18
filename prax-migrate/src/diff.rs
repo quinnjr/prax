@@ -2664,12 +2664,15 @@ impl SchemaDiffer {
 /// `None` when the values are the same (in any order: a reorder needs no
 /// DDL).
 ///
-/// A value the schema drops and one it adds are a rename when they stand
-/// for one variant: the database's variant of the schema variant's name
-/// (introspection names a label it reads after it, so adding `@map` to a
-/// variant `dev` created without one pairs them), or else the one in the
-/// same place in both enums (a `@map` changed). The rest are added and
-/// removed.
+/// A value the schema drops and one it adds are a rename only when they
+/// stand for one variant whose stored value (its `@map`) changed: the
+/// variant's name identifies the database's variant, compared by
+/// [`variant_identity`] (introspection names a label after the label, so
+/// `ACTIVE` read back from the database is the schema's `ACTIVE
+/// @map("active")`, and `active` is `Active @map("act")`), and no other
+/// removed or added value shares it. Never by place: a variant replaced by
+/// a different one (`ADMIN` by `OWNER`) is a value removed (destructive)
+/// and one added, as a rename would relabel the old value's rows.
 ///
 /// [`EnumVariant::db_value`]: prax_schema::ast::EnumVariant::db_value
 fn enum_alter(
@@ -2693,23 +2696,26 @@ fn enum_alter(
         .collect();
 
     let mut renames: Vec<(usize, usize)> = Vec::new();
-    // Paired by the variant's name first, then by place.
-    for by_name in [true, false] {
-        let mut a = 0;
-        while a < added.len() {
-            let t = added[a];
-            let found = removed.iter().position(|&s| {
-                if by_name {
-                    source.variants[s].name() == target.variants[t].name()
-                } else {
-                    s == t
-                }
-            });
-            if let Some(r) = found {
-                renames.push((removed.remove(r), added.remove(a)));
-            } else {
-                a += 1;
-            }
+    // Paired by the variant's identity, and only when exactly one removed
+    // and one added value carry it.
+    let mut a = 0;
+    while a < added.len() {
+        let t = added[a];
+        let identity = variant_identity(target.variants[t].name());
+        let sources: Vec<usize> = removed
+            .iter()
+            .enumerate()
+            .filter(|&(_, &s)| variant_identity(source.variants[s].name()) == identity)
+            .map(|(r, _)| r)
+            .collect();
+        let targets = added
+            .iter()
+            .filter(|&&o| variant_identity(target.variants[o].name()) == identity)
+            .count();
+        if sources.len() == 1 && targets == 1 {
+            renames.push((removed.remove(sources[0]), added.remove(a)));
+        } else {
+            a += 1;
         }
     }
     renames.sort_by_key(|&(_, t)| t);
@@ -2732,6 +2738,18 @@ fn enum_alter(
             .map(|&s| source_values[s].to_string())
             .collect(),
     })
+}
+
+/// The identity of an enum variant's name for pairing a changed stored
+/// value: its ASCII letters and digits, lowercased. Introspection names a
+/// label after the label (non-identifier characters become `_`), so the
+/// name it gives a variant whose `@map` was `active` matches the schema's
+/// `Active`, while a different variant (`ADMIN`, `OWNER`) never matches.
+fn variant_identity(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 /// Convert a model to a diff for creation.
@@ -6212,20 +6230,21 @@ mod tests {
         );
         assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
 
-        // A changed `@map`: the database's label (introspected under its
-        // own name) is paired by its place.
+        // A changed `@map` on a variant whose name is unchanged: the
+        // database's label, introspected under a name derived from it
+        // (`active`), is the schema's `Active`.
         let diff = SchemaDiffer::new(enum_schema(
-            "  Happy\n  Sad @map(\"very sad\")\n  Other @map(\"it's\")",
+            "  Active @map(\"act\")\n  Inactive @map(\"inactive\")",
         ))
-        .with_source(enum_schema(
-            "  Happy\n  Very_Sad @map(\"Very Sad\")\n  Other @map(\"it's\")",
-        ))
+        .with_source(enum_schema("  active\n  inactive"))
         .diff()
         .unwrap();
         assert_eq!(
             diff.alter_enums[0].rename_values,
-            vec![("Very Sad".to_string(), "very sad".to_string())]
+            vec![("active".to_string(), "act".to_string())]
         );
+        assert!(diff.alter_enums[0].add_values.is_empty());
+        assert!(diff.alter_enums[0].remove_values.is_empty());
         // A value added at the end is still added.
         let diff = SchemaDiffer::new(enum_schema("  Happy\n  Sad\n  Other @map(\"it's\")"))
             .with_source(enum_schema("  Happy\n  Sad"))
@@ -6240,6 +6259,52 @@ mod tests {
             "{}",
             sql.up
         );
+    }
+
+    /// A variant replaced by a different one in the same place is a
+    /// value removed and one added, never a rename: renaming the label
+    /// would silently relabel every row holding the old value.
+    #[test]
+    fn a_replaced_variant_is_removed_and_added_not_renamed() {
+        let enum_schema = |variants: &str| {
+            prax_schema::validate_schema(&format!(
+                "enum Role {{\n{variants}\n}}\nmodel M {{\n  id Int @id\n  role Role\n}}\n"
+            ))
+            .unwrap()
+        };
+        let diff = SchemaDiffer::new(enum_schema("  USER\n  OWNER\n  GUEST"))
+            .with_source(enum_schema("  USER\n  ADMIN\n  GUEST"))
+            .diff()
+            .unwrap();
+        let alter = &diff.alter_enums[0];
+        assert!(alter.rename_values.is_empty(), "{alter:#?}");
+        assert_eq!(alter.add_values, vec!["OWNER"]);
+        assert_eq!(alter.remove_values, vec!["ADMIN"]);
+        let sql = crate::sql::PostgresSqlGenerator.generate(&diff);
+        assert!(!sql.up.contains("RENAME VALUE"), "{}", sql.up);
+
+        // A mapped variant replaced in the same place by another mapped
+        // one (the database's `Very_Sad`, the schema's `Sad`) is not paired
+        // by its place either.
+        let diff = SchemaDiffer::new(enum_schema("  Happy\n  Sad @map(\"very sad\")"))
+            .with_source(enum_schema("  Happy\n  Very_Sad @map(\"Very Sad\")"))
+            .diff()
+            .unwrap();
+        let alter = &diff.alter_enums[0];
+        assert!(alter.rename_values.is_empty(), "{alter:#?}");
+        assert_eq!(alter.add_values, vec!["very sad"]);
+        assert_eq!(alter.remove_values, vec!["Very Sad"]);
+
+        // A variant removed and a different one added at the same index,
+        // with another added at the end.
+        let diff = SchemaDiffer::new(enum_schema("  LOW\n  URGENT\n  HIGH\n  CRITICAL"))
+            .with_source(enum_schema("  LOW\n  MEDIUM\n  HIGH"))
+            .diff()
+            .unwrap();
+        let alter = &diff.alter_enums[0];
+        assert!(alter.rename_values.is_empty(), "{alter:#?}");
+        assert_eq!(alter.add_values, vec!["URGENT", "CRITICAL"]);
+        assert_eq!(alter.remove_values, vec!["MEDIUM"]);
     }
 
     #[test]

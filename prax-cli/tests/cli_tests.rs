@@ -5126,6 +5126,64 @@ model Thing {
         p.teardown().await;
     }
 
+    /// Replacing a variant (`ADMIN` with `OWNER`) never renames the label:
+    /// `dev` adds `OWNER`, holds the removal of `ADMIN` back as destructive,
+    /// and the `ADMIN` rows still read `ADMIN`.
+    #[tokio::test]
+    async fn a_replaced_enum_variant_does_not_relabel_rows() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |variants: &str| {
+            format!(
+                "enum Role {{\n  {variants}\n}}\n\n\
+                 model Account {{\n  id   Int  @id @auto\n  role Role\n}}\n"
+            )
+        };
+        p.schema_file(&schema("USER\n  ADMIN\n  GUEST"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO \"{}\".\"Account\" (role) VALUES ('ADMIN'), ('USER')",
+                p.schema
+            ))
+            .await
+            .unwrap();
+
+        p.schema_file(&schema("USER\n  OWNER\n  GUEST"));
+        p.prax(&["migrate", "dev", "--name", "owner", "--skip-seed"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "Remove value \"ADMIN\" from enum \"Role\"",
+            ));
+        let up = latest_up(&p);
+        assert!(!up.contains("RENAME VALUE"), "{up}");
+        assert_eq!(
+            enum_labels(&p, "Role").await,
+            ["USER", "ADMIN", "GUEST", "OWNER"]
+        );
+        let roles: Vec<String> = p
+            .client()
+            .await
+            .query(
+                &format!(
+                    "SELECT role::text FROM \"{}\".\"Account\" ORDER BY id",
+                    p.schema
+                ),
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(roles, ["ADMIN", "USER"]);
+        p.teardown().await;
+    }
+
     /// A relation's `onDelete` changed: `dev` drops the foreign key and
     /// adds it again with the new action (it said the database matched),
     /// the next `dev` is a no-op, and rollback restores the old action.

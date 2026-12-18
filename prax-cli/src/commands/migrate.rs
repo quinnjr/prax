@@ -3188,6 +3188,30 @@ mod tests {
         );
     }
 
+    /// Replacing an enum variant (`ADMIN` with `OWNER`) adds the new value
+    /// and holds the removal back as destructive: it is never a label
+    /// rename that would relabel the `ADMIN` rows `OWNER`.
+    #[test]
+    fn a_replaced_enum_variant_is_a_destructive_removal_not_a_rename() {
+        let schema = |variants: &str| {
+            format!("enum Role {{ {variants} }}\nmodel M {{\n  id Int @id\n  role Role\n}}\n")
+        };
+        let source = parse(&schema("USER ADMIN GUEST"));
+        let target = parse(&schema("USER OWNER GUEST"));
+        let generated =
+            generate_migration_sql(&target, Some(source.into()), &pg_config(), false).unwrap();
+        assert!(!generated.sql.contains("RENAME VALUE"), "{}", generated.sql);
+        assert!(
+            generated.sql.contains("ADD VALUE IF NOT EXISTS 'OWNER'"),
+            "{}",
+            generated.sql
+        );
+        assert_eq!(
+            generated.skipped,
+            vec!["Remove value \"ADMIN\" from enum \"Role\"".to_string()]
+        );
+    }
+
     #[test]
     fn test_allow_destructive_emits_and_skips_nothing() {
         let source = parse(USERS_WITH_LEGACY);
