@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **migrate/cli**: `migrate dev` drops an index of a materialized view the
+  schema does not declare (one it stopped declaring, or one made by hand,
+  such as the unique index `REFRESH MATERIALIZED VIEW CONCURRENTLY` needs)
+  only with `--allow-destructive`, as it does a table: without it the drop
+  is listed as skipped (exit 5 when nothing else changed). `SchemaDiff`
+  gains `drop_view_indexes` (a materialized view's indexes to drop, apart
+  from `drop_indexes`).
 - **migrate**: `ViewDiff` gains `indexes` and `lost_indexes`;
   `prax_query::introspection::ViewInfo` gains `indexes`, and PostgreSQL
   introspection fills `columns` (from `pg_attribute`).
@@ -670,6 +677,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   way. Pulled indexes (a table's or a materialized view's) leave their
   default operator classes out (no `defaultOps:`); a non-default one is
   `ops:`.
+- **migrate**: removing a materialized view's `@@unique`, or changing its
+  definition, emitted `ALTER TABLE ... DROP CONSTRAINT` on the view and
+  failed (42809); a materialized view's indexes are now dropped with `DROP
+  INDEX` alone, and never created or dropped as constraints.
 - **migrate/cli**: retyping or dropping a column (or dropping a table) an
   unchanged view reads no longer fails (`0A000 cannot alter type of a
   column used by a view`, `2BP01`). `migrate dev`/`diff` read what each

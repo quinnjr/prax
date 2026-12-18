@@ -6867,12 +6867,108 @@ model Thing {
             "",
             &oldest("  @@unique([id], map: \"oldest_id\")\n"),
         ));
+        // An index the schema stops declaring is dropped only with
+        // `--allow-destructive`.
         p.prax(&["migrate", "dev", "--name", "one_index", "--skip-seed"])
             .assert()
-            .success();
+            .code(5)
+            .stdout(predicate::str::contains(
+                "Drop index \"idx_oldest_n\" of materialized view \"oldest\" (the schema does \
+                 not declare it)",
+            ));
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "one_index",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
         assert!(latest_up(&p).contains("DROP INDEX IF EXISTS \"idx_oldest_n\""));
         assert_eq!(indexes_on(&p, "oldest").await, ["oldest_id"]);
         dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A materialized view's index becoming unique, its unique definition
+    /// changing, and the unique removed: each applies (an index of a
+    /// materialized view is dropped with `DROP INDEX` alone; `ALTER TABLE
+    /// ... DROP CONSTRAINT` on one failed, 42809). Dropping one the schema
+    /// does not declare (removed from it, or made by hand, as for `REFRESH
+    /// ... CONCURRENTLY`) needs `--allow-destructive`; without it `dev`
+    /// exits 5 having written nothing.
+    #[tokio::test]
+    async fn materialized_view_unique_indexes_change_and_go() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let tallies = |indexes: &str| {
+            format!(
+                "view Tallies {{\n  id Int\n  n  Int\n\n  @@map(\"tallies\")\n  @@materialized\n\
+                 {indexes}  @@sql(\"SELECT id, age AS n FROM people\")\n}}\n"
+            )
+        };
+        let step = |p: &Project, indexes: &str, name: &str| {
+            p.schema_file(&people_schema("Int", "", &tallies(indexes)));
+            p.prax(&["migrate", "dev", "--name", name, "--skip-seed"])
+                .assert()
+                .success();
+        };
+        step(&p, "  @@index([id], map: \"tallies_id\")\n", "init");
+        assert!(!index_defs(&p).await["tallies_id"].contains("UNIQUE"));
+        step(&p, "  @@unique([id], map: \"tallies_id\")\n", "unique");
+        assert!(index_defs(&p).await["tallies_id"].contains("CREATE UNIQUE INDEX"));
+        dev_no_op(&p);
+        step(&p, "  @@unique([id, n], map: \"tallies_id\")\n", "wider");
+        let up = latest_up(&p);
+        assert!(!up.contains("ALTER TABLE"), "{up}");
+        assert!(index_defs(&p).await["tallies_id"].contains("(id, n)"));
+        dev_no_op(&p);
+
+        p.schema_file(&people_schema("Int", "", &tallies("")));
+        p.prax(&["migrate", "dev", "--name", "plain", "--skip-seed"])
+            .assert()
+            .code(5)
+            .stdout(predicate::str::contains(
+                "Drop index \"tallies_id\" of materialized view \"tallies\" (the schema does \
+                 not declare it)",
+            ));
+        assert_eq!(indexes_on(&p, "tallies").await, ["tallies_id"]);
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "plain",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        assert!(!latest_up(&p).contains("ALTER TABLE"), "{}", latest_up(&p));
+        assert!(indexes_on(&p, "tallies").await.is_empty());
+        dev_no_op(&p);
+
+        // One made by hand, for `REFRESH MATERIALIZED VIEW CONCURRENTLY`.
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE UNIQUE INDEX tallies_hand ON \"{s}\".tallies (id);
+                 REFRESH MATERIALIZED VIEW CONCURRENTLY \"{s}\".tallies;",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            p.prax(&["migrate", "dev", "--name", "hand", "--skip-seed"])
+                .assert()
+                .code(5)
+                .stdout(predicate::str::contains(
+                    "Drop index \"tallies_hand\" of materialized view \"tallies\"",
+                ));
+        }
+        assert_eq!(indexes_on(&p, "tallies").await, ["tallies_hand"]);
+        assert_eq!(p.migration_dirs().len(), 4);
         p.teardown().await;
     }
 

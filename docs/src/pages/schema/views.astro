@@ -323,10 +323,17 @@ view AdminDashboardStats {
           <code class="px-1 bg-surface-elevated rounded">&#64;&#64;index</code> on one is a schema error.
         </p>
         <p class="text-muted mb-4">
-          An index the database has on a materialized view that the schema does not declare is dropped when the view
-          is kept as it is (as a model's is). Recreating the view would lose it, so the recreation (and any column
-          type change it is needed for) is listed as skipped until you declare the index or run with
-          <code class="px-1 bg-surface-elevated rounded">--allow-destructive</code>.
+          An index the database has on a materialized view that the schema does not declare (one you stopped
+          declaring, or one made by hand, such as the unique index <code class="px-1 bg-surface-elevated rounded">REFRESH
+          MATERIALIZED VIEW CONCURRENTLY</code> needs) is only dropped with
+          <code class="px-1 bg-surface-elevated rounded">--allow-destructive</code>, as a table is: without it the drop
+          is listed as skipped and <code class="px-1 bg-surface-elevated rounded">dev</code> exits 5 when nothing else
+          changed. Recreating the view would lose such an index too, so the recreation (and any column type change it
+          is needed for) is listed as skipped until you declare the index or run with
+          <code class="px-1 bg-surface-elevated rounded">--allow-destructive</code>. An index whose definition changes
+          (the schema still declares it by name) is dropped and created again without it. A materialized view has
+          no constraints: its indexes, unique ones too, are dropped with <code class="px-1 bg-surface-elevated
+          rounded">DROP INDEX</code>.
         </p>
       </section>
 

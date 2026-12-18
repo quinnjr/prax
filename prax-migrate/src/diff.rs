@@ -44,6 +44,12 @@ pub struct SchemaDiff {
     pub create_indexes: Vec<IndexDiff>,
     /// Indexes to drop.
     pub drop_indexes: Vec<IndexDiff>,
+    /// The indexes to drop of the materialized views kept as they are: one
+    /// the schema does not declare (destructive: `migrate dev` holds it
+    /// back without `--allow-destructive`), or one it declares changed
+    /// (also in `create_indexes`). Dropped with `DROP INDEX` alone: a
+    /// materialized view has no constraints.
+    pub drop_view_indexes: Vec<IndexDiff>,
     /// Procedure changes.
     pub procedures: Option<ProcedureDiff>,
     /// TimescaleDB changes (hypertables, columnstore, retention, continuous
@@ -88,6 +94,7 @@ impl SchemaDiff {
             && self.alter_views.is_empty()
             && self.create_indexes.is_empty()
             && self.drop_indexes.is_empty()
+            && self.drop_view_indexes.is_empty()
             && self.procedures.as_ref().is_none_or(|p| p.is_empty())
             && self.timescale.is_empty()
     }
@@ -183,6 +190,12 @@ impl SchemaDiff {
         }
         if !self.drop_indexes.is_empty() {
             parts.push(format!("Drop {} indexes", self.drop_indexes.len()));
+        }
+        if !self.drop_view_indexes.is_empty() {
+            parts.push(format!(
+                "Drop {} materialized view indexes",
+                self.drop_view_indexes.len()
+            ));
         }
 
         if let Some(proc_diff) = &self.procedures {
@@ -2414,7 +2427,7 @@ impl SchemaDiffer {
                     .iter()
                     .any(|d| d.name == index.name && index_matches(index, d, &self.canonical));
                 if !index.unmanaged && !same {
-                    result.drop_indexes.push(index.clone());
+                    result.drop_view_indexes.push(index.clone());
                 }
             }
             for index in declared {
@@ -5042,7 +5055,9 @@ fn pair_foreign_keys(
 }
 
 /// A materialized view's indexes: its `@@index` and `@@unique`, read as a
-/// model's (named, and their fields mapped to columns, the same way).
+/// model's (named, and their fields mapped to columns, the same way). None
+/// is a constraint's: a materialized view has no constraints, so its
+/// indexes are only ever created and dropped as indexes.
 fn view_indexes(view: &View) -> MigrateResult<Vec<IndexDiff>> {
     let mut model = Model::new(view.name.clone(), view.span);
     model.fields = view.fields.clone();
@@ -5052,7 +5067,7 @@ fn view_indexes(view: &View) -> MigrateResult<Vec<IndexDiff>> {
         .filter(|a| a.is("map") || a.is("index") || a.is("unique"))
         .cloned()
         .collect();
-    extract_index_diffs(&model).map_err(|e| match e {
+    let mut indexes = extract_index_diffs(&model).map_err(|e| match e {
         MigrationError::InvalidMigration(message) => {
             MigrationError::InvalidMigration(message.replace(
                 &format!(" on model {}", view.name()),
@@ -5060,7 +5075,11 @@ fn view_indexes(view: &View) -> MigrateResult<Vec<IndexDiff>> {
             ))
         }
         other => other,
-    })
+    })?;
+    for index in &mut indexes {
+        index.constraint = false;
+    }
+    Ok(indexes)
 }
 
 /// Convert a view to a diff for creation.
@@ -7306,8 +7325,16 @@ mod tests {
                 ("stats_by_id", "stats", &["id".to_string()][..], true),
             ]
         );
-        let dropped: Vec<&str> = diff.drop_indexes.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(dropped, ["stats_hand", "stats_by_id"]);
+        // A materialized view's indexes are dropped on their own (with
+        // DROP INDEX, never as a constraint), apart from tables'.
+        assert!(diff.drop_indexes.is_empty(), "{:?}", diff.drop_indexes);
+        let dropped: Vec<(&str, bool)> = diff
+            .drop_view_indexes
+            .iter()
+            .map(|i| (i.name.as_str(), i.constraint))
+            .collect();
+        assert_eq!(dropped, [("stats_hand", false), ("stats_by_id", false)]);
+        assert!(diff.create_indexes.iter().all(|i| !i.constraint));
 
         // Recreated: the declared indexes come with it; the one it does
         // not declare is lost.
@@ -7318,7 +7345,11 @@ mod tests {
             .with_source(source)
             .diff()
             .unwrap();
-        assert!(diff.create_indexes.is_empty() && diff.drop_indexes.is_empty());
+        assert!(
+            diff.create_indexes.is_empty()
+                && diff.drop_indexes.is_empty()
+                && diff.drop_view_indexes.is_empty()
+        );
         let view = &diff.alter_views[0];
         let names: Vec<&str> = view.indexes.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["idx_stats_sum_total", "stats_by_id"]);

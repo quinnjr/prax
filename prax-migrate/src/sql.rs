@@ -838,11 +838,18 @@ impl PostgresSqlGenerator {
 
         // Drop indexes: recreated by the down from their definition.
         // Before the new tables' indexes, so a new one can take a name a
-        // dropped one frees.
+        // dropped one frees. A materialized view's with DROP INDEX alone
+        // (it has no constraints; `ALTER TABLE` on one fails).
         for index in &diff.drop_indexes {
             steps.push(Paired::reversible(
                 self.drop_index_of(index),
                 self.create_index_of(index),
+            ));
+        }
+        for index in &diff.drop_view_indexes {
+            steps.push(Paired::reversible(
+                self.drop_index(&index.name, &index.table_name),
+                self.create_index(index),
             ));
         }
 
@@ -6854,6 +6861,40 @@ mod tests {
                     schema does not declare"),
             "{:?}",
             sql.warnings
+        );
+    }
+
+    /// A materialized view's index dropped (a unique one too, which fits a
+    /// constraint) is dropped with DROP INDEX alone: a materialized view
+    /// has no constraints, and `ALTER TABLE` on one fails (42809). Its
+    /// down recreates it with CREATE INDEX.
+    #[test]
+    fn test_postgres_materialized_view_index_drops_are_drop_index_only() {
+        let mut diff = SchemaDiff::default();
+        let mut unique = IndexDiff::new("stats_id", "stats", vec!["id".to_string()]);
+        unique.unique = true;
+        assert!(unique.fits_a_constraint());
+        diff.drop_view_indexes.push(unique.clone());
+        let mut changed = unique.clone();
+        changed.columns = vec!["id".to_string(), "total".to_string()];
+        diff.create_indexes.push(changed);
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert!(!sql.up.contains("ALTER TABLE"), "{}", sql.up);
+        assert!(!sql.down.contains("ALTER TABLE"), "{}", sql.down);
+        let at = |needle: &str| {
+            sql.up
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {}", sql.up))
+        };
+        assert!(
+            at("DROP INDEX IF EXISTS \"stats_id\";")
+                < at("CREATE UNIQUE INDEX \"stats_id\" ON \"stats\"(\"id\", \"total\");")
+        );
+        assert!(
+            sql.down
+                .contains("CREATE UNIQUE INDEX \"stats_id\" ON \"stats\"(\"id\");"),
+            "{}",
+            sql.down
         );
     }
 

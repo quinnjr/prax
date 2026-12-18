@@ -2869,6 +2869,23 @@ fn strip_destructive(
         false
     });
     hold_back_under_kept_views(diff, kept_views, &mut notes);
+    // A materialized view's index the schema does not declare (made by
+    // hand, or no longer declared) is kept, as a table is; one it declares
+    // changed is created again, so it goes ahead.
+    let created = diff.create_indexes.clone();
+    diff.drop_view_indexes.retain(|index| {
+        if created
+            .iter()
+            .any(|c| c.name == index.name && c.table_name == index.table_name)
+        {
+            return true;
+        }
+        notes.push(format!(
+            "Drop index \"{}\" of materialized view \"{}\" (the schema does not declare it)",
+            index.name, index.table_name
+        ));
+        false
+    });
     for name in std::mem::take(&mut diff.drop_extensions) {
         notes.push(format!("Drop extension \"{name}\""));
     }
@@ -3677,6 +3694,35 @@ mod tests {
             .map(|f| f.column_name.as_str())
             .collect();
         assert_eq!(retyped, ["size"]);
+    }
+
+    /// Dropping a materialized view's index the schema does not declare
+    /// (one made by hand for `REFRESH ... CONCURRENTLY`, or one the schema
+    /// stopped declaring) is destructive, as a table drop is: held back
+    /// without `--allow-destructive`. One whose definition changes (the
+    /// schema still declares it, so it is created again) goes ahead.
+    #[test]
+    fn dropping_an_undeclared_materialized_view_index_is_held_back() {
+        let mut diff = prax_migrate::SchemaDiff::default();
+        let index =
+            |name: &str| prax_migrate::IndexDiff::new(name, "stats", vec!["id".to_string()]);
+        diff.drop_view_indexes = vec![index("stats_hand"), index("stats_id")];
+        diff.create_indexes = vec![index("stats_id")];
+        let notes = strip_destructive(&mut diff, None);
+        assert_eq!(
+            notes,
+            [
+                "Drop index \"stats_hand\" of materialized view \"stats\" (the schema does not \
+              declare it)"
+            ]
+        );
+        let dropped: Vec<&str> = diff
+            .drop_view_indexes
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect();
+        assert_eq!(dropped, ["stats_id"]);
+        assert_eq!(diff.create_indexes.len(), 1);
     }
 
     #[test]
