@@ -17,7 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gains `drop_view_indexes` (a materialized view's indexes to drop, apart
   from `drop_indexes`).
 - **migrate**: `ViewDiff` gains `reached_by` (`ViewReach`: the changes
-  reaching a view recreated only because of them).
+  reaching a view recreated only because of them) and `previous` (the
+  view as the database has it, which the down recreates).
+- **migrate**: widening an integer column (`SMALLINT` -> `INTEGER` ->
+  `BIGINT`) is reversible: its down narrows it back (failing, rather than
+  losing a value, when one no longer fits), so such a migration now gets a
+  `down.sql`.
 - **migrate**: `ViewDiff` gains `indexes` and `lost_indexes`;
   `prax_query::introspection::ViewInfo` gains `indexes`, and PostgreSQL
   introspection fills `columns` (from `pg_attribute`).
@@ -679,6 +684,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   way. Pulled indexes (a table's or a materialized view's) leave their
   default operator classes out (no `defaultOps:`); a non-default one is
   `ops:`.
+- **migrate**: a PostgreSQL view or materialized view a migration
+  recreates keeps what was set on it in the database: its privileges
+  (column ones too), owner, options (`security_barrier`,
+  `security_invoker`, `check_option`, storage parameters), column comments
+  and `INSTEAD OF` triggers. The migration captures them just before the
+  drop (into a temporary table dropped at commit) and sets them again after
+  the view and its indexes are created, so each database it is deployed
+  to keeps its own; a comment in the migration says so. They were lost.
+- **migrate**: views recreated around a column type change only it reaches
+  are recreated by the down too (around the type change back, keeping
+  their privileges and settings) when the change is reversible, instead of
+  making the migration irreversible.
 - **migrate/cli**: a declared view recreated only because a column type
   change reaches it is held back with that change when the change is held
   back (an undeclared view reading the column, without

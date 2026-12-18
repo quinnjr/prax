@@ -34,9 +34,13 @@ prax migrate dev --name add_user_roles --create-only
 # an index, a unique or a foreign key loses no data, so it needs no
 # --allow-destructive; what a held-back drop still needs (the unique a kept
 # table's foreign key references) is held back with it. When any statement cannot
-# be undone (a dropped table or column, a column type change, an added enum
-# value, ...) no down.sql is written: dev warns "No down.sql written" and
-# names those statements, and rollback refuses the migration.
+# be undone (a dropped table or column, a column type change other than
+# widening an integer, an added enum value, ...) no down.sql is written: dev
+# warns "No down.sql written" and names those statements, and rollback
+# refuses the migration. Widening an integer column (SMALLINT -> INTEGER ->
+# BIGINT) is undone by narrowing it back, which fails, rather than loses a
+# value, when one no longer fits; the views recreated around it (only it
+# reaching them) are recreated around the change back too.
 
 # Regenerate the Prax client (never done automatically)
 prax generate`;
@@ -258,6 +262,27 @@ sql = "up.sql"
           without <code>CASCADE</code>, readers first. A declared view whose unchanged SQL reads a
           column or table the schema drops is refused before anything is written: change its
           <code>&#64;&#64;sql</code>, or keep the column.
+        </p>
+        <p class="text-muted mb-4">
+          A view recreated keeps what was set on it in the database: its privileges (column
+          privileges too), owner, options (<code>security_barrier</code>,
+          <code>security_invoker</code>, <code>check_option</code>, a materialized view's storage
+          parameters), column comments and triggers (<code>INSTEAD OF</code>). The migration
+          captures them, in a temporary table dropped at commit, just before it drops the view,
+          and sets them again once the view (and its indexes) is created, so it keeps each
+          database's own when deployed elsewhere; the migration says so in a comment. Grants are
+          made again by the view's owner (a grant someone else made names the owner as its
+          grantor afterwards); an option or trigger that no longer applies (the view became a
+          materialized one) and the comment or privileges of a column the view no longer has are
+          left out.
+        </p>
+        <p class="text-muted mb-4">
+          A materialized view is created again <code>WITH DATA</code>, inside the migration's
+          transaction: its query runs in full while the migration holds its locks on the tables
+          it changes (a type change locks its table <code>ACCESS EXCLUSIVE</code>), so recreating
+          a large materialized view keeps those tables locked for as long as the query takes.
+          Plan such a change for a quiet time, or change the view's SQL so a smaller one is
+          recreated.
         </p>
         <p class="text-muted mb-4">
           SQL expressions (column defaults, partial index predicates) are compared in

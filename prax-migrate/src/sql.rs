@@ -640,6 +640,25 @@ pub(crate) fn view_drop_order<'a>(
     order
 }
 
+/// The note a migration recreating views carries before it drops them.
+const VIEW_STATE_NOTE: &str = "-- Recreated views keep their privileges (column ones too), owner, \
+options, column comments and triggers: each is captured just before the view is dropped and set \
+again once it is created, in the database the migration runs on.";
+
+/// Whether changing a column from integer type `old` to `new` widens it
+/// (`SMALLINT` < `INTEGER` < `BIGINT`): every value fits the new type, and
+/// narrowing it back fails, rather than loses a value, for one that does
+/// not fit.
+fn integer_widening(old: &str, new: &str) -> bool {
+    let rank = |sql_type: &str| match sql_type.trim().to_ascii_uppercase().as_str() {
+        "SMALLINT" | "INT2" => Some(1),
+        "INTEGER" | "INT" | "INT4" => Some(2),
+        "BIGINT" | "INT8" => Some(3),
+        _ => None,
+    };
+    matches!((rank(old), rank(new)), (Some(old), Some(new)) if new > old)
+}
+
 /// An enum label as a SQL string literal (`'it''s'`).
 fn enum_label(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
@@ -744,10 +763,29 @@ impl PostgresSqlGenerator {
                 .filter(|&&i| i >= diff.create_views.len())
                 .map(|&i| new_views[i].view_name.as_str()),
         );
+        // A view recreated keeps what is set on it in the database: it is
+        // captured just before the view is dropped and set again once it
+        // is created (in the database the migration runs on, so on each
+        // its own). One whose previous form is known is recreated by the
+        // down the same way.
+        if !diff.alter_views.is_empty() {
+            up.push(VIEW_STATE_NOTE.to_string());
+        }
         for name in view_drop_order(&view_drops, &diff.view_dependencies) {
-            let stmt = self.drop_view_of_either_kind(name);
-            down.irreversible(&stmt);
-            up.push(stmt);
+            let drop = self.drop_view_of_either_kind(name);
+            match diff.alter_views.iter().find(|v| v.view_name == name) {
+                Some(view) => {
+                    match &view.previous {
+                        Some(previous) => down.undo(self.recreate_view(previous)),
+                        None => down.irreversible(&drop),
+                    }
+                    up.push(format!("{}\n\n{drop}", self.capture_view_state(name)));
+                }
+                None => {
+                    down.irreversible(&drop);
+                    up.push(drop);
+                }
+            }
         }
 
         // Drop models: their rows are gone. Before the new tables are
@@ -904,12 +942,21 @@ impl PostgresSqlGenerator {
         // A materialized view's indexes follow it (dropped with it).
         for &i in &view_order {
             let view = new_views[i];
-            up.push(self.create_view(view));
-            for index in &view.indexes {
-                up.push(self.create_index(index));
-            }
             if i < diff.create_views.len() {
+                up.push(self.create_view(view));
+                for index in &view.indexes {
+                    up.push(self.create_index(index));
+                }
                 down.undo(self.drop_view_restrict(&view.view_name, view.is_materialized));
+            } else {
+                up.push(self.recreate_view(view));
+                if view.previous.is_some() {
+                    down.undo(format!(
+                        "{}\n\n{}",
+                        self.capture_view_state(&view.view_name),
+                        self.drop_view_restrict(&view.view_name, view.is_materialized)
+                    ));
+                }
             }
         }
         for view in &diff.alter_views {
@@ -1951,9 +1998,16 @@ END
                 alter(&format!("SET DEFAULT {old}")),
             ));
         }
-        stmts.push(Paired::irreversible(alter(&format!(
-            "TYPE {new_type} USING \"{column}\"::{new_type}"
-        ))));
+        let up = alter(&format!("TYPE {new_type} USING \"{column}\"::{new_type}"));
+        // A widening of an integer is undone by narrowing it back, which
+        // fails (out of range) rather than lose a value; any other cast
+        // back may lose or reject data.
+        stmts.push(match field.old_type.as_deref() {
+            Some(old) if integer_widening(old, new_type) => {
+                Paired::reversible(up, alter(&format!("TYPE {old} USING \"{column}\"::{old}")))
+            }
+            _ => Paired::irreversible(up),
+        });
         // The default was dropped above when there was one, so only a new
         // one remains to set.
         let rest = FieldAlterDiff {
@@ -2120,6 +2174,87 @@ END
              THEN DROP MATERIALIZED VIEW {quoted}; ELSE DROP VIEW IF EXISTS {quoted}; END IF; \
              END $prax$;",
             crate::timescale::regclass_literal(name)
+        )
+    }
+
+    /// Create a view this migration dropped again: the view, its indexes,
+    /// then what was set on it in the database (captured before the drop
+    /// by [`Self::capture_view_state`]).
+    fn recreate_view(&self, view: &ViewDiff) -> String {
+        let mut stmts = vec![self.create_view(view)];
+        stmts.extend(view.indexes.iter().map(|i| self.create_index(i)));
+        stmts.push(self.restore_view_state(&view.view_name));
+        stmts.join("\n\n")
+    }
+
+    /// Capture what is set on view `name` in the database (if it exists)
+    /// into `pg_temp.prax_view_state` (dropped at commit), as the
+    /// statements that set it again, in order: its options, column
+    /// comments and triggers (`pg_get_triggerdef`: `INSTEAD OF` ones),
+    /// its owner, then its privileges (when not the defaults: every one
+    /// revoked from the owner, then each granted, the owner's too) and its
+    /// columns'. A grant is made again by the owner (its first grantor is
+    /// not kept).
+    fn capture_view_state(&self, name: &str) -> String {
+        use crate::timescale::{quote_ident, quote_literal};
+        let rel = quote_literal(&quote_ident(name));
+        let grantee = "CASE WHEN g.grantee = 0 THEN 'PUBLIC' \
+                       ELSE quote_ident(pg_get_userbyid(g.grantee)) END";
+        let option = "CASE WHEN g.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END";
+        format!(
+            "CREATE TEMP TABLE IF NOT EXISTS prax_view_state (relation text NOT NULL, \
+             relkind \"char\", position int NOT NULL, column_name text, statement text NOT NULL) \
+             ON COMMIT DROP;\n\
+             DELETE FROM pg_temp.prax_view_state WHERE relation = {rel};\n\
+             INSERT INTO pg_temp.prax_view_state (relation, relkind, position, column_name, statement)\n\
+             SELECT {rel}, s.relkind, s.position, s.column_name, s.statement FROM (\n\
+             SELECT c.relkind, 1 AS position, NULL::text AS column_name, \
+             format('ALTER TABLE %s SET (%s)', {rel}, (SELECT string_agg(format('%I = %L', \
+             o.option_name, o.option_value), ', ') FROM pg_options_to_table(c.reloptions) o)) \
+             AS statement FROM pg_class c WHERE c.oid = to_regclass({rel}) \
+             AND c.reloptions IS NOT NULL\n\
+             UNION ALL SELECT NULL, 2, a.attname::text, format('COMMENT ON COLUMN %s.%I IS %L', \
+             {rel}, a.attname, d.description) FROM pg_class c JOIN pg_attribute a \
+             ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped JOIN pg_description d \
+             ON d.objoid = c.oid AND d.classoid = 'pg_class'::regclass AND d.objsubid = a.attnum \
+             WHERE c.oid = to_regclass({rel})\n\
+             UNION ALL SELECT 'v', 3, NULL, pg_get_triggerdef(t.oid) FROM pg_trigger t \
+             WHERE t.tgrelid = to_regclass({rel}) AND NOT t.tgisinternal\n\
+             UNION ALL SELECT NULL, 4, NULL, format('ALTER TABLE %s OWNER TO %I', {rel}, \
+             pg_get_userbyid(c.relowner)) FROM pg_class c WHERE c.oid = to_regclass({rel})\n\
+             UNION ALL SELECT NULL, 5, NULL, format('REVOKE ALL ON %s FROM %I', {rel}, \
+             pg_get_userbyid(c.relowner)) FROM pg_class c WHERE c.oid = to_regclass({rel}) \
+             AND c.relacl IS NOT NULL\n\
+             UNION ALL SELECT NULL, 6, NULL, format('GRANT %s ON %s TO %s%s', g.privilege_type, \
+             {rel}, {grantee}, {option}) FROM pg_class c, aclexplode(c.relacl) g \
+             WHERE c.oid = to_regclass({rel})\n\
+             UNION ALL SELECT NULL, 7, a.attname::text, format('GRANT %s (%I) ON %s TO %s%s', \
+             g.privilege_type, a.attname, {rel}, {grantee}, {option}) FROM pg_class c \
+             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped, \
+             aclexplode(a.attacl) g WHERE c.oid = to_regclass({rel})\n\
+             ) s;"
+        )
+    }
+
+    /// Set again on view `name`, just created, what
+    /// [`Self::capture_view_state`] captured: in order, each statement
+    /// that still applies (an option of the kind of view it now is, a
+    /// trigger on a view, a column's comment or privileges on a column it
+    /// still has).
+    fn restore_view_state(&self, name: &str) -> String {
+        use crate::timescale::{quote_ident, quote_literal};
+        let rel = quote_literal(&quote_ident(name));
+        format!(
+            "DO $prax_view_state$ DECLARE r record; BEGIN \
+             FOR r IN SELECT s.statement FROM pg_temp.prax_view_state s \
+             WHERE s.relation = {rel} \
+             AND (s.relkind IS NULL OR s.relkind = (SELECT c.relkind FROM pg_class c \
+             WHERE c.oid = {rel}::regclass)) \
+             AND (s.column_name IS NULL OR EXISTS (SELECT 1 FROM pg_attribute a \
+             WHERE a.attrelid = {rel}::regclass AND a.attname = s.column_name \
+             AND NOT a.attisdropped)) \
+             ORDER BY s.position, s.statement LOOP EXECUTE r.statement; END LOOP; \
+             END $prax_view_state$;"
         )
     }
 
@@ -6864,6 +6999,167 @@ mod tests {
         );
     }
 
+    /// A retype `from` -> `to` of column `age` of `people`.
+    fn retype(from: &str, to: &str) -> ModelAlterDiff {
+        ModelAlterDiff {
+            name: "Person".to_string(),
+            table_name: "people".to_string(),
+            alter_fields: vec![FieldAlterDiff {
+                name: "age".to_string(),
+                column_name: "age".to_string(),
+                old_type: Some(from.to_string()),
+                new_type: Some(to.to_string()),
+                old_nullable: None,
+                new_nullable: None,
+                old_default: None,
+                new_default: None,
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// Widening an integer column (`SMALLINT` -> `INTEGER` -> `BIGINT`) is
+    /// undone by narrowing it back, which fails rather than loses a value
+    /// that no longer fits; any other type change has no down.
+    #[test]
+    fn test_postgres_an_integer_widening_is_reversible() {
+        for (from, to) in [
+            ("INTEGER", "BIGINT"),
+            ("SMALLINT", "INTEGER"),
+            ("SMALLINT", "BIGINT"),
+        ] {
+            let mut diff = SchemaDiff::default();
+            diff.alter_models.push(retype(from, to));
+            let sql = PostgresSqlGenerator.generate(&diff);
+            assert!(
+                sql.irreversible.is_empty(),
+                "{from}: {:?}",
+                sql.irreversible
+            );
+            assert_eq!(
+                sql.down,
+                format!(
+                    "ALTER TABLE \"people\" ALTER COLUMN \"age\" TYPE {from} USING \"age\"::{from};"
+                )
+            );
+        }
+        for (from, to) in [
+            ("BIGINT", "INTEGER"),
+            ("TEXT", "INTEGER"),
+            ("INTEGER", "DOUBLE PRECISION"),
+        ] {
+            let mut diff = SchemaDiff::default();
+            diff.alter_models.push(retype(from, to));
+            let sql = PostgresSqlGenerator.generate(&diff);
+            assert!(sql.down.is_empty(), "{from} -> {to}: {}", sql.down);
+            assert_eq!(sql.irreversible.len(), 1, "{from} -> {to}");
+        }
+    }
+
+    /// A view recreated keeps what is set on it in the database: before it
+    /// is dropped, its privileges (`relacl`, column ones too), owner,
+    /// options (`reloptions`), column comments and triggers are captured,
+    /// in the migration, into a temporary table dropped at commit; after
+    /// it (and its indexes) is created again, they are set again. A view
+    /// only created, or only dropped, captures nothing.
+    #[test]
+    fn test_postgres_recreated_views_keep_their_privileges_and_settings() {
+        let mut diff = SchemaDiff::default();
+        diff.alter_views.push(ViewDiff {
+            name: "Adults".to_string(),
+            view_name: "adults".to_string(),
+            sql_query: "SELECT id FROM people".to_string(),
+            ..Default::default()
+        });
+        diff.create_views.push(ViewDiff {
+            name: "Fresh".to_string(),
+            view_name: "fresh".to_string(),
+            sql_query: "SELECT 1 AS id".to_string(),
+            ..Default::default()
+        });
+        diff.drop_views.push("gone".to_string());
+        let up = PostgresSqlGenerator.generate(&diff).up;
+        let at = |needle: &str| up.find(needle).unwrap_or_else(|| panic!("{needle}: {up}"));
+        assert!(
+            at("-- Recreated views keep") < at("CREATE TEMP TABLE IF NOT EXISTS prax_view_state")
+        );
+        assert!(up.contains("ON COMMIT DROP"), "{up}");
+        let capture = at("INSERT INTO pg_temp.prax_view_state");
+        assert!(capture < at("DROP VIEW IF EXISTS \"adults\""));
+        assert!(
+            at("CREATE OR REPLACE VIEW \"adults\" AS")
+                < at("FOR r IN SELECT s.statement FROM pg_temp.prax_view_state")
+        );
+        for needle in [
+            "aclexplode(c.relacl)",
+            "aclexplode(a.attacl)",
+            "OWNER TO",
+            "pg_options_to_table(c.reloptions)",
+            "COMMENT ON COLUMN",
+            "pg_get_triggerdef(t.oid)",
+            "REVOKE ALL ON",
+        ] {
+            assert!(up.contains(needle), "{needle}: {up}");
+        }
+        // Only the recreated view's state is captured and set again.
+        assert_eq!(
+            up.matches("INSERT INTO pg_temp.prax_view_state").count(),
+            1,
+            "{up}"
+        );
+        assert_eq!(
+            up.matches("FOR r IN SELECT s.statement FROM pg_temp.prax_view_state")
+                .count(),
+            1,
+            "{up}"
+        );
+        assert!(up.contains("'\"adults\"'"), "{up}");
+    }
+
+    /// Views recreated around a type change only it reaches (their
+    /// previous form known) are recreated by the down too: it captures
+    /// and drops the new form, changes the type back, then creates the
+    /// previous form and sets its captured state again, so a widening
+    /// under views has a down.
+    #[test]
+    fn test_postgres_views_recreated_around_a_widening_have_a_mirrored_down() {
+        let mut diff = SchemaDiff::default();
+        diff.alter_models.push(retype("INTEGER", "BIGINT"));
+        let view = ViewDiff {
+            name: "Adults".to_string(),
+            view_name: "adults".to_string(),
+            sql_query: "SELECT id, age FROM people".to_string(),
+            reached_by: vec![crate::diff::ViewReach::Column {
+                table: "people".to_string(),
+                column: "age".to_string(),
+            }],
+            ..Default::default()
+        };
+        diff.alter_views.push(ViewDiff {
+            previous: Some(Box::new(view.clone())),
+            ..view
+        });
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        let down = &sql.down;
+        let at = |needle: &str| {
+            down.find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {down}"))
+        };
+        assert!(at("INSERT INTO pg_temp.prax_view_state") < at("DROP VIEW IF EXISTS \"adults\""));
+        assert!(at("DROP VIEW IF EXISTS \"adults\"") < at("TYPE INTEGER"));
+        assert!(at("TYPE INTEGER") < at("CREATE OR REPLACE VIEW \"adults\" AS"));
+        assert!(
+            at("CREATE OR REPLACE VIEW \"adults\" AS")
+                < at("FOR r IN SELECT s.statement FROM pg_temp.prax_view_state")
+        );
+        // Without its previous form, the recreation has no down.
+        let mut blind = diff.clone();
+        blind.alter_views[0].previous = None;
+        let sql = PostgresSqlGenerator.generate(&blind);
+        assert!(sql.down.is_empty(), "{}", sql.down);
+    }
+
     /// A materialized view's index dropped (a unique one too, which fits a
     /// constraint) is dropped with DROP INDEX alone: a materialized view
     /// has no constraints, and `ALTER TABLE` on one fails (42809). Its
@@ -8648,15 +8944,15 @@ mod down_inverse_tests {
         a.alter_fields.push(FieldAlterDiff {
             name: "age".to_string(),
             column_name: "age".to_string(),
-            old_type: Some("INTEGER".to_string()),
-            new_type: Some("BIGINT".to_string()),
+            old_type: Some("BIGINT".to_string()),
+            new_type: Some("INTEGER".to_string()),
             old_nullable: Some(true),
             new_nullable: None,
             old_default: None,
             new_default: None,
         });
         d.alter_models.push(a);
-        cases.push(("TYPE BIGINT", d));
+        cases.push(("TYPE INTEGER", d));
 
         let mut d = SchemaDiff::default();
         d.drop_views.push("report".to_string());

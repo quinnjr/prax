@@ -335,6 +335,12 @@ view AdminDashboardStats {
           no constraints: its indexes, unique ones too, are dropped with <code class="px-1 bg-surface-elevated
           rounded">DROP INDEX</code>.
         </p>
+        <p class="text-muted mb-4">
+          A recreated materialized view is filled again (<code class="px-1 bg-surface-elevated rounded">WITH
+          DATA</code>) inside the migration's transaction, while the tables the migration changes stay locked: for a
+          large one that takes as long as its query does. Its privileges, owner, storage parameters and column
+          comments are kept (see <a href="/database/migrations" class="text-primary-400">Migrations</a>).
+        </p>
       </section>
 
       <!-- Views with Base Models -->

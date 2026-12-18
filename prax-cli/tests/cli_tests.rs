@@ -7297,6 +7297,209 @@ model Thing {
         p.teardown().await;
     }
 
+    /// Login-less roles of their own, dropped (with what they own and were
+    /// granted in the test database) when they go out of scope, even if
+    /// the test panics.
+    struct Roles {
+        url: String,
+        names: Vec<String>,
+    }
+
+    impl Roles {
+        async fn create(url: &str, count: usize) -> Self {
+            let names: Vec<String> = (0..count)
+                .map(|_| format!("prax_role_{}", uuid::Uuid::new_v4().simple()))
+                .collect();
+            let (client, conn) = tokio_postgres::connect(url, NoTls).await.unwrap();
+            tokio::spawn(conn);
+            for name in &names {
+                client
+                    .batch_execute(&format!("CREATE ROLE \"{name}\""))
+                    .await
+                    .unwrap();
+            }
+            Self {
+                url: url.to_owned(),
+                names,
+            }
+        }
+    }
+
+    impl Drop for Roles {
+        fn drop(&mut self) {
+            let url = std::mem::take(&mut self.url);
+            let sql: String = self
+                .names
+                .iter()
+                .map(|n| format!("DROP OWNED BY \"{n}\"; DROP ROLE IF EXISTS \"{n}\";"))
+                .collect();
+            let _ = std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                runtime.block_on(async move {
+                    if let Ok((client, conn)) = tokio_postgres::connect(&url, NoTls).await {
+                        let driver = tokio::spawn(conn);
+                        let _ = client.batch_execute(&sql).await;
+                        drop(client);
+                        let _ = driver.await;
+                    }
+                });
+            })
+            .join();
+        }
+    }
+
+    /// What is set on view `name` of `schema`: its privileges, owner,
+    /// options, column `age`'s comment and privileges, and its triggers.
+    async fn view_state(client: &tokio_postgres::Client, schema: &str, name: &str) -> Vec<String> {
+        let row = client
+            .query_one(
+                "SELECT coalesce(c.relacl::text, ''), pg_get_userbyid(c.relowner)::text, \
+                    coalesce(c.reloptions::text, ''), \
+                    coalesce(col_description(c.oid, a.attnum), ''), \
+                    coalesce(a.attacl::text, ''), \
+                    coalesce((SELECT string_agg(t.tgname::text, ',' ORDER BY t.tgname) \
+                        FROM pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal), '') \
+                 FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'age' \
+                 WHERE c.oid = format('%I.%I', $1::text, $2::text)::regclass",
+                &[&schema, &name],
+            )
+            .await
+            .unwrap();
+        (0..6).map(|i| row.get::<_, String>(i)).collect()
+    }
+
+    /// A view and a materialized view recreated around a column type
+    /// change keep what was set on them: privileges granted to a role (a
+    /// column's too), their owner, options (`security_barrier`;
+    /// `autovacuum_enabled` on the materialized one), a column comment, and
+    /// an `INSTEAD OF` trigger. The widening has a down: rollback recreates
+    /// them around the type change back, keeping all of it, and deploying
+    /// again does too. Deployed to another database, where they were set
+    /// differently, the same migration keeps that database's settings.
+    #[tokio::test]
+    async fn recreated_views_keep_privileges_owner_options_and_comments() {
+        let Some(url) = e2e_url() else { return };
+        let roles = Roles::create(&url, 2).await;
+        let (reader, owner) = (&roles.names[0], &roles.names[1]);
+        let p = Project::with_search_path(&url);
+        let views = format!(
+            "{}{}",
+            view_block("adults", "", "SELECT id, age FROM people"),
+            view_block("oldest", "  @@materialized\n", "SELECT id, age FROM people"),
+        );
+        p.schema_file(&people_schema("Int", "", &views));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let c = p.client().await;
+        let s = &p.schema;
+        c.batch_execute(&format!(
+            "SET search_path = \"{s}\";
+             GRANT SELECT ON adults TO \"{reader}\";
+             GRANT UPDATE (age) ON adults TO \"{reader}\";
+             ALTER VIEW adults SET (security_barrier = true);
+             COMMENT ON COLUMN adults.age IS 'years';
+             CREATE FUNCTION adults_insert() RETURNS trigger LANGUAGE plpgsql
+                 AS $$BEGIN RETURN NEW; END$$;
+             CREATE TRIGGER adults_insert INSTEAD OF INSERT ON adults
+                 FOR EACH ROW EXECUTE FUNCTION adults_insert();
+             ALTER VIEW adults OWNER TO \"{owner}\";
+             GRANT SELECT ON oldest TO \"{reader}\" WITH GRANT OPTION;
+             ALTER MATERIALIZED VIEW oldest SET (autovacuum_enabled = false);
+             COMMENT ON COLUMN oldest.age IS 'oldest age';
+             ALTER MATERIALIZED VIEW oldest OWNER TO \"{owner}\";"
+        ))
+        .await
+        .unwrap();
+        let adults = view_state(&c, s, "adults").await;
+        let oldest = view_state(&c, s, "oldest").await;
+        assert!(adults[0].contains(reader.as_str()), "{adults:?}");
+        assert_eq!(adults[1], *owner);
+        assert_eq!(adults[2], "{security_barrier=true}");
+        assert_eq!(adults[3], "years");
+        assert!(adults[4].contains(reader.as_str()), "{adults:?}");
+        assert_eq!(adults[5], "adults_insert");
+        assert!(oldest[0].contains(&format!("{reader}=r*/")), "{oldest:?}");
+        assert_eq!(oldest[1], *owner);
+        assert_eq!(oldest[2], "{autovacuum_enabled=false}");
+
+        p.schema_file(&people_schema("BigInt", "", &views));
+        p.prax(&["migrate", "dev", "--name", "bigger", "--skip-seed"])
+            .assert()
+            .success();
+        let up = latest_up(&p);
+        assert!(
+            up.contains("-- Recreated views keep their privileges"),
+            "{up}"
+        );
+        assert!(up.contains("VIEW \"adults\" AS") && up.contains("VIEW \"oldest\" AS"));
+        assert_eq!(column_type(&p, "people", "age").await, "bigint");
+        assert_eq!(view_state(&c, s, "adults").await, adults);
+        assert_eq!(view_state(&c, s, "oldest").await, oldest);
+        dev_no_op(&p);
+
+        // The down recreates them around the type change back.
+        let dirs = p.migration_dirs();
+        assert!(dirs[1].join("down.sql").exists(), "no down.sql: {up}");
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(column_type(&p, "people", "age").await, "integer");
+        assert_eq!(view_state(&c, s, "adults").await, adults);
+        assert_eq!(view_state(&c, s, "oldest").await, oldest);
+        p.prax(&["migrate", "deploy"]).assert().success();
+        assert_eq!(column_type(&p, "people", "age").await, "bigint");
+        assert_eq!(view_state(&c, s, "adults").await, adults);
+        assert_eq!(view_state(&c, s, "oldest").await, oldest);
+
+        // Another database, its views set differently: the same migration
+        // keeps its settings, not the first database's.
+        let db = ScratchDb::create(&url).await;
+        let dir = public_project(&db);
+        let copy = |from: &std::path::Path| {
+            let to = dir
+                .path()
+                .join("prax/migrations")
+                .join(from.file_name().unwrap());
+            fs::create_dir_all(&to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+        };
+        copy(&dirs[0]);
+        prax_in(dir.path(), &["migrate", "deploy"])
+            .assert()
+            .success();
+        let other = db.client().await;
+        other
+            .batch_execute(&format!(
+                "GRANT INSERT ON adults TO \"{owner}\";
+                 GRANT SELECT (id) ON adults TO \"{reader}\";
+                 COMMENT ON COLUMN adults.age IS 'elsewhere';
+                 GRANT SELECT ON oldest TO PUBLIC;"
+            ))
+            .await
+            .unwrap();
+        let other_adults = view_state(&other, "public", "adults").await;
+        let other_oldest = view_state(&other, "public", "oldest").await;
+        assert_ne!(other_adults, adults);
+        copy(&dirs[1]);
+        prax_in(dir.path(), &["migrate", "deploy"])
+            .assert()
+            .success();
+        assert_eq!(view_state(&other, "public", "adults").await, other_adults);
+        assert_eq!(view_state(&other, "public", "oldest").await, other_oldest);
+        drop(other);
+        drop(db);
+        drop(c);
+        p.teardown().await;
+        drop(roles);
+    }
+
     /// The number of views (plain and materialized) in the project schema.
     async fn view_count(p: &Project) -> i64 {
         p.client()

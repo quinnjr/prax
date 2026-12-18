@@ -951,6 +951,11 @@ pub struct ViewDiff {
     /// A view no change still made reaches is not recreated: `migrate dev`
     /// holds it back with the changes it holds back.
     pub reached_by: Vec<ViewReach>,
+    /// The view as the database has it, for one recreated only because a
+    /// change reaches it: the down drops the new form and creates this one
+    /// again (with its indexes), so the recreation is reversible. `None`
+    /// when not known (the recreation then has no down).
+    pub previous: Option<Box<ViewDiff>>,
 }
 
 /// A change that reaches an existing view, recreating it
@@ -2444,6 +2449,13 @@ impl SchemaDiffer {
                 continue;
             }
             view.indexes = view_indexes(target_view)?;
+            if let (Some(previous), Some(source_view)) = (
+                view.previous.as_mut(),
+                source_views.get(view.view_name.as_str()),
+            ) && source_view.is_materialized()
+            {
+                previous.indexes = view_indexes(source_view)?;
+            }
             if let Some(source_view) = source_views.get(view.view_name.as_str()) {
                 view.lost_indexes = view_indexes(source_view)?
                     .into_iter()
@@ -2615,6 +2627,16 @@ impl SchemaDiffer {
             }
             if let Some(mut view_diff) = view_to_diff(view, target) {
                 view_diff.reached_by = reaches.remove(name).unwrap_or_default();
+                // Its definition is the database's: the down recreates it.
+                view_diff.previous = self
+                    .source
+                    .as_ref()
+                    .zip(source_views.get(name))
+                    .and_then(|(source, existing)| view_to_diff(existing, source))
+                    .map(|mut previous| {
+                        previous.comment = existing_comment(source_views, name);
+                        Box::new(previous)
+                    });
                 result.alter_views.push(view_diff);
             }
         }
@@ -3081,10 +3103,7 @@ impl SchemaDiffer {
         // A recreated view keeps the text of its comment that is not
         // prax's record.
         for view in &mut result.alter_views {
-            view.comment = source_views
-                .get(view.view_name.as_str())
-                .and_then(|v| v.documentation.as_ref())
-                .map(|d| d.text.clone());
+            view.comment = existing_comment(&source_views, &view.view_name);
         }
         self.diff_view_indexes(&mut result, &source_views, &target_views)?;
 
@@ -5174,6 +5193,14 @@ fn view_indexes(view: &View) -> MigrateResult<Vec<IndexDiff>> {
     Ok(indexes)
 }
 
+/// The text of existing view `name`'s comment that is not prax's record.
+fn existing_comment(source_views: &HashMap<&str, &View>, name: &str) -> Option<String> {
+    source_views
+        .get(name)
+        .and_then(|v| v.documentation.as_ref())
+        .map(|d| d.text.clone())
+}
+
 /// Convert a view to a diff for creation.
 fn view_to_diff(view: &View, schema: &Schema) -> Option<ViewDiff> {
     // Views require a SQL definition (inline @@sql or top-level @@sql) to be migrated
@@ -7230,6 +7257,14 @@ mod tests {
         assert_eq!(reached_by("adults"), [age.clone()]);
         assert_eq!(reached_by("stats"), [age]);
         assert_eq!(reached_by("top"), [ViewReach::View("adults".to_string())]);
+        // Its definition unchanged, each knows its previous form (the
+        // database's), which a down recreates.
+        for view in &diff.alter_views {
+            let previous = view.previous.as_deref().unwrap();
+            assert_eq!(previous.view_name, view.view_name);
+            assert_eq!(previous.sql_query, view.sql_query);
+            assert_eq!(previous.is_materialized, view.is_materialized);
+        }
         assert_eq!(diff.drop_views, ["hand"]);
         assert_eq!(diff.view_dependencies, deps);
         // Without them, nothing is known of what reads the column.
