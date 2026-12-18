@@ -4906,6 +4906,153 @@ model Thing {
         fs::read_to_string(dirs.last().unwrap().join("up.sql")).unwrap()
     }
 
+    /// The labels of enum type `name` in the project schema, in order.
+    async fn enum_labels(p: &Project, name: &str) -> Vec<String> {
+        p.client()
+            .await
+            .query(
+                "SELECT e.enumlabel::text FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid \
+                 WHERE t.typnamespace = $1::text::regnamespace AND t.typname = $2 \
+                 ORDER BY e.enumsortorder",
+                &[&p.schema, &name],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect()
+    }
+
+    /// The documented enum with mapped values and a default naming one:
+    /// `dev` on an empty database creates the type with the mapped values
+    /// (the default is one of them), and the next `dev` is a no-op.
+    #[tokio::test]
+    async fn a_mapped_enum_with_a_default_is_created_with_its_stored_values() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(
+            "enum Status {\n    ACTIVE      @map(\"active\")\n    INACTIVE    @map(\"inactive\")\n    \
+             PENDING     @map(\"pending_review\")\n    SUSPENDED   @map(\"account_suspended\")\n}\n\n\
+             model Account {\n  id     Int    @id @auto\n  status Status @default(ACTIVE)\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(
+            enum_labels(&p, "Status").await,
+            ["active", "inactive", "pending_review", "account_suspended"]
+        );
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO \"{}\".\"Account\" DEFAULT VALUES",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// Labels with spaces and quotes (`Sad @map("Very Sad")`, `Other
+    /// @map("it's")`): `dev` creates them, `db pull` reads them back as
+    /// mapped variants, and the pulled schema builds a fresh database with
+    /// the same labels, which the next `dev` leaves alone.
+    #[tokio::test]
+    async fn mapped_enum_labels_round_trip_through_db_pull() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(
+            "enum Mood {\n  Happy\n  Sad   @map(\"Very Sad\")\n  Other @map(\"it's\")\n}\n\n\
+             model Person {\n  id   Int  @id @auto\n  mood Mood @default(Sad)\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let labels = ["Happy", "Very Sad", "it's"];
+        assert_eq!(enum_labels(&p, "Mood").await, labels);
+        dev_no_op(&p);
+
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        let fresh = Project::with_search_path(&url);
+        fresh.schema_file(&pulled);
+        fresh
+            .prax(&["migrate", "dev", "--name", "pulled", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(enum_labels(&fresh, "Mood").await, labels, "{pulled}");
+        dev_no_op(&fresh);
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// A database `dev` built without `@map` does not churn; adding `@map`
+    /// to a variant renames its label (rows keep it), and rollback renames
+    /// it back.
+    #[tokio::test]
+    async fn adding_a_map_to_an_enum_variant_renames_its_label() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |active: &str| {
+            format!(
+                "enum Status {{\n  ACTIVE{active}\n  INACTIVE\n}}\n\n\
+                 model Account {{\n  id     Int    @id @auto\n  status Status\n}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        dev_no_op(&p);
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO \"{}\".\"Account\" (status) VALUES ('ACTIVE')",
+                p.schema
+            ))
+            .await
+            .unwrap();
+
+        p.schema_file(&schema(" @map(\"active\")"));
+        p.prax(&["migrate", "dev", "--name", "map", "--skip-seed"])
+            .assert()
+            .success();
+        let up = latest_up(&p);
+        assert!(
+            up.contains("ALTER TYPE \"Status\" RENAME VALUE 'ACTIVE' TO 'active';")
+                && !up.contains("ADD VALUE"),
+            "{up}"
+        );
+        assert_eq!(enum_labels(&p, "Status").await, ["active", "INACTIVE"]);
+        let status: String = p
+            .client()
+            .await
+            .query_one(
+                &format!("SELECT status::text FROM \"{}\".\"Account\"", p.schema),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(status, "active");
+        dev_no_op(&p);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(enum_labels(&p, "Status").await, ["ACTIVE", "INACTIVE"]);
+        p.teardown().await;
+    }
+
     /// A relation's `onDelete` changed: `dev` drops the foreign key and
     /// adds it again with the new action (it said the database matched),
     /// the next `dev` is a no-op, and rollback restores the old action.

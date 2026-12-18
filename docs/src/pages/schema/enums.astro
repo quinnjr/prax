@@ -294,6 +294,15 @@ enum Role {
           or when you need human-readable database values.
         </p>
         <CodeBlock code={enumWithValues} lang="prax" filename="prax/schema.prax" />
+        <p class="text-muted mt-4">
+          The mapped value is the one the database stores everywhere: <code>prax migrate dev</code>
+          creates the PostgreSQL type with it (<code>CREATE TYPE "Status" AS ENUM ('active', ...)</code>),
+          a <code>&#64;default(ACTIVE)</code> writes <code>'active'</code>, and the generated client
+          reads and writes it. Adding, changing or removing a variant's <code>&#64;map</code> renames
+          the label in place (<code>ALTER TYPE ... RENAME VALUE</code>, which rollback renames back), so
+          the rows keep their value. A database label is paired with the variant of its name, or else
+          with the variant in its place.
+        </p>
       </section>
 
       <!-- Documentation -->

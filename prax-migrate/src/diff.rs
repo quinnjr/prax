@@ -629,17 +629,25 @@ pub struct FieldAlterDiff {
 pub struct EnumDiff {
     /// Enum name.
     pub name: String,
-    /// Values.
+    /// The values the database stores, in order: each variant's `@map`,
+    /// else its name.
     pub values: Vec<String>,
 }
 
-/// Diff for altering an enum.
-#[derive(Debug, Clone)]
+/// Diff for altering an enum. Its values are the values the database
+/// stores (each variant's `@map`, else its name).
+#[derive(Debug, Clone, Default)]
 pub struct EnumAlterDiff {
     /// Enum name.
     pub name: String,
     /// Values to add.
     pub add_values: Vec<String>,
+    /// Values to rename, `(old, new)`: a variant whose stored value
+    /// changed (its `@map` added, changed or removed). PostgreSQL renames
+    /// the label in place (`ALTER TYPE ... RENAME VALUE`), so the rows
+    /// keep their value and the down renames it back. The DuckDB generator
+    /// ignores it (DuckDB cannot rename an enum value).
+    pub rename_values: Vec<(String, String)>,
     /// Values to remove.
     ///
     /// LIMITATION: the Postgres and DuckDB generators currently ignore
@@ -2217,55 +2225,25 @@ impl SchemaDiffer {
                     // Postgres type — matching how columns reference it and how
                     // introspection reads it back.
                     name: enum_def.database_name().to_string(),
+                    // The values the database stores (a variant's `@map`),
+                    // as defaults and the generated client write them.
                     values: enum_def
                         .variants
                         .iter()
-                        .map(|v| v.name.to_string())
+                        .map(|v| v.db_value().to_string())
                         .collect(),
                 });
             }
         }
 
-        // Find enums to alter (variant set changes on enums present in both)
+        // Find enums to alter: the stored values of enums present in both
+        // (introspection reads the database's labels as the source's
+        // stored values).
         for (name, target_enum) in &target_enums {
-            if let Some(source_enum) = source_enums.get(name) {
-                let source_values: Vec<&str> = source_enum
-                    .variants
-                    .iter()
-                    .map(|v| v.name.as_str())
-                    .collect();
-                let target_values: Vec<&str> = target_enum
-                    .variants
-                    .iter()
-                    .map(|v| v.name.as_str())
-                    .collect();
-
-                if source_values == target_values {
-                    continue;
-                }
-
-                let source_set: HashSet<&str> = source_values.iter().copied().collect();
-                let target_set: HashSet<&str> = target_values.iter().copied().collect();
-
-                let add_values: Vec<String> = target_values
-                    .iter()
-                    .filter(|v| !source_set.contains(**v))
-                    .map(|v| (*v).to_string())
-                    .collect();
-                let remove_values: Vec<String> = source_values
-                    .iter()
-                    .filter(|v| !target_set.contains(**v))
-                    .map(|v| (*v).to_string())
-                    .collect();
-
-                // A pure reorder produces empty add/remove lists and needs no DDL.
-                if !add_values.is_empty() || !remove_values.is_empty() {
-                    result.alter_enums.push(EnumAlterDiff {
-                        name: (*name).to_string(),
-                        add_values,
-                        remove_values,
-                    });
-                }
+            if let Some(source_enum) = source_enums.get(name)
+                && let Some(alter) = enum_alter(name, source_enum, target_enum)
+            {
+                result.alter_enums.push(alter);
             }
         }
 
@@ -2421,6 +2399,81 @@ impl SchemaDiffer {
 
         Ok(result)
     }
+}
+
+/// How enum `name` changes from the database's (`source`) to the schema's
+/// (`target`), compared by stored value ([`EnumVariant::db_value`]):
+/// `None` when the values are the same (in any order: a reorder needs no
+/// DDL).
+///
+/// A value the schema drops and one it adds are a rename when they stand
+/// for one variant: the database's variant of the schema variant's name
+/// (introspection names a label it reads after it, so adding `@map` to a
+/// variant `dev` created without one pairs them), or else the one in the
+/// same place in both enums (a `@map` changed). The rest are added and
+/// removed.
+///
+/// [`EnumVariant::db_value`]: prax_schema::ast::EnumVariant::db_value
+fn enum_alter(
+    name: &str,
+    source: &prax_schema::ast::Enum,
+    target: &prax_schema::ast::Enum,
+) -> Option<EnumAlterDiff> {
+    let source_values: Vec<&str> = source.variants.iter().map(|v| v.db_value()).collect();
+    let target_values: Vec<&str> = target.variants.iter().map(|v| v.db_value()).collect();
+    if source_values == target_values {
+        return None;
+    }
+    let source_set: HashSet<&str> = source_values.iter().copied().collect();
+    let target_set: HashSet<&str> = target_values.iter().copied().collect();
+    // Positions (in their own enum) of the values only one side has.
+    let mut removed: Vec<usize> = (0..source_values.len())
+        .filter(|&i| !target_set.contains(source_values[i]))
+        .collect();
+    let mut added: Vec<usize> = (0..target_values.len())
+        .filter(|&i| !source_set.contains(target_values[i]))
+        .collect();
+
+    let mut renames: Vec<(usize, usize)> = Vec::new();
+    // Paired by the variant's name first, then by place.
+    for by_name in [true, false] {
+        let mut a = 0;
+        while a < added.len() {
+            let t = added[a];
+            let found = removed.iter().position(|&s| {
+                if by_name {
+                    source.variants[s].name() == target.variants[t].name()
+                } else {
+                    s == t
+                }
+            });
+            if let Some(r) = found {
+                renames.push((removed.remove(r), added.remove(a)));
+            } else {
+                a += 1;
+            }
+        }
+    }
+    renames.sort_by_key(|&(_, t)| t);
+    // A pure reorder produces empty add/remove lists and needs no DDL.
+    if renames.is_empty() && added.is_empty() && removed.is_empty() {
+        return None;
+    }
+    Some(EnumAlterDiff {
+        name: name.to_string(),
+        add_values: added
+            .iter()
+            .map(|&t| target_values[t].to_string())
+            .collect(),
+        rename_values: renames
+            .iter()
+            .map(|&(s, t)| (source_values[s].to_string(), target_values[t].to_string()))
+            .collect(),
+        remove_values: removed
+            .iter()
+            .map(|&s| source_values[s].to_string())
+            .collect(),
+    })
 }
 
 /// Convert a model to a diff for creation.
@@ -5772,6 +5825,110 @@ mod tests {
         assert!(diff.alter_enums[0].remove_values.is_empty());
         assert!(diff.create_enums.is_empty());
         assert!(diff.drop_enums.is_empty());
+    }
+
+    /// An enum's values are the values the database stores: a variant's
+    /// `@map`, else its name. The type is created with them, a default
+    /// names one, and a database whose labels are those values (as
+    /// introspection reads them) has nothing to change.
+    #[test]
+    fn enum_values_are_created_and_compared_as_stored() {
+        let schema = "enum Status {\n  ACTIVE @map(\"active\")\n  INACTIVE @map(\"inactive\")\n}\n\
+                      model Task {\n  id Int @id\n  status Status @default(ACTIVE)\n}\n";
+        let target = prax_schema::validate_schema(schema).unwrap();
+        let created = SchemaDiffer::new(target.clone()).diff().unwrap();
+        assert_eq!(created.create_enums[0].values, vec!["active", "inactive"]);
+        let sql = crate::sql::PostgresSqlGenerator.generate(&created);
+        assert!(
+            sql.up
+                .contains("CREATE TYPE \"Status\" AS ENUM ('active', 'inactive');"),
+            "{}",
+            sql.up
+        );
+        assert!(sql.up.contains("DEFAULT 'active'"), "{}", sql.up);
+
+        // The database as introspection reads it: labels `active` and
+        // `inactive`, each a variant of its own name.
+        let source = prax_schema::validate_schema(
+            "enum Status {\n  active\n  inactive\n}\n\
+             model Task {\n  id Int @id\n  status Status @default(active)\n}\n",
+        )
+        .unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.alter_enums.is_empty(), "{:#?}", diff.alter_enums);
+        assert!(diff.is_empty(), "{diff:#?}");
+    }
+
+    /// A variant whose stored value changes (a `@map` added, changed or
+    /// removed) is the database label renamed, not a value added (which
+    /// PostgreSQL cannot remove again) and one left behind: paired with
+    /// the database's label of its name, or else of its place.
+    #[test]
+    fn a_variant_whose_stored_value_changes_is_renamed() {
+        let enum_schema = |variants: &str| {
+            prax_schema::validate_schema(&format!(
+                "enum Mood {{\n{variants}\n}}\nmodel M {{\n  id Int @id\n  mood Mood\n}}\n"
+            ))
+            .unwrap()
+        };
+        // Created by `dev` without `@map`: the labels are the names.
+        let diff = SchemaDiffer::new(enum_schema("  HAPPY @map(\"happy\")\n  SAD\n  OTHER"))
+            .with_source(enum_schema("  HAPPY\n  SAD\n  OTHER"))
+            .diff()
+            .unwrap();
+        assert_eq!(diff.alter_enums.len(), 1, "{:#?}", diff.alter_enums);
+        let alter = &diff.alter_enums[0];
+        assert_eq!(
+            alter.rename_values,
+            vec![("HAPPY".to_string(), "happy".to_string())]
+        );
+        assert!(alter.add_values.is_empty() && alter.remove_values.is_empty());
+        let sql = crate::sql::PostgresSqlGenerator.generate(&diff);
+        assert_eq!(
+            sql.up.trim(),
+            "ALTER TYPE \"Mood\" RENAME VALUE 'HAPPY' TO 'happy';",
+            "{}",
+            sql.up
+        );
+        assert_eq!(
+            sql.down.trim(),
+            "ALTER TYPE \"Mood\" RENAME VALUE 'happy' TO 'HAPPY';",
+            "{}",
+            sql.down
+        );
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+
+        // A changed `@map`: the database's label (introspected under its
+        // own name) is paired by its place.
+        let diff = SchemaDiffer::new(enum_schema(
+            "  Happy\n  Sad @map(\"very sad\")\n  Other @map(\"it's\")",
+        ))
+        .with_source(enum_schema(
+            "  Happy\n  Very_Sad @map(\"Very Sad\")\n  Other @map(\"it's\")",
+        ))
+        .diff()
+        .unwrap();
+        assert_eq!(
+            diff.alter_enums[0].rename_values,
+            vec![("Very Sad".to_string(), "very sad".to_string())]
+        );
+        // A value added at the end is still added.
+        let diff = SchemaDiffer::new(enum_schema("  Happy\n  Sad\n  Other @map(\"it's\")"))
+            .with_source(enum_schema("  Happy\n  Sad"))
+            .diff()
+            .unwrap();
+        assert_eq!(diff.alter_enums[0].add_values, vec!["it's"]);
+        assert!(diff.alter_enums[0].rename_values.is_empty());
+        let sql = crate::sql::PostgresSqlGenerator.generate(&diff);
+        assert!(
+            sql.up
+                .contains("ALTER TYPE \"Mood\" ADD VALUE IF NOT EXISTS 'it''s';"),
+            "{}",
+            sql.up
+        );
     }
 
     #[test]

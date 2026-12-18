@@ -251,6 +251,11 @@ fn rename_steps<'a>(
     stmts
 }
 
+/// An enum label as a SQL string literal (`'it''s'`).
+fn enum_label(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
 pub struct PostgresSqlGenerator;
 
 impl SupportsGeneratedColumns for PostgresSqlGenerator {}
@@ -300,8 +305,13 @@ impl PostgresSqlGenerator {
             up.push(stmt);
         }
 
-        // Alter enums: PostgreSQL cannot remove an added enum value.
+        // Alter enums: a renamed label is renamed back; PostgreSQL cannot
+        // remove an added enum value.
         for alter in &diff.alter_enums {
+            for (from, to) in &alter.rename_values {
+                up.push(self.rename_enum_value(&alter.name, from, to));
+                down.undo(self.rename_enum_value(&alter.name, to, from));
+            }
             for stmt in self.alter_enum(alter) {
                 down.irreversible(&stmt);
                 up.push(stmt);
@@ -534,11 +544,7 @@ impl PostgresSqlGenerator {
 
     /// Generate CREATE TYPE for enum.
     fn create_enum(&self, enum_diff: &EnumDiff) -> String {
-        let values: Vec<String> = enum_diff
-            .values
-            .iter()
-            .map(|v| format!("'{}'", v))
-            .collect();
+        let values: Vec<String> = enum_diff.values.iter().map(|v| enum_label(v)).collect();
         format!(
             "CREATE TYPE \"{}\" AS ENUM ({});",
             enum_diff.name,
@@ -557,8 +563,9 @@ impl PostgresSqlGenerator {
 
         for value in &alter.add_values {
             stmts.push(format!(
-                "ALTER TYPE \"{}\" ADD VALUE IF NOT EXISTS '{}';",
-                alter.name, value
+                "ALTER TYPE \"{}\" ADD VALUE IF NOT EXISTS {};",
+                alter.name,
+                enum_label(value)
             ));
         }
 
@@ -566,6 +573,16 @@ impl PostgresSqlGenerator {
         // This would require recreating the type
 
         stmts
+    }
+
+    /// `ALTER TYPE ... RENAME VALUE`: the label `from` of enum `name` is
+    /// `to` (PostgreSQL 10+), its rows with it.
+    fn rename_enum_value(&self, name: &str, from: &str, to: &str) -> String {
+        format!(
+            "ALTER TYPE \"{name}\" RENAME VALUE {} TO {};",
+            enum_label(from),
+            enum_label(to)
+        )
     }
 
     /// Generate CREATE TABLE statement, without the foreign keys (added
@@ -2979,11 +2996,7 @@ impl DuckDbSqlGenerator {
 
     /// Generate CREATE TYPE for enum.
     fn create_enum(&self, enum_diff: &EnumDiff) -> String {
-        let values: Vec<String> = enum_diff
-            .values
-            .iter()
-            .map(|v| format!("'{}'", v))
-            .collect();
+        let values: Vec<String> = enum_diff.values.iter().map(|v| enum_label(v)).collect();
         format!(
             "CREATE TYPE \"{}\" AS ENUM ({});",
             enum_diff.name,
@@ -3002,8 +3015,9 @@ impl DuckDbSqlGenerator {
 
         for value in &alter.add_values {
             stmts.push(format!(
-                "ALTER TYPE \"{}\" ADD VALUE '{}';",
-                alter.name, value
+                "ALTER TYPE \"{}\" ADD VALUE {};",
+                alter.name,
+                enum_label(value)
             ));
         }
 
@@ -6463,6 +6477,7 @@ mod duckdb_tests {
             name: "order_status".to_string(),
             add_values: vec!["cancelled".to_string(), "refunded".to_string()],
             remove_values: vec![],
+            ..Default::default()
         };
 
         let stmts = generator.alter_enum(&alter);
@@ -6483,6 +6498,7 @@ mod duckdb_tests {
             name: "status".to_string(),
             add_values: vec!["new_status".to_string()],
             remove_values: vec![],
+            ..Default::default()
         });
 
         let migration = generator.generate(&diff);
@@ -7271,6 +7287,7 @@ mod down_inverse_tests {
             name: "Role".to_string(),
             add_values: vec!["GUEST".to_string()],
             remove_values: Vec::new(),
+            ..Default::default()
         });
         cases.push(("ADD VALUE", d));
 

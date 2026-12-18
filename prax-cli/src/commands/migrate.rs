@@ -2315,7 +2315,8 @@ fn strip_destructive(
             ));
         }
     }
-    diff.alter_enums.retain(|a| !a.add_values.is_empty());
+    diff.alter_enums
+        .retain(|a| !a.add_values.is_empty() || !a.rename_values.is_empty());
 
     // Procedure and trigger drops are destructive too. The differ carries them
     // on `SchemaDiff::procedures`; clear both channels and drop the whole
@@ -3114,6 +3115,7 @@ mod tests {
                 name: "Status".into(),
                 add_values: Vec::new(),
                 remove_values: vec!["DEPRECATED".into()],
+                ..Default::default()
             }],
             alter_models: vec![ModelAlterDiff {
                 name: "User".into(),
@@ -3331,6 +3333,7 @@ mod tests {
                 name: "e2".into(),
                 add_values: Vec::new(),
                 remove_values: vec!["val".into()],
+                ..Default::default()
             }],
             alter_models: vec![ModelAlterDiff {
                 name: "M".into(),
