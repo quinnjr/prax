@@ -4279,7 +4279,13 @@ model Doc {{
             .stdout(predicate::str::contains(
                 "20260102000000_two - ◐ Partly applied (step 2 of 2 failed)",
             ))
-            .stderr(predicate::str::contains("partly applied"));
+            // Counted once, as partly applied, not also as pending.
+            .stdout(predicate::str::contains("Total: 2"))
+            .stdout(predicate::str::contains("Pending: 0"))
+            .stdout(predicate::str::contains("Partly applied: 1"))
+            .stderr(predicate::str::contains(
+                "Fix the failing step and run `prax migrate deploy`",
+            ));
 
         for args in [
             &["migrate", "rollback"][..],
@@ -4423,7 +4429,14 @@ model Doc {{
                 "20260102000000 - ◐ Partly applied (step 2 failed), but its migration \
                  directory is missing",
             ))
-            .stderr(predicate::str::contains("partly applied"));
+            // Counted once, as partly applied.
+            .stdout(predicate::str::contains("Total: 2"))
+            .stdout(predicate::str::contains("Pending: 0"))
+            .stderr(predicate::str::contains(
+                "1 migration is partly applied, but its migration directory is missing: \
+                 20260102000000 (step 2 failed). Restore the directory",
+            ))
+            .stderr(predicate::str::contains("--rolled-back"));
         // Deploy (and its dry run) cannot finish it: it fails, naming it,
         // never "No pending migrations".
         for args in [

@@ -660,6 +660,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: a migration directory that cannot be read (a manifest that
   does not parse, ...) says "Invalid migration:" once (it was repeated
   inside the message).
+- **cli**: `prax migrate status` counts a partly applied migration once,
+  as partly applied (it was also counted as pending, and one whose
+  directory is gone was left out of the total), and for one whose
+  directory is missing says to restore the directory before finishing it
+  with `deploy`, or to resolve it with `--rolled-back`.
 - **cli**: `prax db pull` writes a table without a primary key commented
   out, with a warning, and lists it under the tables commented out (a
   model needs an `@id`; the pulled model had none, so `validate` and `dev`

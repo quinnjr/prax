@@ -767,18 +767,15 @@ async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
         output::numbered_item(n + 1, &format!("{name} - {state}"));
     }
     output::newline();
-    output::kv(
-        "Total",
-        &(status.total_applied + status.total_pending).to_string(),
-    );
-    let adopting = usize::from(status.pending_adoption.is_some());
-    output::kv("Applied", &(status.total_applied - adopting).to_string());
-    if adopting > 0 {
-        output::kv("Adopt pending", &adopting.to_string());
+    let counts = StatusCounts::of(&status);
+    output::kv("Total", &counts.total.to_string());
+    output::kv("Applied", &counts.applied.to_string());
+    if counts.adopting > 0 {
+        output::kv("Adopt pending", &counts.adopting.to_string());
     }
-    output::kv("Pending", &status.total_pending.to_string());
-    if !status.partly_applied.is_empty() {
-        output::kv("Partly applied", &status.partly_applied.len().to_string());
+    output::kv("Pending", &counts.pending.to_string());
+    if counts.partly_applied > 0 {
+        output::kv("Partly applied", &counts.partly_applied.to_string());
     }
     if !status.modified.is_empty() {
         output::kv("Modified", &status.modified.len().to_string());
@@ -809,6 +806,39 @@ async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
         return Err(CliError::Migration(problems.join("; ")));
     }
     Ok(())
+}
+
+/// The counts `migrate status` prints: each migration counted once, a
+/// partly applied one as partly applied (not also pending), whether or not
+/// its directory is still there.
+#[derive(Debug, PartialEq, Eq)]
+struct StatusCounts {
+    total: usize,
+    applied: usize,
+    adopting: usize,
+    pending: usize,
+    partly_applied: usize,
+}
+
+impl StatusCounts {
+    fn of(status: &prax_migrate::MigrationStatus) -> Self {
+        let adopting = usize::from(status.pending_adoption.is_some());
+        let partly_pending = status
+            .partly_applied
+            .iter()
+            .filter(|p| status.pending.contains(&p.id))
+            .count();
+        let partly_applied = status.partly_applied.len();
+        let applied = status.total_applied - adopting;
+        let pending = status.total_pending - partly_pending;
+        Self {
+            total: applied + adopting + pending + partly_applied,
+            applied,
+            adopting,
+            pending,
+            partly_applied,
+        }
+    }
 }
 
 /// The `migrate status` warning for applied migrations with no directory in
@@ -848,28 +878,52 @@ fn missing_status_error(missing: &[String]) -> String {
 /// The `migrate status` error for migrations a failed deploy applied part
 /// of: rollback is refused until each is finished or resolved.
 fn partly_applied_status_error(status: &prax_migrate::MigrationStatus) -> String {
-    let named: Vec<String> = status
+    let name = |p: &prax_migrate::PartlyApplied| {
+        format!(
+            "{} ({} failed)",
+            status.display_name(&p.id),
+            p.failed_step_label()
+        )
+    };
+    let (on_disk, missing): (Vec<_>, Vec<_>) = status
         .partly_applied
         .iter()
-        .map(|p| {
-            format!(
-                "{} ({} failed)",
-                status.display_name(&p.id),
-                p.failed_step_label()
-            )
-        })
-        .collect();
-    let (what, it) = if named.len() == 1 {
-        ("migration is", "it")
-    } else {
-        ("migrations are", "each")
-    };
+        .partition(|p| status.pending.contains(&p.id));
+    let mut parts = Vec::new();
+    if !on_disk.is_empty() {
+        let named: Vec<String> = on_disk.iter().map(|p| name(p)).collect();
+        let (what, it) = if named.len() == 1 {
+            ("migration is", "it")
+        } else {
+            ("migrations are", "each")
+        };
+        parts.push(format!(
+            "{} {what} partly applied: {}. Fix the failing step and run `prax migrate deploy` \
+             to finish {it}, or revert the steps {it} applied by hand and run `prax migrate \
+             resolve <migration> --rolled-back`",
+            named.len(),
+            named.join(", ")
+        ));
+    }
+    if !missing.is_empty() {
+        let named: Vec<String> = missing.iter().map(|p| name(p)).collect();
+        let (what, it, its) = if named.len() == 1 {
+            ("migration is", "it", "its")
+        } else {
+            ("migrations are", "each", "their")
+        };
+        parts.push(format!(
+            "{} {what} partly applied, but {its} migration directory is missing: {}. \
+             Restore the directory, then fix the failing step and run `prax migrate deploy` \
+             to finish {it}; or revert the steps {it} applied by hand and run `prax migrate \
+             resolve <migration> --rolled-back`",
+            named.len(),
+            named.join(", ")
+        ));
+    }
     format!(
-        "{} {what} partly applied: {}. Fix the failing step and run `prax migrate deploy` to \
-         finish {it}, or revert the steps {it} applied by hand and run `prax migrate resolve \
-         <migration> --rolled-back`; `prax migrate rollback` refuses to run until then",
-        named.len(),
-        named.join(", ")
+        "{}; `prax migrate rollback` refuses to run until then",
+        parts.join("; ")
     )
 }
 
@@ -2832,6 +2886,56 @@ mod tests {
             "{rows:?}"
         );
         assert_eq!(rows[1].0, "20260103000000_three");
+    }
+
+    /// Each migration is counted once: a partly applied one as partly
+    /// applied (not also pending), with or without its directory; the
+    /// recovery for one without a directory starts by restoring it.
+    #[test]
+    fn a_partly_applied_migration_is_counted_once() {
+        let partly = |id: &str| prax_migrate::PartlyApplied {
+            id: id.to_string(),
+            steps_applied: vec![0],
+            total_steps: None,
+        };
+        let status = prax_migrate::MigrationStatus {
+            applied: Vec::new(),
+            pending: vec!["20260102000000".to_string(), "20260103000000".to_string()],
+            total_applied: 1,
+            total_pending: 2,
+            modified: Vec::new(),
+            missing: Vec::new(),
+            directories: Default::default(),
+            pending_adoption: None,
+            partly_applied: vec![partly("20260101000000"), partly("20260102000000")],
+        };
+        assert_eq!(
+            super::StatusCounts::of(&status),
+            super::StatusCounts {
+                total: 4,
+                applied: 1,
+                adopting: 0,
+                pending: 1,
+                partly_applied: 2,
+            }
+        );
+        let msg = super::partly_applied_status_error(&status);
+        assert!(
+            msg.contains(
+                "1 migration is partly applied: 20260102000000 (step 2 failed). Fix the failing \
+                 step and run `prax migrate deploy` to finish it"
+            ),
+            "{msg}"
+        );
+        assert!(
+            msg.contains(
+                "1 migration is partly applied, but its migration directory is missing: \
+                 20260101000000 (step 2 failed). Restore the directory, then fix the failing \
+                 step"
+            ),
+            "{msg}"
+        );
+        assert!(msg.ends_with("`prax migrate rollback` refuses to run until then"));
     }
 
     /// A rollback stopped by an `_enum_values` migration says why it has
