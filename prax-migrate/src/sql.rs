@@ -269,29 +269,50 @@ pub fn parse_view_record(comment: &str) -> Option<&str> {
         .and_then(|rest| rest.strip_prefix('\n'))
 }
 
-/// Whether `sql` names relation `name` as an identifier: quoted
-/// (`"a_view"`, exact) or bare (`a_view`, folded to lower case, as
-/// PostgreSQL does), qualified or not. String literals, dollar-quoted
-/// strings and comments are skipped.
-pub(crate) fn sql_references(sql: &str, name: &str) -> bool {
+/// A token of SQL text, as [`sql_references`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SqlToken {
+    /// An identifier or keyword: a bare one folded to lower case (as
+    /// PostgreSQL does), a quoted one exact.
+    Word { text: String, quoted: bool },
+    /// Any other character that is not whitespace (`.`, `,`, `(`, ...).
+    Punct(char),
+}
+
+/// The identifiers and punctuation of `sql`: string literals (`'...'`,
+/// `E'...'` with backslash escapes), dollar-quoted strings, numbers and
+/// comments are skipped.
+fn sql_tokens(sql: &str) -> Vec<SqlToken> {
     let chars: Vec<char> = sql.chars().collect();
+    let mut tokens = Vec::new();
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '\'' {
-            // A string literal; '' is a quote inside it.
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\'' {
-                    if chars.get(i + 1) == Some(&'\'') {
-                        i += 2;
-                        continue;
-                    }
-                    break;
+    // Skip a string literal whose opening quote is at `i`.
+    let skip_string = |mut i: usize, backslash_escapes: bool| -> usize {
+        i += 1;
+        while i < chars.len() {
+            if backslash_escapes && chars[i] == '\\' {
+                i += 2;
+                continue;
+            }
+            if chars[i] == '\'' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    i += 2;
+                    continue;
                 }
-                i += 1;
+                return i + 1;
             }
             i += 1;
+        }
+        i
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '\'' {
+            i = skip_string(i, false);
+        } else if (c == 'e' || c == 'E') && chars.get(i + 1) == Some(&'\'') {
+            i = skip_string(i + 1, true);
         } else if c == '-' && chars.get(i + 1) == Some(&'-') {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
@@ -303,7 +324,7 @@ pub(crate) fn sql_references(sql: &str, name: &str) -> bool {
             }
             i += 2;
         } else if c == '$' {
-            // A dollar-quoted string: `$tag$ ... $tag$`.
+            // A dollar-quoted string (`$tag$ ... $tag$`), else a parameter.
             let mut j = i + 1;
             while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
                 j += 1;
@@ -338,9 +359,10 @@ pub(crate) fn sql_references(sql: &str, name: &str) -> bool {
                 i += 1;
             }
             i += 1;
-            if ident == name {
-                return true;
-            }
+            tokens.push(SqlToken::Word {
+                text: ident,
+                quoted: true,
+            });
         } else if c.is_alphabetic() || c == '_' {
             let start = i;
             while i < chars.len()
@@ -348,12 +370,119 @@ pub(crate) fn sql_references(sql: &str, name: &str) -> bool {
             {
                 i += 1;
             }
-            let word: String = chars[start..i].iter().collect();
-            if word.to_lowercase() == name {
-                return true;
+            tokens.push(SqlToken::Word {
+                text: chars[start..i].iter().collect::<String>().to_lowercase(),
+                quoted: false,
+            });
+        } else if c.is_ascii_digit() {
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '.') {
+                i += 1;
             }
         } else {
+            tokens.push(SqlToken::Punct(c));
             i += 1;
+        }
+    }
+    tokens
+}
+
+/// Whether `sql` reads relation `name`: names it where a relation is read,
+/// after `FROM`, `JOIN` or a comma of a `FROM` list (in a subquery too),
+/// quoted (`"a_view"`, exact) or bare (`a_view`, folded to lower case, as
+/// PostgreSQL does), qualified or not. A column, alias, qualifier, function
+/// or string sharing the name is not a read; nor is anything in a comment.
+///
+/// It reads SQL as written, so it orders the views a migration creates
+/// (whose SQL is all there is); an existing view's dependencies are read
+/// from the database instead.
+pub(crate) fn sql_references(sql: &str, name: &str) -> bool {
+    let tokens = sql_tokens(sql);
+    let keyword = |i: usize, word: &str| matches!(tokens.get(i), Some(SqlToken::Word { text, quoted: false }) if text == word);
+    // Whether the `FROM` list of each open parenthesis level is being read.
+    let mut in_from = vec![false];
+    let mut expect_relation = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let depth = in_from.len() - 1;
+        match &tokens[i] {
+            SqlToken::Punct('(') => {
+                in_from.push(false);
+                expect_relation = false;
+                i += 1;
+            }
+            SqlToken::Punct(')') => {
+                if in_from.len() > 1 {
+                    in_from.pop();
+                }
+                expect_relation = false;
+                i += 1;
+            }
+            SqlToken::Punct(',') => {
+                expect_relation = in_from[depth];
+                i += 1;
+            }
+            SqlToken::Punct(_) => {
+                expect_relation = false;
+                i += 1;
+            }
+            SqlToken::Word { text, quoted } => {
+                if !quoted && (text == "from" || text == "join") {
+                    in_from[depth] = true;
+                    expect_relation = true;
+                    i += 1;
+                    continue;
+                }
+                if !quoted
+                    && matches!(
+                        text.as_str(),
+                        "where"
+                            | "group"
+                            | "having"
+                            | "order"
+                            | "limit"
+                            | "offset"
+                            | "union"
+                            | "intersect"
+                            | "except"
+                            | "window"
+                            | "fetch"
+                            | "for"
+                            | "returning"
+                            | "select"
+                    )
+                {
+                    in_from[depth] = false;
+                    expect_relation = false;
+                    i += 1;
+                    continue;
+                }
+                if !expect_relation {
+                    i += 1;
+                    continue;
+                }
+                if keyword(i, "only") || keyword(i, "lateral") {
+                    i += 1;
+                    continue;
+                }
+                // A qualified name `a.b.c`: the relation is its last part.
+                let mut last = i;
+                while matches!(tokens.get(last + 1), Some(SqlToken::Punct('.')))
+                    && matches!(tokens.get(last + 2), Some(SqlToken::Word { .. }))
+                {
+                    last += 2;
+                }
+                expect_relation = false;
+                i = last + 1;
+                // A function (`FROM f(...)`) is no relation.
+                if matches!(tokens.get(i), Some(SqlToken::Punct('('))) {
+                    continue;
+                }
+                if let SqlToken::Word { text, .. } = &tokens[last]
+                    && text == name
+                {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -6350,6 +6479,44 @@ mod tests {
         ));
         assert!(!sql_references("SELECT $x$ a_view $x$, $1", "a_view"));
         assert!(!sql_references("SELECT id FROM a_view2", "a_view"));
+    }
+
+    /// Only a relation the SQL reads counts: a name after `FROM`, `JOIN`
+    /// or a comma of a `FROM` list (in a subquery too), quoted or not,
+    /// qualified or not. A column, alias, function or string that shares
+    /// the name does not.
+    #[test]
+    fn test_sql_references_only_relations_read() {
+        let reads = |sql: &str| sql_references(sql, "totals");
+        // Columns and qualifiers named like the view.
+        assert!(!reads("SELECT totals FROM items"));
+        assert!(!reads("SELECT i.totals, \"totals\" FROM items i"));
+        assert!(!reads("SELECT totals.x FROM items AS totals"));
+        assert!(!reads("SELECT * FROM items WHERE totals > 0"));
+        // A function, and an alias.
+        assert!(!reads("SELECT * FROM totals(1)"));
+        assert!(!reads("SELECT * FROM items totals JOIN other ON true"));
+        // A string, a quoted name of another case, an escaped string.
+        assert!(!reads("SELECT 'FROM totals' FROM items"));
+        assert!(!reads("SELECT 1 FROM \"Totals\""));
+        assert!(!reads("SELECT E'\\' FROM totals' FROM items"));
+        // Relations read.
+        assert!(reads("SELECT * FROM totals"));
+        assert!(reads("SELECT * FROM app.totals t"));
+        assert!(reads("SELECT * FROM \"app\".\"totals\""));
+        assert!(reads("SELECT * FROM ONLY totals"));
+        assert!(reads(
+            "SELECT * FROM items i LEFT OUTER JOIN totals t ON t.id = i.id"
+        ));
+        assert!(reads("SELECT * FROM items, other AS o, totals"));
+        assert!(reads("SELECT * FROM items i JOIN b ON f(i.a, b.a), totals"));
+        assert!(reads(
+            "SELECT * FROM items WHERE id IN (SELECT id FROM totals)"
+        ));
+        assert!(reads("SELECT * FROM (SELECT 1 FROM totals) s"));
+        // A comma after the `FROM` list is no relation list.
+        assert!(!reads("SELECT (SELECT 1 FROM items), totals FROM other"));
+        assert!(!reads("SELECT * FROM items ORDER BY a, totals"));
     }
 
     /// A dropped view's kind is not known: it is dropped as a materialized
