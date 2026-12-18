@@ -689,11 +689,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only those on disk (a migration `dev` removed after it failed keeps its
   `Failed` events).
 - **cli**: `db pull` writes the database's real name in its header (it read
-  `// Database: database`), never the URL; a table, column or enum whose
-  name is no identifier (`"Order Line"`) is pulled under a sanitised name
-  (`OrderLine`) with `@@map` / `@map`, instead of breaking the schema's
-  syntax, and the pull warns about each table or column name `prax
-  validate` refuses (characters outside `[A-Za-z0-9_.]`).
+  `// Database: database`), never the URL. A table, column or enum whose
+  name has characters other than letters, digits, `_` and `.` (`"Order
+  Line"`, `"first name"`), which prax does not support, is written
+  commented out with an "unsupported" warning instead of breaking the
+  schema's syntax, so the pulled schema passes `prax validate`; a column
+  of such an enum, a table whose primary key is such a column, and the
+  indexes, constraints and foreign keys using them go with it. `migrate
+  dev` leaves the same objects unmanaged (never created, altered or
+  dropped), with the same warnings.
 - **schema**: a syntax error names its line and column and what was
   expected (it read only "syntax error in schema"); an extension written
   with a `-` says to write `_` (`uuid_ossp`). An `extensions` array may

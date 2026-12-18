@@ -220,6 +220,16 @@ const typeMapping = `// Type mapping from database to Prax types
             <code>postgres</code> feature. Other providers are rejected before connecting.
           </p>
         </div>
+        <div class="p-4 mb-6 rounded-xl bg-warning-500/10 border border-warning-500/30">
+          <p class="text-warning-400 text-sm">
+            <strong>Unsupported names:</strong> a table, column or enum whose name has characters
+            other than letters, digits, <code>_</code> and <code>.</code> (such as
+            <code>"Order Line"</code> or <code>"first name"</code>) is written to the pulled schema
+            commented out, with a warning. <code>prax migrate dev</code> leaves such objects alone:
+            it never creates, alters or drops them, and warns about each one. Rename them in the
+            database to bring them under the schema.
+          </p>
+        </div>
         <div class="grid md:grid-cols-3 gap-4">
           <div class="p-4 rounded-xl bg-surface border border-border">
             <div class="text-2xl mb-2">📊</div>

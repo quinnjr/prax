@@ -4399,11 +4399,13 @@ model Doc {{
     }
 
     /// `db pull`'s header names the real database (never the URL, so no
-    /// credentials), and a table, column and enum whose names are no
-    /// identifiers are pulled under sanitised names with `@@map` / `@map`,
-    /// with a warning for the names `prax validate` refuses.
+    /// credentials). A table (`"Order Line"`), a column (`"first name"` of a
+    /// normal table) and an enum whose names prax does not support are
+    /// written commented out with a warning: the pulled schema validates,
+    /// and `migrate dev` (twice) changes nothing and never touches them,
+    /// warning about each.
     #[tokio::test]
-    async fn db_pull_names_the_database_and_sanitises_names() {
+    async fn db_pull_comments_out_unsupported_names_and_dev_leaves_them_alone() {
         let Some(url) = e2e_url() else { return };
         let db = ScratchDb::create(&url).await;
         db.client()
@@ -4411,44 +4413,86 @@ model Doc {{
             .batch_execute(
                 "CREATE TYPE \"order state\" AS ENUM ('open', 'closed'); \
                  CREATE TABLE \"Order Line\" (id serial PRIMARY KEY, \
-                 \"unit price\" int NOT NULL, state \"order state\" NOT NULL);",
+                 \"unit price\" int NOT NULL, state \"order state\" NOT NULL); \
+                 INSERT INTO \"Order Line\" (\"unit price\", state) VALUES (7, 'open'); \
+                 CREATE TABLE customer (id serial PRIMARY KEY, \"first name\" text, \
+                 email text NOT NULL); \
+                 INSERT INTO customer (\"first name\", email) VALUES ('Ada', 'a@x');",
             )
             .await
             .unwrap();
         let dir = public_project(&db);
-        let out = prax_in(dir.path(), &["db", "pull", "--output", "pulled.prax"])
+        let out = prax_in(dir.path(), &["db", "pull"])
             .assert()
             .success()
             .get_output()
             .clone();
-        let pulled = fs::read_to_string(dir.path().join("pulled.prax")).unwrap();
+        let pulled = fs::read_to_string(dir.path().join("prax/schema.prax")).unwrap();
         assert!(
             pulled.contains(&format!("// Database: {}\n", db.name)),
             "{pulled}"
         );
         assert!(!pulled.contains("// Database: database"), "{pulled}");
         assert!(!pulled.contains("prax_test_password"), "{pulled}");
-        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
         for expected in [
-            "model OrderLine {",
-            "@@map(\"Order Line\")",
-            "unitPrice Int @map(\"unit price\")",
-            "enum OrderState {",
-            "@@map(\"order state\")",
-            "state OrderState",
+            "// prax: unsupported table \"Order Line\"",
+            "// model \"Order Line\" {",
+            "// prax: unsupported column \"first name\" text",
+            "// prax: unsupported enum \"order state\"",
+            "model Customer {",
         ] {
-            assert!(flat.contains(expected), "{expected}:\n{pulled}");
+            assert!(pulled.contains(expected), "{expected}:\n{pulled}");
         }
-        prax_schema::parse_schema(&pulled).unwrap_or_else(|e| panic!("{e}\n{pulled}"));
-        let output = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            output.contains("table \"Order Line\" was pulled as model OrderLine"),
-            "{output}"
-        );
+        let output = |out: &std::process::Output| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        };
+        let warned = |text: &str| {
+            for expected in [
+                "table \"Order Line\" is unsupported",
+                "column \"first name\" of table \"customer\" is unsupported",
+                "enum \"order state\" is unsupported",
+            ] {
+                assert!(text.contains(expected), "{expected}:\n{text}");
+            }
+        };
+        warned(&output(&out));
+
+        prax_in(dir.path(), &["validate"]).assert().success();
+
+        for _ in 0..2 {
+            let out = prax_in(
+                dir.path(),
+                &["migrate", "dev", "--name", "again", "--skip-seed"],
+            )
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "No changes: the database already matches the schema",
+            ))
+            .get_output()
+            .clone();
+            warned(&output(&out));
+        }
+        let client = db.client().await;
+        let row = client
+            .query_one(
+                "SELECT \"unit price\", state::text FROM \"Order Line\"",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i32>(0), 7);
+        assert_eq!(row.get::<_, String>(1), "open");
+        let first: Option<String> = client
+            .query_one("SELECT \"first name\" FROM customer", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(first.as_deref(), Some("Ada"));
     }
 
     /// `db pull` declares the installed extensions the pulled objects use

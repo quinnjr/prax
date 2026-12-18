@@ -120,6 +120,10 @@ pub fn render_postgres_pull(
 ) -> CliResult<(String, Vec<String>)> {
     use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, FieldType, Ident, Span};
 
+    // Objects whose names prax cannot use are written commented out, and
+    // everything below works on the database without them.
+    let (supported, unsupported) = split_unsupported_names(db);
+    let db = &supported;
     let result = postgres_schema_from_database(db, IntrospectionConfig::default())?;
     let mut schema = result.schema;
     let span = Span::new(0, 0);
@@ -128,6 +132,16 @@ pub fn render_postgres_pull(
 
     let mut comments: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
+    for object in &unsupported {
+        if let UnsupportedKind::Column { table } = &object.kind
+            && let Some(model) = schema.models.values().find(|m| m.table_name() == table)
+        {
+            comments
+                .entry(model.name().to_string())
+                .or_default()
+                .extend(object.commented.iter().map(|l| format!("    {l}")));
+        }
+    }
     let table_names: Vec<(String, String)> = schema
         .models
         .values()
@@ -348,7 +362,10 @@ pub fn render_postgres_pull(
             }
         }
         model.attributes.extend(declared);
-        comments.insert(model_name.clone(), notes);
+        comments
+            .entry(model_name.clone())
+            .or_default()
+            .extend(notes);
     }
 
     // Relations to a model another relation of the model also targets (or
@@ -404,6 +421,15 @@ pub fn render_postgres_pull(
         crate::commands::format::format_enum(&mut output, enum_def);
         output.push('\n');
     }
+    for object in &unsupported {
+        if !matches!(object.kind, UnsupportedKind::Column { .. }) {
+            for line in &object.commented {
+                output.push_str(line);
+                output.push('\n');
+            }
+            output.push('\n');
+        }
+    }
     for model in schema.models.values() {
         let mut text = String::new();
         crate::commands::format::format_model(&mut text, model);
@@ -429,59 +455,12 @@ pub fn render_postgres_pull(
         output.push('\n');
     }
     output.push_str(rest);
-    let mut warnings = result.warnings;
-    warnings.extend(unsafe_name_warnings(&schema));
+    let mut warnings = unsupported
+        .iter()
+        .map(|u| u.warning.clone())
+        .collect::<Vec<_>>();
+    warnings.extend(result.warnings);
     Ok((output, warnings))
-}
-
-/// Warnings for the tables and columns pulled under a sanitised name whose
-/// real name (kept by `@@map` / `@map`) holds characters other than
-/// `[A-Za-z0-9_.]`: `prax validate` refuses such a name, since the query
-/// layer splices table and column names into SQL, so the table or column
-/// must be renamed in the database before the schema can be used.
-fn unsafe_name_warnings(schema: &prax_schema::ast::Schema) -> Vec<String> {
-    let safe = |name: &str| {
-        !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
-    };
-    let mapped = |attrs: &[prax_schema::ast::Attribute]| {
-        attrs
-            .iter()
-            .find(|a| a.name() == "map")
-            .and_then(|a| a.first_arg())
-            .and_then(|v| v.as_string())
-            .map(str::to_string)
-    };
-    let mut warnings = Vec::new();
-    for model in schema.models.values() {
-        if let Some(table) = mapped(&model.attributes)
-            && !safe(&table)
-        {
-            warnings.push(prax_migrate::timescale::comment_safe(&format!(
-                "table \"{table}\" was pulled as model {} (@@map(\"{table}\")), but `prax \
-                 validate` refuses a table name with characters other than letters, digits, `_` \
-                 and `.`; rename the table to use the schema",
-                model.name()
-            )));
-        }
-        for field in model.fields.values() {
-            if let Some(column) = mapped(&field.attributes)
-                && !safe(&column)
-            {
-                warnings.push(prax_migrate::timescale::comment_safe(&format!(
-                    "column \"{column}\" of table \"{}\" was pulled as field {} \
-                     (@map(\"{column}\")), but `prax validate` refuses a column name with \
-                     characters other than letters, digits, `_` and `.`; rename the column to use \
-                     the schema",
-                    model.table_name(),
-                    field.name()
-                )));
-            }
-        }
-    }
-    warnings
 }
 
 /// Name each field of `schema` in camelCase (`created_at` is `createdAt
@@ -623,11 +602,241 @@ fn postgres_array_elements(text: &str) -> Option<Vec<String>> {
     }
 }
 
+/// Whether `name` can name a table, column or enum in a `.prax` schema:
+/// `prax validate` refuses a mapped name with characters other than ASCII
+/// letters, digits, `_` and `.` (the query layer splices names into SQL).
+fn is_supported_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// What kind of object [`split_unsupported_names`] left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UnsupportedKind {
+    /// A table.
+    Table,
+    /// A column of a supported table.
+    Column {
+        /// Its table.
+        table: String,
+    },
+    /// An enum type.
+    Enum,
+}
+
+/// A table, column or enum prax leaves alone because its name (or the name
+/// of what it depends on) is no supported name.
+#[derive(Debug, Clone)]
+pub(crate) struct UnsupportedObject {
+    pub kind: UnsupportedKind,
+    /// The warning `db pull` and `migrate dev` print.
+    pub warning: String,
+    /// `db pull`'s commented-out lines for it (`// ...`).
+    pub commented: Vec<String>,
+}
+
+/// `db` without the tables, columns and enums whose database names prax
+/// cannot use ([`is_supported_name`]), with what was left out. A table
+/// whose primary key has such a column, a column of such an enum, and the
+/// foreign keys, indexes, unique and check constraints that use a left-out
+/// column or table are left out with it. Neither `db pull` (which writes
+/// them commented out) nor `migrate dev` (which never creates, alters or
+/// drops them) manages them; each gets a warning.
+pub(crate) fn split_unsupported_names(
+    db: &DatabaseSchema,
+) -> (DatabaseSchema, Vec<UnsupportedObject>) {
+    use prax_migrate::timescale::comment_safe;
+    use std::collections::{HashMap, HashSet};
+
+    const WHY: &str = "its name holds characters other than letters, digits, `_` and `.`, which \
+                       prax does not support";
+    const LEFT_ALONE: &str = "it is not in the pulled schema, and migrations never create, \
+                              alter or drop it";
+    let mut unsupported = Vec::new();
+    let mut out = db.clone();
+
+    let removed_enums: HashSet<String> = db
+        .enums
+        .iter()
+        .filter(|e| !is_supported_name(&e.name))
+        .map(|e| e.name.clone())
+        .collect();
+    for e in db.enums.iter().filter(|e| removed_enums.contains(&e.name)) {
+        let mut commented = vec![comment_safe(&format!(
+            "// prax: unsupported enum \"{}\" ({WHY}); {LEFT_ALONE}.",
+            e.name
+        ))];
+        commented.push(format!("// enum \"{}\" {{", comment_safe(&e.name)));
+        for value in &e.values {
+            commented.push(format!("//     \"{}\"", comment_safe(value)));
+        }
+        commented.push("// }".to_string());
+        unsupported.push(UnsupportedObject {
+            kind: UnsupportedKind::Enum,
+            warning: comment_safe(&format!(
+                "enum \"{}\" is unsupported: {WHY}; {LEFT_ALONE}",
+                e.name
+            )),
+            commented,
+        });
+    }
+    out.enums.retain(|e| !removed_enums.contains(&e.name));
+
+    let uses_removed_enum = |t: &NormalizedType| {
+        let mut t = t;
+        while let NormalizedType::Array(inner) = t {
+            t = inner;
+        }
+        matches!(t, NormalizedType::Enum(name) if removed_enums.contains(name))
+    };
+
+    // Columns left out per kept table; tables left out.
+    let mut removed_columns: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut removed_tables: HashSet<String> = HashSet::new();
+    for table in &db.tables {
+        let columns: HashSet<String> = table
+            .columns
+            .iter()
+            .filter(|c| !is_supported_name(&c.name) || uses_removed_enum(&c.normalized_type))
+            .map(|c| c.name.clone())
+            .collect();
+        let key_column = table.primary_key.iter().find(|c| columns.contains(*c));
+        if !is_supported_name(&table.name) || key_column.is_some() {
+            let why = match key_column {
+                Some(column) if is_supported_name(&table.name) => format!(
+                    "its primary key column \"{column}\" is unsupported (its name, or its enum's, \
+                     holds characters other than letters, digits, `_` and `.`)"
+                ),
+                _ => WHY.to_string(),
+            };
+            let mut commented = vec![comment_safe(&format!(
+                "// prax: unsupported table \"{}\" ({why}); {LEFT_ALONE}.",
+                table.name
+            ))];
+            commented.push(format!("// model \"{}\" {{", comment_safe(&table.name)));
+            for column in &table.columns {
+                commented.push(format!(
+                    "//     \"{}\" {}",
+                    comment_safe(&column.name),
+                    comment_safe(&column.db_type)
+                ));
+            }
+            commented.push("// }".to_string());
+            unsupported.push(UnsupportedObject {
+                kind: UnsupportedKind::Table,
+                warning: comment_safe(&format!(
+                    "table \"{}\" is unsupported: {why}; {LEFT_ALONE}",
+                    table.name
+                )),
+                commented,
+            });
+            removed_tables.insert(table.name.clone());
+            continue;
+        }
+        for column in table.columns.iter().filter(|c| columns.contains(&c.name)) {
+            let why = if is_supported_name(&column.name) {
+                "its enum type is unsupported".to_string()
+            } else {
+                WHY.to_string()
+            };
+            unsupported.push(UnsupportedObject {
+                kind: UnsupportedKind::Column {
+                    table: table.name.clone(),
+                },
+                warning: comment_safe(&format!(
+                    "column \"{}\" of table \"{}\" is unsupported: {why}; {LEFT_ALONE}",
+                    column.name, table.name
+                )),
+                commented: vec![comment_safe(&format!(
+                    "// prax: unsupported column \"{}\" {} ({why}); {LEFT_ALONE}.",
+                    column.name, column.db_type
+                ))],
+            });
+        }
+        if !columns.is_empty() {
+            removed_columns.insert(table.name.clone(), columns);
+        }
+    }
+    out.tables.retain(|t| !removed_tables.contains(&t.name));
+
+    let empty = HashSet::new();
+    let mut dependents = Vec::new();
+    for table in &mut out.tables {
+        let gone = removed_columns.get(&table.name).unwrap_or(&empty);
+        table.columns.retain(|c| !gone.contains(&c.name));
+        let name = table.name.clone();
+        table.foreign_keys.retain(|fk| {
+            let referenced_gone = removed_columns.get(&fk.referenced_table).unwrap_or(&empty);
+            let keep = !removed_tables.contains(&fk.referenced_table)
+                && !fk.columns.iter().any(|c| gone.contains(c))
+                && !fk
+                    .referenced_columns
+                    .iter()
+                    .any(|c| referenced_gone.contains(c));
+            if !keep {
+                dependents.push(format!("foreign key \"{}\" of table \"{name}\"", fk.name));
+            }
+            keep
+        });
+        table.indexes.retain(|index| {
+            let keep = !index.columns.iter().any(|c| gone.contains(&c.name))
+                && !index
+                    .filter
+                    .as_deref()
+                    .is_some_and(|f| gone.iter().any(|c| f.contains(&format!("\"{c}\""))));
+            if !keep {
+                dependents.push(format!("index \"{}\" of table \"{name}\"", index.name));
+            }
+            keep
+        });
+        table.unique_constraints.retain(|u| {
+            let keep = !u.columns.iter().any(|c| gone.contains(c));
+            if !keep {
+                dependents.push(format!(
+                    "unique constraint \"{}\" of table \"{name}\"",
+                    u.name
+                ));
+            }
+            keep
+        });
+        table.check_constraints.retain(|check| {
+            let keep = !gone
+                .iter()
+                .any(|c| check.expression.contains(&format!("\"{c}\"")));
+            if !keep {
+                dependents.push(format!(
+                    "check constraint \"{}\" of table \"{name}\"",
+                    check.name
+                ));
+            }
+            keep
+        });
+    }
+    for dependent in dependents {
+        unsupported.push(UnsupportedObject {
+            kind: UnsupportedKind::Column {
+                table: String::new(),
+            },
+            warning: comment_safe(&format!(
+                "{dependent} uses an unsupported table or column; {LEFT_ALONE}"
+            )),
+            commented: Vec::new(),
+        });
+    }
+    (out, unsupported)
+}
+
 fn build_schema(
     db: &DatabaseSchema,
     builder: SchemaBuilder,
     udt_name: fn(&ColumnInfo) -> String,
 ) -> CliResult<IntrospectionResult> {
+    // Tables, columns and enums prax cannot name are not part of the
+    // schema: never created, altered or dropped, each with a warning.
+    let (supported, unsupported) = split_unsupported_names(db);
+    let db = &supported;
     let mut builder = builder.with_tables(map_tables(db));
 
     for table in &db.tables {
@@ -639,11 +848,15 @@ fn build_schema(
 
     builder = builder.with_enums(map_enums(db));
 
-    builder.build().map_err(|e| {
+    let mut result = builder.build().map_err(|e| {
         crate::error::CliError::Migration(format!(
             "Failed to build schema from database introspection: {e}"
         ))
-    })
+    })?;
+    let mut warnings: Vec<String> = unsupported.into_iter().map(|u| u.warning).collect();
+    warnings.append(&mut result.warnings);
+    result.warnings = warnings;
+    Ok(result)
 }
 
 /// Map every discovered table (base tables only; the query layer's `db pull`
@@ -2103,34 +2316,49 @@ mod tests {
         assert!(diff.is_empty(), "{pulled}\n{}", diff.summary());
     }
 
-    /// A table, column and enum whose names are no valid identifiers
-    /// (`"Order Line"`, `"unit price"`, `"order state"`) are pulled under
-    /// sanitised names (`OrderLine`, `unitPrice`, `OrderState`) with `@@map`
-    /// / `@map` keeping the real ones, as `migrate dev`'s diff source names
-    /// them. The pulled schema parses; `prax validate` refuses the table and
-    /// column names (the query layer splices them into SQL), and the pull
-    /// warns about each.
+    /// A table, column or enum whose database name holds characters other
+    /// than letters, digits, `_` and `.` is unsupported: `db pull` writes it
+    /// commented out with a warning, the pulled schema validates, and
+    /// `migrate dev`'s diff source leaves it out (so it is never created,
+    /// altered or dropped). A column of such an enum goes with it.
     #[test]
-    fn names_that_are_no_identifiers_are_sanitised_and_mapped() {
+    fn unsupported_names_are_commented_out_and_unmanaged() {
         use prax_query::introspection::RenderExtras;
         let db = DatabaseSchema {
             name: "db".to_string(),
             schema: Some("public".to_string()),
-            tables: vec![TableInfo {
-                name: "Order Line".to_string(),
-                schema: Some("public".to_string()),
-                columns: vec![
-                    pg("int4").info("id"),
-                    pg("int4").info("unit price"),
-                    column(
-                        "state",
-                        NormalizedType::Enum("order state".to_string()),
-                        false,
-                    ),
-                ],
-                primary_key: vec!["id".to_string()],
-                ..Default::default()
-            }],
+            tables: vec![
+                TableInfo {
+                    name: "Order Line".to_string(),
+                    schema: Some("public".to_string()),
+                    columns: vec![pg("int4").info("id")],
+                    primary_key: vec!["id".to_string()],
+                    ..Default::default()
+                },
+                TableInfo {
+                    name: "customer".to_string(),
+                    schema: Some("public".to_string()),
+                    columns: vec![
+                        pg("int4").info("id"),
+                        pg("text").info("first name"),
+                        column(
+                            "state",
+                            NormalizedType::Enum("order state".to_string()),
+                            false,
+                        ),
+                    ],
+                    primary_key: vec!["id".to_string()],
+                    indexes: vec![IndexInfo {
+                        name: "customer_first_name_idx".to_string(),
+                        columns: vec![IndexColumn {
+                            name: "first name".to_string(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
             enums: vec![EnumInfo {
                 name: "order state".to_string(),
                 schema: Some("public".to_string()),
@@ -2139,51 +2367,52 @@ mod tests {
             ..Default::default()
         };
         let (pulled, warnings) = render_postgres_pull(&db, &RenderExtras::default()).unwrap();
-        // It parses; `prax validate` refuses the table and column names (the
-        // query layer splices them into SQL), and the pull says so.
-        let target =
-            prax_schema::parse_schema(&pulled).unwrap_or_else(|e| panic!("{e:?}\n{pulled}"));
-        let refused = prax_schema::validate_schema(&pulled)
-            .unwrap_err()
-            .to_string();
-        assert!(!refused.contains("order state"), "{refused}");
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("table \"Order Line\" was pulled as model OrderLine")),
-            "{warnings:?}"
-        );
-        assert!(
-            warnings
-                .iter()
-                .any(|w| w.contains("column \"unit price\" of table \"Order Line\"")),
-            "{warnings:?}"
-        );
-        let model = target
-            .get_model("OrderLine")
+        prax_schema::validate_schema(&pulled).unwrap_or_else(|e| panic!("{e}\n{pulled}"));
+        let target = prax_schema::parse_schema(&pulled).unwrap();
+        assert_eq!(target.models.len(), 1, "{pulled}");
+        assert!(target.enums.is_empty(), "{pulled}");
+        let customer = target
+            .get_model("Customer")
             .unwrap_or_else(|| panic!("{pulled}"));
-        assert_eq!(model.table_name(), "Order Line");
-        let enum_ = target
-            .get_enum("OrderState")
-            .unwrap_or_else(|| panic!("{pulled}"));
-        assert_eq!(enum_.database_name(), "order state");
-        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(customer.fields.len(), 1, "{pulled}");
         assert!(
-            flat.contains("unitPrice Int @map(\"unit price\")"),
+            !customer.attributes.iter().any(|a| a.is("index")),
             "{pulled}"
         );
-        assert!(flat.contains("state OrderState"), "{pulled}");
-        // `migrate dev`'s diff source names them the same.
-        let source = postgres_schema_from_database(&db, IntrospectionConfig::default())
-            .unwrap()
-            .schema;
-        assert_eq!(
-            source.get_model("OrderLine").unwrap().table_name(),
-            "Order Line"
-        );
-        assert_eq!(
-            source.get_enum("OrderState").unwrap().database_name(),
-            "order state"
+        for expected in [
+            "// prax: unsupported table \"Order Line\"",
+            "// model \"Order Line\" {",
+            "// prax: unsupported column \"first name\" text",
+            "// prax: unsupported column \"state\"",
+            "// prax: unsupported enum \"order state\"",
+            "// enum \"order state\" {",
+        ] {
+            assert!(pulled.contains(expected), "{expected}\n{pulled}");
+        }
+        for expected in [
+            "table \"Order Line\" is unsupported",
+            "column \"first name\" of table \"customer\" is unsupported",
+            "column \"state\" of table \"customer\" is unsupported: its enum type",
+            "enum \"order state\" is unsupported",
+            "index \"customer_first_name_idx\" of table \"customer\" uses an unsupported",
+        ] {
+            assert!(
+                warnings.iter().any(|w| w.contains(expected)),
+                "{expected}\n{warnings:?}"
+            );
+        }
+        // `migrate dev`'s diff source leaves them out too, with the warnings.
+        let source = postgres_schema_from_database(&db, IntrospectionConfig::default()).unwrap();
+        assert_eq!(source.schema.models.len(), 1);
+        assert!(source.schema.enums.is_empty());
+        assert_eq!(source.schema.get_model("Customer").unwrap().fields.len(), 1);
+        assert!(
+            source
+                .warnings
+                .iter()
+                .any(|w| w.contains("table \"Order Line\" is unsupported")),
+            "{:?}",
+            source.warnings
         );
     }
 
