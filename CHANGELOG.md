@@ -20,7 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   schema error (exit 3) before anything is written.
 - **cli**: `prax db pull` writes `prax/schema.prax` by default (was
   `./schema.prax`), and refuses to overwrite an existing output file unless
-  `--force` is given (it used to ask); `--output -` prints the schema.
+  `--force` is given (it used to ask), except the schema `prax init` wrote,
+  unchanged; `--output -` prints the schema.
+- **migrate**: `ModelAlterDiff` gains `alter_foreign_keys` (a foreign key
+  whose only change is its deferrability); `SchemaError::SyntaxError`'s
+  message (now part of its `Display`) names the line and column.
 - **query/cli**: `prax_query::introspection::camel_case` lowercases a
   leading acronym as a word (`HTTPCode` is `httpCode`, `ID` is `id`; it
   was `hTTPCode`, `iD`), so `prax db pull` names such fields differently.
@@ -468,12 +472,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: `Deferrability` (`NotDeferrable`, `Immediate`, `Deferred`).
   `@relation(..., deferrable: Deferred|Immediate)` creates the foreign key
   `DEFERRABLE INITIALLY DEFERRED|IMMEDIATE` (PostgreSQL); `migrate dev`
-  compares it with the database's, so changing it drops and adds the
-  foreign key (the down restores it), and a foreign key rebuilt for another
-  reason keeps it. Introspection and `prax db pull` write it as the same
+  compares it with the database's, so changing it alone alters the foreign
+  key in place (`ALTER TABLE ... ALTER CONSTRAINT ... [NOT] DEFERRABLE`, no
+  revalidation; the down restores it), and a foreign key rebuilt for
+  another reason keeps it. Introspection and `prax db pull` write it as the same
   argument, so a pulled schema rebuilds it. The schema validator rejects
   any other value.
-- **migrate**: `namespace_conflicts` and `name_conflicts` are public.
+- **migrate**: `namespace_conflicts`, `name_conflicts` and
+  `sequence_name_warnings` are public.
 
 - **migrate**: `relation_reference_problems` and `foreign_keys_of` are
   public.
@@ -626,14 +632,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database with the mapped labels no longer gets irreversible `ADD VALUE`s,
   and a pulled `Very_Sad @map("Very Sad")` rebuilds a fresh database with
   the right label. Adding, changing or removing a variant's `@map` renames
-  the label (`ALTER TYPE ... RENAME VALUE`, renamed back by the down).
-  Labels are quoted as SQL literals (`'it''s'`).
+  the label (`ALTER TYPE ... RENAME VALUE`, renamed back by the down) when
+  the variant's name identifies the database's label (introspection names a
+  label after itself); a variant replaced by another (`ADMIN` by `OWNER`,
+  even in the same place) is never a rename, which would relabel its rows:
+  the new value is added and the old one's removal is destructive
+  (`--allow-destructive`). Labels are quoted as SQL literals (`'it''s'`).
+- **migrate**: enums are compared, altered and dropped by their database
+  name (`@@map`): a schema's `Role @@map("user_role")` is the `user_role`
+  type introspection names `UserRole`, so the second `migrate dev` no
+  longer wants `DROP TYPE` + `CREATE TYPE` (42710 forever), and a variant
+  added to it is an `ALTER TYPE "user_role" ADD VALUE`.
+- **cli**: an enum value added and used in one `migrate dev` (a default, a
+  new column defaulting to it, an index predicate naming it) applies: the
+  `ADD VALUE`s are written as `enum_values.sql`, committed as a step of its
+  own before `up.sql` (a `migration.toml` runs them in order), since
+  PostgreSQL refuses a new value used in the transaction that added it
+  (55P04).
+- **schema**: a syntax error names its line and column and what was
+  expected (it read only "syntax error in schema"); an extension written
+  with a `-` says to write `_` (`uuid_ossp`). An `extensions` array may
+  span lines, with comments and a trailing comma. The PostgreSQL docs'
+  `extensions = [pg_trgm, vector, uuid-ossp]` (a syntax error) now reads
+  `uuid_ossp`.
+- **migrate/cli**: introspection never drops a column whose name differs
+  from another's only in case (`"id"` and `"ID"`): each gets a field of its
+  own (`id_2 @map("ID")`), and keys, indexes and relations reference it.
+- **cli**: `prax db pull --output -` and `--print` write only the schema
+  (or JSON, or SQL) to stdout, every message to stderr, so `prax db pull
+  --output - > schema.prax` validates and `--format json --print | jq`
+  parses; migration tracking tables (`_prax_migrations`, its legacy and
+  backup tables) are neither pulled nor listed under "Tables Introspected".
+- **cli**: `prax db pull` declares the installed extensions (but `plpgsql`)
+  the pulled schema holds or uses (a column's type, an index's operator
+  class or method, a column default's function) as the datasource's
+  `extensions`, so `diff --from-empty` of the pulled schema builds a fresh
+  database; as for any declared extension, the next `migrate dev` writes
+  `CREATE EXTENSION IF NOT EXISTS` until a migration file creates it.
 - **migrate/cli**: `prax validate` and `prax migrate dev` (exit 3) list
   every name clash PostgreSQL would refuse: tables, views, materialized
-  views, serial columns' sequences and composite types (relations); enums,
-  composite types and tables' and views' row types (types); a table's
-  columns (two fields mapped to one column); an index named as a view or a
-  sequence; all compared as PostgreSQL cuts names (63 bytes). The
+  views and composite types (relations); enums, composite types and
+  tables' and views' row types (types); a table's columns (two fields
+  mapped to one column); an index named as a view; all compared as
+  PostgreSQL cuts names (63 bytes). A serial column's sequence sharing a
+  relation's name is a warning (`sequence_name_warnings`), not an error:
+  PostgreSQL picks another name for the sequence when the name is taken,
+  and only the other relation created after the sequence fails. The
   project's provider decides the rules: MySQL, SQLite and SQL Server get
   their own (tables and views, columns, their index rules), and a primary
   key name is no longer an object on SQLite.
