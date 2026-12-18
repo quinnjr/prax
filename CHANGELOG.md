@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- **schema**: prax-schema, prax-migrate and prax-orm-cli move from `toml`
+  0.9 to `toml` 1.2 (#77). `SchemaError::TomlError` carries a
+  `toml::de::Error` from toml 1.x, so code that builds or matches on that
+  error's `source` needs toml 1.x as well.
+
 ## [0.15.0] - 2026-12-12
 
 ### Breaking
