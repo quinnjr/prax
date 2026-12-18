@@ -1660,19 +1660,51 @@ mod migrate_e2e {
     use tokio_postgres::NoTls;
 
     /// `None` unless `PRAX_E2E=1`; otherwise `POSTGRES_URL` (default: the
-    /// docker-compose Postgres).
+    /// docker-compose Postgres), with pgvector in its `public` schema: a
+    /// database holds an extension once, so a test that created it in its
+    /// own schema would hide it from the others, and drop it under them.
     fn e2e_url() -> Option<String> {
         if std::env::var("PRAX_E2E").ok().as_deref() != Some("1") {
             return None;
         }
-        Some(std::env::var("POSTGRES_URL").unwrap_or_else(|_| {
+        let url = std::env::var("POSTGRES_URL").unwrap_or_else(|_| {
             "postgres://prax:prax_test_password@localhost:5432/prax_test".to_owned()
-        }))
+        });
+        static VECTOR: std::sync::Once = std::sync::Once::new();
+        VECTOR.call_once(|| {
+            run_sql(
+                url.clone(),
+                "CREATE EXTENSION IF NOT EXISTS vector SCHEMA public".to_owned(),
+            );
+        });
+        Some(url)
+    }
+
+    /// Run `sql` where no async runtime can be awaited (a `Drop`, a
+    /// `Once`): on a new thread with its own runtime, waited for. Errors
+    /// are ignored.
+    fn run_sql(url: String, sql: String) {
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                if let Ok((client, conn)) = tokio_postgres::connect(&url, NoTls).await {
+                    let driver = tokio::spawn(conn);
+                    let _ = client.batch_execute(&sql).await;
+                    drop(client);
+                    let _ = driver.await;
+                }
+            });
+        })
+        .join();
     }
 
     /// Drops a test schema when it goes out of scope, even if the test
-    /// panics. `Drop` cannot be async, so the `DROP SCHEMA` runs on a new
-    /// thread with its own runtime, and `Drop` waits for it.
+    /// panics.
     struct SchemaGuard {
         url: String,
         schema: String,
@@ -1680,28 +1712,13 @@ mod migrate_e2e {
 
     impl Drop for SchemaGuard {
         fn drop(&mut self) {
-            let url = std::mem::take(&mut self.url);
-            let sql = format!(
-                "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
-                self.schema.replace('"', "\"\"")
+            run_sql(
+                std::mem::take(&mut self.url),
+                format!(
+                    "DROP SCHEMA IF EXISTS \"{}\" CASCADE",
+                    self.schema.replace('"', "\"\"")
+                ),
             );
-            let _ = std::thread::spawn(move || {
-                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    return;
-                };
-                runtime.block_on(async move {
-                    if let Ok((client, conn)) = tokio_postgres::connect(&url, NoTls).await {
-                        let driver = tokio::spawn(conn);
-                        let _ = client.batch_execute(&sql).await;
-                        drop(client);
-                        let _ = driver.await;
-                    }
-                });
-            })
-            .join();
         }
     }
 
@@ -2250,9 +2267,12 @@ mod migrate_e2e {
         let admin = Project::new(&url);
         let role = format!("prax_r5_{}", uuid::Uuid::new_v4().simple());
         let password = "pa$HOME$x-1";
+        // The role is created with the password's SCRAM verifier, as
+        // `\password` in psql does, so the statement holds no password.
+        let verifier = "SCRAM-SHA-256$4096:cHJheC1lMmUtc2FsdC0wMQ==$pbsId1Zw2sfXkjqKgskB3WcUjPNpmljeSe1tJqUbFlo=:d6LwPNKujcAAL6lbV8c4JQSY/6iny2YCOfL9OkRydZ0=";
         let c = admin.client().await;
         c.batch_execute(&format!(
-            "CREATE ROLE \"{role}\" LOGIN PASSWORD '{password}'"
+            "CREATE ROLE \"{role}\" LOGIN PASSWORD '{verifier}'"
         ))
         .await
         .unwrap();
