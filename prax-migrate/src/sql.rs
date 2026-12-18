@@ -591,7 +591,10 @@ pub(crate) fn view_dependency_order(views: &[(&str, &str)]) -> Vec<usize> {
 /// `names` (views to drop) in an order where a view goes before every
 /// other one of `names` the database records it reading (`dependencies`),
 /// ties (and cycles) in the given order.
-fn view_drop_order<'a>(names: &[&'a str], dependencies: &[ViewDependency]) -> Vec<&'a str> {
+pub(crate) fn view_drop_order<'a>(
+    names: &[&'a str],
+    dependencies: &[ViewDependency],
+) -> Vec<&'a str> {
     let reads = |reader: &str, read: &str| {
         dependencies
             .iter()

@@ -2935,6 +2935,13 @@ impl SchemaDiffer {
         }
         match &self.view_dependencies {
             Some(dependencies) => {
+                // Dropped as the database records them reading, a reader
+                // first (their SQL is only what was recorded, if that).
+                let names: Vec<&str> = result.drop_views.iter().map(String::as_str).collect();
+                result.drop_views = crate::sql::view_drop_order(&names, dependencies)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
                 self.recreate_reached_views(
                     &mut result,
                     dependencies,
@@ -7168,6 +7175,30 @@ mod tests {
             .collect();
         assert_eq!(altered, ["names"]);
         assert_eq!(diff.alter_models[0].drop_fields, ["name"]);
+    }
+
+    /// The views dropped are ordered by what the database records them
+    /// reading when that is known (a reader first), not by their SQL.
+    #[test]
+    fn test_dropped_views_follow_the_database_dependencies() {
+        let source = prax_schema::parse_schema(&format!(
+            "{}{}",
+            people_view("x", "SELECT 1 AS id", false),
+            people_view("y", "SELECT 2 AS id", false),
+        ))
+        .unwrap();
+        let target = prax_schema::parse_schema("").unwrap();
+        let blind = SchemaDiffer::new(target.clone())
+            .with_source(source.clone())
+            .diff()
+            .unwrap();
+        assert_eq!(blind.drop_views, ["y", "x"]);
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .with_view_dependencies(view_dependencies(&[("x", "y", Some("id"))]))
+            .diff()
+            .unwrap();
+        assert_eq!(diff.drop_views, ["x", "y"]);
     }
 
     /// A table dropped under a view the schema still declares, unchanged,
