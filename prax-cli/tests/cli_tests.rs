@@ -5481,10 +5481,10 @@ model Thing {
 
     /// A value added to an enum and used in the same `dev` (a changed
     /// default, a new column defaulting to it, an index predicate naming
-    /// it) applies: the `ADD VALUE`s are committed as a step of their own
-    /// before the statements that use them (PostgreSQL refuses a new value
-    /// used in the transaction that added it, 55P04). The next `dev` is a
-    /// no-op.
+    /// it) applies: the `ADD VALUE`s are a migration of their own, applied
+    /// and committed before the migration with the statements that use them
+    /// (PostgreSQL refuses a new value used in the transaction that added
+    /// it, 55P04). The next `dev` is a no-op.
     #[tokio::test]
     async fn an_enum_value_added_and_used_in_one_dev_applies() {
         let Some(url) = e2e_url() else { return };
@@ -5506,14 +5506,18 @@ model Thing {
             .assert()
             .success();
         assert_eq!(enum_labels(&p, "Role").await, ["USER", "ADMIN", "MEMBER"]);
-        let dir = p.migration_dirs().pop().unwrap();
-        let manifest = fs::read_to_string(dir.join("migration.toml")).unwrap();
-        let values = fs::read_to_string(dir.join("enum_values.sql")).unwrap();
-        let up = fs::read_to_string(dir.join("up.sql")).unwrap();
+        let dirs = p.migration_dirs();
+        assert_eq!(dirs.len(), 3, "{dirs:?}");
+        let (values_dir, rest_dir) = (&dirs[1], &dirs[2]);
         assert!(
-            manifest.find("enum_values.sql").unwrap() < manifest.find("up.sql").unwrap(),
-            "{manifest}"
+            values_dir
+                .to_string_lossy()
+                .ends_with("_member_enum_values"),
+            "{values_dir:?}"
         );
+        assert!(!values_dir.join("migration.toml").exists());
+        let values = fs::read_to_string(values_dir.join("up.sql")).unwrap();
+        let up = fs::read_to_string(rest_dir.join("up.sql")).unwrap();
         assert!(
             values.contains("ALTER TYPE \"Role\" ADD VALUE IF NOT EXISTS 'MEMBER';"),
             "{values}"
@@ -5531,6 +5535,105 @@ model Thing {
             .await
             .unwrap();
         dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// The reviewer's repro: a value added and used (`@default(MEMBER)`)
+    /// together with a change that fails on the data (a required column
+    /// added to a table with rows). The enum values migration is applied
+    /// and kept; the rest fails and is removed. Once the schema is fixed,
+    /// `dev` generates only the rest (no `ADD VALUE`: the database has it),
+    /// and the migrations it left build a fresh database with `deploy`.
+    #[tokio::test]
+    async fn a_failed_dev_keeps_the_applied_enum_values_migration() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |values: &str, fields: &str| {
+            format!(
+                "enum Role {{\n  {values}\n}}\n\n\
+                 model Account {{\n  id   Int  @id @auto\n  {fields}\n}}\n"
+            )
+        };
+        p.schema_file(&schema("USER\n  ADMIN", "role Role @default(USER)"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO \"{}\".\"Account\" DEFAULT VALUES",
+                p.schema
+            ))
+            .await
+            .unwrap();
+
+        p.schema_file(&schema(
+            "USER\n  ADMIN\n  MEMBER",
+            "role Role @default(MEMBER)\n  name String",
+        ));
+        p.prax(&["migrate", "dev", "--name", "member", "--skip-seed"])
+            .assert()
+            .failure()
+            .stderr(
+                predicate::str::contains("_member_enum_values) was applied and kept")
+                    .and(predicate::str::contains("it has no down.sql"))
+                    .and(predicate::str::contains("was not applied and was removed"))
+                    .and(predicate::str::contains("ADD COLUMN \"name\"")),
+            );
+        assert_eq!(enum_labels(&p, "Role").await, ["USER", "ADMIN", "MEMBER"]);
+        let dirs = p.migration_dirs();
+        assert_eq!(dirs.len(), 2, "{dirs:?}");
+        assert!(dirs[1].to_string_lossy().ends_with("_member_enum_values"));
+
+        // Run again unchanged: only the rest is generated, and fails again.
+        p.prax(&["migrate", "dev", "--name", "member", "--skip-seed"])
+            .assert()
+            .failure();
+        assert_eq!(p.migration_dirs(), dirs);
+
+        p.schema_file(&schema(
+            "USER\n  ADMIN\n  MEMBER",
+            "role Role @default(MEMBER)\n  name String @default(\"anon\")",
+        ));
+        p.prax(&["migrate", "dev", "--name", "member", "--skip-seed"])
+            .assert()
+            .success();
+        let dirs = p.migration_dirs();
+        assert_eq!(dirs.len(), 3, "{dirs:?}");
+        let up = latest_up(&p);
+        assert!(
+            !up.contains("ADD VALUE") && up.contains("DEFAULT 'MEMBER'"),
+            "{up}"
+        );
+        dev_no_op(&p);
+
+        // The migrations build a fresh database.
+        let fresh = Project::with_search_path(&url);
+        let target = fresh.dir.path().join("prax/migrations");
+        fs::create_dir_all(&target).unwrap();
+        for dir in p.migration_dirs() {
+            let to = target.join(dir.file_name().unwrap());
+            fs::create_dir_all(&to).unwrap();
+            for file in fs::read_dir(&dir).unwrap() {
+                let file = file.unwrap().path();
+                fs::copy(&file, to.join(file.file_name().unwrap())).unwrap();
+            }
+        }
+        fresh.prax(&["migrate", "deploy"]).assert().success();
+        assert_eq!(
+            enum_labels(&fresh, "Role").await,
+            ["USER", "ADMIN", "MEMBER"]
+        );
+        fresh
+            .client()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO \"{}\".\"Account\" DEFAULT VALUES",
+                fresh.schema
+            ))
+            .await
+            .unwrap();
+        fresh.teardown().await;
         p.teardown().await;
     }
 

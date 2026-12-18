@@ -101,8 +101,25 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
         )));
     };
     print_notes(&generated);
-    let migration_path =
-        write_generated_migration(&migrations_dir, &migration_name, &generated, migration_sql)?;
+    // A new migration never takes an id the event log already records (a
+    // migration `dev` generated and removed after it failed, or one applied
+    // elsewhere), whose events would then be read as its own.
+    let reserved = logged_migration_ids(&config).await?;
+    let written = write_generated_migrations(
+        &migrations_dir,
+        &migration_name,
+        &generated,
+        migration_sql,
+        &reserved,
+    )?;
+    if written.len() > 1 {
+        output::list_item(&format!(
+            "The enum values it adds are a migration of their own ({}), committed before the \
+             rest ({}), which uses them",
+            display_dir_name(&written[0].0),
+            display_dir_name(&written[1].0),
+        ));
+    }
 
     // 5. Apply migration (if not --create-only)
     if !args.create_only {
@@ -114,17 +131,13 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
             match migrator.deploy().await {
                 Ok(result) => report_deploy(&result, false),
                 Err(e) => {
-                    return Err(discard_failed_dev_migration(
-                        &migrator,
-                        &migration_path,
-                        migration_sql,
-                        e,
-                    )
-                    .await);
+                    return Err(discard_failed_dev_migrations(&migrator, &written, e).await);
                 }
             }
         } else {
-            apply_migration(&migration_path, &config).await?;
+            for (path, _) in &written {
+                apply_migration(path, &config).await?;
+            }
         }
     } else {
         output::step(5, total_steps, "Skipping apply (--create-only)...");
@@ -170,62 +183,109 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
     Ok(())
 }
 
-/// `migrate dev` failed to apply the migration it generated in this run
-/// (`path`, holding `sql`): remove that directory, unless the event log
-/// shows a step of it applied (a non-transactional step committed before
-/// the failure), so the next `dev` generates it afresh rather than finding
-/// a broken migration pending. The error names what happened to the
-/// directory and shows the migration's SQL. The failure the event log
-/// records for a migration never applied does not make its id "applied
-/// but missing on disk".
-async fn discard_failed_dev_migration(
+/// `migrate dev` failed to apply the migrations it generated in this run
+/// (`written`: each directory with its SQL, in apply order). Each one the
+/// event log shows applied is kept (an enum values migration applied before
+/// the rest failed); each one partly applied (a non-transactional step
+/// committed before the failure) is kept too, with how to recover it; each
+/// one never applied is removed, so the next `dev` generates it afresh
+/// rather than finding a broken migration pending. The error says what
+/// happened to each directory and shows the SQL of those removed. The
+/// failure the event log records for a migration never applied does not
+/// make its id "applied but missing on disk".
+async fn discard_failed_dev_migrations(
     migrator: &pg::PgMigrator,
-    path: &Path,
-    sql: &str,
+    written: &[(PathBuf, String)],
     error: prax_migrate::MigrationError,
 ) -> CliError {
     let failure = cli_migrate_error(error);
-    let dir_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let id = prax_migrate::normalize_migration_id(&dir_name);
-    let partly_applied = match migrator.history_of(&id).await {
-        Ok(events) => events.iter().any(|e| {
-            matches!(
-                e.event_type,
-                prax_migrate::EventType::Applied | prax_migrate::EventType::StepApplied
-            )
-        }),
-        // Unknown: keep the directory.
-        Err(_) => true,
-    };
-    let what = if partly_applied {
-        format!(
-            "The migration `dev` generated ({}) was kept: part of it may have been applied \
-             (see `prax migrate history`). {}",
-            path.display(),
-            partly_applied_recovery(&dir_name)
-        )
-    } else {
-        match std::fs::remove_dir_all(path) {
-            Ok(()) => format!(
-                "The migration `dev` generated was not applied and was removed ({}); fix the \
-                 schema (or the data) and run `prax migrate dev` again.",
+    let mut what = Vec::new();
+    let mut removed_sql = Vec::new();
+    let mut removed_any = false;
+    for (path, sql) in written {
+        let dir_name = display_dir_name(path);
+        let id = prax_migrate::normalize_migration_id(&dir_name);
+        let (applied, partly_applied) = match migrator.history_of(&id).await {
+            Ok(events) => {
+                let state = prax_migrate::MigrationState::from_events(events);
+                let applied = state.is_applied(&id);
+                (applied, !applied && !state.completed_steps(&id).is_empty())
+            }
+            // Unknown: keep the directory.
+            Err(_) => (false, true),
+        };
+        if applied {
+            let rollback = if path.join("down.sql").is_file() {
+                "roll it back with `prax migrate rollback` if you no longer want it"
+            } else {
+                "it has no down.sql, so it cannot be rolled back"
+            };
+            what.push(format!(
+                "The migration `dev` generated ({}) was applied and kept; {rollback}.",
                 path.display()
-            ),
-            Err(e) => format!(
-                "The migration `dev` generated was not applied; removing it ({}) failed: {e}. \
-                 Delete it before running `prax migrate dev` again.",
-                path.display()
-            ),
+            ));
+        } else if partly_applied {
+            what.push(format!(
+                "The migration `dev` generated ({}) was kept: part of it may have been applied \
+                 (see `prax migrate history`). {}",
+                path.display(),
+                partly_applied_recovery(&dir_name)
+            ));
+        } else {
+            match std::fs::remove_dir_all(path) {
+                Ok(()) => {
+                    removed_any = true;
+                    what.push(format!(
+                        "The migration `dev` generated was not applied and was removed ({}).",
+                        path.display()
+                    ));
+                }
+                Err(e) => what.push(format!(
+                    "The migration `dev` generated was not applied; removing it ({}) failed: \
+                     {e}. Delete it before running `prax migrate dev` again.",
+                    path.display()
+                )),
+            }
+            removed_sql.push(format!("SQL of {dir_name}:\n\n{}", sql.trim_end()));
         }
+    }
+    if removed_any {
+        what.push(
+            "Fix the schema (or the data) and run `prax migrate dev` again; it generates only \
+             what is not applied."
+                .to_string(),
+        );
+    }
+    let mut message = format!("{}\n\n{}", failure_message(failure), what.join("\n"));
+    for sql in removed_sql {
+        message.push_str("\n\n");
+        message.push_str(&sql);
+    }
+    CliError::Migration(message)
+}
+
+/// The name of directory `path` (its last component).
+fn display_dir_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// The ids the event log records (any event), so a new migration avoids
+/// them; empty when no database URL is configured, the database cannot be
+/// reached (`dev` then treats it as new), or it has no event log.
+async fn logged_migration_ids(config: &Config) -> CliResult<Vec<String>> {
+    if !is_postgres_provider(&config.database.provider) {
+        return Ok(Vec::new());
+    }
+    let Some(url) = configured_database_url(config)? else {
+        return Ok(Vec::new());
     };
-    CliError::Migration(format!(
-        "{}\n\n{what}\n\nIts SQL:\n\n{}",
-        failure_message(failure),
-        sql.trim_end()
-    ))
+    match pg::logged_ids(config, &url).await {
+        Ok(ids) => Ok(ids),
+        Err(prax_migrate::MigrationError::ConnectionFailed(_)) => Ok(Vec::new()),
+        Err(e) => Err(cli_migrate_error(e)),
+    }
 }
 
 /// The message of a CLI error, without its variant's prefix.
@@ -1016,17 +1076,58 @@ async fn run_diff(args: crate::cli::MigrateDiffArgs) -> CliResult<()> {
         report_no_statements(&generated, "No DDL generated.");
     }
 
-    output::newline();
-    output::section("Generated DDL");
-    output::code(ddl_sql, "sql");
+    let scripts = diff_scripts(&generated, ddl_sql);
+    for (title, sql) in &scripts {
+        output::newline();
+        output::section(title);
+        output::code(sql, "sql");
+    }
 
     if let Some(output_path) = args.output {
-        std::fs::write(&output_path, ddl_sql)?;
+        std::fs::write(&output_path, diff_file_text(&scripts))?;
         output::newline();
         success(&format!("DDL written to {}", output_path.display()));
     }
 
     Ok(())
+}
+
+/// The scripts `migrate diff` prints, titled: the DDL (`ddl_sql`), or, when
+/// the enum values it adds are a migration of their own (as `dev` writes
+/// them), those values first and the rest second, each to run and commit
+/// on its own.
+fn diff_scripts(generated: &GeneratedMigration, ddl_sql: &str) -> Vec<(String, String)> {
+    match &generated.enum_values_first {
+        Some(values) => vec![
+            (
+                "Generated DDL, 1 of 2: enum values (commit before running 2 of 2)".to_string(),
+                values.sql.clone(),
+            ),
+            (
+                "Generated DDL, 2 of 2 (run after 1 of 2 is committed)".to_string(),
+                ddl_sql.to_string(),
+            ),
+        ],
+        None => vec![("Generated DDL".to_string(), ddl_sql.to_string())],
+    }
+}
+
+/// The text `migrate diff --output` writes: the scripts in order, each after
+/// the first marked as needing the ones before it committed.
+fn diff_file_text(scripts: &[(String, String)]) -> String {
+    let mut text = String::new();
+    for (n, (_, sql)) in scripts.iter().enumerate() {
+        if n > 0 {
+            text.push_str(&format!(
+                "\n-- ---- Part {} of {}: run in a transaction of its own, after part {n} is \
+                 committed ----\n\n",
+                n + 1,
+                scripts.len()
+            ));
+        }
+        text.push_str(sql);
+    }
+    text
 }
 
 /// Run `prax migrate rollback` - rollback the last applied migration, or
@@ -1277,6 +1378,26 @@ mod pg {
     pub use prax_migrate::postgres::PgMigrator;
     pub use prax_migrate::postgres::RollbackOptions;
 
+    /// Every id the configured schema's event log records an event for,
+    /// sorted (empty when there is no log).
+    pub async fn logged_ids(
+        config: &Config,
+        url: &str,
+    ) -> prax_migrate::MigrateResult<Vec<String>> {
+        use prax_migrate::MigrationEventStore;
+        let store = event_store(config, url).await?;
+        if !store.event_log_exists().await? {
+            return Ok(Vec::new());
+        }
+        let ids: std::collections::BTreeSet<String> = store
+            .get_all_events()
+            .await?
+            .into_iter()
+            .map(|e| e.migration_id)
+            .collect();
+        Ok(ids.into_iter().collect())
+    }
+
     /// The ids applied in the configured schema's event log, sorted, read
     /// without the migrations directory (empty when there is no log).
     pub async fn applied_ids(
@@ -1284,6 +1405,26 @@ mod pg {
         url: &str,
     ) -> prax_migrate::MigrateResult<Vec<String>> {
         use prax_migrate::MigrationHistoryRepository;
+        let store = event_store(config, url).await?;
+        if !store.event_log_exists().await? {
+            return Ok(Vec::new());
+        }
+        let mut ids: Vec<String> = store
+            .get_applied()
+            .await?
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// The configured schema's event log, on a pool of its own whose
+    /// statements follow the configured lock policy.
+    async fn event_store(
+        config: &Config,
+        url: &str,
+    ) -> prax_migrate::MigrateResult<prax_migrate::postgres::PgMigrationStore> {
         use prax_migrate::postgres::PgMigrationStore;
         let pg_config = prax_postgres::PgConfig::from_url(url).map_err(|e| {
             prax_migrate::MigrationError::Database(format!("invalid database url: {e}"))
@@ -1302,17 +1443,7 @@ mod pg {
         let store = PgMigrationStore::new(prax_postgres::PgEngine::new(pool))
             .with_schema(migrate_schema(config))
             .with_lock_retry(policy);
-        if !store.event_log_exists().await? {
-            return Ok(Vec::new());
-        }
-        let mut ids: Vec<String> = store
-            .get_applied()
-            .await?
-            .into_iter()
-            .map(|r| r.id)
-            .collect();
-        ids.sort();
-        Ok(ids)
+        Ok(store)
     }
 
     /// Roll back (see `PgMigrator::rollback_last_with` and `rollback_to`).
@@ -1392,6 +1523,12 @@ mod pg {
 
     pub async fn applied_ids(_: &Config, _: &str) -> prax_migrate::MigrateResult<Vec<String>> {
         unreachable!("require_postgres refuses a build without the `postgres` feature")
+    }
+
+    /// Without PostgreSQL support there is no event log to read; `dev`
+    /// stops before writing anything when a URL is configured.
+    pub async fn logged_ids(_: &Config, _: &str) -> prax_migrate::MigrateResult<Vec<String>> {
+        Ok(Vec::new())
     }
 
     impl Unsupported {
@@ -1476,6 +1613,7 @@ fn create_migration(
     name: &str,
     sql: &str,
     down_sql: Option<&str>,
+    reserved: &[String],
 ) -> CliResult<PathBuf> {
     create_migration_at(
         migrations_dir,
@@ -1483,50 +1621,68 @@ fn create_migration(
         sql,
         down_sql,
         time::OffsetDateTime::now_utc(),
+        reserved,
     )
 }
 
-/// The manifest of a migration whose enum values are committed before its
-/// `up.sql`.
-const ENUM_VALUES_MANIFEST: &str = "# Generated by Prax: the enum values are committed before \
-the statements that may use them.\n\n[[steps]]\nsql = \"enum_values.sql\"\n\n[[steps]]\nsql = \"up.sql\"\n";
-
-/// Write `generated` as migration `name`: `up.sql` (and `down.sql`), or,
-/// when its enum values are a step of their own, `enum_values.sql` and
-/// `up.sql` run in that order by a `migration.toml`.
-fn write_generated_migration(
+/// Write `generated` (whose text is `sql`) as new migrations in
+/// `migrations_dir`, avoiding the ids in `reserved`: when its enum values
+/// are a migration of their own, `<name>_enum_values` first (the next
+/// migration may use them, so they are committed before it), then the rest
+/// as `name`. Returns each directory with its SQL, in apply order.
+fn write_generated_migrations(
     migrations_dir: &Path,
     name: &str,
     generated: &GeneratedMigration,
     sql: &str,
-) -> CliResult<PathBuf> {
-    let Some(step) = &generated.enum_values_step else {
-        return create_migration(migrations_dir, name, sql, generated.down_sql.as_deref());
-    };
-    let path = create_migration(
+    reserved: &[String],
+) -> CliResult<Vec<(PathBuf, String)>> {
+    let mut written = Vec::new();
+    if let Some(values) = &generated.enum_values_first {
+        let path = create_migration(
+            migrations_dir,
+            &format!("{name}_enum_values"),
+            &values.sql,
+            None,
+            reserved,
+        )?;
+        written.push((path, values.sql.clone()));
+    }
+    match create_migration(
         migrations_dir,
         name,
-        &step.up,
+        sql,
         generated.down_sql.as_deref(),
-    )?;
-    std::fs::write(path.join("enum_values.sql"), &step.enum_values)?;
-    std::fs::write(path.join("migration.toml"), ENUM_VALUES_MANIFEST)?;
-    Ok(path)
+        reserved,
+    ) {
+        Ok(path) => written.push((path, sql.to_string())),
+        Err(e) => {
+            // Never leave the enum values migration without the rest.
+            for (path, _) in &written {
+                let _ = std::fs::remove_dir_all(path);
+            }
+            return Err(e);
+        }
+    }
+    Ok(written)
 }
 
 /// Write migration `name` as `<timestamp>_<name>/up.sql` (and `down.sql`),
-/// the timestamp being `now`, or the first later second no existing
-/// directory's id uses, so two runs in one second never share an id. An
-/// existing directory is never overwritten.
+/// the timestamp being `now`, or the first later second that no existing
+/// directory's id and no id in `reserved` (the ids the event log records)
+/// uses, so two runs in one second never share an id, and a new migration
+/// never inherits a removed one's events. An existing directory is never
+/// overwritten.
 fn create_migration_at(
     migrations_dir: &Path,
     name: &str,
     sql: &str,
     down_sql: Option<&str>,
     now: time::OffsetDateTime,
+    reserved: &[String],
 ) -> CliResult<PathBuf> {
     std::fs::create_dir_all(migrations_dir)?;
-    let mut taken = std::collections::HashSet::new();
+    let mut taken: std::collections::HashSet<String> = reserved.iter().cloned().collect();
     for entry in std::fs::read_dir(migrations_dir)? {
         let entry = entry?;
         if entry.path().is_dir() {
@@ -1884,23 +2040,31 @@ pub struct GeneratedMigration {
     /// Warnings raised while generating the migration.
     pub warnings: Vec<String>,
     /// PostgreSQL: when the migration adds enum values and does more, the
-    /// migration as two steps (the `ADD VALUE`s committed first), since
-    /// PostgreSQL refuses a value used in the transaction that added it
-    /// (55P04). `None` when one step will do.
-    pub enum_values_step: Option<EnumValuesStep>,
+    /// `ADD VALUE`s as a migration of their own, applied and committed
+    /// before this one, since PostgreSQL refuses a value used in the
+    /// transaction that added it (55P04). [`sql`](Self::sql),
+    /// [`down_sql`](Self::down_sql) and [`irreversible`](Self::irreversible)
+    /// then describe the rest. `None` when one migration will do.
+    pub enum_values_first: Option<EnumValuesMigration>,
 }
 
-/// A migration that adds enum values, split so the values are committed
-/// before the statements that may use them (a default, an index predicate).
+/// The enum values a migration adds, as a migration of their own, applied
+/// (and committed) before the statements that may use them (a default, an
+/// index predicate).
 #[doc(hidden)]
 #[derive(Debug, Clone)]
-pub struct EnumValuesStep {
-    /// The `ALTER TYPE ... ADD VALUE` statements (with a header): the
-    /// first step, `enum_values.sql`.
-    pub enum_values: String,
-    /// The migration text without them: the second step, `up.sql`.
-    pub up: String,
+pub struct EnumValuesMigration {
+    /// Its text: a header, then the `ALTER TYPE ... ADD VALUE` statements.
+    pub sql: String,
+    /// Its statements with no inverse: every `ADD VALUE` (PostgreSQL
+    /// cannot drop an enum label), so it has no `down.sql`.
+    pub irreversible: Vec<String>,
 }
+
+/// The header of an [`EnumValuesMigration`].
+const ENUM_VALUES_HEADER: &str = "-- Migration generated by Prax: enum values added.\n\
+-- Commit this before the next migration, which may use them: PostgreSQL refuses a new enum\n\
+-- value in the transaction that added it (55P04). Run it as a transaction of its own.\n";
 
 impl GeneratedMigration {
     /// The migration text to write or print, or `None` when `up` holds no
@@ -2206,14 +2370,26 @@ pub fn generate_migration_sql(
         ));
     }
     let mut warnings = prax_migrate::sequence_name_warnings(schema, Some(backend));
-    warnings.extend(migration.warnings);
+    warnings.extend(migration.warnings.iter().cloned());
     let warnings = one_line_safe(warnings);
-    let irreversible = one_line_safe(migration.irreversible);
+    let irreversible = one_line_safe(migration.irreversible.clone());
     push_comment_lines(&mut out, "WARNING: ", &warnings);
     push_comment_lines(&mut out, "SKIPPED (needs --allow-destructive): ", &skipped);
+    // Enum values added and used: the values are a migration of their own,
+    // and this one is the rest.
+    let (migration, irreversible, enum_values_first) = match split_enum_values(backend, &diff) {
+        Some((values, rest)) => {
+            let rest_irreversible = one_line_safe(rest.irreversible.clone());
+            let values = EnumValuesMigration {
+                sql: format!("{ENUM_VALUES_HEADER}\n{}\n", values.up.trim_end()),
+                irreversible: one_line_safe(values.irreversible),
+            };
+            (rest, rest_irreversible, Some(values))
+        }
+        None => (migration, irreversible, None),
+    };
     push_comment_lines(&mut out, "IRREVERSIBLE (no down.sql): ", &irreversible);
     out.push('\n');
-    let enum_values_step = split_enum_values(backend, &diff, &out);
     let up = migration.up.trim_end();
     out.push_str(up);
     if !up.is_empty() {
@@ -2233,20 +2409,19 @@ pub fn generate_migration_sql(
         irreversible,
         skipped,
         warnings,
-        enum_values_step,
+        enum_values_first,
     })
 }
 
-/// The `ADD VALUE`s of a PostgreSQL migration as a step of their own, and
-/// the rest of the migration (after `header`), when it adds enum values and
-/// has other statements: PostgreSQL refuses a new enum value used in the
-/// transaction that added it (55P04), and every transactional step runs in
-/// a transaction of its own. `None` otherwise.
+/// A PostgreSQL migration that adds enum values and does more, as two
+/// migrations: the `ADD VALUE`s, then the rest (with its own down). `None`
+/// otherwise. PostgreSQL refuses a new enum value used in the transaction
+/// that added it (55P04), and every migration commits on its own, so the
+/// values are committed before anything uses them.
 fn split_enum_values(
     backend: prax_migrate::SqlBackend,
     diff: &prax_migrate::SchemaDiff,
-    header: &str,
-) -> Option<EnumValuesStep> {
+) -> Option<(prax_migrate::MigrationSql, prax_migrate::MigrationSql)> {
     use prax_migrate::{EnumAlterDiff, SchemaDiff, SqlBackend, SqlDialect};
 
     if backend != SqlBackend::Postgres {
@@ -2272,24 +2447,15 @@ fn split_enum_values(
     rest.alter_enums
         .retain(|a| !a.rename_values.is_empty() || !a.remove_values.is_empty());
     let dialect = SqlDialect::for_backend(backend);
-    let rest_up = dialect.generate_migration(&rest).up;
-    let rest_up = rest_up.trim_end();
-    if rest_up.is_empty() {
+    let rest = dialect.generate_migration(&rest);
+    if rest.up.trim().is_empty() {
         return None;
     }
-    let values = dialect
-        .generate_migration(&SchemaDiff {
-            alter_enums: added,
-            ..Default::default()
-        })
-        .up;
-    Some(EnumValuesStep {
-        enum_values: format!(
-            "-- Enum values added by Prax, committed before up.sql (which may use them)\n\n{}\n",
-            values.trim_end()
-        ),
-        up: format!("{header}{rest_up}\n"),
-    })
+    let values = dialect.generate_migration(&SchemaDiff {
+        alter_enums: added,
+        ..Default::default()
+    });
+    Some((values, rest))
 }
 
 /// Remove every destructive operation from a `SchemaDiff` in place, leaving
@@ -3372,10 +3538,12 @@ mod tests {
     }
 
     /// A migration that adds an enum value and uses it has the `ADD VALUE`
-    /// as a step of its own, ahead of the rest; one that only adds values
-    /// is one step. The down is unaffected: an added value is irreversible.
+    /// as a migration of its own, ahead of the rest, which keeps its own
+    /// down; one that only adds values is one migration. `migrate diff`
+    /// prints them as two scripts, saying the first must be committed
+    /// before the second runs, and writes them so to `--output`.
     #[test]
-    fn added_enum_values_are_a_step_of_their_own() {
+    fn added_enum_values_are_a_migration_of_their_own() {
         let validated = |s: &str| prax_schema::validate_schema(s).expect("schema validates");
         let source =
             validated("enum Role { USER ADMIN }\nmodel M {\n  id Int @id\n  role Role\n}\n");
@@ -3386,35 +3554,113 @@ mod tests {
         let generated =
             generate_migration_sql(&target, Some(source.clone().into()), &pg_config(), false)
                 .unwrap();
-        let step = generated
-            .enum_values_step
+        let values = generated
+            .enum_values_first
             .as_ref()
             .unwrap_or_else(|| panic!("{}", generated.sql));
         assert!(
-            step.enum_values
+            values
+                .sql
                 .contains("ALTER TYPE \"Role\" ADD VALUE IF NOT EXISTS 'MEMBER';"),
             "{}",
-            step.enum_values
+            values.sql
+        );
+        assert!(values.sql.contains("Commit this before"), "{}", values.sql);
+        assert!(!values.irreversible.is_empty());
+        assert!(
+            !generated.sql.lines().any(|l| l.starts_with("ALTER TYPE")),
+            "{}",
+            generated.sql
         );
         assert!(
-            !step.up.lines().any(|l| l.starts_with("ALTER TYPE")),
+            generated.sql.contains("SET DEFAULT 'MEMBER'"),
             "{}",
-            step.up
+            generated.sql
         );
-        assert!(step.up.contains("SET DEFAULT 'MEMBER'"), "{}", step.up);
         assert!(
-            step.up.starts_with("-- Migration generated by Prax"),
+            generated.sql.starts_with("-- Migration generated by Prax"),
             "{}",
-            step.up
+            generated.sql
         );
-        assert!(generated.down_sql.is_none());
-        assert!(!generated.irreversible.is_empty());
+        // The rest is reversible on its own.
+        assert!(
+            generated.irreversible.is_empty(),
+            "{:?}",
+            generated.irreversible
+        );
+        assert!(
+            generated
+                .down_sql
+                .as_deref()
+                .is_some_and(|d| d.contains("DROP DEFAULT")),
+            "{:?}",
+            generated.down_sql
+        );
+
+        let scripts = diff_scripts(&generated, generated.statements_sql().unwrap());
+        assert_eq!(scripts.len(), 2);
+        assert!(scripts[0].0.contains("1 of 2") && scripts[0].0.contains("commit"));
+        assert_eq!(scripts[0].1, values.sql);
+        assert!(scripts[1].0.contains("2 of 2"));
+        let file = diff_file_text(&scripts);
+        let part2 = file.find("Part 2 of 2").unwrap();
+        assert!(file.find("ADD VALUE").unwrap() < part2, "{file}");
+        assert!(file.find("SET DEFAULT 'MEMBER'").unwrap() > part2, "{file}");
 
         let only_values =
             validated("enum Role { USER ADMIN MEMBER }\nmodel M {\n  id Int @id\n  role Role\n}\n");
         let generated =
             generate_migration_sql(&only_values, Some(source.into()), &pg_config(), false).unwrap();
-        assert!(generated.enum_values_step.is_none());
+        assert!(generated.enum_values_first.is_none());
+        assert_eq!(
+            diff_scripts(&generated, generated.statements_sql().unwrap()).len(),
+            1
+        );
+    }
+
+    /// `dev` writes the enum values migration first, then the rest, each in
+    /// a directory of its own.
+    #[test]
+    fn dev_writes_enum_values_and_the_rest_as_two_migrations() {
+        let validated = |s: &str| prax_schema::validate_schema(s).expect("schema validates");
+        let source =
+            validated("enum Role { USER ADMIN }\nmodel M {\n  id Int @id\n  role Role\n}\n");
+        let target = validated(
+            "enum Role { USER ADMIN MEMBER }\n\
+             model M {\n  id Int @id\n  role Role @default(MEMBER)\n}\n",
+        );
+        let generated =
+            generate_migration_sql(&target, Some(source.into()), &pg_config(), false).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let written = write_generated_migrations(
+            dir.path(),
+            "member",
+            &generated,
+            generated.statements_sql().unwrap(),
+            &[],
+        )
+        .unwrap();
+        let names: Vec<String> = written.iter().map(|(p, _)| display_dir_name(p)).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names[0].ends_with("_member_enum_values"), "{names:?}");
+        assert!(names[1].ends_with("_member"), "{names:?}");
+        assert!(names[0] < names[1], "{names:?}");
+        let first = &written[0].0;
+        assert!(!first.join("migration.toml").exists());
+        assert!(!first.join("enum_values.sql").exists());
+        assert!(!first.join("down.sql").exists());
+        assert!(
+            std::fs::read_to_string(first.join("up.sql"))
+                .unwrap()
+                .contains("ADD VALUE IF NOT EXISTS 'MEMBER'")
+        );
+        let second = &written[1].0;
+        let up = std::fs::read_to_string(second.join("up.sql")).unwrap();
+        assert!(
+            !up.contains("ADD VALUE") && up.contains("SET DEFAULT 'MEMBER'"),
+            "{up}"
+        );
+        assert!(second.join("down.sql").exists());
     }
 
     /// Replacing an enum variant (`ADMIN` with `OWNER`) adds the new value
@@ -3750,9 +3996,9 @@ mod tests {
     fn create_migration_never_reuses_an_id_or_overwrites() {
         let dir = tempfile::tempdir().unwrap();
         let now = time::macros::datetime!(2026-01-02 03:04:05 UTC);
-        let first = create_migration_at(dir.path(), "init", "SELECT 1;", None, now).unwrap();
-        let same = create_migration_at(dir.path(), "init", "SELECT 2;", None, now).unwrap();
-        let other = create_migration_at(dir.path(), "other", "SELECT 3;", None, now).unwrap();
+        let first = create_migration_at(dir.path(), "init", "SELECT 1;", None, now, &[]).unwrap();
+        let same = create_migration_at(dir.path(), "init", "SELECT 2;", None, now, &[]).unwrap();
+        let other = create_migration_at(dir.path(), "other", "SELECT 3;", None, now, &[]).unwrap();
         let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
         assert_eq!(name(&first), "20260102030405_init");
         assert_eq!(name(&same), "20260102030406_init");
@@ -3763,8 +4009,23 @@ mod tests {
         );
         // An id taken by a directory of any name is skipped too.
         std::fs::create_dir(dir.path().join("20260102030408_manual")).unwrap();
-        let next = create_migration_at(dir.path(), "x", "SELECT 4;", None, now).unwrap();
+        let next = create_migration_at(dir.path(), "x", "SELECT 4;", None, now, &[]).unwrap();
         assert_eq!(name(&next), "20260102030409_x");
+    }
+
+    /// An id the event log records (a migration removed from disk after it
+    /// failed, or one applied from another checkout) is never reused.
+    #[test]
+    fn create_migration_avoids_ids_in_the_event_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = time::macros::datetime!(2026-01-02 03:04:05 UTC);
+        let reserved = ["20260102030405".to_string(), "20260102030406".to_string()];
+        let path =
+            create_migration_at(dir.path(), "init", "SELECT 1;", None, now, &reserved).unwrap();
+        assert_eq!(
+            path.file_name().unwrap().to_string_lossy(),
+            "20260102030407_init"
+        );
     }
 
     #[test]
@@ -3775,6 +4036,7 @@ mod tests {
             "init",
             "CREATE TABLE t();",
             Some("DROP TABLE t;"),
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -3787,7 +4049,7 @@ mod tests {
         );
         assert!(!path.join("migration.sql").exists());
 
-        let path = create_migration(dir.path(), "other", "SELECT 1;", None).unwrap();
+        let path = create_migration(dir.path(), "other", "SELECT 1;", None, &[]).unwrap();
         assert!(path.join("up.sql").exists());
         assert!(!path.join("down.sql").exists());
     }

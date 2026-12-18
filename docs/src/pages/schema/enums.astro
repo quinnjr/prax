@@ -312,7 +312,12 @@ enum Role {
           nothing, while a row still holds the value (the error names the value, table and
           column). A view, function or domain using the type stops it too: change those first.
           A new value used in the same
-          migration (a default, an index predicate) is committed first, as a step of its own.
+          migration (a default, an index predicate) is committed first: <code>prax migrate dev</code>
+          writes the <code>ADD VALUE</code>s as a migration of their own
+          (<code>&lt;timestamp&gt;_&lt;name&gt;_enum_values</code>) and the rest as the next one. If
+          the rest fails, the enum values migration stays applied and on disk, the rest is removed,
+          and the next <code>dev</code> generates only the rest. <code>prax migrate diff</code>
+          prints the two as separate scripts, the first to be committed before the second runs.
           The enum itself is matched by its database name (<code>&#64;&#64;map</code>).
         </p>
       </section>
