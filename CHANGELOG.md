@@ -638,6 +638,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: removing a value from an enum that is a partition key (of a
+  table or a sub-partitioned partition, a key column or expression) stops
+  before changing anything with `enum X is the partition key of table T;
+  values cannot be removed automatically…`, instead of PostgreSQL's
+  `cannot alter column … because it is part of the partition key`. The
+  enums page also says a partitioned table's indexes are rebuilt (each
+  partition's under the name PostgreSQL chooses, an `ON ONLY` one complete).
 - **migrate**: a database error is stated once: the driver's restatement
   (`…: db error: ERROR: <the same message>`) is dropped (a hint or detail
   it adds is kept), and the event log's lock error no longer nests a second

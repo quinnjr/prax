@@ -606,7 +606,9 @@ impl PostgresSqlGenerator {
 
     /// Remove `alter.remove_values` from enum `alter.name` by recreating
     /// the type, as one `DO` block (one statement, so it commits or fails
-    /// whole with its migration):
+    /// whole with its migration). A partition key of the type (or of an
+    /// array of it) stops it first, naming the enum and the table:
+    /// PostgreSQL cannot change a partition key's type. Otherwise:
     ///
     /// 1. every column of the type (or an array of it) is checked for rows
     ///    holding a removed value; one found raises an exception naming
@@ -689,6 +691,25 @@ BEGIN
         WHERE e.enumtypid = old_type AND NOT (e.enumlabel::text = ANY (removed));
     IF labels IS NULL THEN
         RAISE EXCEPTION 'cannot remove every value of enum %', old_type::regtype;
+    END IF;
+    -- A partition key's type cannot change (a column of the key, or one an
+    -- expression of the key uses): refuse up front, by name.
+    SELECT p.partrelid::regclass::text INTO found_value
+        FROM pg_partitioned_table p
+        WHERE EXISTS (SELECT 1 FROM pg_attribute a
+                WHERE a.attrelid = p.partrelid AND a.attnum > 0
+                  AND a.attnum = ANY (p.partattrs::int2[])
+                  AND a.atttypid IN (old_type, old_array))
+           OR EXISTS (SELECT 1 FROM pg_depend d
+                WHERE d.classid = 'pg_class'::regclass AND d.objid = p.partrelid
+                  AND d.objsubid = 0 AND d.refclassid = 'pg_type'::regclass
+                  AND d.refobjid IN (old_type, old_array))
+        ORDER BY 1
+        LIMIT 1;
+    IF found_value IS NOT NULL THEN
+        RAISE EXCEPTION 'enum % is the partition key of table %; values cannot be removed automatically: PostgreSQL cannot change the type of a partition key',
+            type_display, found_value
+            USING HINT = 'Nothing was changed. Keep the value in the schema, or recreate the table with another partition key and move its rows by hand.';
     END IF;
     FOR dep IN
         SELECT DISTINCT d.classid, d.objid, d.objsubid, d.refobjid

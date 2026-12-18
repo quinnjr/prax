@@ -224,3 +224,46 @@ async fn a_definition_naming_a_removed_value_is_named() {
     assert_eq!(labels(&c, "mood").await, ["ok", "meh"]);
     assert_eq!(labels(&c, "moodier").await, ["bad"]);
 }
+
+/// A value cannot be removed from an enum that is a partition key (of a
+/// table, or of a sub-partitioned partition): PostgreSQL cannot change a
+/// partition key column's type. The removal refuses up front, naming the
+/// enum and the table, and nothing changes.
+#[tokio::test]
+async fn an_enum_partition_key_is_refused_by_name() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let (c, _schema, _guard) = schema_client(&url).await;
+    c.batch_execute(
+        "CREATE TYPE mood AS ENUM ('ok', 'meh', 'bad'); \
+         CREATE TABLE ev (id int NOT NULL, status mood NOT NULL) PARTITION BY LIST (status); \
+         CREATE TABLE ev_ok PARTITION OF ev FOR VALUES IN ('ok'); \
+         CREATE TABLE ev_rest PARTITION OF ev FOR VALUES IN ('meh', 'bad'); \
+         CREATE TYPE tone AS ENUM ('hi', 'lo'); \
+         CREATE TABLE log (at date NOT NULL, t tone NOT NULL) PARTITION BY RANGE (at); \
+         CREATE TABLE log_2024 PARTITION OF log FOR VALUES FROM ('2024-01-01') TO ('2025-01-01') \
+             PARTITION BY LIST (t); \
+         CREATE TABLE log_2024_all PARTITION OF log_2024 DEFAULT;",
+    )
+    .await
+    .unwrap();
+    for (name, value, table) in [("mood", "bad", "ev"), ("tone", "lo", "log_2024")] {
+        let up = removal(name, &[value]);
+        let err = c
+            .batch_execute(&up)
+            .await
+            .expect_err("a partition key's enum is not changed");
+        let message = db_message(&err);
+        assert!(
+            message.contains(&format!(
+                "enum {name} is the partition key of table {table}; values cannot be removed \
+                 automatically"
+            )),
+            "{message}"
+        );
+        assert!(message.contains("Nothing was changed"), "{message}");
+    }
+    assert_eq!(labels(&c, "mood").await, ["ok", "meh", "bad"]);
+    assert_eq!(labels(&c, "tone").await, ["hi", "lo"]);
+}

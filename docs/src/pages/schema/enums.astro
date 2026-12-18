@@ -332,8 +332,16 @@ enum Role {
           nothing, while a row still holds the value (the error names the value, table and
           column). A view, function or domain using the type stops it too: change those first,
           as does a default, check constraint or index naming the removed value (the error names
-          it and the value). A partitioned table's indexes are recreated on every partition, and
-          a TimescaleDB hypertable's on every chunk; an index made on one chunk alone stops it.
+          it and the value). An index of a partitioned table naming the type is dropped and
+          rebuilt on the table and every partition (a large table's rebuild takes time, under
+          the migration's lock); each partition's index comes back under the name PostgreSQL
+          chooses for it, not the name it had, and an index made <code>ON ONLY</code> the parent
+          (left invalid on purpose, to attach partitions' indexes later) comes back complete
+          and valid, on every partition. A TimescaleDB hypertable's indexes are recreated on
+          every chunk; an index made on one chunk alone stops it. An enum that is a partition
+          key (a column of the key, or used by a key expression) cannot lose a value: PostgreSQL
+          cannot change a partition key's type, so the removal stops before changing anything,
+          naming the enum and the table; keep the value, or recreate the table with another key.
           A new value used in the same
           migration (a default, an index predicate) is committed first: <code>prax migrate dev</code>
           writes the <code>ADD VALUE</code>s as a migration of their own
