@@ -642,7 +642,7 @@ pub(crate) fn view_drop_order<'a>(
 
 /// The note a migration recreating views carries before it drops them.
 const VIEW_STATE_NOTE: &str = "-- Recreated views keep their privileges (column ones too), owner, \
-options, column comments and triggers: each is captured just before the view is dropped and set \
+options, comments, column defaults, rules and triggers: each is captured just before the view is dropped and set \
 again once it is created, in the database the migration runs on.";
 
 /// Whether changing a column from integer type `old` to `new` widens it
@@ -770,6 +770,14 @@ impl PostgresSqlGenerator {
         // down the same way.
         if !diff.alter_views.is_empty() {
             up.push(VIEW_STATE_NOTE.to_string());
+        }
+        // Last in the down, once every previous form is created.
+        if diff
+            .alter_views
+            .iter()
+            .any(|v| v.previous.as_ref().is_some_and(|p| p.is_materialized))
+        {
+            down.undo(self.restore_view_population());
         }
         for name in view_drop_order(&view_drops, &diff.view_dependencies) {
             let drop = self.drop_view_of_either_kind(name);
@@ -943,7 +951,7 @@ impl PostgresSqlGenerator {
         for &i in &view_order {
             let view = new_views[i];
             if i < diff.create_views.len() {
-                up.push(self.create_view(view));
+                up.push(self.create_view(view, false));
                 for index in &view.indexes {
                     up.push(self.create_index(index));
                 }
@@ -959,6 +967,9 @@ impl PostgresSqlGenerator {
                 }
             }
         }
+        if diff.alter_views.iter().any(|v| v.is_materialized) {
+            up.push(self.restore_view_population());
+        }
         // A view whose definition is the schema's gets only its record
         // written again. The down records it too: the definition is the
         // same before and after, and a migration with nothing to undo
@@ -969,7 +980,7 @@ impl PostgresSqlGenerator {
             } else {
                 "VIEW"
             };
-            let record = self.record_view(view, kind);
+            let record = self.record_view(view, kind, false);
             down.undo(record.clone());
             up.push(record);
         }
@@ -2139,9 +2150,9 @@ END
 
     /// Generate CREATE VIEW statement, followed by the `COMMENT` recording
     /// its SQL as written and PostgreSQL's definition of it (see
-    /// [`VIEW_RECORD_MARKER`]) after the view's comment text that is not
-    /// prax's ([`ViewDiff::comment`]), if any.
-    fn create_view(&self, view: &ViewDiff) -> String {
+    /// [`VIEW_RECORD_MARKER`]), after the comment text the view had when
+    /// `recreated` (see [`Self::record_view`]).
+    fn create_view(&self, view: &ViewDiff, recreated: bool) -> String {
         let (kind, create) = if view.is_materialized {
             ("MATERIALIZED VIEW", "CREATE MATERIALIZED VIEW")
         } else {
@@ -2151,28 +2162,44 @@ END
             "{create} {name} AS\n{sql};\n\n{record}",
             name = crate::timescale::quote_ident(&view.view_name),
             sql = view.sql_query,
-            record = self.record_view(view, kind),
+            record = self.record_view(view, kind, recreated),
         )
     }
 
-    /// The `COMMENT ON {kind}` of a view just created: its comment text
-    /// that is not prax's, then prax's record of its SQL and of
+    /// The `COMMENT ON {kind}` of an existing view: the text of its
+    /// comment that is not prax's, read in the database the migration runs
+    /// on (the comment it has, or, when `recreated`, the one it had:
+    /// [`Self::capture_view_state`]) as [`parse_view_comment`] reads it,
+    /// then prax's record of its SQL and of
     /// PostgreSQL's definition (read in the database, as the view now is,
     /// with only `pg_catalog` searched: every other name qualified, so it
     /// reads the same whatever the connection's `search_path`).
-    fn record_view(&self, view: &ViewDiff, kind: &str) -> String {
-        use crate::timescale::{quote_literal, regclass_literal};
+    fn record_view(&self, view: &ViewDiff, kind: &str, recreated: bool) -> String {
+        use crate::timescale::{quote_ident, quote_literal, regclass_literal};
+        let comment = if recreated {
+            format!(
+                "(SELECT s.statement FROM pg_temp.prax_view_state s WHERE s.relation = {} \
+                 AND s.position = 0)",
+                quote_literal(&quote_ident(&view.view_name))
+            )
+        } else {
+            "obj_description(rel, 'pg_class')".to_string()
+        };
         format!(
             "DO $prax_view$ DECLARE rel regclass := {name}::regclass; \
-             path text := current_setting('search_path'); viewdef text; BEGIN \
+             path text := current_setting('search_path'); viewdef text; \
+             note text := {comment}; BEGIN \
              PERFORM set_config('search_path', 'pg_catalog', true); \
              viewdef := pg_get_viewdef(rel); \
              PERFORM set_config('search_path', path, true); \
-             EXECUTE format('COMMENT ON {kind} %s IS %L', rel, {prefix} \
+             note := CASE WHEN note ~ E'^prax:view:v[12]\\n' THEN NULL \
+             ELSE nullif(coalesce(substring(note from E'^(.*)\\n{marker}\\n'), note), '') END; \
+             EXECUTE format('COMMENT ON {kind} %s IS %L', rel, \
+             coalesce(note || E'\\n', '') || E'{marker}\\n' \
              || json_build_object('sql', {sql}::text, 'viewdef', viewdef)::text); \
              END $prax_view$;",
             name = regclass_literal(&view.view_name),
-            prefix = quote_literal(&view_comment_prefix(view.comment.as_deref())),
+            marker = VIEW_RECORD_MARKER,
             sql = quote_literal(&view.sql_query),
         )
     }
@@ -2195,7 +2222,7 @@ END
     /// then what was set on it in the database (captured before the drop
     /// by [`Self::capture_view_state`]).
     fn recreate_view(&self, view: &ViewDiff) -> String {
-        let mut stmts = vec![self.create_view(view)];
+        let mut stmts = vec![self.create_view(view, true)];
         stmts.extend(view.indexes.iter().map(|i| self.create_index(i)));
         stmts.push(self.restore_view_state(&view.view_name));
         stmts.join("\n\n")
@@ -2204,11 +2231,14 @@ END
     /// Capture what is set on view `name` in the database (if it exists)
     /// into `pg_temp.prax_view_state` (dropped at commit), as the
     /// statements that set it again, in order: its options, column
-    /// comments and triggers (`pg_get_triggerdef`: `INSTEAD OF` ones),
-    /// its owner, then its privileges (when not the defaults: every one
-    /// revoked from the owner, then each granted, the owner's too) and its
-    /// columns'. A grant is made again by the owner (its first grantor is
-    /// not kept).
+    /// defaults, statistics targets and comments, its rules (but its own,
+    /// `_RETURN`) and triggers (`pg_get_triggerdef`: `INSTEAD OF` ones),
+    /// its owner, then its privileges (the owner's too; whether any was
+    /// recorded is position 5) and its columns', and, for a materialized
+    /// view without data, that it has none (position 9:
+    /// [`Self::restore_view_population`]). Position 0 is its comment, as
+    /// text ([`Self::record_view`]). A grant is made again by the owner
+    /// (its first grantor is not kept).
     fn capture_view_state(&self, name: &str) -> String {
         use crate::timescale::{quote_ident, quote_literal};
         let rel = quote_literal(&quote_ident(name));
@@ -2222,16 +2252,29 @@ END
              DELETE FROM pg_temp.prax_view_state WHERE relation = {rel};\n\
              INSERT INTO pg_temp.prax_view_state (relation, relkind, position, column_name, statement)\n\
              SELECT {rel}, s.relkind, s.position, s.column_name, s.statement FROM (\n\
-             SELECT c.relkind, 1 AS position, NULL::text AS column_name, \
+             SELECT NULL::\"char\" AS relkind, 0 AS position, NULL::text AS column_name, \
+             obj_description(to_regclass({rel}), 'pg_class') AS statement \
+             WHERE obj_description(to_regclass({rel}), 'pg_class') IS NOT NULL\n\
+             UNION ALL SELECT c.relkind, 1, NULL, \
              format('ALTER TABLE %s SET (%s)', {rel}, (SELECT string_agg(format('%I = %L', \
              o.option_name, o.option_value), ', ') FROM pg_options_to_table(c.reloptions) o)) \
-             AS statement FROM pg_class c WHERE c.oid = to_regclass({rel}) \
+             FROM pg_class c WHERE c.oid = to_regclass({rel}) \
              AND c.reloptions IS NOT NULL\n\
+             UNION ALL SELECT 'v', 1, a.attname::text, \
+             format('ALTER TABLE %s ALTER COLUMN %I SET DEFAULT %s', {rel}, a.attname, \
+             pg_get_expr(d.adbin, d.adrelid)) FROM pg_attrdef d JOIN pg_attribute a \
+             ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE d.adrelid = to_regclass({rel})\n\
+             UNION ALL SELECT 'm', 1, a.attname::text, \
+             format('ALTER TABLE %s ALTER COLUMN %I SET STATISTICS %s', {rel}, a.attname, \
+             a.attstattarget) FROM pg_attribute a WHERE a.attrelid = to_regclass({rel}) \
+             AND a.attnum > 0 AND NOT a.attisdropped AND a.attstattarget >= 0\n\
              UNION ALL SELECT NULL, 2, a.attname::text, format('COMMENT ON COLUMN %s.%I IS %L', \
              {rel}, a.attname, d.description) FROM pg_class c JOIN pg_attribute a \
              ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped JOIN pg_description d \
              ON d.objoid = c.oid AND d.classoid = 'pg_class'::regclass AND d.objsubid = a.attnum \
              WHERE c.oid = to_regclass({rel})\n\
+             UNION ALL SELECT 'v', 3, NULL, pg_get_ruledef(w.oid) FROM pg_rewrite w \
+             WHERE w.ev_class = to_regclass({rel}) AND w.rulename <> '_RETURN'\n\
              UNION ALL SELECT 'v', 3, NULL, pg_get_triggerdef(t.oid) FROM pg_trigger t \
              WHERE t.tgrelid = to_regclass({rel}) AND NOT t.tgisinternal\n\
              UNION ALL SELECT NULL, 4, NULL, format('ALTER TABLE %s OWNER TO %I', {rel}, \
@@ -2240,12 +2283,16 @@ END
              pg_get_userbyid(c.relowner)) FROM pg_class c WHERE c.oid = to_regclass({rel}) \
              AND c.relacl IS NOT NULL\n\
              UNION ALL SELECT NULL, 6, NULL, format('GRANT %s ON %s TO %s%s', g.privilege_type, \
-             {rel}, {grantee}, {option}) FROM pg_class c, aclexplode(c.relacl) g \
+             {rel}, {grantee}, {option}) FROM pg_class c, \
+             aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) g \
              WHERE c.oid = to_regclass({rel})\n\
              UNION ALL SELECT NULL, 7, a.attname::text, format('GRANT %s (%I) ON %s TO %s%s', \
              g.privilege_type, a.attname, {rel}, {grantee}, {option}) FROM pg_class c \
              JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped, \
              aclexplode(a.attacl) g WHERE c.oid = to_regclass({rel})\n\
+             UNION ALL SELECT 'm', 9, NULL, format('REFRESH MATERIALIZED VIEW %s WITH NO DATA', \
+             {rel}) FROM pg_class c WHERE c.oid = to_regclass({rel}) AND c.relkind = 'm' \
+             AND NOT c.relispopulated\n\
              ) s;"
         )
     }
@@ -2254,31 +2301,56 @@ END
     /// [`Self::capture_view_state`] captured: in order, each statement
     /// that still applies (an option of the kind of view it now is, a
     /// trigger on a view, a column's comment or privileges on a column it
-    /// still has).
+    /// still has). Its privileges are those captured alone: what the
+    /// schema's default privileges granted on the new view is revoked
+    /// first. A view that had none recorded (the owner's defaults) and has
+    /// none now is left so.
     fn restore_view_state(&self, name: &str) -> String {
         use crate::timescale::{quote_ident, quote_literal};
         let rel = quote_literal(&quote_ident(name));
         format!(
-            "DO $prax_view_state$ DECLARE r record; BEGIN \
-             FOR r IN SELECT s.statement FROM pg_temp.prax_view_state s \
-             WHERE s.relation = {rel} \
+            "DO $prax_view_state$ DECLARE r record; g record; granted boolean; BEGIN \
+             FOR r IN SELECT s.statement, s.position FROM pg_temp.prax_view_state s \
+             WHERE s.relation = {rel} AND s.position BETWEEN 1 AND 7 \
              AND (s.relkind IS NULL OR s.relkind = (SELECT c.relkind FROM pg_class c \
              WHERE c.oid = {rel}::regclass)) \
              AND (s.column_name IS NULL OR EXISTS (SELECT 1 FROM pg_attribute a \
              WHERE a.attrelid = {rel}::regclass AND a.attname = s.column_name \
              AND NOT a.attisdropped)) \
-             ORDER BY s.position, s.statement LOOP EXECUTE r.statement; END LOOP; \
+             ORDER BY s.position, s.statement LOOP \
+             IF r.position >= 5 AND granted IS NULL THEN \
+             granted := EXISTS (SELECT 1 FROM pg_temp.prax_view_state s \
+             WHERE s.relation = {rel} AND s.position = 5) \
+             OR (SELECT c.relacl IS NOT NULL FROM pg_class c WHERE c.oid = {rel}::regclass); \
+             FOR g IN SELECT DISTINCT CASE WHEN a.grantee = 0 THEN 'PUBLIC' \
+             ELSE quote_ident(pg_get_userbyid(a.grantee)) END AS name \
+             FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = {rel}::regclass \
+             LOOP EXECUTE format('REVOKE ALL ON %s FROM %s', {rel}, g.name); END LOOP; \
+             END IF; \
+             IF r.position NOT IN (5, 6) OR granted THEN EXECUTE r.statement; END IF; END LOOP; \
              END $prax_view_state$;"
         )
+    }
+
+    /// Empty again the materialized views recreated that held no data
+    /// (`WITH NO DATA`), once every view is created: one reading them
+    /// could not be filled before.
+    fn restore_view_population(&self) -> String {
+        "DO $prax_view_state$ DECLARE r record; BEGIN \
+         FOR r IN SELECT s.statement FROM pg_temp.prax_view_state s WHERE s.position = 9 \
+         AND (SELECT c.relkind FROM pg_class c WHERE c.oid = to_regclass(s.relation)) = 'm' \
+         ORDER BY s.statement LOOP EXECUTE r.statement; END LOOP; END $prax_view_state$;"
+            .to_string()
     }
 
     /// DROP VIEW without CASCADE, for `down`: a dependant left behind fails
     /// the rollback instead of being dropped with the view.
     fn drop_view_restrict(&self, name: &str, is_materialized: bool) -> String {
+        let name = crate::timescale::quote_ident(name);
         if is_materialized {
-            format!("DROP MATERIALIZED VIEW IF EXISTS \"{}\";", name)
+            format!("DROP MATERIALIZED VIEW IF EXISTS {name};")
         } else {
-            format!("DROP VIEW IF EXISTS \"{}\";", name)
+            format!("DROP VIEW IF EXISTS {name};")
         }
     }
 
@@ -5621,7 +5693,7 @@ mod tests {
             ..Default::default()
         };
 
-        let sql = generator.create_view(&view);
+        let sql = generator.create_view(&view, false);
         assert!(sql.contains("CREATE OR REPLACE VIEW"));
         assert!(sql.contains("user_stats"));
         assert!(sql.contains("SELECT id"));
@@ -5641,7 +5713,7 @@ mod tests {
             ..Default::default()
         };
 
-        let sql = generator.create_view(&view);
+        let sql = generator.create_view(&view, false);
         assert!(sql.contains("CREATE MATERIALIZED VIEW"));
         assert!(sql.contains("user_stats"));
         assert!(!sql.contains("OR REPLACE")); // Materialized views don't support OR REPLACE
@@ -6964,10 +7036,14 @@ mod tests {
         assert!(
             sql.up.contains(
                 "DO $prax_view$ DECLARE rel regclass := '\"b_view\"'::regclass; path text := \
-                 current_setting('search_path'); viewdef text; BEGIN PERFORM \
+                 current_setting('search_path'); viewdef text; \
+                 note text := obj_description(rel, 'pg_class'); BEGIN PERFORM \
                  set_config('search_path', 'pg_catalog', true); viewdef := \
-                 pg_get_viewdef(rel); PERFORM set_config('search_path', path, true); EXECUTE \
-                 format('COMMENT ON VIEW %s IS %L', rel, 'prax:view:v2\n' || \
+                 pg_get_viewdef(rel); PERFORM set_config('search_path', path, true); \
+                 note := CASE WHEN note ~ E'^prax:view:v[12]\\n' THEN NULL \
+                 ELSE nullif(coalesce(substring(note from E'^(.*)\\nprax:view:v2\\n'), note), '') END; \
+                 EXECUTE format('COMMENT ON VIEW %s IS %L', rel, \
+                 coalesce(note || E'\\n', '') || E'prax:view:v2\\n' || \
                  json_build_object('sql', 'SELECT id FROM a_view'::text, 'viewdef', \
                  viewdef)::text); END $prax_view$;"
             ),
@@ -7024,7 +7100,6 @@ mod tests {
             view_name: "ids".to_string(),
             sql_query: "SELECT id FROM people".to_string(),
             is_materialized: true,
-            comment: Some("hand written".to_string()),
             ..Default::default()
         });
         let sql = PostgresSqlGenerator.generate(&diff);
@@ -7036,7 +7111,10 @@ mod tests {
         );
         assert!(
             sql.up.contains(
-                "format('COMMENT ON MATERIALIZED VIEW %s IS %L', rel, 'hand written\nprax:view:v2\n'"
+                "note text := obj_description(rel, 'pg_class'); BEGIN"
+            ) && sql.up.contains(
+                "format('COMMENT ON MATERIALIZED VIEW %s IS %L', rel, coalesce(note || E'\\n', '') \
+                 || E'prax:view:v2\\n' || json_build_object("
             ),
             "{}",
             sql.up
@@ -7140,7 +7218,7 @@ mod tests {
         assert!(capture < at("DROP VIEW IF EXISTS \"adults\""));
         assert!(
             at("CREATE OR REPLACE VIEW \"adults\" AS")
-                < at("FOR r IN SELECT s.statement FROM pg_temp.prax_view_state")
+                < at("FOR r IN SELECT s.statement, s.position FROM pg_temp.prax_view_state")
         );
         for needle in [
             "aclexplode(c.relacl)",
@@ -7160,7 +7238,7 @@ mod tests {
             "{up}"
         );
         assert_eq!(
-            up.matches("FOR r IN SELECT s.statement FROM pg_temp.prax_view_state")
+            up.matches("FOR r IN SELECT s.statement, s.position FROM pg_temp.prax_view_state")
                 .count(),
             1,
             "{up}"
@@ -7203,7 +7281,7 @@ mod tests {
         assert!(at("TYPE INTEGER") < at("CREATE OR REPLACE VIEW \"adults\" AS"));
         assert!(
             at("CREATE OR REPLACE VIEW \"adults\" AS")
-                < at("FOR r IN SELECT s.statement FROM pg_temp.prax_view_state")
+                < at("FOR r IN SELECT s.statement, s.position FROM pg_temp.prax_view_state")
         );
         // Without its previous form, the recreation has no down.
         let mut blind = diff.clone();
@@ -7292,21 +7370,21 @@ mod tests {
                 ..Default::default()
             }
         );
-        // Recreated with its text: the text comes first, as a literal.
+        // Recreated with its text: the one it had before it was dropped in
+        // the database the migration runs on, not one written into it.
         let mut diff = SchemaDiff::default();
         diff.alter_views.push(ViewDiff {
             name: "Totals".to_string(),
             view_name: "totals".to_string(),
             sql_query: "SELECT 1".to_string(),
             is_materialized: true,
-            comment: Some("it's ours".to_string()),
             ..Default::default()
         });
         let up = PostgresSqlGenerator.generate(&diff).up;
         assert!(
             up.contains(
-                "format('COMMENT ON MATERIALIZED VIEW %s IS %L', rel, \
-                 'it''s ours\nprax:view:v2\n' || json_build_object("
+                "note text := (SELECT s.statement FROM pg_temp.prax_view_state s \
+                 WHERE s.relation = '\"totals\"' AND s.position = 0); BEGIN"
             ),
             "{up}"
         );

@@ -35,8 +35,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   PostgreSQL generator drops views without `CASCADE`.
   `prax_query::introspection::ViewInfo` gains `dependencies`
   (`ViewDependencyInfo`).
-- **migrate**: `ViewDiff` derives `Default` and gains `comment` (the
-  view's comment text kept when it is recreated);
+- **migrate**: `ViewDiff` derives `Default` and gains `index_changes`
+  (the index changes of a materialized view kept in place,
+  `ViewDiff::keep`);
   `prax_migrate::sql::view_record`/`parse_view_record` are
   `view_comment`/`parse_view_comment` (`ViewComment`), the record format
   `prax:view:v2` (`prax:view:v1` records are still read).
@@ -690,16 +691,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ops:`.
 - **migrate**: a PostgreSQL view or materialized view a migration
   recreates keeps what was set on it in the database: its privileges
-  (column ones too), owner, options (`security_barrier`,
-  `security_invoker`, `check_option`, storage parameters), column comments
-  and `INSTEAD OF` triggers. The migration captures them just before the
+  (column ones too, and no other: what the schema's default privileges
+  grant on the new view is revoked), owner, options (`security_barrier`,
+  `security_invoker`, `check_option`, storage parameters), comments,
+  column defaults, rules and `INSTEAD OF` triggers; a materialized one its
+  statistics targets and that it holds no data (`WITH NO DATA`). The migration captures them just before the
   drop (into a temporary table dropped at commit) and sets them again after
   the view and its indexes are created, so each database it is deployed
   to keeps its own; a comment in the migration says so. They were lost.
 - **migrate**: views recreated around a column type change only it reaches
   are recreated by the down too (around the type change back, keeping
-  their privileges and settings) when the change is reversible, instead of
-  making the migration irreversible.
+  their privileges and settings, from the schema's SQL) when the change is
+  reversible, instead of making the migration irreversible. A rollback no
+  longer fails on a view whose name holds a quote.
+- **migrate/cli**: the index changes of a materialized view whose
+  recreation is held back are made in place instead of being held back
+  unmentioned.
 - **migrate/cli**: a declared view recreated only because a column type
   change reaches it is held back with that change when the change is held
   back (an undeclared view reading the column, without
@@ -714,7 +721,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   output keeping the old row type), and an undeclared one holds the
   retype back until `--allow-destructive`.
 - **migrate/cli**: removing an enum value under a view using the enum (a
-  column of the type, or a value of it in its SQL) no longer fails
+  column of the type or an array of it read in any way, the table's whole
+  row, or a value of it in its SQL) no longer fails
   (`cannot remove values from enum ...: column ... of view ... uses it`):
   a declared view, materialized or not, is dropped before the type is
   recreated and created again after; an undeclared one is dropped with

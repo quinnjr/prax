@@ -7622,6 +7622,351 @@ model Thing {
         drop(roles);
     }
 
+    /// The text of query `sql`'s one value, in the project schema.
+    async fn one_text(p: &Project, sql: &str) -> Option<String> {
+        let c = p.client().await;
+        c.batch_execute(&format!("SET search_path = \"{}\"", p.schema))
+            .await
+            .unwrap();
+        c.query_one(sql, &[]).await.unwrap().get(0)
+    }
+
+    /// `migrate dev` (destructive changes allowed when `destructive`)
+    /// succeeds.
+    fn dev_ok(p: &Project, name: &str, destructive: bool) {
+        let mut args = vec!["migrate", "dev", "--name", name, "--skip-seed"];
+        if destructive {
+            args.push("--allow-destructive");
+        }
+        p.prax(&args).assert().success();
+    }
+
+    /// A view recreated has the privileges it had, and no other: what the
+    /// schema's `ALTER DEFAULT PRIVILEGES` grants on the new view is
+    /// revoked, whether the view's privileges had been set (`REVOKE`) or
+    /// were the defaults of when it was created (none recorded).
+    #[tokio::test]
+    async fn a_recreated_view_gets_no_default_privileges() {
+        let Some(url) = e2e_url() else { return };
+        let roles = Roles::create(&url, 2).await;
+        let (kept, other) = (&roles.names[0], &roles.names[1]);
+        let p = Project::with_search_path(&url);
+        let views = format!(
+            "{}{}",
+            view_block("secrets", "", "SELECT id, age FROM people"),
+            view_block("plain", "", "SELECT id, age FROM people"),
+        );
+        p.schema_file(&people_schema("Int", "", &views));
+        dev_ok(&p, "init", false);
+        let c = p.client().await;
+        let s = &p.schema;
+        c.batch_execute(&format!(
+            "GRANT SELECT ON \"{s}\".secrets TO \"{kept}\";
+             ALTER DEFAULT PRIVILEGES IN SCHEMA \"{s}\"
+                 GRANT SELECT ON TABLES TO PUBLIC, \"{other}\";"
+        ))
+        .await
+        .unwrap();
+        let secrets = view_state(&c, s, "secrets").await;
+        p.schema_file(&people_schema("BigInt", "", &views));
+        dev_ok(&p, "bigger", false);
+        assert_eq!(view_state(&c, s, "secrets").await, secrets);
+        let plain = view_state(&c, s, "plain").await;
+        assert!(
+            plain[0].contains("=arwdDxt") && !plain[0].contains(','),
+            "only the owner's defaults: {plain:?}"
+        );
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(view_state(&c, s, "secrets").await, secrets);
+        drop(c);
+        p.teardown().await;
+        drop(roles);
+    }
+
+    /// A migrator that is no superuser (it owns the schema, and is a member
+    /// of another role owning a view) recreates both its own view and that
+    /// one, each with its owner and the privileges it had.
+    #[tokio::test]
+    async fn a_plain_role_recreates_views_with_their_owner_and_privileges() {
+        let Some(url) = e2e_url() else { return };
+        let roles = Roles::create(&url, 3).await;
+        let [migrator, owner, reader] = &roles.names[..] else {
+            unreachable!()
+        };
+        let p = Project::with_search_path(&url);
+        let s = &p.schema;
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "CREATE SCHEMA \"{s}\" AUTHORIZATION \"{migrator}\";
+             GRANT CREATE, USAGE ON SCHEMA \"{s}\" TO \"{owner}\";
+             GRANT \"{owner}\" TO \"{migrator}\";
+             ALTER DEFAULT PRIVILEGES FOR ROLE \"{migrator}\" IN SCHEMA \"{s}\"
+                 GRANT SELECT ON TABLES TO PUBLIC;"
+        ))
+        .await
+        .unwrap();
+        let toml = p.dir.path().join("prax.toml");
+        let config = fs::read_to_string(&toml).unwrap();
+        let path = format!("-csearch_path%3D{s}");
+        assert!(config.contains(&path), "{config}");
+        fs::write(
+            &toml,
+            config.replace(&path, &format!("{path}%20-crole%3D{migrator}")),
+        )
+        .unwrap();
+        let views = format!(
+            "{}{}",
+            view_block("mine", "", "SELECT id, age FROM people"),
+            view_block("theirs", "  @@materialized\n", "SELECT id, age FROM people"),
+        );
+        p.schema_file(&people_schema("Int", "", &views));
+        dev_ok(&p, "init", false);
+        c.batch_execute(&format!(
+            "REVOKE ALL ON \"{s}\".mine, \"{s}\".theirs FROM PUBLIC;
+             GRANT SELECT ON \"{s}\".mine, \"{s}\".theirs TO \"{reader}\";
+             GRANT SELECT ON \"{s}\".people TO \"{owner}\";
+             ALTER MATERIALIZED VIEW \"{s}\".theirs OWNER TO \"{owner}\";"
+        ))
+        .await
+        .unwrap();
+        let mine = view_state(&c, s, "mine").await;
+        let theirs = view_state(&c, s, "theirs").await;
+        assert_eq!((&mine[1], &theirs[1]), (migrator, owner));
+        p.schema_file(&people_schema("BigInt", "", &views));
+        dev_ok(&p, "bigger", false);
+        assert_eq!(column_type(&p, "people", "age").await, "bigint");
+        assert_eq!(view_state(&c, s, "mine").await, mine);
+        assert_eq!(view_state(&c, s, "theirs").await, theirs);
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(view_state(&c, s, "mine").await, mine);
+        assert_eq!(view_state(&c, s, "theirs").await, theirs);
+        drop(c);
+        p.teardown().await;
+        drop(roles);
+    }
+
+    /// Removing an enum value recreates every view reading a column of the
+    /// type, whether PostgreSQL records it using the type or only the
+    /// column (`IS NOT NULL`, a cast to text, `count`), an array of it, or
+    /// the table's whole row.
+    #[tokio::test]
+    async fn removing_an_enum_value_recreates_every_view_reading_its_columns() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |admin: &str| {
+            format!(
+                "enum Role {{\n  USER\n  GUEST\n{admin}}}\n\nmodel Account {{\n  id Int @id @auto\n  \
+                 role Role?\n  roles Role[]\n\n  @@map(\"accounts\")\n}}\n\n{}{}{}{}{}",
+                view_block(
+                    "present",
+                    "",
+                    "SELECT id FROM accounts WHERE role IS NOT NULL"
+                ),
+                view_block(
+                    "texts",
+                    "",
+                    "SELECT id FROM accounts WHERE role::text <> 'GUEST'"
+                ),
+                view_block("counts", "", "SELECT count(role)::int AS id FROM accounts"),
+                view_block(
+                    "listed",
+                    "",
+                    "SELECT id FROM accounts WHERE roles IS NOT NULL"
+                ),
+                view_block(
+                    "whole",
+                    "  @@materialized\n",
+                    "SELECT a.id, a AS account FROM accounts a"
+                ),
+            )
+        };
+        p.schema_file(&schema("  ADMIN\n"));
+        dev_ok(&p, "init", false);
+        p.schema_file(&schema(""));
+        dev_ok(&p, "no_admin", true);
+        let labels = "SELECT string_agg(enumlabel::text, ',' ORDER BY enumsortorder) \
+                      FROM pg_enum WHERE enumtypid = '\"Role\"'::regtype";
+        assert_eq!(one_text(&p, labels).await.as_deref(), Some("USER,GUEST"));
+        assert_eq!(view_count(&p).await, 5);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// Rules (but the view's own) and column defaults set on a view stay
+    /// when it is recreated, and so do a materialized view's statistics
+    /// targets and that it holds no data (with a populated one reading it).
+    #[tokio::test]
+    async fn recreated_views_keep_rules_defaults_and_population() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let views = format!(
+            "{}{}{}",
+            view_block("adults", "", "SELECT id, age FROM people"),
+            view_block("oldest", "  @@materialized\n", "SELECT id, age FROM people"),
+            view_block("second", "  @@materialized\n", "SELECT id FROM oldest"),
+        );
+        p.schema_file(&people_schema("Int", "", &views));
+        dev_ok(&p, "init", false);
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "SET search_path = \"{}\";
+                 CREATE RULE no_del AS ON DELETE TO adults DO INSTEAD NOTHING;
+                 ALTER VIEW adults ALTER COLUMN age SET DEFAULT 7;
+                 ALTER MATERIALIZED VIEW oldest ALTER COLUMN age SET STATISTICS 321;
+                 REFRESH MATERIALIZED VIEW oldest WITH NO DATA;",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let state = "SELECT concat_ws('|', \
+             (SELECT string_agg(rulename::text, ',') FROM pg_rewrite \
+              WHERE ev_class = 'adults'::regclass AND rulename <> '_RETURN'), \
+             (SELECT string_agg(pg_get_expr(adbin, adrelid), ',') FROM pg_attrdef \
+              WHERE adrelid = 'adults'::regclass), \
+             (SELECT attstattarget FROM pg_attribute \
+              WHERE attrelid = 'oldest'::regclass AND attname = 'age'), \
+             (SELECT relispopulated FROM pg_class WHERE oid = 'oldest'::regclass), \
+             (SELECT relispopulated FROM pg_class WHERE oid = 'second'::regclass))";
+        let expected = Some("no_del|7|321|f|t".to_string());
+        assert_eq!(one_text(&p, state).await, expected);
+        p.schema_file(&people_schema("BigInt", "", &views));
+        dev_ok(&p, "bigger", false);
+        assert_eq!(column_type(&p, "people", "age").await, "bigint");
+        assert_eq!(one_text(&p, state).await, expected);
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(column_type(&p, "people", "age").await, "integer");
+        assert_eq!(one_text(&p, state).await, expected);
+        p.teardown().await;
+    }
+
+    /// A migration recreating a view, or only recording it again, deployed
+    /// to a database whose view has another comment keeps that comment;
+    /// its down, written while prax's record was missing, creates the view
+    /// from the schema's SQL, not from a definition naming the schema of
+    /// the database it was written against. A name with quotes rolls back.
+    #[tokio::test]
+    async fn a_views_migration_depends_on_no_one_database() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let views = format!(
+            "{}{}",
+            view_block("adults", "", "SELECT id, age FROM people"),
+            view_block("odd %s \\\" v'w", "", "SELECT id, age FROM people")
+                .replace("view Vodd %s \\\" v'w", "view Vodd"),
+        );
+        p.schema_file(&people_schema("Int", "", &views));
+        dev_ok(&p, "init", false);
+        let hand_comment = async |p: &Project, text: &str| {
+            p.client()
+                .await
+                .batch_execute(&format!(
+                    "COMMENT ON VIEW \"{}\".adults IS '{text}'",
+                    p.schema
+                ))
+                .await
+                .unwrap();
+        };
+        hand_comment(&p, "dev text").await;
+        dev_ok(&p, "record", false);
+        assert_only_records(&latest_up(&p));
+        hand_comment(&p, "dev text").await;
+        p.schema_file(&people_schema("BigInt", "", &views));
+        dev_ok(&p, "bigger", false);
+        let dirs = p.migration_dirs();
+        assert_eq!(dirs.len(), 3);
+        for dir in &dirs[1..] {
+            for file in ["up.sql", "down.sql"] {
+                let sql = fs::read_to_string(dir.join(file)).unwrap();
+                assert!(
+                    !sql.contains(&p.schema) && !sql.contains("dev text"),
+                    "{sql}"
+                );
+            }
+        }
+
+        let other = Project::with_search_path(&url);
+        let deploy = |dir: &std::path::Path| {
+            let to = other
+                .dir
+                .path()
+                .join("prax/migrations")
+                .join(dir.file_name().unwrap());
+            fs::create_dir_all(&to).unwrap();
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+            }
+            other.prax(&["migrate", "deploy"]).assert().success();
+        };
+        deploy(&dirs[0]);
+        hand_comment(&other, "prod text").await;
+        let kept = async || {
+            let comment = view_comment(&other, "adults").await.unwrap();
+            assert!(
+                comment.starts_with("prod text\nprax:view:v2\n{")
+                    && comment.matches("prax:view").count() == 1,
+                "{comment}"
+            );
+        };
+        deploy(&dirs[1]);
+        kept().await;
+        deploy(&dirs[2]);
+        kept().await;
+        other.prax(&["migrate", "rollback"]).assert().success();
+        kept().await;
+        assert_eq!(column_type(&other, "people", "age").await, "integer");
+        let definition = view_definition(&other, "adults").await;
+        assert!(!definition.contains(&p.schema), "{definition}");
+        assert_eq!(view_count(&other).await, 2);
+        other.teardown().await;
+        p.teardown().await;
+    }
+
+    /// An index added to a materialized view whose recreation is held back
+    /// (only a held-back change reaches it) is created all the same.
+    #[tokio::test]
+    async fn a_held_back_materialized_views_index_changes_go_ahead() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let views = |index: &str| {
+            view_block(
+                "stats",
+                &format!("  @@materialized\n{index}"),
+                "SELECT id, age FROM people",
+            )
+        };
+        p.schema_file(&people_schema("Int", "", &views("")));
+        dev_ok(&p, "init", false);
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE VIEW \"{0}\".hand AS SELECT age FROM \"{0}\".people",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        p.schema_file(&people_schema(
+            "BigInt",
+            "",
+            &views("  @@index([id], map: \"stats_id\")\n"),
+        ));
+        let _ = p
+            .prax(&["migrate", "dev", "--name", "index", "--skip-seed"])
+            .output()
+            .unwrap();
+        assert!(index_defs(&p).await.contains_key("stats_id"));
+        assert_eq!(column_type(&p, "people", "age").await, "integer");
+        let dirs = p.migration_dirs().len();
+        p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+            .assert()
+            .code(5);
+        assert_eq!(p.migration_dirs().len(), dirs);
+        p.teardown().await;
+    }
+
     /// The number of views (plain and materialized) in the project schema.
     async fn view_count(p: &Project) -> i64 {
         p.client()

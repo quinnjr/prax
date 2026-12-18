@@ -944,9 +944,6 @@ pub struct ViewDiff {
     pub refresh_interval: Option<String>,
     /// Fields in the view (for documentation/validation).
     pub fields: Vec<ViewFieldDiff>,
-    /// The text of the view's comment that is not prax's record of it
-    /// (someone's `COMMENT ON VIEW`): kept when the view is recreated.
-    pub comment: Option<String>,
     /// A materialized view's indexes (`@@index`, `@@unique`), created
     /// after it.
     pub indexes: Vec<IndexDiff>,
@@ -954,6 +951,12 @@ pub struct ViewDiff {
     /// that the schema does not declare: lost with the old view
     /// (destructive).
     pub lost_indexes: Vec<String>,
+    /// For an existing materialized view recreated only because a change
+    /// reaches it: the indexes its schema adds or changes, each with the
+    /// one of that name it replaces, if any. Recreating the view creates
+    /// them ([`Self::indexes`]); held back, the view gets them in place
+    /// ([`Self::keep`]).
+    pub index_changes: Vec<(Option<IndexDiff>, IndexDiff)>,
     /// What reaches an existing view recreated only because a change
     /// reaches it (its own definition unchanged); empty for one recreated
     /// for a change of its own (its SQL, its kind, or a change by hand).
@@ -965,6 +968,17 @@ pub struct ViewDiff {
     /// again (with its indexes), so the recreation is reversible. `None`
     /// when not known (the recreation then has no down).
     pub previous: Option<Box<ViewDiff>>,
+}
+
+impl ViewDiff {
+    /// Keep the view, its recreation held back: what changes of its
+    /// indexes is made in place, in `diff`.
+    pub fn keep(self, diff: &mut SchemaDiff) {
+        for (replaced, index) in self.index_changes {
+            diff.drop_view_indexes.extend(replaced);
+            diff.create_indexes.push(index);
+        }
+    }
 }
 
 /// A change that reaches an existing view, recreating it
@@ -2497,6 +2511,14 @@ impl SchemaDiffer {
             ) && source_view.is_materialized()
             {
                 previous.indexes = view_indexes(source_view)?;
+                let (mut drops, creates) = self.view_index_changes(source_view, target_view)?;
+                view.index_changes = creates
+                    .into_iter()
+                    .map(|index| {
+                        let replaced = drops.iter().position(|d| d.name == index.name);
+                        (replaced.map(|i| drops.swap_remove(i)), index)
+                    })
+                    .collect();
             }
             if let Some(source_view) = source_views.get(view.view_name.as_str()) {
                 view.lost_indexes = view_indexes(source_view)?
@@ -2526,26 +2548,65 @@ impl SchemaDiffer {
             if !source_view.is_materialized() || !target_view.is_materialized() {
                 continue;
             }
-            let declared = view_indexes(target_view)?;
-            let existing = view_indexes(source_view)?;
-            for index in &existing {
-                let same = declared
-                    .iter()
-                    .any(|d| d.name == index.name && index_matches(index, d, &self.canonical));
-                if !index.unmanaged && !same {
-                    result.drop_view_indexes.push(index.clone());
-                }
-            }
-            for index in declared {
-                let same = existing
-                    .iter()
-                    .any(|e| e.name == index.name && index_matches(e, &index, &self.canonical));
-                if !same {
-                    result.create_indexes.push(index);
-                }
-            }
+            let (drops, creates) = self.view_index_changes(source_view, target_view)?;
+            result.drop_view_indexes.extend(drops);
+            result.create_indexes.extend(creates);
         }
         Ok(())
+    }
+
+    /// The indexes to drop from and create on existing materialized view
+    /// `source`, kept as it is, to have `target`'s (one whose definition
+    /// changes is both).
+    fn view_index_changes(
+        &self,
+        source: &View,
+        target: &View,
+    ) -> MigrateResult<(Vec<IndexDiff>, Vec<IndexDiff>)> {
+        let mut creates = view_indexes(target)?;
+        let mut drops = view_indexes(source)?;
+        let existing = drops.clone();
+        drops.retain(|index| {
+            !index.unmanaged
+                && !creates
+                    .iter()
+                    .any(|d| d.name == index.name && index_matches(index, d, &self.canonical))
+        });
+        creates.retain(|index| {
+            !existing
+                .iter()
+                .any(|e| e.name == index.name && index_matches(e, index, &self.canonical))
+        });
+        Ok((drops, creates))
+    }
+
+    /// Whether `dep` is a view reading a column of enum type `name` (or an
+    /// array of it) of a table: that column, or the table's whole row.
+    fn reads_enum_column(&self, dep: &ViewDependency, name: &str) -> bool {
+        let Some(source) = &self.source else {
+            return false;
+        };
+        let Some(model) = source
+            .models
+            .values()
+            .find(|m| m.table_name() == dep.relation)
+        else {
+            return false;
+        };
+        model.fields.values().any(|field| {
+            let (FieldType::Enum(type_name) | FieldType::Model(type_name)) = &field.field_type
+            else {
+                return false;
+            };
+            source
+                .enums
+                .get(type_name.as_str())
+                .is_some_and(|e| e.database_name() == name)
+                && dep
+                    .column
+                    .as_deref()
+                    .is_none_or(|column| column == field_column_name(field))
+        })
     }
 
     /// Recreate (into `result.alter_views`) every existing view a change
@@ -2576,12 +2637,20 @@ impl SchemaDiffer {
             // none of which it reads by name.
             let mut dropped: Option<String> = None;
             let mut columns: Vec<&str> = Vec::new();
-            // An enum it uses, recreated without the values removed.
-            let enum_recreated = dep.column.is_none()
-                && result
-                    .alter_enums
-                    .iter()
-                    .any(|a| a.name == dep.relation && !a.remove_values.is_empty());
+            // The enums recreated without the values removed it uses, or
+            // whose columns it reads: recreating the type changes the type
+            // of every column of it, and PostgreSQL records a view reading
+            // one (`role IS NOT NULL`) as using the column alone.
+            let enums: Vec<&str> = result
+                .alter_enums
+                .iter()
+                .filter(|a| !a.remove_values.is_empty())
+                .map(|a| a.name.as_str())
+                .filter(|name| {
+                    (dep.column.is_none() && *name == dep.relation)
+                        || self.reads_enum_column(dep, name)
+                })
+                .collect();
             if result.drop_models.contains(&dep.relation) {
                 dropped = Some(format!("table \"{}\"", dep.relation));
             } else if let Some(alter) = result
@@ -2607,7 +2676,7 @@ impl SchemaDiffer {
                     }
                 }
             }
-            if dropped.is_none() && columns.is_empty() && !enum_recreated {
+            if dropped.is_none() && columns.is_empty() && enums.is_empty() {
                 continue;
             }
             let entry = reached.entry(dep.view.as_str()).or_default();
@@ -2615,8 +2684,11 @@ impl SchemaDiffer {
                 *entry = dropped;
             }
             let list = reaches.entry(dep.view.as_str()).or_default();
-            if enum_recreated {
-                list.push(ViewReach::Enum(dep.relation.clone()));
+            for name in enums {
+                let reach = ViewReach::Enum(name.to_string());
+                if !list.contains(&reach) {
+                    list.push(reach);
+                }
             }
             for column in columns {
                 let reach = ViewReach::Column {
@@ -2669,14 +2741,16 @@ impl SchemaDiffer {
             }
             if let Some(mut view_diff) = view_to_diff(view, target) {
                 view_diff.reached_by = reaches.remove(name).unwrap_or_default();
-                // Its definition is the database's: the down recreates it.
+                // Its definition is the database's: the down recreates it,
+                // from the schema's SQL (the database's may be PostgreSQL's
+                // definition, which names the schema of this database).
                 view_diff.previous = self
                     .source
                     .as_ref()
                     .zip(source_views.get(name))
                     .and_then(|(source, existing)| view_to_diff(existing, source))
                     .map(|mut previous| {
-                        previous.comment = existing_comment(source_views, name);
+                        previous.sql_query.clone_from(&view_diff.sql_query);
                         Box::new(previous)
                     });
                 result.alter_views.push(view_diff);
@@ -3157,9 +3231,7 @@ impl SchemaDiffer {
                 result.alter_views.push(view_diff);
             },
         }
-        // A recreated view keeps the text of its comment that is not
-        // prax's record, as does one whose record is written again (none
-        // that is recreated anyway).
+        // A view recreated is recorded with it.
         let recreated: HashSet<String> = result
             .alter_views
             .iter()
@@ -3168,13 +3240,6 @@ impl SchemaDiffer {
         result
             .record_views
             .retain(|v| !recreated.contains(&v.view_name));
-        for view in result
-            .alter_views
-            .iter_mut()
-            .chain(result.record_views.iter_mut())
-        {
-            view.comment = existing_comment(&source_views, &view.view_name);
-        }
         self.diff_view_indexes(&mut result, &source_views, &target_views)?;
 
         // Diff procedures
@@ -5263,14 +5328,6 @@ fn view_indexes(view: &View) -> MigrateResult<Vec<IndexDiff>> {
     Ok(indexes)
 }
 
-/// The text of existing view `name`'s comment that is not prax's record.
-fn existing_comment(source_views: &HashMap<&str, &View>, name: &str) -> Option<String> {
-    source_views
-        .get(name)
-        .and_then(|v| v.documentation.as_ref())
-        .map(|d| d.text.clone())
-}
-
 /// Convert a view to a diff for creation.
 fn view_to_diff(view: &View, schema: &Schema) -> Option<ViewDiff> {
     // Views require a SQL definition (inline @@sql or top-level @@sql) to be migrated
@@ -7309,8 +7366,8 @@ mod tests {
             prax_schema::parse_schema(&format!("{people}{}", people_view("ids", sql, false)))
                 .unwrap();
         // The database's view: its definition as read (the record's SQL
-        // when the record is current, else PostgreSQL's), its comment text.
-        let source = |definition: &str, text: Option<&str>| {
+        // when the record is current, else PostgreSQL's).
+        let source = |definition: &str| {
             let mut schema =
                 prax_schema::parse_schema(&format!("{people}{}", people_view("ids", "x", false)))
                     .unwrap();
@@ -7324,7 +7381,6 @@ mod tests {
                 )],
                 view.span,
             ));
-            view.documentation = text.map(|t| prax_schema::ast::Documentation::new(t, view.span));
             schema
         };
         let definition = ViewDefinition {
@@ -7348,38 +7404,38 @@ mod tests {
                 .unwrap()
         };
         // The record missing (or replaced by someone's comment): the
-        // definitions match, so only the record is written, after the text.
-        let restored = diff(source(viewdef, Some("hand written")), &forms);
+        // definitions match, so only the record is written.
+        let restored = diff(source(viewdef), &forms);
         assert!(
             restored.alter_views.is_empty(),
             "{:?}",
             restored.alter_views
         );
-        let recorded: Vec<(&str, Option<&str>)> = restored
+        let recorded: Vec<&str> = restored
             .record_views
             .iter()
-            .map(|v| (v.view_name.as_str(), v.comment.as_deref()))
+            .map(|v| v.view_name.as_str())
             .collect();
-        assert_eq!(recorded, [("ids", Some("hand written"))]);
+        assert_eq!(recorded, ["ids"]);
         assert!(!restored.is_empty());
         // The SQL the same as written (the record current, or the schema's
         // SQL PostgreSQL's definition, as pulled): nothing.
-        let current = diff(source(sql, None), &forms);
+        let current = diff(source(sql), &forms);
         assert!(current.is_empty(), "{}", current.summary());
         // PostgreSQL's definition changed (by hand): recreated.
         let mut other = CanonicalForms::new();
         other.insert(&request, " SELECT 1 AS id;");
-        let changed = diff(source(viewdef, None), &other);
+        let changed = diff(source(viewdef), &other);
         assert_eq!(changed.alter_views.len(), 1);
         assert!(changed.record_views.is_empty());
         // Offline (no PostgreSQL form): compared as written, recreated.
-        let offline = diff(source(viewdef, None), &CanonicalForms::new());
+        let offline = diff(source(viewdef), &CanonicalForms::new());
         assert_eq!(offline.alter_views.len(), 1);
         // The schema asks for PostgreSQL's form of a view's SQL only when
         // it differs, as written, from the database's.
-        let requests = canonical_requests(&source(viewdef, None), &target);
+        let requests = canonical_requests(&source(viewdef), &target);
         assert_eq!(requests, [request]);
-        assert!(canonical_requests(&source(sql, None), &target).is_empty());
+        assert!(canonical_requests(&source(sql), &target).is_empty());
     }
 
     /// With the database's view dependencies, a column retyped (or
@@ -7440,7 +7496,7 @@ mod tests {
             table: "people".to_string(),
             column: "age".to_string(),
         };
-        assert_eq!(reached_by("adults"), [age.clone()]);
+        assert_eq!(reached_by("adults"), std::slice::from_ref(&age));
         assert_eq!(reached_by("stats"), [age]);
         assert_eq!(reached_by("top"), [ViewReach::View("adults".to_string())]);
         // Its definition unchanged, each knows its previous form (the

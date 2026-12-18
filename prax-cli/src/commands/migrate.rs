@@ -2122,23 +2122,16 @@ fn dev_introspection_options(
 
 /// Add the database's views to `schema` (the diff source), by their
 /// database name, with their definition as `@@sql`: what prax recorded
-/// when it created the view (its SQL as written), else PostgreSQL's; a
-/// materialized view's indexes as `@@index`/`@@unique`; and the text of
-/// their comment that is not prax's record as their documentation.
+/// when it created the view (its SQL as written), else PostgreSQL's; and a
+/// materialized view's indexes as `@@index`/`@@unique`.
 fn add_database_views(
     schema: &mut prax_schema::ast::Schema,
     db: &prax_query::introspection::DatabaseSchema,
 ) -> CliResult<()> {
-    use prax_schema::ast::{Documentation, Span};
-
     for info in &db.views {
-        let mut view =
-            crate::commands::schema_from_db::view_from_database(db, info, &info.name, false)?;
-        // Its comment text that is not prax's, kept when it is recreated.
-        if let Some(text) = &info.comment {
-            view.documentation = Some(Documentation::new(text.clone(), Span::new(0, 0)));
-        }
-        schema.add_view(view);
+        schema.add_view(crate::commands::schema_from_db::view_from_database(
+            db, info, &info.name, false,
+        )?);
     }
     Ok(())
 }
@@ -2877,10 +2870,11 @@ fn strip_destructive(
     }
     // A materialized view recreated loses the indexes the schema does not
     // declare: kept as it is.
-    diff.alter_views.retain(|view| {
-        if view.lost_indexes.is_empty() {
-            return true;
-        }
+    let (recreated, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut diff.alter_views)
+        .into_iter()
+        .partition(|view| view.lost_indexes.is_empty());
+    diff.alter_views = recreated;
+    for view in kept {
         let names: Vec<String> = view
             .lost_indexes
             .iter()
@@ -2894,8 +2888,8 @@ fn strip_destructive(
             names.join(", ")
         ));
         kept_views.push(view.view_name.clone());
-        false
-    });
+        view.keep(diff);
+    }
     hold_back_under_kept_views(diff, kept_views, &mut notes);
     // A materialized view's index the schema does not declare (made by
     // hand, or no longer declared) is kept, as a table is; one it declares
@@ -2975,6 +2969,7 @@ fn hold_back_views_no_change_reaches(diff: &mut prax_migrate::SchemaDiff, notes:
             "Recreate view \"{}\" (only changes held back reach it)",
             view.view_name
         ));
+        view.keep(diff);
     }
 }
 
@@ -3010,7 +3005,8 @@ fn hold_back_under_kept_views(
             "Recreate view \"{}\" (view \"{reader}\", which is kept, reads it)",
             view.view_name
         ));
-        kept.insert(view.view_name);
+        kept.insert(view.view_name.clone());
+        view.keep(diff);
     }
     for alter in &mut diff.alter_models {
         let table = alter.table_name.clone();
