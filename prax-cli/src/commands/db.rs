@@ -130,6 +130,7 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
         exclude_pattern: args.exclude.clone(),
         include_comments: args.comments,
         sample_size: args.sample_size,
+        ..Default::default()
     };
 
     // Introspect database. Dispatch matches the provider against the canonical

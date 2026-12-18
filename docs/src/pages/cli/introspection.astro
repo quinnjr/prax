@@ -237,8 +237,10 @@ const typeMapping = `// Type mapping from database to Prax types
             warning, and listed under the tables commented out; a foreign key referencing it is
             left out of its table's model, with a warning. <code>prax migrate dev</code> leaves
             them alone (never creating, altering or dropping the table or the foreign key) and
-            warns about each. Add a primary key in the database to bring the table under the
-            schema.
+            warns about each. To bring the table under the schema, add a primary key in the
+            database, or declare its model with an <code>&#64;id</code>: <code>prax migrate
+            dev</code> then adds that primary key (and the model's other changes) instead of
+            creating the table, and keeps the foreign keys into it.
           </p>
         </div>
         <div class="p-4 mb-6 rounded-xl bg-warning-500/10 border border-warning-500/30">
@@ -246,7 +248,10 @@ const typeMapping = `// Type mapping from database to Prax types
             <strong>Partitioned tables:</strong> a partitioned table is one model; its partitions,
             their indexes attached to the table's and a foreign key's per-partition copies are
             part of it, never pulled or migrated on their own. A migration changing the table or
-            its indexes changes them on every partition.
+            its indexes changes them on every partition. A foreign key referencing one
+            partition (not the table) is left out of its table's model, with a warning, and
+            never migrated; <code>prax migrate dev</code> refuses a model declared for a
+            partition (declare the partitioned table instead).
           </p>
         </div>
         <div class="grid md:grid-cols-3 gap-4">

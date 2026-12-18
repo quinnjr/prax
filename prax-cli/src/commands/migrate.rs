@@ -1861,10 +1861,16 @@ async fn resolve_source_schema(
         return Ok(None);
     };
 
+    let declared: std::collections::HashSet<String> = target
+        .models
+        .values()
+        .map(|m| m.table_name().to_string())
+        .collect();
     let Some(mut source) = introspect_source_schema(
         config,
         &database_url,
         prax_migrate::timescale::opts_into_timescale(target),
+        &declared,
     )
     .await?
     else {
@@ -1982,11 +1988,13 @@ async fn introspect_source_schema(
     config: &Config,
     database_url: &str,
     with_timescale: bool,
+    declared: &std::collections::HashSet<String>,
 ) -> CliResult<Option<DiffSource>> {
     use crate::commands::introspect::introspect_database_with_catalog;
-    use crate::commands::schema_from_db::{postgres_schema_from_database, schema_from_database};
+    use crate::commands::schema_from_db::{postgres_schema_declaring, schema_from_database};
 
-    let options = dev_introspection_options(config, database_url);
+    let mut options = dev_introspection_options(config, database_url);
+    options.declared_tables = declared.clone();
 
     match introspect_database_with_catalog(
         &config.database.provider,
@@ -1999,7 +2007,7 @@ async fn introspect_source_schema(
         Ok((db_schema, catalog)) => {
             let introspection = dev_introspection_config(config);
             let mut result = if is_postgres_provider(&config.database.provider) {
-                postgres_schema_from_database(&db_schema, introspection)?
+                postgres_schema_declaring(&db_schema, introspection, declared)?
             } else {
                 schema_from_database(&db_schema, introspection)?
             };

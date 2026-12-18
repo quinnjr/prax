@@ -668,6 +668,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: `shadow::detect_drift` reports drift in schema order (models,
   then each model's fields and indexes as declared); it followed hash set
   order, so the same drift read differently from run to run.
+- **cli**: `prax db pull` leaves out (with a warning) a foreign key
+  referencing one partition of a partitioned table (a DEFAULT partition,
+  say) instead of the table: it was pulled as a relation to a model the
+  partition fold removed, an invalid schema, with exit 0. `migrate dev`
+  never touches it.
+- **cli**: `prax migrate dev` with a model declared for a table without a
+  primary key (one `db pull` leaves alone) adds the model's primary key
+  (and its other changes) instead of creating the table (which failed:
+  the table exists), and keeps the foreign keys into it rather than adding
+  a second one. A model declared for a partition is refused, naming it
+  and its partitioned table ("table ev_def is a partition of ev; declare
+  the parent instead").
 - **cli**: `prax db pull` writes a table without a primary key commented
   out, with a warning, and lists it under the tables commented out (a
   model needs an `@id`; the pulled model had none, so `validate` and `dev`

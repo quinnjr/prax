@@ -5016,6 +5016,182 @@ model Doc {{
         assert_eq!(fk, 1);
     }
 
+    /// A foreign key referencing one partition (here the DEFAULT one) of a
+    /// partitioned table, not the table: the partition is no model of its
+    /// own, so `db pull` leaves the key out with a warning (as one into an
+    /// unsupported table). The pulled schema validates, and `migrate dev`
+    /// (twice) finds nothing to do and keeps the key.
+    #[tokio::test]
+    async fn db_pull_leaves_out_a_foreign_key_into_a_partition() {
+        let Some(url) = e2e_url() else { return };
+        let db = ScratchDb::create(&url).await;
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "CREATE TABLE ev (id int NOT NULL, at date NOT NULL, PRIMARY KEY (id, at)) \
+                     PARTITION BY RANGE (at); \
+                 CREATE TABLE ev_2024 PARTITION OF ev \
+                     FOR VALUES FROM ('2024-01-01') TO ('2025-01-01'); \
+                 CREATE TABLE ev_def PARTITION OF ev DEFAULT; \
+                 INSERT INTO ev VALUES (1, '2030-01-01'); \
+                 CREATE TABLE pin (id serial PRIMARY KEY, ev_id int NOT NULL, \
+                     ev_at date NOT NULL, CONSTRAINT pin_ev_def_fkey FOREIGN KEY (ev_id, ev_at) \
+                     REFERENCES ev_def (id, at)); \
+                 INSERT INTO pin (ev_id, ev_at) VALUES (1, '2030-01-01');",
+            )
+            .await
+            .unwrap();
+        let dir = public_project(&db);
+        let out = prax_in(dir.path(), &["db", "pull"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let pulled = fs::read_to_string(dir.path().join("prax/schema.prax")).unwrap();
+        assert!(!pulled.contains("pin_ev_def_fkey"), "{pulled}");
+        assert!(!pulled.contains("ev_def"), "{pulled}");
+        let warning = "foreign key \"pin_ev_def_fkey\" of table \"pin\" references \"ev_def\", \
+                       a partition of \"ev\"";
+        assert!(all_output(&out).contains(warning), "{}", all_output(&out));
+
+        prax_in(dir.path(), &["validate"]).assert().success();
+        for _ in 0..2 {
+            let out = prax_in(
+                dir.path(),
+                &["migrate", "dev", "--name", "again", "--skip-seed"],
+            )
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "No changes: the database already matches the schema",
+            ))
+            .get_output()
+            .clone();
+            assert!(all_output(&out).contains(warning), "{}", all_output(&out));
+        }
+        let fk: i64 = client
+            .query_one(
+                "SELECT count(*) FROM pg_constraint WHERE conname = 'pin_ev_def_fkey'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(fk, 1);
+    }
+
+    /// A model the schema declares for a table the database has but prax
+    /// leaves alone. Keyless: `dev` adds the primary key (and the column
+    /// the model adds) instead of creating the table, and keeps the
+    /// foreign key into it, adding no second one. A partition: `dev`
+    /// refuses, naming its partitioned table, and writes nothing.
+    #[tokio::test]
+    async fn dev_adopts_a_keyless_table_and_refuses_a_partition() {
+        let Some(url) = e2e_url() else { return };
+        let db = ScratchDb::create(&url).await;
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "CREATE TABLE noprimary (a int NOT NULL); \
+                 INSERT INTO noprimary VALUES (7); \
+                 CREATE TABLE code (code int UNIQUE NOT NULL, label text); \
+                 INSERT INTO code VALUES (1, 'one'); \
+                 CREATE TABLE customer (id serial PRIMARY KEY, name text NOT NULL, \
+                     code int CONSTRAINT customer_code_fkey REFERENCES code (code)); \
+                 INSERT INTO customer (name, code) VALUES ('Ada', 1); \
+                 CREATE TABLE ev (id int NOT NULL, at date NOT NULL, PRIMARY KEY (id, at)) \
+                     PARTITION BY RANGE (at); \
+                 CREATE TABLE ev_def PARTITION OF ev DEFAULT;",
+            )
+            .await
+            .unwrap();
+        let dir = public_project(&db);
+        let base = "model noprimary {\n  a Int @id\n  b Int?\n\n  @@map(\"noprimary\")\n}\n\n\
+                    model code {\n  code      Int      @id @unique\n  label     String?\n  \
+                    customers customer[]\n\n  @@map(\"code\")\n}\n\n\
+                    model customer {\n  id     Int    @id @auto\n  name   String\n  \
+                    codeId Int?   @map(\"code\")\n  \
+                    codeOf code?  @relation(fields: [codeId], references: [code], \
+                    map: \"customer_code_fkey\")\n\n  @@map(\"customer\")\n}\n\n\
+                    model ev {\n  id Int\n  at DateTime @db.Date\n\n  @@id([id, at])\n  \
+                    @@map(\"ev\")\n}\n";
+        fs::write(dir.path().join("prax/schema.prax"), base).unwrap();
+        prax_in(
+            dir.path(),
+            &["migrate", "dev", "--name", "adopt", "--skip-seed"],
+        )
+        .assert()
+        .success();
+        let mig = fs::read_dir(dir.path().join("prax/migrations"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.is_dir())
+            .unwrap();
+        let up = fs::read_to_string(mig.join("up.sql")).unwrap();
+        assert!(!up.contains("CREATE TABLE"), "{up}");
+        assert!(
+            up.contains(
+                "ALTER TABLE \"noprimary\" ADD CONSTRAINT \"noprimary_pkey\" PRIMARY KEY (\"a\")"
+            ),
+            "{up}"
+        );
+        assert!(
+            up.contains("ALTER TABLE \"code\" ADD CONSTRAINT \"code_pkey\" PRIMARY KEY (\"code\")"),
+            "{up}"
+        );
+        assert!(up.contains("ADD COLUMN \"b\""), "{up}");
+        assert!(!up.contains("FOREIGN KEY"), "{up}");
+        let fks: i64 = client
+            .query_one(
+                "SELECT count(*) FROM pg_constraint WHERE contype = 'f' \
+                 AND conrelid = 'customer'::regclass",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(fks, 1);
+        let a: i32 = client
+            .query_one("SELECT a FROM noprimary", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(a, 7);
+        prax_in(
+            dir.path(),
+            &["migrate", "dev", "--name", "again", "--skip-seed"],
+        )
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "No changes: the database already matches the schema",
+        ));
+
+        // A model for the partition.
+        fs::write(
+            dir.path().join("prax/schema.prax"),
+            format!(
+                "{base}\nmodel evDef {{\n  id Int\n  at DateTime @db.Date\n\n  \
+                 @@id([id, at])\n  @@map(\"ev_def\")\n}}\n"
+            ),
+        )
+        .unwrap();
+        prax_in(
+            dir.path(),
+            &["migrate", "dev", "--name", "partition", "--skip-seed"],
+        )
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "table ev_def is a partition of ev; declare the parent instead",
+        ));
+        let dirs = fs::read_dir(dir.path().join("prax/migrations"))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().is_dir())
+            .count();
+        assert_eq!(dirs, 1);
+    }
+
     /// `db pull` declares the installed extensions the pulled objects use
     /// (a `vector` column, a `gin_trgm_ops` index), so `diff --from-empty`
     /// of the pulled schema creates them first and the pulled schema builds

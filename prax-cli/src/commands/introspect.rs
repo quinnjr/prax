@@ -49,6 +49,9 @@ pub struct IntrospectionOptions {
     pub include_comments: bool,
     /// Sample size for MongoDB.
     pub sample_size: usize,
+    /// The tables the schema declares a model for (`migrate dev`): a
+    /// PostgreSQL partition among them is refused.
+    pub declared_tables: std::collections::HashSet<String>,
 }
 
 impl Default for IntrospectionOptions {
@@ -61,6 +64,7 @@ impl Default for IntrospectionOptions {
             exclude_pattern: None,
             include_comments: true,
             sample_size: 100,
+            declared_tables: std::collections::HashSet::new(),
         }
     }
 }
@@ -958,22 +962,35 @@ pub mod postgres {
             // their own, so neither pulled nor diffed (a migration never
             // alters or drops one). TimescaleDB's chunks are inheritance
             // children in their own schema, not partitions.
-            let partitions: std::collections::HashSet<String> = client
+            // Partition -> the table it is a partition of.
+            let partitions: std::collections::BTreeMap<String, String> = client
                 .query(
-                    "SELECT c.relname::text FROM pg_class c \
+                    "SELECT c.relname::text, p.relname::text FROM pg_class c \
                      JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     JOIN pg_inherits i ON i.inhrelid = c.oid \
+                     JOIN pg_class p ON p.oid = i.inhparent \
                      WHERE n.nspname = $1 AND c.relispartition AND c.relkind IN ('r', 'p')",
                     &[&schema_name],
                 )
                 .await
                 .map_err(|e| db_err("partitions", e))?
                 .iter()
-                .map(|r| r.get(0))
+                .map(|r| (r.get(0), r.get(1)))
                 .collect();
+            // A model the schema declares for a partition cannot be
+            // created, altered or dropped as a table of its own.
+            if let Some((partition, parent)) = partitions
+                .iter()
+                .find(|(partition, _)| options.declared_tables.contains(*partition))
+            {
+                return Err(CliError::Schema(format!(
+                    "table {partition} is a partition of {parent}; declare the parent instead"
+                )));
+            }
 
             for row in table_rows {
                 let table_name: String = row.get(0);
-                if partitions.contains(&table_name) {
+                if partitions.contains_key(&table_name) {
                     continue;
                 }
 
@@ -1231,6 +1248,8 @@ pub mod postgres {
                 }
 
                 let mut fk_map: HashMap<String, ForeignKeyInfo> = HashMap::new();
+                let mut fk_into_partition: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for fk_row in fks_by_table.remove(&table.name).unwrap_or_default() {
                     let constraint_name: String = fk_row.get(0);
                     let column_name: String = fk_row.get(1);
@@ -1241,6 +1260,24 @@ pub mod postgres {
                     let update_rule: String = fk_row.get(6);
                     let deferrable: bool = fk_row.get(8);
                     let initially_deferred: bool = fk_row.get(9);
+
+                    // A key into one partition, not its partitioned table:
+                    // the partition is no model, so the key is left out
+                    // (as one into an unsupported table), with a warning.
+                    if ref_schema.as_deref() == Some(schema_name)
+                        && let Some(parent) = partitions.get(&ref_table)
+                    {
+                        if fk_into_partition.insert(constraint_name.clone()) {
+                            crate::output::warn(&format!(
+                                "foreign key \"{constraint_name}\" of table \"{}\" references \
+                                 \"{ref_table}\", a partition of \"{parent}\", which is no model \
+                                 of its own; it is not in the pulled schema, and migrations never \
+                                 create, alter or drop it",
+                                table.name
+                            ));
+                        }
+                        continue;
+                    }
 
                     let fk =
                         fk_map

@@ -49,6 +49,7 @@ use prax_query::introspection::{
 };
 
 use crate::error::CliResult;
+use std::collections::HashSet;
 
 /// Translate a query-layer [`DatabaseSchema`] into a `prax_schema::Schema`
 /// suitable as a diff source, using the migration engine's `SchemaBuilder`.
@@ -60,9 +61,12 @@ pub fn schema_from_database(
     db: &DatabaseSchema,
     config: IntrospectionConfig,
 ) -> CliResult<IntrospectionResult> {
-    build_schema(db, SchemaBuilder::new(config), |c| {
-        udt_name_for(&c.normalized_type)
-    })
+    build_schema(
+        db,
+        SchemaBuilder::new(config),
+        |c| udt_name_for(&c.normalized_type),
+        &HashSet::new(),
+    )
 }
 
 /// [`schema_from_database`] for a database introspected from PostgreSQL:
@@ -75,6 +79,19 @@ pub fn postgres_schema_from_database(
     db: &DatabaseSchema,
     config: IntrospectionConfig,
 ) -> CliResult<IntrospectionResult> {
+    postgres_schema_declaring(db, config, &HashSet::new())
+}
+
+/// [`postgres_schema_from_database`] for `migrate dev`, whose schema
+/// declares a model for each of the `declared` tables: a table among them
+/// without a primary key is kept (a model without `@id`), so the
+/// migration adds the key the model declares (and its other changes)
+/// instead of creating the table, and keeps the foreign keys into it.
+pub fn postgres_schema_declaring(
+    db: &DatabaseSchema,
+    config: IntrospectionConfig,
+    declared: &HashSet<String>,
+) -> CliResult<IntrospectionResult> {
     build_schema(
         db,
         SchemaBuilder::new(config).with_postgres_native_types(),
@@ -83,6 +100,7 @@ pub fn postgres_schema_from_database(
                 .clone()
                 .unwrap_or_else(|| postgres_udt_name_for(&c.normalized_type))
         },
+        declared,
     )
 }
 
@@ -649,8 +667,18 @@ pub(crate) struct UnsupportedObject {
 pub(crate) fn split_unsupported_names(
     db: &DatabaseSchema,
 ) -> (DatabaseSchema, Vec<UnsupportedObject>) {
+    split_unsupported_names_declaring(db, &HashSet::new())
+}
+
+/// [`split_unsupported_names`], keeping a table without a primary key
+/// when it is one of the `declared` tables (`migrate dev`'s schema
+/// declares a model for it, whose `@id` the migration adds).
+fn split_unsupported_names_declaring(
+    db: &DatabaseSchema,
+    declared: &HashSet<String>,
+) -> (DatabaseSchema, Vec<UnsupportedObject>) {
     use prax_migrate::timescale::comment_safe;
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     const WHY: &str = "its name holds characters other than letters, digits, `_` and `.`, which \
                        prax does not support";
@@ -705,7 +733,7 @@ pub(crate) fn split_unsupported_names(
             .map(|c| c.name.clone())
             .collect();
         let key_column = table.primary_key.iter().find(|c| columns.contains(*c));
-        let keyless = table.primary_key.is_empty();
+        let keyless = table.primary_key.is_empty() && !declared.contains(&table.name);
         if !is_supported_name(&table.name) || key_column.is_some() || keyless {
             let why = match key_column {
                 _ if !is_supported_name(&table.name) => WHY.to_string(),
@@ -836,10 +864,11 @@ fn build_schema(
     db: &DatabaseSchema,
     builder: SchemaBuilder,
     udt_name: fn(&ColumnInfo) -> String,
+    declared: &HashSet<String>,
 ) -> CliResult<IntrospectionResult> {
     // Tables, columns and enums prax cannot name are not part of the
     // schema: never created, altered or dropped, each with a warning.
-    let (supported, unsupported) = split_unsupported_names(db);
+    let (supported, unsupported) = split_unsupported_names_declaring(db, declared);
     let db = &supported;
     let mut builder = builder.with_tables(map_tables(db));
 
