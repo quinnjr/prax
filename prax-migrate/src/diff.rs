@@ -2466,14 +2466,21 @@ impl SchemaDiffer {
             }
         }
 
-        // Diff enums similarly
+        // Diff enums by the database type they map to (`@@map`, else the
+        // name): introspection names a type `user_role` `UserRole`, while
+        // the schema may call it `Role @@map("user_role")`; both are the
+        // `user_role` type. Every name below is the database name.
         let source_enums: HashMap<&str, _> = self
             .source
             .as_ref()
-            .map(|s| s.enums.values().map(|e| (e.name(), e)).collect())
+            .map(|s| s.enums.values().map(|e| (e.database_name(), e)).collect())
             .unwrap_or_default();
 
-        let target_enums: HashMap<&str, _> = target.enums.values().map(|e| (e.name(), e)).collect();
+        let target_enums: HashMap<&str, _> = target
+            .enums
+            .values()
+            .map(|e| (e.database_name(), e))
+            .collect();
 
         for (name, enum_def) in &target_enums {
             if !source_enums.contains_key(name) {
@@ -2614,11 +2621,11 @@ impl SchemaDiffer {
 
         // Normalize enum type names to their database names (`@@map`).
         //
-        // Field/enum diffs are built with the enum's *schema* name (e.g.
+        // Field diffs are built with the enum's *schema* name (e.g.
         // `RepoRole`), but the emitted SQL must reference the real Postgres
         // type — `repo_role` when the enum carries `@@map("repo_role")`.
-        // Resolve once here so every consumer (CREATE TYPE, ALTER TYPE, DROP
-        // TYPE, and every column's `enum_name`) uses the database name.
+        // Resolve once here so every column's `enum_name` uses the database
+        // name.
         {
             use std::collections::HashMap as Map;
             let enum_db: Map<String, String> = target
@@ -2628,13 +2635,8 @@ impl SchemaDiffer {
                 .collect();
             let resolve =
                 |n: &str| -> String { enum_db.get(n).cloned().unwrap_or_else(|| n.to_string()) };
-            for e in &mut result.alter_enums {
-                e.name = resolve(&e.name);
-            }
-            for n in &mut result.drop_enums {
-                *n = resolve(n);
-            }
-            // create_enums already store database_name(); leave them.
+            // Created, altered and dropped enums already carry their
+            // database names (the enums are diffed by them); leave them.
             let fix_field = |f: &mut FieldDiff| {
                 if let Some(en) = &f.enum_name {
                     f.enum_name = Some(resolve(en));
@@ -6259,6 +6261,62 @@ mod tests {
             "{}",
             sql.up
         );
+    }
+
+    /// An enum is the database type it maps to (`@@map`): introspection
+    /// names the type `user_role` `UserRole`, the schema calls it `Role`,
+    /// and they are the same enum. Nothing changes; a variant added is an
+    /// `ALTER TYPE "user_role"`, and an enum the schema drops is dropped by
+    /// its database name.
+    #[test]
+    fn enums_are_matched_by_their_database_name() {
+        let introspected = prax_schema::validate_schema(
+            "enum UserRole {\n  USER\n  ADMIN\n  @@map(\"user_role\")\n}\n\
+             enum OrderStatusEnum {\n  PENDING\n  @@map(\"order_status_enum\")\n}\n\
+             model Account {\n  id Int @id\n  role UserRole @default(USER)\n  \
+             status OrderStatusEnum\n}\n",
+        )
+        .unwrap();
+        let schema = |roles: &str| {
+            prax_schema::validate_schema(&format!(
+                "enum Role {{\n{roles}\n  @@map(\"user_role\")\n}}\n\
+                 enum OrderStatus {{\n  PENDING\n  @@map(\"order_status_enum\")\n}}\n\
+                 model Account {{\n  id Int @id\n  role Role @default(USER)\n  \
+                 status OrderStatus\n}}\n"
+            ))
+            .unwrap()
+        };
+        let diff = SchemaDiffer::new(schema("  USER\n  ADMIN"))
+            .with_source(introspected.clone())
+            .diff()
+            .unwrap();
+        assert!(diff.is_empty(), "{diff:#?}");
+
+        let diff = SchemaDiffer::new(schema("  USER\n  ADMIN\n  MEMBER"))
+            .with_source(introspected.clone())
+            .diff()
+            .unwrap();
+        assert!(
+            diff.create_enums.is_empty() && diff.drop_enums.is_empty(),
+            "{diff:#?}"
+        );
+        assert_eq!(diff.alter_enums.len(), 1, "{diff:#?}");
+        assert_eq!(diff.alter_enums[0].name, "user_role");
+        assert_eq!(diff.alter_enums[0].add_values, vec!["MEMBER"]);
+
+        // The source's enum the schema no longer has is dropped by its
+        // database name.
+        let without_status = prax_schema::validate_schema(
+            "enum Role {\n  USER\n  ADMIN\n  @@map(\"user_role\")\n}\n\
+             model Account {\n  id Int @id\n  role Role @default(USER)\n}\n",
+        )
+        .unwrap();
+        let diff = SchemaDiffer::new(without_status)
+            .with_source(introspected)
+            .diff()
+            .unwrap();
+        assert_eq!(diff.drop_enums, vec!["order_status_enum".to_string()]);
+        assert!(diff.create_enums.is_empty() && diff.alter_enums.is_empty());
     }
 
     /// A variant replaced by a different one in the same place is a

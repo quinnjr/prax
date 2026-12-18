@@ -5126,6 +5126,56 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The docs' `@@map` enums, verbatim: `dev` creates `user_role` and
+    /// `order_status_enum`, which introspection names `UserRole` and
+    /// `OrderStatusEnum`; the next `dev`s are no-ops (not a DROP + CREATE
+    /// that fails with 42710), and a variant added is detected and added.
+    #[tokio::test]
+    async fn mapped_enum_names_converge() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |extra: &str| {
+            format!(
+                "enum Role {{\n    USER\n    ADMIN\n    MODERATOR{extra}\n\n    \
+                 @@map(\"user_role\")  // PostgreSQL type name: user_role\n}}\n\n\
+                 // Map the entire enum to a different type name\n\
+                 enum OrderStatus {{\n    NEW\n    PROCESSING\n    SHIPPED\n    DELIVERED\n    \
+                 CANCELLED\n    REFUNDED\n\n    @@map(\"order_status_enum\")\n}}\n\n\
+                 model Order {{\n  id     Int         @id @auto\n  role   Role        @default(USER)\n  \
+                 status OrderStatus @default(NEW)\n}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        dev_no_op(&p);
+        dev_no_op(&p);
+        dev_no_op(&p);
+        assert_eq!(
+            enum_labels(&p, "user_role").await,
+            ["USER", "ADMIN", "MODERATOR"]
+        );
+
+        p.schema_file(&schema("\n    MEMBER"));
+        p.prax(&["migrate", "dev", "--name", "member", "--skip-seed"])
+            .assert()
+            .success();
+        let up = latest_up(&p);
+        assert!(
+            up.contains("ALTER TYPE \"user_role\" ADD VALUE IF NOT EXISTS 'MEMBER';")
+                && !up.contains("DROP TYPE")
+                && !up.contains("CREATE TYPE"),
+            "{up}"
+        );
+        assert_eq!(
+            enum_labels(&p, "user_role").await,
+            ["USER", "ADMIN", "MODERATOR", "MEMBER"]
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// Replacing a variant (`ADMIN` with `OWNER`) never renames the label:
     /// `dev` adds `OWNER`, holds the removal of `ADMIN` back as destructive,
     /// and the `ADMIN` rows still read `ADMIN`.
