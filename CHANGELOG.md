@@ -695,7 +695,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   grant on the new view is revoked), owner, options (`security_barrier`,
   `security_invoker`, `check_option`, storage parameters), comments,
   column defaults, rules and `INSTEAD OF` triggers; a materialized one its
-  statistics targets and that it holds no data (`WITH NO DATA`). The migration captures them just before the
+  statistics targets and that it holds no data (`WITH NO DATA`: it is
+  not filled). What cannot be set again (a rule using a column the view
+  no longer has) fails the migration, naming the view. The migration captures them just before the
   drop (into a temporary table dropped at commit) and sets them again after
   the view and its indexes are created, so each database it is deployed
   to keeps its own; a comment in the migration says so. They were lost.
@@ -704,6 +706,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their privileges and settings, from the schema's SQL) when the change is
   reversible, instead of making the migration irreversible. A rollback no
   longer fails on a view whose name holds a quote.
+- **migrate/cli**: a view reading a partition itself is recreated around a
+  change of its partitioned table's column types, as one reading the table
+  is.
 - **migrate/cli**: the index changes of a materialized view whose
   recreation is held back are made in place instead of being held back
   unmentioned.

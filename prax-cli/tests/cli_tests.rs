@@ -7842,6 +7842,145 @@ model Thing {
         p.teardown().await;
     }
 
+    /// Recreating a materialized view that held no data does not fill it:
+    /// it may read one, left alone, that holds none either. One that held
+    /// data and reads such a one cannot be filled again: the migration
+    /// fails, changing nothing, naming it.
+    #[tokio::test]
+    async fn an_empty_materialized_view_is_recreated_empty() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let views = format!(
+            "{}{}",
+            view_block("m1", "  @@materialized\n", "SELECT id FROM people"),
+            view_block(
+                "m2",
+                "  @@materialized\n",
+                "SELECT p.id, p.age FROM people p JOIN m1 USING (id)"
+            ),
+        );
+        let s = &p.schema;
+        p.schema_file(&people_schema("Int", "", &views));
+        dev_ok(&p, "init", false);
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "REFRESH MATERIALIZED VIEW \"{s}\".m1 WITH NO DATA"
+        ))
+        .await
+        .unwrap();
+        p.schema_file(&people_schema("BigInt", "", &views));
+        p.prax(&["migrate", "dev", "--name", "bigger", "--skip-seed"])
+            .assert()
+            .code(5)
+            .stderr(predicate::str::contains(
+                "cannot fill materialized view \"m2\" again",
+            ));
+        assert_eq!(column_type(&p, "people", "age").await, "integer");
+        c.batch_execute(&format!(
+            "REFRESH MATERIALIZED VIEW \"{s}\".m2 WITH NO DATA"
+        ))
+        .await
+        .unwrap();
+        dev_ok(&p, "bigger", false);
+        let populated = "SELECT string_agg(relispopulated::text, ',' ORDER BY relname) \
+                         FROM pg_class WHERE oid IN ('m1'::regclass, 'm2'::regclass)";
+        assert_eq!(
+            one_text(&p, populated).await.as_deref(),
+            Some("false,false")
+        );
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(
+            one_text(&p, populated).await.as_deref(),
+            Some("false,false")
+        );
+        p.teardown().await;
+    }
+
+    /// Rules on recreated views that write to one another are set again
+    /// once every view is created, up and down; one using a column the view
+    /// no longer has fails the migration naming the view.
+    #[tokio::test]
+    async fn recreated_views_rules_may_use_one_another() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let views = |columns: &str| {
+            format!(
+                "{}{}",
+                view_block("a", "", &format!("SELECT {columns} FROM people")),
+                view_block("b", "", "SELECT id, age FROM people"),
+            )
+        };
+        p.schema_file(&people_schema("Int", "", &views("id, age")));
+        dev_ok(&p, "init", false);
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "SET search_path = \"{}\";
+                 CREATE RULE to_b AS ON INSERT TO a DO INSTEAD
+                     INSERT INTO b VALUES (new.id, new.age);
+                 CREATE RULE to_a AS ON DELETE TO b DO INSTEAD DELETE FROM a WHERE id = old.id;",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let rules = "SELECT string_agg(ev_class::regclass::text || '.' || rulename::text, ',' \
+                     ORDER BY rulename) FROM pg_rewrite \
+                     WHERE ev_class IN ('a'::regclass, 'b'::regclass) AND rulename <> '_RETURN'";
+        let both = Some("b.to_a,a.to_b".to_string());
+        assert_eq!(one_text(&p, rules).await, both);
+        p.schema_file(&people_schema("BigInt", "", &views("id, age")));
+        dev_ok(&p, "bigger", false);
+        assert_eq!(one_text(&p, rules).await, both);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(one_text(&p, rules).await, both);
+        p.prax(&["migrate", "deploy"]).assert().success();
+        assert_eq!(one_text(&p, rules).await, both);
+
+        p.schema_file(&people_schema("BigInt", "", &views("id")));
+        p.prax(&["migrate", "dev", "--name", "narrower", "--skip-seed"])
+            .assert()
+            .code(5)
+            .stderr(predicate::str::contains(
+                "cannot set again on view \"a\" what the database has on it",
+            ))
+            .stderr(predicate::str::contains("to_b"));
+        assert_eq!(one_text(&p, rules).await, both);
+        p.teardown().await;
+    }
+
+    /// A view reading a partition itself reads its partitioned table's
+    /// columns: changing the type of one recreates the view.
+    #[tokio::test]
+    async fn a_view_reading_a_partition_is_recreated_with_its_table() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let c = p.client().await;
+        let s = &p.schema;
+        c.batch_execute(&format!(
+            "CREATE SCHEMA \"{s}\"; SET search_path = \"{s}\";
+             CREATE TABLE ev (id int NOT NULL, n int NOT NULL, PRIMARY KEY (id))
+                 PARTITION BY RANGE (id);
+             CREATE TABLE ev_1 PARTITION OF ev FOR VALUES FROM (0) TO (100);"
+        ))
+        .await
+        .unwrap();
+        let schema = |n: &str| {
+            format!(
+                "model Ev {{\n  id Int @id\n  n {n}\n\n  @@map(\"ev\")\n}}\n\n{}",
+                view_block("firsts", "", "SELECT id FROM ev_1 WHERE n > 0")
+            )
+        };
+        p.schema_file(&schema("Int"));
+        dev_ok(&p, "view", false);
+        p.schema_file(&schema("BigInt"));
+        dev_ok(&p, "bigger", false);
+        assert_eq!(column_type(&p, "ev_1", "n").await, "bigint");
+        assert_eq!(view_count(&p).await, 1);
+        dev_no_op(&p);
+        drop(c);
+        p.teardown().await;
+    }
+
     /// A migration recreating a view, or only recording it again, deployed
     /// to a database whose view has another comment keeps that comment;
     /// its down, written while prax's record was missing, creates the view

@@ -1563,7 +1563,8 @@ pub mod postgres {
                 // What each view reads of the schema, exactly, as its
                 // rewrite rule's dependencies record it: the relation, and
                 // the column when it reads one (a view over another view
-                // reads that one). A view reading a whole row
+                // reads that one; one reading a partition reads its
+                // partitioned table, the model). A view reading a whole row
                 // (`row_to_json(p)`, `SELECT p FROM people p`: a whole-row
                 // `Var`, attribute 0, in its rule) has no dependency
                 // recorded for it, so it is taken to read each relation it
@@ -1583,9 +1584,10 @@ pub mod postgres {
                          JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass \
                             AND d.objid = r.oid AND d.refclassid = 'pg_class'::regclass \
                             AND d.refobjid <> v.oid \
-                         JOIN pg_class t ON t.oid = d.refobjid \
+                         JOIN pg_class t ON t.oid = \
+                            coalesce(pg_partition_root(d.refobjid), d.refobjid) \
                          JOIN pg_namespace tn ON tn.oid = t.relnamespace \
-                         LEFT JOIN pg_attribute a ON a.attrelid = t.oid \
+                         LEFT JOIN pg_attribute a ON a.attrelid = d.refobjid \
                             AND a.attnum = d.refobjsubid AND d.refobjsubid > 0 \
                          WHERE vn.nspname = $1 AND tn.nspname = $1 \
                             AND v.relkind IN ('v', 'm') \
@@ -1597,9 +1599,10 @@ pub mod postgres {
                          JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass \
                             AND d.objid = r.oid AND d.refclassid = 'pg_class'::regclass \
                             AND d.refobjid <> v.oid \
-                         JOIN pg_class t ON t.oid = d.refobjid \
+                         JOIN pg_class t ON t.oid = \
+                            coalesce(pg_partition_root(d.refobjid), d.refobjid) \
                          JOIN pg_namespace tn ON tn.oid = t.relnamespace \
-                         JOIN pg_attribute a ON a.attrelid = t.oid \
+                         JOIN pg_attribute a ON a.attrelid = d.refobjid \
                             AND a.attnum = d.refobjsubid AND d.refobjsubid > 0 \
                          WHERE vn.nspname = $1 AND tn.nspname = $1 \
                             AND v.relkind IN ('v', 'm') \

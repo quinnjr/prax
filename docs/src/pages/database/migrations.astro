@@ -271,7 +271,7 @@ sql = "up.sql"
           (<code>INSTEAD OF</code>); what the schema's default privileges
           (<code>ALTER DEFAULT PRIVILEGES</code>) would grant on the new view is revoked, so a
           recreation never widens who can read it. The migration
-          captures them, in a temporary table dropped at commit, just before it drops the view,
+          captures them, in a temporary table dropped at commit, before it drops any view,
           and sets them again once the view (and its indexes) is created, so it keeps each
           database's own when deployed elsewhere; the migration says so in a comment. Grants are
           made again by the view's owner (a grant someone else made names the owner as its
@@ -279,16 +279,18 @@ sql = "up.sql"
           <code>CREATE</code> on the schema, as any change of owner does, unless a superuser
           migrates; an option, rule or trigger that no longer applies (the view became a
           materialized one) and the comment or privileges of a column the view no longer has are
-          left out.
+          left out, while one that no longer fits (a rule using a column the view no longer has)
+          fails the migration, naming the view.
         </p>
         <p class="text-muted mb-4">
-          A materialized view is created again <code>WITH DATA</code>, inside the migration's
+          A materialized view that held data is filled again inside the migration's
           transaction: its query runs in full while the migration holds its locks on the tables
           it changes (a type change locks its table <code>ACCESS EXCLUSIVE</code>), so recreating
           a large materialized view keeps those tables locked for as long as the query takes.
           Plan such a change for a quiet time, or change the view's SQL so a smaller one is
-          recreated. One that held no data (<code>WITH NO DATA</code>) is emptied again once every
-          view is created.
+          recreated. One that held no data (<code>WITH NO DATA</code>) stays empty. One that held data but
+          reads another left without any cannot be filled: the migration fails, naming it, until
+          that other one is refreshed.
         </p>
         <p class="text-muted mb-4">
           Whether a view's SQL changed is decided on PostgreSQL's definitions: the schema's,

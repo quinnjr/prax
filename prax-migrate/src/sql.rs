@@ -640,10 +640,35 @@ pub(crate) fn view_drop_order<'a>(
     order
 }
 
+/// The PL/pgSQL running captured statement `r.statement` on view `relation`
+/// (an expression): an error names the view and the statement.
+fn execute_captured(relation: &str) -> String {
+    format!(
+        "BEGIN EXECUTE r.statement; EXCEPTION WHEN OTHERS THEN RAISE EXCEPTION \
+         'cannot set again on view % what the database has on it: %', {relation}, SQLERRM \
+         USING ERRCODE = SQLSTATE, DETAIL = r.statement; END;"
+    )
+}
+
+/// The SQL creating materialized view `view` without data, filled after
+/// ([`PostgresSqlGenerator::fill_view`]). `None` for a plain view, and for
+/// SQL `WITH NO DATA` cannot simply follow (it ends with its own `WITH
+/// [NO] DATA`, or holds a semicolon): that is created as written.
+fn empty_view_sql(view: &ViewDiff) -> Option<String> {
+    let sql = view.sql_query.trim().trim_end_matches(';').trim_end();
+    let mut words = sql.split_whitespace().rev().map(str::to_ascii_uppercase);
+    let last = words.next();
+    let before = words.next();
+    let with_data =
+        last.as_deref() == Some("DATA") && matches!(before.as_deref(), Some("WITH" | "NO"));
+    (view.is_materialized && !with_data && !sql.contains(';'))
+        .then(|| format!("{sql}\nWITH NO DATA"))
+}
+
 /// The note a migration recreating views carries before it drops them.
 const VIEW_STATE_NOTE: &str = "-- Recreated views keep their privileges (column ones too), owner, \
-options, comments, column defaults, rules and triggers: each is captured just before the view is dropped and set \
-again once it is created, in the database the migration runs on.";
+options, comments, column defaults, rules and triggers: each is captured before the views are \
+dropped and set again once they are created, in the database the migration runs on.";
 
 /// Whether changing a column from integer type `old` to `new` widens it
 /// (`SMALLINT` < `INTEGER` < `BIGINT`): every value fits the new type, and
@@ -763,23 +788,24 @@ impl PostgresSqlGenerator {
                 .filter(|&&i| i >= diff.create_views.len())
                 .map(|&i| new_views[i].view_name.as_str()),
         );
+        let view_drops = view_drop_order(&view_drops, &diff.view_dependencies);
         // A view recreated keeps what is set on it in the database: it is
-        // captured just before the view is dropped and set again once it
-        // is created (in the database the migration runs on, so on each
-        // its own). One whose previous form is known is recreated by the
-        // down the same way.
-        if !diff.alter_views.is_empty() {
-            up.push(VIEW_STATE_NOTE.to_string());
-        }
-        // Last in the down, once every previous form is created.
-        if diff
-            .alter_views
+        // captured before any view is dropped and set again once it is
+        // created (in the database the migration runs on, so on each its
+        // own). One whose previous form is known is recreated by the down
+        // the same way.
+        let recreated: Vec<&str> = view_drops
             .iter()
-            .any(|v| v.previous.as_ref().is_some_and(|p| p.is_materialized))
-        {
-            down.undo(self.restore_view_population());
+            .copied()
+            .filter(|name| diff.alter_views.iter().any(|v| v.view_name == *name))
+            .collect();
+        if !recreated.is_empty() {
+            up.push(VIEW_STATE_NOTE.to_string());
+            up.push(self.capture_view_states(&recreated));
+            // Last in the down, once every previous form is created.
+            down.undo(self.finish_recreated_views());
         }
-        for name in view_drop_order(&view_drops, &diff.view_dependencies) {
+        for &name in &view_drops {
             let drop = self.drop_view_of_either_kind(name);
             match diff.alter_views.iter().find(|v| v.view_name == name) {
                 Some(view) => {
@@ -787,7 +813,7 @@ impl PostgresSqlGenerator {
                         Some(previous) => down.undo(self.recreate_view(previous)),
                         None => down.irreversible(&drop),
                     }
-                    up.push(format!("{}\n\n{drop}", self.capture_view_state(name)));
+                    up.push(drop);
                 }
                 None => {
                     down.irreversible(&drop);
@@ -958,17 +984,13 @@ impl PostgresSqlGenerator {
                 down.undo(self.drop_view_restrict(&view.view_name, view.is_materialized));
             } else {
                 up.push(self.recreate_view(view));
-                if view.previous.is_some() {
-                    down.undo(format!(
-                        "{}\n\n{}",
-                        self.capture_view_state(&view.view_name),
-                        self.drop_view_restrict(&view.view_name, view.is_materialized)
-                    ));
-                }
+                down.undo(self.drop_view_restrict(&view.view_name, view.is_materialized));
             }
         }
-        if diff.alter_views.iter().any(|v| v.is_materialized) {
-            up.push(self.restore_view_population());
+        if !recreated.is_empty() {
+            up.push(self.finish_recreated_views());
+            // In the down, before it drops any.
+            down.undo(self.capture_view_states(&recreated));
         }
         // A view whose definition is the schema's gets only its record
         // written again. The down records it too: the definition is the
@@ -2151,17 +2173,23 @@ END
     /// Generate CREATE VIEW statement, followed by the `COMMENT` recording
     /// its SQL as written and PostgreSQL's definition of it (see
     /// [`VIEW_RECORD_MARKER`]), after the comment text the view had when
-    /// `recreated` (see [`Self::record_view`]).
+    /// `recreated` (see [`Self::record_view`]); a materialized one is then
+    /// created without data ([`empty_view_sql`]).
     fn create_view(&self, view: &ViewDiff, recreated: bool) -> String {
         let (kind, create) = if view.is_materialized {
             ("MATERIALIZED VIEW", "CREATE MATERIALIZED VIEW")
         } else {
             ("VIEW", "CREATE OR REPLACE VIEW")
         };
+        let empty = if recreated {
+            empty_view_sql(view)
+        } else {
+            None
+        };
         format!(
             "{create} {name} AS\n{sql};\n\n{record}",
             name = crate::timescale::quote_ident(&view.view_name),
-            sql = view.sql_query,
+            sql = empty.as_deref().unwrap_or(&view.sql_query),
             record = self.record_view(view, kind, recreated),
         )
     }
@@ -2218,25 +2246,54 @@ END
         )
     }
 
-    /// Create a view this migration dropped again: the view, its indexes,
-    /// then what was set on it in the database (captured before the drop
-    /// by [`Self::capture_view_state`]).
+    /// Create a view this migration dropped again: the view, its data and
+    /// indexes (a materialized one's), then what was set on it in the
+    /// database (captured before the drop by
+    /// [`Self::capture_view_states`]).
     fn recreate_view(&self, view: &ViewDiff) -> String {
         let mut stmts = vec![self.create_view(view, true)];
+        if empty_view_sql(view).is_some() {
+            stmts.push(self.fill_view(&view.view_name));
+        }
         stmts.extend(view.indexes.iter().map(|i| self.create_index(i)));
         stmts.push(self.restore_view_state(&view.view_name));
         stmts.join("\n\n")
     }
 
+    /// Capture what is set on each of `views`, in the order they are
+    /// dropped ([`Self::capture_view_state`]), then drop their rules (set
+    /// again by [`Self::finish_recreated_views`]): one may use another of
+    /// the views, or be used in both directions, which would keep any from
+    /// being dropped first.
+    fn capture_view_states(&self, views: &[&str]) -> String {
+        let mut stmts = vec![
+            "CREATE TEMP TABLE IF NOT EXISTS prax_view_state (captured int GENERATED ALWAYS AS \
+             IDENTITY, relation text NOT NULL, relkind \"char\", position int NOT NULL, \
+             column_name text, statement text NOT NULL) ON COMMIT DROP;"
+                .to_string(),
+        ];
+        stmts.extend(views.iter().map(|name| self.capture_view_state(name)));
+        stmts.push(
+            "DO $prax_view_state$ DECLARE r record; BEGIN \
+             FOR r IN SELECT w.rulename, w.ev_class::regclass AS relation FROM pg_rewrite w \
+             WHERE w.rulename <> '_RETURN' AND w.ev_class IN \
+             (SELECT to_regclass(s.relation) FROM pg_temp.prax_view_state s) \
+             LOOP EXECUTE format('DROP RULE %I ON %s', r.rulename, r.relation); END LOOP; \
+             END $prax_view_state$;"
+                .to_string(),
+        );
+        stmts.join("\n")
+    }
+
     /// Capture what is set on view `name` in the database (if it exists)
     /// into `pg_temp.prax_view_state` (dropped at commit), as the
     /// statements that set it again, in order: its options, column
-    /// defaults, statistics targets and comments, its rules (but its own,
-    /// `_RETURN`) and triggers (`pg_get_triggerdef`: `INSTEAD OF` ones),
+    /// defaults, statistics targets and comments, its triggers
+    /// (`pg_get_triggerdef`: `INSTEAD OF` ones),
     /// its owner, then its privileges (the owner's too; whether any was
-    /// recorded is position 5) and its columns', and, for a materialized
-    /// view without data, that it has none (position 9:
-    /// [`Self::restore_view_population`]). Position 0 is its comment, as
+    /// recorded is position 5) and its columns'; then its rules but its
+    /// own, `_RETURN` (position 8), and, for a materialized view without
+    /// data, that it has none (9): [`Self::finish_recreated_views`]. Position 0 is its comment, as
     /// text ([`Self::record_view`]). A grant is made again by the owner
     /// (its first grantor is not kept).
     fn capture_view_state(&self, name: &str) -> String {
@@ -2246,10 +2303,7 @@ END
                        ELSE quote_ident(pg_get_userbyid(g.grantee)) END";
         let option = "CASE WHEN g.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END";
         format!(
-            "CREATE TEMP TABLE IF NOT EXISTS prax_view_state (relation text NOT NULL, \
-             relkind \"char\", position int NOT NULL, column_name text, statement text NOT NULL) \
-             ON COMMIT DROP;\n\
-             DELETE FROM pg_temp.prax_view_state WHERE relation = {rel};\n\
+            "DELETE FROM pg_temp.prax_view_state WHERE relation = {rel};\n\
              INSERT INTO pg_temp.prax_view_state (relation, relkind, position, column_name, statement)\n\
              SELECT {rel}, s.relkind, s.position, s.column_name, s.statement FROM (\n\
              SELECT NULL::\"char\" AS relkind, 0 AS position, NULL::text AS column_name, \
@@ -2273,7 +2327,7 @@ END
              ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped JOIN pg_description d \
              ON d.objoid = c.oid AND d.classoid = 'pg_class'::regclass AND d.objsubid = a.attnum \
              WHERE c.oid = to_regclass({rel})\n\
-             UNION ALL SELECT 'v', 3, NULL, pg_get_ruledef(w.oid) FROM pg_rewrite w \
+             UNION ALL SELECT 'v', 8, NULL, pg_get_ruledef(w.oid) FROM pg_rewrite w \
              WHERE w.ev_class = to_regclass({rel}) AND w.rulename <> '_RETURN'\n\
              UNION ALL SELECT 'v', 3, NULL, pg_get_triggerdef(t.oid) FROM pg_trigger t \
              WHERE t.tgrelid = to_regclass({rel}) AND NOT t.tgisinternal\n\
@@ -2327,20 +2381,53 @@ END
              FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid = {rel}::regclass \
              LOOP EXECUTE format('REVOKE ALL ON %s FROM %s', {rel}, g.name); END LOOP; \
              END IF; \
-             IF r.position NOT IN (5, 6) OR granted THEN EXECUTE r.statement; END IF; END LOOP; \
-             END $prax_view_state$;"
+             IF r.position NOT IN (5, 6) OR granted THEN {execute} END IF; END LOOP; \
+             END $prax_view_state$;",
+            execute = execute_captured(&rel),
         )
     }
 
-    /// Empty again the materialized views recreated that held no data
-    /// (`WITH NO DATA`), once every view is created: one reading them
-    /// could not be filled before.
-    fn restore_view_population(&self) -> String {
-        "DO $prax_view_state$ DECLARE r record; BEGIN \
-         FOR r IN SELECT s.statement FROM pg_temp.prax_view_state s WHERE s.position = 9 \
-         AND (SELECT c.relkind FROM pg_class c WHERE c.oid = to_regclass(s.relation)) = 'm' \
-         ORDER BY s.statement LOOP EXECUTE r.statement; END LOOP; END $prax_view_state$;"
-            .to_string()
+    /// Fill recreated materialized view `name`, unless it held no data.
+    /// One it reads that this migration recreated empty is filled for it
+    /// first (and emptied again by [`Self::finish_recreated_views`]); one
+    /// left alone without data is an error naming `name`.
+    fn fill_view(&self, name: &str) -> String {
+        use crate::timescale::{quote_ident, quote_literal};
+        let rel = quote_literal(&quote_ident(name));
+        format!(
+            "DO $prax_view_data$ DECLARE r record; BEGIN \
+             IF EXISTS (SELECT 1 FROM pg_temp.prax_view_state s WHERE s.relation = {rel} \
+             AND s.position = 9) THEN RETURN; END IF; \
+             BEGIN EXECUTE format('REFRESH MATERIALIZED VIEW %s', {rel}); RETURN; \
+             EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END; \
+             FOR r IN SELECT s.relation FROM pg_temp.prax_view_state s JOIN pg_class c \
+             ON c.oid = to_regclass(s.relation) WHERE s.position = 9 AND c.relkind = 'm' \
+             AND NOT c.relispopulated ORDER BY s.captured DESC LOOP \
+             BEGIN EXECUTE format('REFRESH MATERIALIZED VIEW %s', r.relation); \
+             EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END; END LOOP; \
+             BEGIN EXECUTE format('REFRESH MATERIALIZED VIEW %s', {rel}); \
+             EXCEPTION WHEN object_not_in_prerequisite_state THEN \
+             RAISE EXCEPTION 'cannot fill materialized view % again: %', {rel}, SQLERRM \
+             USING ERRCODE = SQLSTATE, HINT = 'Refresh the materialized view it reads first.'; \
+             END; END $prax_view_data$;"
+        )
+    }
+
+    /// Once every view is created: set again the rules of those recreated
+    /// (one may use another view), then empty again the materialized ones
+    /// that held no data and were filled for another to read
+    /// ([`Self::fill_view`]).
+    fn finish_recreated_views(&self) -> String {
+        format!(
+            "DO $prax_view_state$ DECLARE r record; BEGIN \
+             FOR r IN SELECT s.relation, s.statement FROM pg_temp.prax_view_state s \
+             JOIN pg_class c ON c.oid = to_regclass(s.relation) WHERE \
+             (s.position = 8 AND c.relkind = 'v') \
+             OR (s.position = 9 AND c.relkind = 'm' AND c.relispopulated) \
+             ORDER BY s.position, s.relation, s.statement LOOP {execute} END LOOP; \
+             END $prax_view_state$;",
+            execute = execute_captured("r.relation"),
+        )
     }
 
     /// DROP VIEW without CASCADE, for `down`: a dependant left behind fails
