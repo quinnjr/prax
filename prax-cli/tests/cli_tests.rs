@@ -4538,6 +4538,17 @@ model Doc {{
                     && stderr.contains("lock_timeout (2000 ms)"),
                 "{stderr}"
             );
+            // Each message is stated once: no nested `SQL error: … (SQL
+            // error: …)`, no driver's restatement (`db error: ERROR: …`).
+            assert_eq!(stderr.matches("SQL error").count(), 1, "{stderr}");
+            assert_eq!(
+                stderr
+                    .matches("canceling statement due to lock timeout")
+                    .count(),
+                1,
+                "{stderr}"
+            );
+            assert!(!stderr.contains("db error"), "{stderr}");
             assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
         }
 

@@ -235,20 +235,57 @@ impl From<prax_query::QueryError> for MigrationError {
     /// classify errors raised inside Rust data steps too.
     fn from(e: prax_query::QueryError) -> Self {
         // The driver's own Display is often just "db error"; the server's
-        // message lives further down the source chain.
+        // message lives further down the source chain. A cause usually
+        // restates what is already said (`db error: ERROR: <message>`):
+        // only what it adds (a hint, a detail) is kept.
         let mut message = e.to_string();
         let mut source = std::error::Error::source(&e);
         while let Some(cause) = source {
             let text = cause.to_string();
-            if !message.contains(&text) {
+            let news: Vec<&str> = text
+                .lines()
+                .map(unprefixed_cause_line)
+                .filter(|line| !line.is_empty() && !message.contains(line))
+                .collect();
+            if !news.is_empty() {
                 message.push_str(": ");
-                message.push_str(&text);
+                message.push_str(&news.join("; "));
             }
             source = cause.source();
         }
         Self::Sql {
             sqlstate: e.sqlstate().map(str::to_string),
             message,
+        }
+    }
+}
+
+/// A line of a driver error's text without what only restates its kind:
+/// the driver's `db error` (with its `: `) and the server's severity
+/// (`ERROR: `, `FATAL: `, ...). Empty when nothing is left.
+#[cfg(feature = "postgres")]
+fn unprefixed_cause_line(line: &str) -> &str {
+    let mut line = line.trim();
+    loop {
+        let before = line;
+        if line == "db error" {
+            return "";
+        }
+        line = line.strip_prefix("db error: ").unwrap_or(line);
+        for severity in [
+            "ERROR: ",
+            "FATAL: ",
+            "PANIC: ",
+            "WARNING: ",
+            "NOTICE: ",
+            "DEBUG: ",
+            "INFO: ",
+            "LOG: ",
+        ] {
+            line = line.strip_prefix(severity).unwrap_or(line);
+        }
+        if line == before {
+            return line;
         }
     }
 }
@@ -440,6 +477,41 @@ mod tests {
             "migration '2026_x' has Rust data step 'seed'; apply it from the application \
              with PgMigrator (the CLI cannot run Rust steps)"
         );
+    }
+
+    /// A driver error whose causes restate the server's message
+    /// (`db error: ERROR: …`, then `ERROR: …`) is stated once; what a cause
+    /// adds (a hint) is kept.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn a_query_errors_restated_causes_are_dropped() {
+        #[derive(Debug)]
+        struct Cause(&'static str, Option<Box<Cause>>);
+        impl std::fmt::Display for Cause {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(self.0)
+            }
+        }
+        impl std::error::Error for Cause {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.1.as_deref().map(|c| c as _)
+            }
+        }
+        let server = "relation \"nope\" does not exist";
+        let err = prax_query::QueryError::database(format!("ERROR 42P01: {server}"))
+            .with_sqlstate("42P01")
+            .with_source(Cause(
+                "db error: ERROR: relation \"nope\" does not exist\nHINT: create it first",
+                Some(Box::new(Cause(
+                    "ERROR: relation \"nope\" does not exist\nHINT: create it first",
+                    None,
+                ))),
+            ));
+        let text = MigrationError::from(err).to_string();
+        assert_eq!(text.matches(server).count(), 1, "{text}");
+        assert!(!text.contains("db error"), "{text}");
+        assert_eq!(text.matches("HINT: create it first").count(), 1, "{text}");
+        assert_eq!(text.matches("SQL error").count(), 1, "{text}");
     }
 
     #[test]

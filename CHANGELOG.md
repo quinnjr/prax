@@ -638,6 +638,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: a database error is stated once: the driver's restatement
+  (`…: db error: ERROR: <the same message>`) is dropped (a hint or detail
+  it adds is kept), and the event log's lock error no longer nests a second
+  `SQL error:` (`failed (SQL error: …)`).
 - **migrate/cli**: `prax migrate deploy` (and its `--dry-run`, and `dev`)
   fails with exit code 5, naming the migration and how to recover, while a
   partly applied migration's directory is missing; it reported "No pending

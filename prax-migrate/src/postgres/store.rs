@@ -326,12 +326,18 @@ impl PgMigrationStore {
                 return Err(err);
             }
             if attempts > policy.retries {
+                // The failure's own text, without its `SQL error: ` (this
+                // error says that once).
+                let failure = match &err {
+                    MigrationError::Sql { message, .. } => message.clone(),
+                    other => other.to_string(),
+                };
                 return Err(MigrationError::Sql {
                     sqlstate: err.sqlstate().map(str::to_string),
                     message: format!(
                         "{what} the migration event log {} could not get its lock: \
                          {attempts} attempts, each waiting up to lock_timeout ({} ms), \
-                         failed ({err}). Another session holds a conflicting lock on it \
+                         failed ({failure}). Another session holds a conflicting lock on it \
                          (see pg_locks and pg_stat_activity): end that session or wait for \
                          it, then run the command again; [migrate] lock_timeout_ms and \
                          lock_retries set how long to wait",
