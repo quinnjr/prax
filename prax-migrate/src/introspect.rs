@@ -189,8 +189,8 @@ pub struct ConstraintInfo {
     /// On update action (for foreign keys).
     pub on_update: Option<String>,
     /// When a foreign key is checked (PostgreSQL's `DEFERRABLE`); written
-    /// on the relation as `deferrable:`, which the differ carries to the
-    /// foreign key the schema declares in its place.
+    /// on the relation as `deferrable:`, as a schema declares it, so the
+    /// differ compares it with the schema's.
     pub deferrability: crate::diff::Deferrability,
 }
 
@@ -2094,8 +2094,8 @@ mod tests {
         ));
     }
 
-    /// A deferrable foreign key's relation carries `deferrable:` (read by
-    /// the differ, which keeps it on a foreign key it rebuilds).
+    /// A deferrable foreign key's relation carries `deferrable:`, as a
+    /// schema declares it.
     #[test]
     fn a_deferrable_foreign_key_is_carried_on_its_relation() {
         let mut fk = ConstraintInfo {

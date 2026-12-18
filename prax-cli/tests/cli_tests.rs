@@ -5099,10 +5099,9 @@ model Thing {
         p.teardown().await;
     }
 
-    /// A foreign key made `DEFERRABLE INITIALLY DEFERRED` by hand (a
-    /// schema cannot declare it) keeps that when `dev` rebuilds it for a
-    /// changed `onDelete`, and rollback restores it as it was, deferral
-    /// included.
+    /// A relation declared `deferrable: Deferred` is created `DEFERRABLE
+    /// INITIALLY DEFERRED`, keeps that when `dev` rebuilds it for a changed
+    /// `onDelete`, and rollback restores it as it was, deferral included.
     #[tokio::test]
     async fn a_rebuilt_foreign_key_keeps_its_deferral() {
         let Some(url) = e2e_url() else { return };
@@ -5112,22 +5111,13 @@ model Thing {
                 "model Org {{\n  id      Int      @id @auto\n  members Member[]\n}}\n\n\
                  model Member {{\n  id    Int  @id @auto\n  orgId Int?\n  \
                  org   Org? @relation(fields: [orgId], references: [id], onDelete: {action}, \
-                 map: \"member_org_fk\")\n}}\n"
+                 map: \"member_org_fk\", deferrable: Deferred)\n}}\n"
             )
         };
         p.schema_file(&schema("Cascade"));
         p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
             .assert()
             .success();
-        p.client()
-            .await
-            .batch_execute(&format!(
-                "ALTER TABLE \"{}\".\"Member\" ALTER CONSTRAINT member_org_fk \
-                 DEFERRABLE INITIALLY DEFERRED",
-                p.schema
-            ))
-            .await
-            .unwrap();
         let deferred = vec![(
             "member_org_fk".to_string(),
             "FOREIGN KEY (\"orgId\") REFERENCES \"Org\"(id) ON DELETE CASCADE \
@@ -5156,28 +5146,22 @@ model Thing {
         p.teardown().await;
     }
 
-    /// A `DEFERRABLE` foreign key that references a primary key that moves
-    /// is dropped and added again `DEFERRABLE`, and rollback keeps it so.
+    /// A `deferrable: Immediate` foreign key that references a primary key
+    /// that moves is dropped and added again `DEFERRABLE`, and rollback
+    /// keeps it so.
     #[tokio::test]
     async fn a_foreign_key_rebuilt_for_a_moved_primary_key_keeps_its_deferral() {
         let Some(url) = e2e_url() else { return };
         let p = Project::with_search_path(&url);
         let member = "model Member {\n  id    Int @id @auto\n  orgId Int\n  \
-                      org   Org @relation(fields: [orgId], references: [id], map: \"member_org_fk\")\n}\n";
+                      org   Org @relation(fields: [orgId], references: [id], \
+                      map: \"member_org_fk\", deferrable: Immediate)\n}\n";
         p.schema_file(&format!(
             "model Org {{\n  id      Int      @id @auto\n  members Member[]\n}}\n\n{member}"
         ));
         p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
             .assert()
             .success();
-        p.client()
-            .await
-            .batch_execute(&format!(
-                "ALTER TABLE \"{}\".\"Member\" ALTER CONSTRAINT member_org_fk DEFERRABLE",
-                p.schema
-            ))
-            .await
-            .unwrap();
         let fk = vec![(
             "member_org_fk".to_string(),
             "FOREIGN KEY (\"orgId\") REFERENCES \"Org\"(id) DEFERRABLE".to_string(),
@@ -5194,6 +5178,120 @@ model Thing {
         dev_no_op(&p);
         p.prax(&["migrate", "rollback"]).assert().success();
         assert_eq!(foreign_key_defs(&p).await, fk);
+        p.teardown().await;
+    }
+
+    /// Changing only a relation's `deferrable:` is a change: `dev` drops
+    /// and adds the foreign key with the new deferral (adding, changing and
+    /// removing it), and rollback restores the old one.
+    #[tokio::test]
+    async fn a_changed_deferral_is_applied_and_rolls_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |extra: &str| {
+            format!(
+                "model Org {{\n  id      Int      @id @auto\n  members Member[]\n}}\n\n\
+                 model Member {{\n  id    Int  @id @auto\n  orgId Int\n  \
+                 org   Org @relation(fields: [orgId], references: [id], \
+                 map: \"member_org_fk\"{extra})\n}}\n"
+            )
+        };
+        let def = |clause: &str| {
+            vec![(
+                "member_org_fk".to_string(),
+                format!("FOREIGN KEY (\"orgId\") REFERENCES \"Org\"(id){clause}"),
+            )]
+        };
+        p.schema_file(&schema(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(foreign_key_defs(&p).await, def(""));
+        let steps = [
+            (", deferrable: Deferred", " DEFERRABLE INITIALLY DEFERRED"),
+            (", deferrable: Immediate", " DEFERRABLE"),
+            ("", ""),
+        ];
+        let mut previous = "";
+        for (i, (extra, clause)) in steps.iter().enumerate() {
+            p.schema_file(&schema(extra));
+            p.prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                &format!("step{i}"),
+                "--skip-seed",
+            ])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("No changes").not());
+            assert_eq!(foreign_key_defs(&p).await, def(clause), "{extra}");
+            dev_no_op(&p);
+            p.prax(&["migrate", "rollback"]).assert().success();
+            assert_eq!(foreign_key_defs(&p).await, def(previous), "{extra}");
+            p.prax(&["migrate", "deploy"]).assert().success();
+            assert_eq!(foreign_key_defs(&p).await, def(clause), "{extra}");
+            previous = clause;
+        }
+        p.teardown().await;
+    }
+
+    /// `db pull` reads a `DEFERRABLE` foreign key as the relation's
+    /// `deferrable:`, and the pulled schema builds a fresh database whose
+    /// foreign key is deferred the same way.
+    #[tokio::test]
+    async fn a_pulled_deferrable_foreign_key_keeps_its_deferral() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE SCHEMA \"{s}\";
+                 CREATE TABLE \"{s}\".org (id serial PRIMARY KEY);
+                 CREATE TABLE \"{s}\".member (
+                     id serial PRIMARY KEY,
+                     org_id int NOT NULL,
+                     boss_id int,
+                     CONSTRAINT member_org_fk FOREIGN KEY (org_id) REFERENCES \"{s}\".org (id)
+                         DEFERRABLE INITIALLY DEFERRED,
+                     CONSTRAINT member_boss_fk FOREIGN KEY (boss_id) REFERENCES \"{s}\".org (id)
+                         DEFERRABLE
+                 );",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        let expected = foreign_key_defs(&p).await;
+        assert!(
+            expected[1].1.ends_with("DEFERRABLE INITIALLY DEFERRED")
+                && expected[0].1.ends_with("DEFERRABLE"),
+            "{expected:?}"
+        );
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(
+            pulled.contains("deferrable: Deferred") && pulled.contains("deferrable: Immediate"),
+            "{pulled}"
+        );
+        let fresh = Project::with_search_path(&url);
+        fresh.schema_file(&pulled);
+        fresh
+            .prax(&["migrate", "dev", "--name", "pulled", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(foreign_key_defs(&fresh).await, expected, "{pulled}");
+        dev_no_op(&fresh);
+        fresh.teardown().await;
         p.teardown().await;
     }
 

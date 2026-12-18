@@ -208,6 +208,14 @@ model Example {
     )
 }`;
 
+const deferrableRelation = `model Member {
+    id    Int @id @auto
+    orgId Int
+    // Checked at commit: rows may reference an Org the same transaction
+    // inserts later.
+    org   Org @relation(fields: [orgId], references: [id], deferrable: Deferred)
+}`;
+
 const compositeRelations = `// Relation using composite foreign key
 model TenantUser {
     tenantId Int
@@ -533,15 +541,22 @@ model Order {
         </div>
         <h3 class="text-xl font-semibold mt-8 mb-3">Deferrable foreign keys (PostgreSQL)</h3>
         <p class="text-muted mb-4">
-          A schema cannot declare when a foreign key is checked: prax creates foreign keys
-          <code>NOT DEFERRABLE</code>. One made <code>DEFERRABLE</code> (or
-          <code>DEFERRABLE INITIALLY DEFERRED</code>) by hand, for example with
-          <code>ALTER TABLE ... ALTER CONSTRAINT ... DEFERRABLE</code> in a migration of your own, is
-          left as it is. <code>prax migrate dev</code> reads it from the database, and when it must
-          drop and add the foreign key again (a changed <code>onDelete</code> or
-          <code>onUpdate</code>, or a primary key it references that moves) it adds it back with the
-          same deferral; rollback restores it as it was. Deferral is not compared, so changing it
-          is never a migration prax writes, and <code>prax db pull</code> does not show it.
+          <code>deferrable:</code> says when PostgreSQL checks a foreign key. Without it the foreign
+          key is <code>NOT DEFERRABLE</code> (checked after each statement);
+          <code>deferrable: Immediate</code> creates it <code>DEFERRABLE INITIALLY IMMEDIATE</code>
+          (checked after each statement unless a transaction runs <code>SET CONSTRAINTS ...
+          DEFERRED</code>) and <code>deferrable: Deferred</code> creates it
+          <code>DEFERRABLE INITIALLY DEFERRED</code> (checked at commit).
+        </p>
+        <CodeBlock code={deferrableRelation} lang="prax" filename="prax/schema.prax" />
+        <p class="text-muted mt-4 mb-4">
+          <code>prax migrate dev</code> compares it with the database's: changing it drops the foreign
+          key and adds it again with the new deferral, and rollback restores the old one. A foreign key
+          that <code>dev</code> drops and adds again for another reason (a changed
+          <code>onDelete</code> or <code>onUpdate</code>, or a primary key it references that moves)
+          keeps its deferral. <code>prax db pull</code> writes a deferrable foreign key's
+          <code>deferrable:</code>, so the pulled schema builds a database whose foreign keys are
+          deferred the same way. Other databases ignore it.
         </p>
       </section>
 
@@ -639,6 +654,11 @@ model Order {
                 <td class="py-3 px-4"><code class="text-primary-400">onUpdate</code></td>
                 <td class="py-3 px-4">No</td>
                 <td class="py-3 px-4">Action when parent key is updated</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">deferrable</code></td>
+                <td class="py-3 px-4">No</td>
+                <td class="py-3 px-4">When PostgreSQL checks the foreign key: <code>Immediate</code> or <code>Deferred</code> (default: not deferrable)</td>
               </tr>
             </tbody>
           </table>

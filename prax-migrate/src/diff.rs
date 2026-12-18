@@ -460,10 +460,10 @@ pub struct ForeignKeyDiff {
     pub on_delete: Option<String>,
     /// On update action.
     pub on_update: Option<String>,
-    /// When the constraint is checked (PostgreSQL's `DEFERRABLE`). A schema
-    /// cannot declare it: it is read from the database, so a foreign key
-    /// the migration drops and adds again (a changed action, a primary key
-    /// that moves) keeps it, and the down restores it.
+    /// When the constraint is checked (PostgreSQL's `DEFERRABLE`): the
+    /// relation's `deferrable:` (introspection writes the database's
+    /// there). Compared on PostgreSQL, so a change drops and adds the
+    /// foreign key, and the down restores the database's.
     pub deferrability: Deferrability,
 }
 
@@ -471,11 +471,9 @@ pub struct ForeignKeyDiff {
 /// default), `DEFERRABLE` (`INITIALLY IMMEDIATE`) or `DEFERRABLE INITIALLY
 /// DEFERRED`.
 ///
-/// A prax schema has no attribute for it. Introspection reads it (the
-/// source's `@relation` carries it as `deferrable: Immediate` or
-/// `deferrable: Deferred`), and the differ carries it from the database's
-/// foreign key to the one the schema declares in its place: the same name,
-/// or else the same columns and referenced table and columns.
+/// A schema declares it with `@relation(..., deferrable: Immediate)` or
+/// `deferrable: Deferred` (PostgreSQL only; the other generators ignore
+/// it), and introspection reads it back into the same argument.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Deferrability {
     /// `NOT DEFERRABLE`: checked after each statement.
@@ -495,7 +493,7 @@ impl Deferrability {
     pub fn as_sql(self) -> &'static str {
         match self {
             Self::NotDeferrable => "",
-            Self::Immediate => " DEFERRABLE",
+            Self::Immediate => " DEFERRABLE INITIALLY IMMEDIATE",
             Self::Deferred => " DEFERRABLE INITIALLY DEFERRED",
         }
     }
@@ -535,26 +533,6 @@ impl Deferrability {
             }
             _ => Self::NotDeferrable,
         }
-    }
-}
-
-/// Give each of the schema's foreign keys (`target`) the deferrability of
-/// the database's foreign key it stands for (`source`): the one of its
-/// name, or else the one with its columns and referenced table and
-/// columns. A schema cannot declare it, so what the database has is kept.
-fn carry_deferrability(source: &[ForeignKeyDiff], target: &mut [ForeignKeyDiff]) {
-    for fk in target {
-        let same = source
-            .iter()
-            .find(|s| s.constraint_name == fk.constraint_name)
-            .or_else(|| {
-                source.iter().find(|s| {
-                    s.columns == fk.columns
-                        && s.referenced_table == fk.referenced_table
-                        && s.referenced_columns == fk.referenced_columns
-                })
-            });
-        fk.deferrability = same.map_or(Deferrability::NotDeferrable, |s| s.deferrability);
     }
 }
 
@@ -2487,10 +2465,7 @@ fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
 
     let primary_key = primary_key_columns(model);
 
-    // A new table's foreign keys are `NOT DEFERRABLE`: a schema cannot
-    // declare otherwise.
-    let mut foreign_keys = extract_foreign_keys(model, schema);
-    carry_deferrability(&[], &mut foreign_keys);
+    let foreign_keys = extract_foreign_keys(model, schema);
 
     // Extract indexes from @@index/@@unique attributes; a @@unique that
     // fits a constraint ([`IndexDiff::fits_a_constraint`]) becomes a unique
@@ -4173,20 +4148,19 @@ fn diff_models(
     // the introspected source's PascalCase relation targets (`Users`)
     // resolve there, while the target's (`User`) resolve in the target.
     let source_fks = extract_foreign_keys(source, source_schema);
-    let mut target_fks = extract_foreign_keys(target, target_schema);
-    carry_deferrability(&source_fks, &mut target_fks);
+    let target_fks = extract_foreign_keys(target, target_schema);
     let mysql = checks.backend == Some(SqlBackend::MySql)
         || matches!(
             target_schema.datasource.as_ref().map(|d| &d.provider),
             Some(&prax_schema::ast::DatabaseProvider::MySQL)
         );
+    let postgres = names_are_truncated(target_schema)
+        && checks.backend.is_none_or(|b| b == SqlBackend::Postgres);
     let (add_foreign_keys, drop_foreign_keys, rename_foreign_keys) =
-        pair_foreign_keys(&source_fks, &target_fks, mysql);
+        pair_foreign_keys(&source_fks, &target_fks, mysql, postgres);
 
     // The primary key: its columns (in any order), and on PostgreSQL its
     // name, as the database keeps it.
-    let postgres = names_are_truncated(target_schema)
-        && checks.backend.is_none_or(|b| b == SqlBackend::Postgres);
     let primary_key_of = |model: &Model| {
         let columns = primary_key_columns(model);
         (!columns.is_empty()).then(|| PrimaryKeyDiff {
@@ -4255,11 +4229,17 @@ fn effective_action(action: Option<&str>, mysql: bool) -> String {
 }
 
 /// Whether foreign keys `a` and `b` have the same definition: columns,
-/// referenced table and columns (in order), and actions (see
-/// [`effective_action`]). Their names are not compared. Deferrability is
-/// not modelled (every foreign key prax creates is `NOT DEFERRABLE`).
-fn foreign_key_matches(a: &ForeignKeyDiff, b: &ForeignKeyDiff, mysql: bool) -> bool {
-    a.columns == b.columns
+/// referenced table and columns (in order), actions (see
+/// [`effective_action`]), and on PostgreSQL (`deferrable`) when they are
+/// checked ([`Deferrability`]). Their names are not compared.
+fn foreign_key_matches(
+    a: &ForeignKeyDiff,
+    b: &ForeignKeyDiff,
+    mysql: bool,
+    deferrable: bool,
+) -> bool {
+    (!deferrable || a.deferrability == b.deferrability)
+        && a.columns == b.columns
         && a.referenced_table == b.referenced_table
         && a.referenced_columns == b.referenced_columns
         && effective_action(a.on_delete.as_deref(), mysql)
@@ -4278,13 +4258,15 @@ fn foreign_key_matches(a: &ForeignKeyDiff, b: &ForeignKeyDiff, mysql: bool) -> b
 ///    keys `<table>_<column>_fkey`);
 /// 3. the rest: the database's are dropped and the schema's added, so a
 ///    foreign key whose definition changes (an action, the referenced
-///    table or columns) is dropped and added again, under its name.
+///    table or columns, its deferrability) is dropped and added again,
+///    under its name.
 ///
 /// Returns `(add, drop, rename)`, each sorted by name.
 fn pair_foreign_keys(
     source: &[ForeignKeyDiff],
     target: &[ForeignKeyDiff],
     mysql: bool,
+    deferrable: bool,
 ) -> (
     Vec<ForeignKeyDiff>,
     Vec<ForeignKeyDiff>,
@@ -4309,7 +4291,7 @@ fn pair_foreign_keys(
             let found = sources.iter_mut().find(|s| {
                 s.is_some_and(|source| {
                     (!same_name || source.constraint_name == target.constraint_name)
-                        && foreign_key_matches(source, target, mysql)
+                        && foreign_key_matches(source, target, mysql, deferrable)
                 })
             });
             if let Some(source_slot) = found
@@ -5208,11 +5190,6 @@ mod tests {
         assert_eq!(inline, vec!["f"]);
     }
 
-    /// A foreign key's deferrability, read from the database (the source's
-    /// `@relation(deferrable: ...)`), is carried to the foreign key the
-    /// schema declares in its place, so one dropped and added again keeps
-    /// it (and the down restores the database's); a new table's foreign
-    /// keys are `NOT DEFERRABLE`, as a schema cannot declare otherwise.
     /// An enum field's default names a value; the database stores the
     /// value's mapped name, so `@default(read_only)` on `read_only
     /// @map("read only")` matches a stored `'read only'` (lists too).
@@ -5255,21 +5232,26 @@ mod tests {
         assert!(diff.is_empty(), "{:#?}", diff.alter_models);
     }
 
+    /// A foreign key's deferrability is the relation's `deferrable:`
+    /// (introspection writes the database's there): created with it,
+    /// compared, so a change drops and adds the foreign key (the down
+    /// restores the database's), and kept when another change rebuilds it.
     #[test]
-    fn deferrability_is_carried_from_the_database() {
+    fn deferrability_is_declared_by_the_relation() {
         let schema = |action: &str, extra: &str| {
-            format!(
+            prax_schema::parse_schema(&format!(
                 "model Org {{\n  id Int @id\n  members Member[]\n}}\n\
                  model Member {{\n  id Int @id\n  orgId Int?\n  \
                  org Org? @relation(fields: [orgId], references: [id], onDelete: {action}, \
                  map: \"member_org_fk\"{extra})\n}}\n"
-            )
+            ))
+            .unwrap()
         };
-        let source =
-            prax_schema::parse_schema(&schema("Cascade", ", deferrable: Deferred")).unwrap();
-        let target = prax_schema::parse_schema(&schema("SetNull", "")).unwrap();
-        let diff = SchemaDiffer::new(target)
-            .with_source(source)
+        let deferred = ", deferrable: Deferred";
+
+        // A changed action keeps the declared deferral.
+        let diff = SchemaDiffer::new(schema("SetNull", deferred))
+            .with_source(schema("Cascade", deferred))
             .diff()
             .unwrap();
         let member = &diff.alter_models[0];
@@ -5295,21 +5277,70 @@ mod tests {
             sql.down
         );
 
-        let created = SchemaDiffer::new(
-            prax_schema::parse_schema(&schema("Cascade", ", deferrable: Immediate")).unwrap(),
-        )
-        .diff()
-        .unwrap();
+        // The same deferral: nothing to do.
+        let same = SchemaDiffer::new(schema("Cascade", deferred))
+            .with_source(schema("Cascade", deferred))
+            .diff()
+            .unwrap();
+        assert!(same.is_empty(), "{same:#?}");
+
+        // Only the deferral changes: dropped and added, the down restores
+        // the database's.
+        for (from, to, up, down) in [
+            (
+                "",
+                deferred,
+                " DEFERRABLE INITIALLY DEFERRED;",
+                "ON DELETE CASCADE;",
+            ),
+            (
+                deferred,
+                ", deferrable: Immediate",
+                " DEFERRABLE INITIALLY IMMEDIATE;",
+                " DEFERRABLE INITIALLY DEFERRED;",
+            ),
+            (
+                deferred,
+                "",
+                "ON DELETE CASCADE;",
+                " DEFERRABLE INITIALLY DEFERRED;",
+            ),
+        ] {
+            let diff = SchemaDiffer::new(schema("Cascade", to))
+                .with_source(schema("Cascade", from))
+                .diff()
+                .unwrap();
+            let member = &diff.alter_models[0];
+            assert_eq!(
+                (
+                    member.drop_foreign_keys.len(),
+                    member.add_foreign_keys.len()
+                ),
+                (1, 1),
+                "{from} -> {to}"
+            );
+            let sql = crate::sql::PostgresSqlGenerator.generate(&diff);
+            assert!(sql.up.contains(up), "{from} -> {to}: {}", sql.up);
+            assert!(sql.down.contains(down), "{from} -> {to}: {}", sql.down);
+        }
+
+        // A new table's foreign key is created with it.
+        let created = SchemaDiffer::new(schema("Cascade", ", deferrable: Immediate"))
+            .diff()
+            .unwrap();
         assert!(
             created
                 .create_models
                 .iter()
                 .flat_map(|m| &m.foreign_keys)
-                .all(|fk| fk.deferrability == Deferrability::NotDeferrable)
+                .all(|fk| fk.deferrability == Deferrability::Immediate)
         );
-        assert_eq!(
-            Deferrability::from_flags(true, false).as_sql(),
-            " DEFERRABLE"
+        let sql = crate::sql::PostgresSqlGenerator.generate(&created);
+        assert!(
+            sql.up
+                .contains("ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;"),
+            "{}",
+            sql.up
         );
         assert_eq!(
             Deferrability::from_flags(false, true),

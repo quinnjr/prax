@@ -342,6 +342,22 @@ impl Validator {
                         ),
                     });
                 }
+                // When PostgreSQL checks the foreign key: `Deferred`
+                // (`DEFERRABLE INITIALLY DEFERRED`) or `Immediate`
+                // (`DEFERRABLE INITIALLY IMMEDIATE`).
+                if let Some(value) = attr.get_arg("deferrable")
+                    && !matches!(value, AttributeValue::Ident(v)
+                        if v.as_str() == "Deferred" || v.as_str() == "Immediate")
+                {
+                    self.errors.push(SchemaError::InvalidAttribute {
+                        attribute: "relation".to_string(),
+                        message: format!(
+                            "@relation on '{}.{}': deferrable must be Deferred or Immediate",
+                            model_name,
+                            field.name()
+                        ),
+                    });
+                }
             }
             "updated_at" => {
                 // @updated_at should only be on DateTime
@@ -1142,6 +1158,25 @@ mod tests {
             .get("role")
             .unwrap();
         assert_eq!(role.field_type, FieldType::Enum("Role".into()));
+    }
+
+    /// `@relation(deferrable: ...)` is `Deferred` or `Immediate`.
+    #[test]
+    fn relation_deferrable_takes_deferred_or_immediate() {
+        let src = |value: &str| {
+            format!(
+                "model Org {{\n id Int @id\n members Member[]\n}}\n\
+                 model Member {{\n id Int @id\n orgId Int\n \
+                 org Org @relation(fields: [orgId], references: [id], deferrable: {value})\n}}\n"
+            )
+        };
+        for good in ["Deferred", "Immediate"] {
+            validate_schema(&src(good)).unwrap();
+        }
+        for bad in ["Later", "\"Deferred\"", "true"] {
+            let err = validate_schema(&src(bad)).unwrap_err().to_string();
+            assert!(err.contains("validation"), "{bad}: {err}");
+        }
     }
 
     /// A list field's default is a list of its element type (the docs'
