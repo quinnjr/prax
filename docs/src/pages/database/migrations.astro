@@ -315,7 +315,22 @@ sql = "up.sql"
           after any comment text of yours, but only as a cache: when that record is missing or out
           of date (you ran <code>COMMENT ON VIEW</code>, or a major PostgreSQL upgrade prints the
           definition differently) and the definitions match, <code>dev</code> writes a migration
-          that only records it again, and the view stays in place.
+          that only records it again, and the view stays in place. Every declared view is
+          compared this way on every run, its SQL changed or not: PostgreSQL expands a
+          <code>SELECT *</code> into the columns its table had when the view was created, so once
+          the table has more (a column the same migration adds counts: the view is rendered
+          against a temporary copy of the table with it), the definitions differ and the view is
+          recreated after the column is added, with it.
+        </p>
+        <p class="text-muted mb-4">
+          A view's declared fields are checked against the columns PostgreSQL gives it (rendered
+          the same way, so as the migration leaves the tables). A field the view does not produce
+          (the generated client would fail reading it, 42703) stops <code>dev</code> before
+          anything is written, naming the view and the field: change the
+          <code>&#64;&#64;sql</code> or the fields. A column the view produces that no field
+          declares is a warning, when the migration creates or recreates the view. Neither is
+          checked offline, without <code>TEMP</code>, or for a view reading another view the same
+          migration recreates.
         </p>
         <p class="text-muted mb-4">
           SQL expressions (column defaults, partial index predicates, views) are compared in

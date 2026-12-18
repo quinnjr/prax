@@ -26,8 +26,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty words around leading and doubled underscores (`_id` in camel case
   would be `Id`), which prax still drops.
 
+### Added
+
+- **migrate**: `canonical::TableChange`, `table_changes`,
+  `canonicalization_sql_with` and `canonicalize_with` (views rendered
+  against the tables as a migration leaves them: the columns it adds),
+  and `CanonicalForms::view_columns_of`/`insert_view_columns` (the
+  columns PostgreSQL gives a rendered view).
+
 ### Fixed
 
+- **migrate/cli**: a PostgreSQL `SELECT *` view picks up a column added
+  to its table. `migrate dev` compares every declared view on
+  PostgreSQL's definitions on every run (it compared only views whose SQL
+  differed as written, and PostgreSQL expands `*` when it creates a
+  view), rendering it against the tables as the migration leaves them: a
+  view whose `*` now covers more columns is recreated (after the column
+  is added, with its privileges and settings kept); `dev` used to say "No
+  changes" and the generated client failed with 42703. A declared view
+  field the view's SQL does not produce is refused before anything is
+  written, naming the view and the field; a produced column no field
+  declares is a warning when the view is created or recreated.
+  `canonical_requests` lists every declared view's SQL.
 - **cli**: a view reading a table's whole row (`row_to_json(a)`) counts as
   reading every column of that table only, not of every relation it reads:
   retyping a column of a table it joins (`b`) but does not read no longer

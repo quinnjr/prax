@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use prax_schema::Schema;
 use prax_schema::ast::{Field, FieldType, GeneratedAttribute, IndexType, Model, VectorOps, View};
 
-use crate::canonical::{CanonicalForms, CanonicalKind, CanonicalRequest};
+use crate::canonical::{CanonicalForms, CanonicalKind, CanonicalRequest, TableChange};
 use crate::dialect::SqlBackend;
 use crate::error::{MigrateResult, MigrationError};
 use crate::procedure::{
@@ -2484,6 +2484,104 @@ impl SchemaDiffer {
         self.diff_against(target)
     }
 
+    /// Check each declared view's fields against the columns its SQL
+    /// produces: PostgreSQL's (the temporary view [`CanonicalKind::View`]
+    /// rendered, reading the tables as the migration leaves them), else,
+    /// for an existing view kept as it is, the columns introspection read.
+    /// A declared field the view does not produce is an error naming the
+    /// view and the field (the generated client would fail reading it); a
+    /// column it produces that no field declares is a warning, for a view
+    /// this migration creates or recreates. A view
+    /// reading another view this migration creates or recreates is not
+    /// checked (that one's columns may change with it), nor one whose
+    /// columns are not known (offline).
+    fn check_view_columns(
+        &self,
+        result: &mut SchemaDiff,
+        target_views: &[&View],
+        source_views: &HashMap<&str, &View>,
+        target: &Schema,
+    ) -> MigrateResult<()> {
+        let changed: HashSet<&str> = result
+            .create_views
+            .iter()
+            .chain(&result.alter_views)
+            .map(|v| v.view_name.as_str())
+            .collect();
+        let mut problems = Vec::new();
+        for view in target_views {
+            let name = view.view_name();
+            let Some(sql) = view.resolved_sql(target) else {
+                continue;
+            };
+            let produced: Vec<String> = match self.canonical.view_columns_of(name, sql) {
+                Some(columns) => columns.to_vec(),
+                None => match source_views.get(name) {
+                    Some(existing)
+                        if !changed.contains(name) && self.view_definitions.contains_key(name) =>
+                    {
+                        existing
+                            .fields
+                            .values()
+                            .map(|f| field_column_name(f).to_string())
+                            .collect()
+                    }
+                    _ => continue,
+                },
+            };
+            let reads_changed = changed.iter().any(|other| {
+                *other != name
+                    && (crate::sql::sql_references(sql, other)
+                        || self.view_dependencies.as_ref().is_some_and(|deps| {
+                            deps.iter().any(|d| d.view == name && d.relation == *other)
+                        }))
+            });
+            if reads_changed {
+                continue;
+            }
+            let declared: Vec<(&str, &str)> = view
+                .fields
+                .values()
+                .map(|f| (f.name(), field_column_name(f)))
+                .collect();
+            for (field, column) in &declared {
+                if produced.iter().any(|c| c == column) {
+                    continue;
+                }
+                let field = if field == column {
+                    format!("\"{field}\"")
+                } else {
+                    format!("\"{field}\" (column \"{column}\")")
+                };
+                problems.push(format!(
+                    "view \"{name}\" declares field {field}, which its SQL does not produce \
+                     (it produces {})",
+                    produced.join(", ")
+                ));
+            }
+            // Reported when the view is created or recreated (when its
+            // columns are set), not on every diff.
+            if !changed.contains(name) {
+                continue;
+            }
+            for column in &produced {
+                if !declared.iter().any(|(_, c)| c == column) {
+                    result.warnings.push(format!(
+                        "view \"{name}\" produces column \"{column}\", which the schema does not \
+                         declare (the generated client does not read it)"
+                    ));
+                }
+            }
+        }
+        if problems.is_empty() {
+            return Ok(());
+        }
+        Err(MigrationError::InvalidMigration(format!(
+            "{}; change the view's SQL (`@@sql`) or its fields",
+            problems.join("; ")
+        )))
+    }
+
     /// The indexes of the materialized views: a view created or recreated
     /// gets the ones the target declares (and, recreated, loses the ones
     /// the database has that it does not declare); on one kept as it is,
@@ -3171,22 +3269,29 @@ impl SchemaDiffer {
                 let materialized_changed =
                     source_view.is_materialized() != target_view.is_materialized();
 
-                // The SQL differs as written, but PostgreSQL's form of the
-                // schema's is the database's definition: the same view.
-                // Only its record (a cache of that SQL) is written again.
-                let same_definition = sql_changed
-                    && self
-                        .view_definitions
-                        .get(target_view.view_name())
-                        .is_some_and(|viewdef| {
-                            target_sql.and_then(|sql| {
-                                self.canonical.view_of(target_view.view_name(), sql)
-                            }) == Some(viewdef.as_str())
-                        });
+                // With PostgreSQL's form of the schema's SQL and the
+                // database's definition, the view changed when they
+                // differ, whatever the SQL as written: a `SELECT *` the
+                // database expanded when it created the view reads the
+                // columns its table has now (and the ones this migration
+                // adds). When they are the same but the SQL differs as
+                // written, only its record (a cache of that SQL) is
+                // written again. Without them, the SQL is compared as
+                // written.
+                let definitions = self.view_definitions.get(target_view.view_name()).zip(
+                    target_sql.and_then(|sql| self.canonical.view_of(target_view.view_name(), sql)),
+                );
+                let (definition_changed, same_definition) = match definitions {
+                    Some((viewdef, canonical)) => {
+                        let same = viewdef == canonical;
+                        (!same, same && sql_changed)
+                    }
+                    None => (sql_changed, false),
+                };
                 let Some(mut view_diff) = view_to_diff(target_view, target) else {
                     continue;
                 };
-                if materialized_changed || (sql_changed && !same_definition) {
+                if materialized_changed || definition_changed {
                     // Its previous SQL known (prax's record, or a source
                     // schema read without PostgreSQL's definitions; not
                     // PostgreSQL's definition, which names the schema of
@@ -3259,6 +3364,7 @@ impl SchemaDiffer {
         result
             .record_views
             .retain(|v| !recreated.contains(&v.view_name));
+        self.check_view_columns(&mut result, &ordered_target_views, &source_views, target)?;
         self.diff_view_indexes(&mut result, &source_views, &target_views)?;
 
         // Diff procedures
@@ -5543,32 +5649,70 @@ pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<Canoni
             }
         }
     }
-    // The SQL of each view whose SQL differs, as written, from the
-    // database's (its record's, else PostgreSQL's definition).
-    let source_views: HashMap<&str, &View> =
-        source.views.values().map(|v| (v.view_name(), v)).collect();
+    // The SQL of every view the target declares: an existing one is
+    // compared on PostgreSQL's definitions even when its SQL is the
+    // database's as written (a `SELECT *` expands to the columns its table
+    // has now), and every one's columns with its declared fields.
     let mut views: Vec<&View> = target.views.values().collect();
     views.sort_by_key(|v| v.view_name());
     for view in views.into_iter().filter(|v| !v.declares_timescale()) {
-        let (Some(existing), Some(sql)) = (
-            source_views.get(view.view_name()),
-            view.resolved_sql(target),
-        ) else {
+        let Some(sql) = view.resolved_sql(target) else {
             continue;
         };
-        let differs = existing.resolved_sql(source).is_none_or(|e| {
-            crate::timescale::normalize_sql(e) != crate::timescale::normalize_sql(sql)
+        requests.push(CanonicalRequest {
+            kind: CanonicalKind::View {
+                view: view.view_name().to_string(),
+            },
+            expression: sql.to_string(),
         });
-        if differs {
-            requests.push(CanonicalRequest {
-                kind: CanonicalKind::View {
-                    view: view.view_name().to_string(),
-                },
-                expression: sql.to_string(),
+    }
+    requests
+}
+
+/// See [`crate::table_changes`].
+pub(crate) fn table_changes(source: &Schema, target: &Schema) -> Vec<TableChange> {
+    let source_models: HashMap<&str, &Model> = source
+        .models
+        .values()
+        .map(|m| (m.table_name(), m))
+        .collect();
+    let mut targets: Vec<&Model> = target.models.values().collect();
+    targets.sort_by_key(|m| m.table_name());
+    let mut changes = Vec::new();
+    for target_model in targets {
+        let Some(source_model) = source_models.get(target_model.table_name()) else {
+            continue;
+        };
+        let columns = |model: &Model| -> Vec<String> {
+            model
+                .fields
+                .values()
+                .filter(|f| !f.is_relation())
+                .map(|f| field_column_name(f).to_string())
+                .collect()
+        };
+        let source_columns = columns(source_model);
+        let add: Vec<(String, String)> = target_model
+            .fields
+            .values()
+            .filter(|f| !f.is_relation())
+            .filter(|f| !source_columns.iter().any(|c| c == field_column_name(f)))
+            .map(|f| {
+                let sql_type = match enum_column_type(f, target).unwrap_or_else(|| column_type(f)) {
+                    ColumnType::Sql(sql) => sql,
+                    ColumnType::Unsupported(_) => "text".to_string(),
+                };
+                (field_column_name(f).to_string(), sql_type)
+            })
+            .collect();
+        if !add.is_empty() {
+            changes.push(TableChange {
+                table: target_model.table_name().to_string(),
+                add,
             });
         }
     }
-    requests
+    changes
 }
 
 /// The column type of an enum field: its enum's quoted database name
@@ -7450,11 +7594,186 @@ mod tests {
         // Offline (no PostgreSQL form): compared as written, recreated.
         let offline = diff(source(viewdef), &CanonicalForms::new());
         assert_eq!(offline.alter_views.len(), 1);
-        // The schema asks for PostgreSQL's form of a view's SQL only when
-        // it differs, as written, from the database's.
-        let requests = canonical_requests(&source(viewdef), &target);
-        assert_eq!(requests, [request]);
-        assert!(canonical_requests(&source(sql), &target).is_empty());
+        // The SQL the same as written, but PostgreSQL's form of it is no
+        // longer the database's definition (a `SELECT *` the table has
+        // columns for now that the view, created before, does not):
+        // recreated. Offline it is the same.
+        let expanded = diff(source(sql), &other);
+        assert_eq!(expanded.alter_views.len(), 1, "{}", expanded.summary());
+        assert!(expanded.record_views.is_empty());
+        assert!(diff(source(sql), &CanonicalForms::new()).is_empty());
+        // The schema asks for PostgreSQL's form of every view's SQL, the
+        // same as written or not.
+        assert_eq!(
+            canonical_requests(&source(viewdef), &target),
+            std::slice::from_ref(&request)
+        );
+        assert_eq!(canonical_requests(&source(sql), &target), [request]);
+        // A schema without views (and no default or predicate differing)
+        // asks for nothing.
+        let tables = prax_schema::parse_schema(people).unwrap();
+        assert!(canonical_requests(&tables, &tables).is_empty());
+    }
+
+    /// A declared view's fields are checked against the columns
+    /// PostgreSQL gives the view (its SQL rendered through a temporary
+    /// view): a field the view does not produce is an error naming the
+    /// view and the field; a column it produces that no field declares is
+    /// a warning. A view reading another view the migration recreates is
+    /// not checked; nor is one whose columns are not known.
+    #[test]
+    fn test_view_fields_are_checked_against_the_views_columns() {
+        let people = "model Person {\n  id Int @id\n  age Int\n  @@map(\"people\")\n}\n";
+        let view = |name: &str, fields: &str, sql: &str| {
+            format!("view {name} {{\n{fields}  @@map(\"{name}\")\n  @@sql(\"{sql}\")\n}}\n")
+        };
+        let star = "SELECT * FROM people";
+        let schema = |views: &str| prax_schema::parse_schema(&format!("{people}{views}")).unwrap();
+        let viewdef = " SELECT people.id,\n    people.age\n   FROM app.people;";
+        let forms = |views: &[(&str, &str, &str, &[&str])]| {
+            let mut forms = CanonicalForms::new();
+            for (name, sql, def, columns) in views {
+                let request = CanonicalRequest {
+                    kind: CanonicalKind::View {
+                        view: name.to_string(),
+                    },
+                    expression: sql.to_string(),
+                };
+                forms.insert(&request, *def);
+                forms
+                    .insert_view_columns(&request, columns.iter().map(|c| c.to_string()).collect());
+            }
+            forms
+        };
+        let definitions = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| ViewDefinition {
+                    view: n.to_string(),
+                    viewdef: viewdef.to_string(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let declared = "  id Int @unique\n  age Int\n  nick String? @map(\"nick_name\")\n";
+        let source = schema(&view("adults", "  id Int @unique\n  age Int\n", star));
+        let target = schema(&view("adults", declared, star));
+        let differ = |forms: CanonicalForms| {
+            SchemaDiffer::new(target.clone())
+                .with_source(source.clone())
+                .with_view_definitions(definitions(&["adults"]))
+                .with_canonical_forms(forms)
+                .diff()
+        };
+        let err = differ(forms(&[("adults", star, viewdef, &["id", "age"])]))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(
+                "view \"adults\" declares field \"nick\" (column \"nick_name\"), which its SQL \
+                 does not produce (it produces id, age)"
+            ),
+            "{err}"
+        );
+        // Produced (the migration adds the column the view expands to).
+        let ok = differ(forms(&[(
+            "adults",
+            star,
+            " other;",
+            &["id", "age", "nick_name"],
+        )]))
+        .unwrap();
+        assert_eq!(ok.alter_views.len(), 1);
+        assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);
+        // A produced column no field declares: a warning when the view is
+        // recreated, nothing when it is kept.
+        let fewer = schema(&view("adults", "  id Int @unique\n", star));
+        let warned = |def: &str| {
+            SchemaDiffer::new(fewer.clone())
+                .with_source(source.clone())
+                .with_view_definitions(definitions(&["adults"]))
+                .with_canonical_forms(forms(&[("adults", star, def, &["id", "age"])]))
+                .diff()
+                .unwrap()
+        };
+        let recreated = warned(" other;");
+        assert_eq!(recreated.alter_views.len(), 1);
+        assert_eq!(
+            recreated.warnings,
+            [
+                "view \"adults\" produces column \"age\", which the schema does not declare (the \
+              generated client does not read it)"
+            ]
+        );
+        let kept = warned(viewdef);
+        assert!(kept.is_empty(), "{}", kept.summary());
+        assert!(kept.warnings.is_empty(), "{:?}", kept.warnings);
+        // Offline (no columns known): not checked.
+        let offline = SchemaDiffer::new(target.clone())
+            .with_source(source.clone())
+            .diff()
+            .unwrap();
+        assert!(offline.warnings.is_empty(), "{:?}", offline.warnings);
+        // A view reading one the migration recreates: not checked.
+        let upper = "SELECT * FROM adults";
+        let chained = |adults_sql: &str| {
+            schema(&format!(
+                "{}{}",
+                view("adults", "  id Int @unique\n  age Int\n", adults_sql),
+                view("top", declared, upper)
+            ))
+        };
+        let recreated = SchemaDiffer::new(chained("SELECT id, age FROM people"))
+            .with_source(chained(star))
+            .with_view_definitions(definitions(&["adults", "top"]))
+            .with_canonical_forms(forms(&[
+                (
+                    "adults",
+                    "SELECT id, age FROM people",
+                    " changed;",
+                    &["id", "age"],
+                ),
+                ("top", upper, viewdef, &["id", "age"]),
+            ]))
+            .diff()
+            .unwrap();
+        let mut altered: Vec<&str> = recreated
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        altered.sort_unstable();
+        assert_eq!(altered, ["adults", "top"]);
+    }
+
+    /// The columns a migration adds to existing tables, by table, with
+    /// their SQL types (an enum's quoted name; a type prax cannot create
+    /// as `text`); new tables and dropped columns are not listed.
+    #[test]
+    fn test_table_changes_list_the_added_columns() {
+        let source = prax_schema::parse_schema(
+            "model Person {\n  id Int @id\n  age Int\n  @@map(\"people\")\n}\n\
+             model Pet {\n  id Int @id\n}\n",
+        )
+        .unwrap();
+        let target = prax_schema::validate_schema(
+            "enum Role {\n  A\n  @@map(\"role\")\n}\n\
+             model Person {\n  id Int @id\n  nick String? @map(\"nick_name\")\n  role Role\n  \
+             @@map(\"people\")\n}\n\
+             model Pet {\n  id Int @id\n}\n\
+             model Toy {\n  id Int @id\n}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            table_changes(&source, &target),
+            [TableChange {
+                table: "people".to_string(),
+                add: vec![
+                    ("nick_name".to_string(), "TEXT".to_string()),
+                    ("role".to_string(), "\"role\"".to_string()),
+                ],
+            }]
+        );
+        assert!(table_changes(&source, &source).is_empty());
     }
 
     /// A view recreated because its SQL changed knows its previous form

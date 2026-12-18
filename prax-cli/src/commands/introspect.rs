@@ -161,19 +161,36 @@ pub async fn canonicalize_postgres(
     schema: &str,
     requests: &[prax_migrate::CanonicalRequest],
 ) -> CliResult<Option<prax_migrate::CanonicalForms>> {
+    canonicalize_postgres_with(provider, database_url, schema, requests, &[]).await
+}
+
+/// [`canonicalize_postgres`], the views rendered against the tables as
+/// `changes` leave them
+/// ([`prax_migrate::canonical::canonicalization_sql_with`]).
+///
+/// # Errors
+///
+/// As [`canonicalize_postgres`].
+pub async fn canonicalize_postgres_with(
+    provider: &str,
+    database_url: &str,
+    schema: &str,
+    requests: &[prax_migrate::CanonicalRequest],
+    changes: &[prax_migrate::TableChange],
+) -> CliResult<Option<prax_migrate::CanonicalForms>> {
     if !matches!(get_database_type(provider)?, DatabaseType::PostgreSQL) {
         return Ok(None);
     }
     #[cfg(feature = "postgres")]
     {
         postgres::PostgresIntrospector::new(database_url.to_string())
-            .canonicalize(schema, requests)
+            .canonicalize_with(schema, requests, changes)
             .await
             .map(Some)
     }
     #[cfg(not(feature = "postgres"))]
     {
-        let _ = (database_url, schema, requests);
+        let _ = (database_url, schema, requests, changes);
         Ok(None)
     }
 }
@@ -744,8 +761,24 @@ pub mod postgres {
             schema: &str,
             requests: &[prax_migrate::CanonicalRequest],
         ) -> CliResult<prax_migrate::CanonicalForms> {
+            self.canonicalize_with(schema, requests, &[]).await
+        }
+
+        /// [`Self::canonicalize`], the views rendered against the tables as
+        /// `changes` leave them
+        /// ([`prax_migrate::canonical::canonicalization_sql_with`]).
+        ///
+        /// # Errors
+        ///
+        /// As [`Self::canonicalize`].
+        pub async fn canonicalize_with(
+            &self,
+            schema: &str,
+            requests: &[prax_migrate::CanonicalRequest],
+            changes: &[prax_migrate::TableChange],
+        ) -> CliResult<prax_migrate::CanonicalForms> {
             let client = self.connect().await?;
-            prax_migrate::canonical::canonicalize(&client, schema, requests)
+            prax_migrate::canonical::canonicalize_with(&client, schema, requests, changes)
                 .await
                 .map_err(|e| match e {
                     prax_migrate::MigrationError::Database(message) => CliError::Database(message),

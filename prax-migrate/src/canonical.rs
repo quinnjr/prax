@@ -10,7 +10,7 @@
 //! When a database is reachable, the differ compares those expressions in
 //! PostgreSQL's form instead: [`canonical_requests`] lists the schema's
 //! expressions that differ, as written, from the database's (and the SQL
-//! of each view that does: see [`CanonicalKind::View`]);
+//! of every view it declares: see [`CanonicalKind::View`]);
 //! [`canonicalization_sql`] renders them all through PostgreSQL in one
 //! round trip (each as the default of a temporary column of the column's
 //! type, or the predicate of an index on a temporary copy of the table,
@@ -53,7 +53,11 @@ pub enum CanonicalKind {
     },
     /// The SQL (`@@sql`) of view `view` (its database name), rendered as
     /// PostgreSQL defines it (`pg_get_viewdef` of a temporary view, read
-    /// with only `pg_catalog` searched, as introspection reads views).
+    /// with only `pg_catalog` searched, as introspection reads views),
+    /// with the columns that view has ([`CanonicalForms::view_columns_of`]).
+    /// Given [`TableChange`]s ([`canonicalization_sql_with`]), the view
+    /// reads each changed table as the migration leaves it: a `SELECT *`
+    /// then expands to the columns it will have.
     View {
         /// The view.
         view: String,
@@ -104,6 +108,30 @@ enum Key {
 #[derive(Debug, Clone, Default)]
 pub struct CanonicalForms {
     forms: HashMap<Key, String>,
+    /// The columns of each view rendered, in order.
+    columns: HashMap<Key, Vec<String>>,
+}
+
+/// The columns a migration adds to an existing table, as
+/// [`table_changes`] lists them: [`canonicalization_sql_with`] renders the
+/// schema's views against the table so changed (a temporary copy of it),
+/// so a view reads the columns the migration adds. (Columns it drops are
+/// not dropped from the copy: a drop may be held back, and a view reading
+/// a dropped column is refused or recreated on what the database records
+/// it reading.)
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TableChange {
+    /// The table's database name.
+    pub table: String,
+    /// The columns added: `(name, SQL type)`, in the schema's order.
+    pub add: Vec<(String, String)>,
+}
+
+/// The columns `target` adds to the tables `source` (the introspected
+/// database) has, by table (tables without any left out), for
+/// [`canonicalization_sql_with`].
+pub fn table_changes(source: &Schema, target: &Schema) -> Vec<TableChange> {
+    crate::diff::table_changes(source, target)
 }
 
 impl CanonicalForms {
@@ -165,6 +193,23 @@ impl CanonicalForms {
             .map(String::as_str)
     }
 
+    /// Record `columns` as the columns of the view `request` renders.
+    pub fn insert_view_columns(&mut self, request: &CanonicalRequest, columns: Vec<String>) {
+        self.columns.insert(request.key(), columns);
+    }
+
+    /// The columns, in order, of view `view` defined by `sql`, as
+    /// PostgreSQL created it (after the [`TableChange`]s it was rendered
+    /// with).
+    pub fn view_columns_of(&self, view: &str, sql: &str) -> Option<&[String]> {
+        self.columns
+            .get(&Key::View {
+                view: view.to_string(),
+                expression: sql.to_string(),
+            })
+            .map(Vec::as_slice)
+    }
+
     /// PostgreSQL's form of index predicate `expression` on `table`.
     pub fn predicate_of(&self, table: &str, expression: &str) -> Option<&str> {
         self.forms
@@ -179,7 +224,11 @@ impl CanonicalForms {
 /// The expressions of `target` to render in PostgreSQL's form before
 /// diffing it against `source` (the introspected database): each column
 /// default of a column both have whose rendering differs, as written, from
-/// the database's, and each index predicate on a table both have.
+/// the database's, each index predicate on a table both have whose
+/// predicate differs, and the SQL of every view `target` declares (but
+/// TimescaleDB's): whether an existing one changed is decided on
+/// PostgreSQL's definitions (a `SELECT *` expands to the columns its table
+/// has now), and its columns are checked against the declared fields.
 pub fn canonical_requests(source: &Schema, target: &Schema) -> Vec<CanonicalRequest> {
     crate::diff::canonical_requests(source, target)
 }
@@ -241,6 +290,23 @@ pub const CANONICAL_LOCK_TIMEOUT_MS: u32 = 5_000;
 /// as introspection prints the database's (on the same connection
 /// settings), so both read alike.
 pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> String {
+    canonicalization_sql_with(db_schema, requests, &[])
+}
+
+/// [`canonicalization_sql`], the views rendered against the tables
+/// `changes` changes: before the first view, each is copied
+/// (`CREATE TEMP TABLE t (LIKE db_schema.t)`, a temporary table found
+/// before it by an unqualified name) and its added columns added to the
+/// copy (as `text` when their type does not exist yet); a view's
+/// definition reading a copy is printed naming
+/// `db_schema` as the table's schema, as the database's definition will.
+/// The tables themselves are not touched (nor locked beyond `LIKE`'s
+/// `ACCESS SHARE`).
+pub fn canonicalization_sql_with(
+    db_schema: &str,
+    requests: &[CanonicalRequest],
+    changes: &[TableChange],
+) -> String {
     let mut sql = format!(
         "BEGIN;\n\
          SET LOCAL statement_timeout = {CANONICAL_STATEMENT_TIMEOUT_MS};\n\
@@ -258,9 +324,14 @@ pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> S
         "DO {};\n",
         dollar_quote(&path_body, "prax_canon_path")
     ));
-    sql.push_str("CREATE TEMP TABLE _prax_canon_out (n integer, canonical text);\n");
+    sql.push_str("CREATE TEMP TABLE _prax_canon_out (n integer, canonical text, columns text);\n");
+    let mut copied = changes.is_empty();
     for (n, request) in requests.iter().enumerate() {
         let temp = format!("_prax_canon_{n}");
+        if !copied && matches!(request.kind, CanonicalKind::View { .. }) {
+            copied = true;
+            sql.push_str(&table_copies(db_schema, changes));
+        }
         // A view's definition is printed with only `pg_catalog` searched,
         // as introspection reads the database's; the rest under the
         // session's own path.
@@ -275,7 +346,7 @@ pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> S
                     request.expression
                 )],
                 format!(
-                    "SELECT {n}, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d \
+                    "(n, canonical) SELECT {n}, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d \
                      WHERE d.adrelid = 'pg_temp.{temp}'::regclass"
                 ),
             ),
@@ -292,7 +363,7 @@ pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> S
                     ),
                 ],
                 format!(
-                    "SELECT {n}, pg_get_expr(i.indpred, i.indrelid) FROM pg_index i \
+                    "(n, canonical) SELECT {n}, pg_get_expr(i.indpred, i.indrelid) FROM pg_index i \
                      WHERE i.indrelid = 'pg_temp.{temp}'::regclass"
                 ),
             ),
@@ -301,7 +372,14 @@ pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> S
                     "CREATE TEMP VIEW {temp} AS {}",
                     crate::txscan::view_query(&request.expression).query
                 )],
-                format!("SELECT {n}, pg_get_viewdef('pg_temp.{temp}'::regclass)"),
+                format!(
+                    "SELECT {n}, replace(pg_get_viewdef('pg_temp.{temp}'::regclass), \
+                     pg_my_temp_schema()::regnamespace::text || '.', quote_ident({}) || '.'), \
+                     (SELECT json_agg(a.attname::text ORDER BY a.attnum)::text \
+                     FROM pg_attribute a WHERE a.attrelid = 'pg_temp.{temp}'::regclass \
+                     AND a.attnum > 0 AND NOT a.attisdropped)",
+                    dollar_quote(db_schema, "prax_canon_schema")
+                ),
             ),
         };
         let mut body = String::from("BEGIN\n");
@@ -328,7 +406,49 @@ pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> S
         );
         sql.push_str(&format!("DO {};\n", dollar_quote(&body, "prax_canon_do")));
     }
-    sql.push_str("SELECT n::text, canonical FROM _prax_canon_out ORDER BY n;\nROLLBACK;\n");
+    sql.push_str(
+        "SELECT n::text, canonical, columns FROM _prax_canon_out ORDER BY n;\nROLLBACK;\n",
+    );
+    sql
+}
+
+/// The `DO` block copying each table of `changes` into `pg_temp` (see
+/// [`canonicalization_sql_with`]): a copy that cannot be made is left out
+/// (its views read the table as it is), but a timeout fails the batch.
+fn table_copies(db_schema: &str, changes: &[TableChange]) -> String {
+    let rethrow = "EXCEPTION WHEN lock_not_available OR query_canceled THEN RAISE;\n";
+    let mut sql = String::new();
+    for change in changes {
+        let copy = format!("pg_temp.{}", quote_ident(&change.table));
+        let execute =
+            |statement: &str| format!("EXECUTE {};", dollar_quote(statement, "prax_canon_expr"));
+        let mut body = format!(
+            "BEGIN\n  {}\n",
+            execute(&format!(
+                "CREATE TEMP TABLE {} (LIKE {}.{})",
+                quote_ident(&change.table),
+                quote_ident(db_schema),
+                quote_ident(&change.table)
+            ))
+        );
+        for (column, sql_type) in &change.add {
+            let add = |ty: &str| {
+                execute(&format!(
+                    "ALTER TABLE {copy} ADD COLUMN {} {ty}",
+                    quote_ident(column)
+                ))
+            };
+            body.push_str(&format!(
+                "  BEGIN {} EXCEPTION WHEN OTHERS THEN BEGIN {} EXCEPTION WHEN OTHERS THEN \
+                 NULL; END; END;\n",
+                add(sql_type),
+                add("text")
+            ));
+        }
+        body.push_str(rethrow);
+        body.push_str("WHEN OTHERS THEN NULL;\nEND");
+        sql.push_str(&format!("DO {};\n", dollar_quote(&body, "prax_canon_do")));
+    }
     sql
 }
 
@@ -347,11 +467,27 @@ pub async fn canonicalize(
     db_schema: &str,
     requests: &[CanonicalRequest],
 ) -> crate::MigrateResult<CanonicalForms> {
+    canonicalize_with(client, db_schema, requests, &[]).await
+}
+
+/// [`canonicalize`], the views rendered against the tables `changes`
+/// changes ([`canonicalization_sql_with`]).
+///
+/// # Errors
+///
+/// As [`canonicalize`].
+#[cfg(feature = "postgres")]
+pub async fn canonicalize_with(
+    client: &tokio_postgres::Client,
+    db_schema: &str,
+    requests: &[CanonicalRequest],
+    changes: &[TableChange],
+) -> crate::MigrateResult<CanonicalForms> {
     if requests.is_empty() {
         return Ok(CanonicalForms::new());
     }
     let messages = client
-        .simple_query(&canonicalization_sql(db_schema, requests))
+        .simple_query(&canonicalization_sql_with(db_schema, requests, changes))
         .await
         .map_err(|e| {
             let detail = e
@@ -369,14 +505,32 @@ pub async fn canonicalize(
                 "failed to read PostgreSQL's form of the schema's expressions: {detail}"
             ))
         })?;
-    let rows = messages.into_iter().filter_map(|m| match m {
-        tokio_postgres::SimpleQueryMessage::Row(row) => {
-            let n = row.get(0)?.parse::<usize>().ok()?;
-            Some((n, row.get(1)?.to_string()))
+    let mut rows = Vec::new();
+    let mut columns = Vec::new();
+    for message in messages {
+        let tokio_postgres::SimpleQueryMessage::Row(row) = message else {
+            continue;
+        };
+        let Some(n) = row.get(0).and_then(|n| n.parse::<usize>().ok()) else {
+            continue;
+        };
+        if let Some(canonical) = row.get(1) {
+            rows.push((n, canonical.to_string()));
         }
-        _ => None,
-    });
-    Ok(CanonicalForms::from_rows(requests, rows))
+        if let Some(names) = row
+            .get(2)
+            .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+        {
+            columns.push((n, names));
+        }
+    }
+    let mut forms = CanonicalForms::from_rows(requests, rows);
+    for (n, names) in columns {
+        if let Some(request) = requests.get(n) {
+            forms.insert_view_columns(request, names);
+        }
+    }
+    Ok(forms)
 }
 
 #[cfg(test)]
@@ -510,18 +664,100 @@ mod tests {
         let path = sql
             .find("PERFORM set_config('search_path', 'pg_catalog', true);")
             .unwrap_or_else(|| panic!("{sql}"));
+        // Its definition (a table copied into `pg_temp` named as the
+        // table's schema) and its columns, in order.
         let read = sql
             .find(
-                "INSERT INTO _prax_canon_out SELECT 0, pg_get_viewdef('pg_temp._prax_canon_0'::regclass);",
+                "INSERT INTO _prax_canon_out SELECT 0, \
+                 replace(pg_get_viewdef('pg_temp._prax_canon_0'::regclass), \
+                 pg_my_temp_schema()::regnamespace::text || '.', \
+                 quote_ident($prax_canon_schema_0$app$prax_canon_schema_0$) || '.'), \
+                 (SELECT json_agg(a.attname::text ORDER BY a.attnum)::text FROM pg_attribute a \
+                 WHERE a.attrelid = 'pg_temp._prax_canon_0'::regclass AND a.attnum > 0 \
+                 AND NOT a.attisdropped);",
             )
             .unwrap_or_else(|| panic!("{sql}"));
         assert!(create < path && path < read, "{sql}");
-        let forms = CanonicalForms::from_rows(&[request], [(0, " SELECT id;".to_string())]);
+        assert!(
+            sql.contains("SELECT n::text, canonical, columns FROM _prax_canon_out ORDER BY n;"),
+            "{sql}"
+        );
+        // Without table changes, no table is copied.
+        assert!(!sql.contains("LIKE"), "{sql}");
+        let mut forms = CanonicalForms::from_rows(
+            std::slice::from_ref(&request),
+            [(0, " SELECT id;".to_string())],
+        );
         assert_eq!(
             forms.view_of("ids", "SELECT id FROM people"),
             Some(" SELECT id;")
         );
         assert_eq!(forms.view_of("ids", "SELECT 2"), None);
+        assert_eq!(forms.view_columns_of("ids", "SELECT id FROM people"), None);
+        forms.insert_view_columns(&request, vec!["id".to_string()]);
+        assert_eq!(
+            forms.view_columns_of("ids", "SELECT id FROM people"),
+            Some(&["id".to_string()][..])
+        );
+        assert_eq!(forms.view_columns_of("ids", "SELECT 2"), None);
+    }
+
+    /// With table changes, each changed table is copied into `pg_temp`
+    /// (qualified `LIKE`: the table itself is only read) once, before the
+    /// first view, its added columns added to the copy (as `text` when
+    /// their type does not exist yet); a copy that cannot be made is left
+    /// out, but a timeout fails the batch. A default or a predicate before
+    /// the views is rendered without the copies.
+    #[test]
+    fn views_read_the_tables_as_the_migration_leaves_them() {
+        let view = CanonicalRequest {
+            kind: CanonicalKind::View {
+                view: "adults".into(),
+            },
+            expression: "SELECT * FROM people".into(),
+        };
+        let changes = [TableChange {
+            table: "people".into(),
+            add: vec![
+                ("nick".into(), "TEXT".into()),
+                ("role".into(), "\"role\"".into()),
+            ],
+        }];
+        let sql = canonicalization_sql_with(
+            "app",
+            &[default_request("1"), view.clone(), view.clone()],
+            &changes,
+        );
+        let copy = sql
+            .find("EXECUTE $prax_canon_expr_0$CREATE TEMP TABLE \"people\" (LIKE \"app\".\"people\")$prax_canon_expr_0$;")
+            .unwrap_or_else(|| panic!("{sql}"));
+        assert_eq!(sql.matches("(LIKE \"app\".\"people\")").count(), 1, "{sql}");
+        assert!(
+            sql.contains(
+                "BEGIN EXECUTE $prax_canon_expr_0$ALTER TABLE pg_temp.\"people\" ADD COLUMN \
+                 \"role\" \"role\"$prax_canon_expr_0$; EXCEPTION WHEN OTHERS THEN BEGIN EXECUTE \
+                 $prax_canon_expr_0$ALTER TABLE pg_temp.\"people\" ADD COLUMN \"role\" \
+                 text$prax_canon_expr_0$; EXCEPTION WHEN OTHERS THEN NULL; END; END;"
+            ),
+            "{sql}"
+        );
+        assert!(sql.contains("ADD COLUMN \"nick\" TEXT"), "{sql}");
+        assert!(sql.find("_prax_canon_0 (c").unwrap() < copy, "{sql}");
+        assert!(
+            copy < sql.find("CREATE TEMP VIEW _prax_canon_1").unwrap(),
+            "{sql}"
+        );
+        let block = &sql[copy..sql.find("CREATE TEMP VIEW _prax_canon_1").unwrap()];
+        assert!(
+            block.contains("EXCEPTION WHEN lock_not_available OR query_canceled THEN RAISE;")
+                && block.contains("WHEN OTHERS THEN NULL;"),
+            "{block}"
+        );
+        // Without changes, the batch is canonicalization_sql's.
+        assert_eq!(
+            canonicalization_sql_with("app", std::slice::from_ref(&view), &[]),
+            canonicalization_sql("app", std::slice::from_ref(&view))
+        );
     }
 
     #[test]

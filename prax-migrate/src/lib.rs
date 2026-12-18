@@ -180,7 +180,9 @@ mod txscan;
 // Re-exports
 pub use adopt::AdoptionConfig;
 pub use bootstrap::{Bootstrap, TrackingTableShape, backup_table as v1_backup_table};
-pub use canonical::{CanonicalForms, CanonicalKind, CanonicalRequest, canonical_requests};
+pub use canonical::{
+    CanonicalForms, CanonicalKind, CanonicalRequest, TableChange, canonical_requests, table_changes,
+};
 pub use cql::{
     ClusteringKey, ClusteringOrder, CompactionStrategy, CqlDialect, CqlFieldAlterDiff,
     CqlFieldDiff, CqlIndexDiff, CqlIndexType, CqlMigrationGenerator, CqlSchemaDiff,
