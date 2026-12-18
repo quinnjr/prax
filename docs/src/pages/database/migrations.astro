@@ -277,10 +277,21 @@ sql = "up.sql"
           made again by the view's owner (a grant someone else made names the owner as its
           grantor afterwards), and a view owned by another role needs that role to have
           <code>CREATE</code> on the schema, as any change of owner does, unless a superuser
-          migrates; an option, rule or trigger that no longer applies (the view became a
+          migrates. Capturing them needs the <code>TEMP</code> privilege on the database, for
+          <code>deploy</code> as for <code>dev</code> (the temporary table is
+          <code>pg_temp.prax_view_state</code>): on a hardened database that revoked it
+          (<code>REVOKE TEMP ON DATABASE … FROM PUBLIC</code>) a migration recreating a view fails
+          (42501) with a message saying so; <code>GRANT TEMP ON DATABASE … TO</code> the migrating
+          role. Without it <code>dev</code> also compares the schema's view SQL and expressions as
+          written (it warns that it does), as PostgreSQL renders them through temporary objects. An
+          option, rule or trigger that no longer applies (the view became a
           materialized one) and the comment or privileges of a column the view no longer has are
           left out, while one that no longer fits (a rule using a column the view no longer has)
-          fails the migration, naming the view.
+          fails the migration, naming the view. So does a <code>check_option</code> set by hand on
+          a view whose new SQL is not automatically updatable (an aggregate, a join, a
+          <code>DISTINCT</code>): PostgreSQL refuses it (<code>WITH CHECK OPTION is supported only
+          on automatically updatable views</code>) and nothing is applied. Clear it first
+          (<code>ALTER VIEW … RESET (check_option)</code>), then run the migration again.
         </p>
         <p class="text-muted mb-4">
           A materialized view that held data is filled again inside the migration's

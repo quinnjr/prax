@@ -7743,6 +7743,118 @@ model Thing {
         drop(roles);
     }
 
+    /// Drops a test database when it goes out of scope, even if the test
+    /// panics (its sessions too).
+    struct DatabaseGuard {
+        url: String,
+        name: String,
+    }
+
+    impl Drop for DatabaseGuard {
+        fn drop(&mut self) {
+            run_sql(
+                std::mem::take(&mut self.url),
+                format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", self.name),
+            );
+        }
+    }
+
+    /// Recreating a view needs the TEMP privilege on the database (the
+    /// migration captures the view's state in a temporary table), for
+    /// `deploy` as for `dev`: on a database that revoked it from PUBLIC
+    /// the migration fails with a message saying so, nothing applied.
+    #[tokio::test]
+    async fn recreating_a_view_without_temp_says_temp_is_needed() {
+        let Some(url) = e2e_url() else { return };
+        let roles = Roles::create(&url, 1).await;
+        let migrator = &roles.names[0];
+        let name = format!("prax_db_{}", uuid::Uuid::new_v4().simple());
+        let admin = {
+            let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client
+        };
+        admin
+            .batch_execute(&format!("CREATE DATABASE \"{name}\""))
+            .await
+            .unwrap();
+        let _db = DatabaseGuard {
+            url: url.clone(),
+            name: name.clone(),
+        };
+        let (base, query) = url
+            .split_once('?')
+            .map_or((url.as_str(), ""), |(b, q)| (b, q));
+        let db_url = format!(
+            "{}/{name}{}",
+            &base[..base.rfind('/').unwrap()],
+            if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{query}")
+            }
+        );
+        let p = Project::with_search_path(&db_url);
+        let s = &p.schema;
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "REVOKE TEMP ON DATABASE \"{name}\" FROM PUBLIC;
+             CREATE SCHEMA \"{s}\" AUTHORIZATION \"{migrator}\";"
+        ))
+        .await
+        .unwrap();
+        let toml = p.dir.path().join("prax.toml");
+        let config = fs::read_to_string(&toml).unwrap();
+        let path = format!("-csearch_path%3D{s}");
+        fs::write(
+            &toml,
+            config.replace(&path, &format!("{path}%20-crole%3D{migrator}")),
+        )
+        .unwrap();
+        let views = view_block("adults", "", "SELECT id, age FROM people WHERE age > 17");
+        p.schema_file(&people_schema("Int", "", &views));
+        dev_ok(&p, "init", false);
+
+        let needs_temp = |stderr: &str| {
+            assert!(
+                stderr.contains("42501")
+                    && stderr
+                        .contains("recreating a view needs the TEMP privilege on the database")
+                    && stderr.contains(&format!("GRANT TEMP ON DATABASE {name} TO {migrator}")),
+                "{stderr}"
+            );
+        };
+        p.schema_file(&people_schema("BigInt", "", &views));
+        let dev = p
+            .prax(&["migrate", "dev", "--name", "bigger", "--skip-seed"])
+            .output()
+            .unwrap();
+        assert!(!dev.status.success());
+        needs_temp(&String::from_utf8_lossy(&dev.stderr));
+        assert_eq!(column_type(&p, "people", "age").await, "integer");
+        assert_eq!(p.migration_dirs().len(), 1);
+
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "bigger",
+            "--skip-seed",
+            "--create-only",
+        ])
+        .assert()
+        .success();
+        let deploy = p.prax(&["migrate", "deploy"]).output().unwrap();
+        assert!(!deploy.status.success());
+        needs_temp(&String::from_utf8_lossy(&deploy.stderr));
+        assert_eq!(column_type(&p, "people", "age").await, "integer");
+        drop(c);
+        drop(admin);
+        p.teardown().await;
+        drop(_db);
+        drop(roles);
+    }
+
     /// A migrator that is no superuser (it owns the schema, and is a member
     /// of another role owning a view) recreates both its own view and that
     /// one, each with its owner and the privileges it had.

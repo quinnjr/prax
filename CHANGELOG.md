@@ -32,6 +32,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reading every column of that table only, not of every relation it reads:
   retyping a column of a table it joins (`b`) but does not read no longer
   recreates it.
+- **migrate**: a migration recreating a PostgreSQL view on a database
+  without the TEMP privilege (`REVOKE TEMP ... FROM PUBLIC`) fails with a
+  message naming the privilege and the `GRANT` that gives it (still
+  42501), for `deploy` as for `dev`.
+- **docs**: the gated drop of an undeclared materialized-view index is
+  "as dropping a table is" (a table's index drops are not gated);
+  removing a materialized view's own `@@unique`/`@@index` needs
+  `--allow-destructive`, unlike a table's; recreating a view needs TEMP
+  on the database; a hand-set `check_option` on a view whose new SQL is
+  not updatable fails the migration until it is reset.
 
 ## [0.17.0] - 2026-12-18
 
@@ -40,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate/cli**: `migrate dev` drops an index of a materialized view the
   schema does not declare (one it stopped declaring, or one made by hand,
   such as the unique index `REFRESH MATERIALIZED VIEW CONCURRENTLY` needs)
-  only with `--allow-destructive`, as it does a table: without it the drop
+  only with `--allow-destructive`, as it drops a table: without it the drop
   is listed as skipped (exit 5 when nothing else changed). `SchemaDiff`
   gains `drop_view_indexes` (a materialized view's indexes to drop, apart
   from `drop_indexes`).

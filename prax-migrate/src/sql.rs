@@ -2272,10 +2272,19 @@ END
     /// the views, or be used in both directions, which would keep any from
     /// being dropped first.
     fn capture_view_states(&self, views: &[&str]) -> String {
+        // Without the TEMP privilege on the database (revoked from
+        // PUBLIC on a hardened one) the table cannot be created: the
+        // migration fails saying what it needs.
         let mut stmts = vec![
-            "CREATE TEMP TABLE IF NOT EXISTS prax_view_state (captured int GENERATED ALWAYS AS \
+            "DO $prax_view_state$ BEGIN \
+             CREATE TEMP TABLE IF NOT EXISTS prax_view_state (captured int GENERATED ALWAYS AS \
              IDENTITY, relation text NOT NULL, relkind \"char\", position int NOT NULL, \
-             column_name text, statement text NOT NULL) ON COMMIT DROP;"
+             column_name text, statement text NOT NULL) ON COMMIT DROP; \
+             EXCEPTION WHEN insufficient_privilege THEN RAISE EXCEPTION USING \
+             ERRCODE = 'insufficient_privilege', MESSAGE = format('recreating a view needs the \
+             TEMP privilege on the database (GRANT TEMP ON DATABASE %I TO %I): %s', \
+             current_database(), current_user, SQLERRM); \
+             END $prax_view_state$;"
                 .to_string(),
         ];
         stmts.extend(views.iter().map(|name| self.capture_view_state(name)));
@@ -7381,6 +7390,38 @@ mod tests {
             "{up}"
         );
         assert!(up.contains("'\"adults\"'"), "{up}");
+    }
+
+    /// The temporary table capturing a recreated view's state needs the
+    /// TEMP privilege on the database: without it (42501) the migration
+    /// fails with a message naming the privilege and the grant that gives
+    /// it, still as 42501.
+    #[test]
+    fn test_postgres_view_state_capture_says_temp_is_needed() {
+        let mut diff = SchemaDiff::default();
+        diff.alter_views.push(ViewDiff {
+            name: "Adults".to_string(),
+            view_name: "adults".to_string(),
+            sql_query: "SELECT id FROM people".to_string(),
+            ..Default::default()
+        });
+        let up = PostgresSqlGenerator.generate(&diff).up;
+        let create = up
+            .find("CREATE TEMP TABLE IF NOT EXISTS prax_view_state")
+            .unwrap_or_else(|| panic!("{up}"));
+        let handler = up
+            .find(
+                "EXCEPTION WHEN insufficient_privilege THEN RAISE EXCEPTION USING ERRCODE = \
+                 'insufficient_privilege', MESSAGE = format('recreating a view needs the TEMP \
+                 privilege on the database (GRANT TEMP ON DATABASE %I TO %I): %s', \
+                 current_database(), current_user, SQLERRM);",
+            )
+            .unwrap_or_else(|| panic!("{up}"));
+        assert!(
+            up[..create].ends_with("DO $prax_view_state$ BEGIN "),
+            "{up}"
+        );
+        assert!(create < handler, "{up}");
     }
 
     /// Views recreated around a type change only it reaches (their
