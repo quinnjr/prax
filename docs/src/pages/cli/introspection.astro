@@ -89,17 +89,32 @@ model Post {
   @@index([authorId])
 }
 
-// Introspected view
+// Introspected view (a view's columns are nullable)
 view UserStats {
-  userId     Int     @map("user_id")
-  postCount  Int     @map("post_count")
-  totalViews Int     @map("total_views")
+  userId     Int?    @map("user_id")
+  postCount  BigInt? @map("post_count")
+  totalViews BigInt? @map("total_views")
 
-  @@sql("""
-    SELECT user_id, COUNT(*) as post_count, SUM(views) as total_views
-    FROM posts GROUP BY user_id
-  """)
   @@map("user_stats")
+  @@sql(" SELECT user_id,
+    count(*) AS post_count,
+    sum(views) AS total_views
+   FROM app.posts
+  GROUP BY user_id;")
+}
+
+// Introspected materialized view, with its indexes
+view DailyTotals {
+  day   DateTime? @db.Date
+  total BigInt?
+
+  @@map("daily_totals")
+  @@materialized
+  @@unique([day], map: "daily_totals_day")
+  @@sql(" SELECT (created_at)::date AS day,
+    count(*) AS total
+   FROM app.posts
+  GROUP BY ((created_at)::date);")
 }`;
 
 const programmaticApi = `// The introspector lives in the CLI crate (requires the "postgres" feature):
@@ -298,6 +313,15 @@ const typeMapping = `// Type mapping from database to Prax types
           Optionally include views and materialized views in the generated schema.
         </p>
         <CodeBlock code={includeViews} lang="bash" />
+        <p class="text-muted mt-4">
+          Each is written as a <code>view</code> block (a materialized one with
+          <code>&#64;&#64;materialized</code> and its indexes as <code>&#64;&#64;index</code>/<code>&#64;&#64;unique</code>),
+          named after it with <code>&#64;&#64;map</code> to its real name, its columns as typed fields, and its SQL as
+          <code>&#64;&#64;sql</code>: the SQL as written for a view <code>prax migrate dev</code> created, else
+          PostgreSQL's definition of it (every name qualified with its schema). The pulled schema validates, and
+          <code>prax migrate dev</code> finds no changes in its views. Views an extension created (such as
+          <code>pg_stat_statements</code>'s) are the extension's, and are not pulled.
+        </p>
       </section>
 
       <!-- Output Formats -->

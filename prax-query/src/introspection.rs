@@ -1467,29 +1467,39 @@ fn generate_model_attributes(table: &TableInfo, all_tables: &[TableInfo]) -> Str
     output
 }
 
+/// A view as a schema declares one: a `view` block (`@@materialized` for a
+/// materialized one), its columns as fields (`@map` when a field's name is
+/// not its column's), `@@map` when the block's name is not the view's, and
+/// its definition as `@@sql`.
 fn generate_view(view: &ViewInfo) -> String {
     let mut output = String::new();
-
-    let keyword = if view.is_materialized {
-        "materializedView"
-    } else {
-        "view"
-    };
-    output.push_str(&format!("{} {} {{\n", keyword, pascal_case(&view.name)));
+    let name = pascal_case(&view.name);
+    output.push_str(&format!("view {name} {{\n"));
 
     for col in &view.columns {
         let type_str = col.normalized_type.to_prax_type();
         let optional = if col.nullable { "?" } else { "" };
-        output.push_str(&format!(
-            "    {} {}{}\n",
-            camel_case(&col.name),
-            type_str,
-            optional
-        ));
+        let field = camel_case(&col.name);
+        let map = if field == col.name {
+            String::new()
+        } else {
+            format!(" @map(\"{}\")", escape_map_value(&col.name))
+        };
+        output.push_str(&format!("    {field} {type_str}{optional}{map}\n"));
     }
 
+    output.push('\n');
+    if name != view.name {
+        output.push_str(&format!(
+            "    @@map(\"{}\")\n",
+            escape_map_value(&view.name)
+        ));
+    }
+    if view.is_materialized {
+        output.push_str("    @@materialized\n");
+    }
     if let Some(ref def) = view.definition {
-        output.push_str(&format!("\n    @@sql(\"{}\")\n", escape_map_value(def)));
+        output.push_str(&format!("    @@sql(\"{}\")\n", escape_map_value(def)));
     }
 
     output.push_str("}\n");
@@ -2330,6 +2340,35 @@ mod tests {
         assert_eq!(simplify_default("'say \"hi\"'"), "\"say \\\"hi\\\"\"");
         assert_eq!(simplify_default("42"), "42");
         assert_eq!(simplify_default("true"), "true");
+    }
+
+    /// A view is written as the schema declares one: `view` (with
+    /// `@@materialized`), mapped fields, `@@map` and `@@sql`.
+    #[test]
+    fn test_generate_view_is_a_schema_view() {
+        let view = ViewInfo {
+            name: "order_totals".into(),
+            definition: Some("SELECT \"total_cents\" FROM orders".into()),
+            is_materialized: true,
+            columns: vec![ColumnInfo {
+                name: "total_cents".into(),
+                normalized_type: NormalizedType::Int,
+                nullable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let out = generate_view(&view);
+        assert!(!out.contains("materializedView"), "{out}");
+        for expected in [
+            "view OrderTotals {",
+            "totalCents Int? @map(\"total_cents\")",
+            "@@map(\"order_totals\")",
+            "@@materialized",
+            "@@sql(\"SELECT \\\"total_cents\\\" FROM orders\")",
+        ] {
+            assert!(out.contains(expected), "{expected}:\n{out}");
+        }
     }
 
     #[test]

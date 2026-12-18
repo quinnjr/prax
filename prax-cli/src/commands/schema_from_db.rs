@@ -418,12 +418,40 @@ pub fn render_postgres_pull(
         }
     }
 
+    // The views, as the schema declares them: each a `view` block named
+    // after it (unless that name is taken), its columns typed fields, and
+    // a materialized view's indexes; those the extras render are left to
+    // them.
+    let mut taken: HashSet<String> = schema
+        .models
+        .keys()
+        .chain(schema.enums.keys())
+        .map(|n| n.to_string())
+        .collect();
+    let mut views = String::new();
+    for info in &db.views {
+        if extras.skip_views.contains(&info.name) {
+            continue;
+        }
+        let base = prax_query::introspection::pascal_case(&info.name);
+        let name = std::iter::once(base.clone())
+            .chain((1..).map(|n| match n {
+                1 => format!("{base}View"),
+                n => format!("{base}View{n}"),
+            }))
+            .find(|candidate| !taken.contains(candidate))
+            .unwrap_or(base);
+        taken.insert(name.clone());
+        let view = view_from_database(db, info, &name, true)?;
+        crate::commands::format::format_view(&mut views, &view);
+        views.push('\n');
+    }
+
     let mut output = String::new();
-    // The header, then the views and blocks, as `prax_query` writes them.
+    // The header, then the blocks, as `prax_query` writes them.
     let rest = prax_query::introspection::generate_prax_schema_with(
         &DatabaseSchema {
             name: db.name.clone(),
-            views: db.views.clone(),
             ..Default::default()
         },
         &prax_query::introspection::RenderExtras {
@@ -472,6 +500,7 @@ pub fn render_postgres_pull(
         output.push_str(&text);
         output.push('\n');
     }
+    output.push_str(&views);
     output.push_str(rest);
     let mut warnings = unsupported
         .iter()

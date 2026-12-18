@@ -659,6 +659,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cli/query**: `db pull --include-views/--include-materialized-views`
+  writes views the schema can read: a `view` block (`@@materialized` for a
+  materialized one; it wrote an unparseable `materializedView`), its
+  columns as typed fields (read from `pg_attribute`; there were none),
+  `@@map` to its real name, a materialized view's indexes, and its SQL
+  (prax's record for a view `migrate dev` created, else PostgreSQL's
+  definition). The pulled schema validates and `migrate dev` finds no
+  changes in its views. The other providers' views are written the same
+  way.
 - **migrate/cli**: retyping or dropping a column (or dropping a table) an
   unchanged view reads no longer fails (`0A000 cannot alter type of a
   column used by a view`, `2BP01`). `migrate dev`/`diff` read what each

@@ -373,7 +373,7 @@ pub(crate) fn format_model(output: &mut String, model: &prax_schema::ast::Model)
     output.push_str("}\n");
 }
 
-fn format_view(output: &mut String, view: &prax_schema::ast::View) {
+pub(crate) fn format_view(output: &mut String, view: &prax_schema::ast::View) {
     // Documentation
     if let Some(doc) = &view.documentation {
         for line in doc.text.lines() {
@@ -403,12 +403,11 @@ fn format_view(output: &mut String, view: &prax_schema::ast::View) {
         let padded_name = format!("{:width$}", field.name(), width = max_name_len);
         let padded_type = format!("{:width$}", type_str, width = max_type_len);
 
-        output.push_str(&format!("    {} {}", padded_name, padded_type));
-
+        let mut line = format!("    {} {}", padded_name, padded_type);
         for attr in &field.attributes {
-            output.push_str(&format!(" {}", format_attribute(attr, AttrLevel::Field)));
+            line.push_str(&format!(" {}", format_attribute(attr, AttrLevel::Field)));
         }
-
+        output.push_str(line.trim_end());
         output.push('\n');
     }
 

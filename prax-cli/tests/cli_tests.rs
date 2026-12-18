@@ -6876,6 +6876,79 @@ model Thing {
         p.teardown().await;
     }
 
+    /// `db pull --include-views --include-materialized-views` writes each
+    /// view as the schema declares one: a `view` block (`@@materialized`
+    /// for a materialized one, never `materializedView`), its columns as
+    /// typed fields, `@@map` to its name, a materialized view's indexes,
+    /// and its SQL (prax's record for a view prax created, else
+    /// PostgreSQL's definition). The pulled schema validates, and `dev`
+    /// finds nothing to change, twice.
+    #[tokio::test]
+    async fn db_pull_writes_views_that_round_trip() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(
+            "model Item {\n  id    Int    @id @auto\n  label String\n}\n\n\
+             view Labels {\n  id    Int    @unique\n  label String\n\n  @@map(\"labels\")\n  \
+             @@sql(\"SELECT id, label FROM \\\"Item\\\"\")\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "SET search_path TO \"{s}\";
+                 CREATE VIEW hand_items AS SELECT id, upper(label) AS shout_text FROM \"Item\";
+                 CREATE MATERIALIZED VIEW item_counts AS
+                     SELECT count(*)::int AS n, max(label)::varchar(20) AS last_label FROM \"Item\";
+                 CREATE UNIQUE INDEX item_counts_n ON item_counts (n);",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--include-views",
+            "--include-materialized-views",
+            "--output",
+            "prax/schema.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("prax/schema.prax")).unwrap();
+        let validated = p.prax(&["validate"]).output().unwrap();
+        assert!(
+            validated.status.success(),
+            "{pulled}\n{}{}",
+            String::from_utf8_lossy(&validated.stdout),
+            String::from_utf8_lossy(&validated.stderr)
+        );
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(!pulled.contains("materializedView"), "{pulled}");
+        for expected in [
+            "view Labels {",
+            "@@map(\"labels\") @@sql(\"SELECT id, label FROM \\\"Item\\\"\")",
+            "view HandItems {",
+            "shoutText String? @map(\"shout_text\")",
+            "@@map(\"hand_items\")",
+            "view ItemCounts {",
+            "n Int?",
+            "lastLabel String? @db.VarChar(20) @map(\"last_label\")",
+            "@@map(\"item_counts\") @@materialized @@unique([n], map: \"item_counts_n\"",
+        ] {
+            assert!(flat.contains(expected), "{expected}:\n{pulled}");
+        }
+        dev_no_op(&p);
+        dev_no_op(&p);
+        assert_eq!(view_count(&p).await, 3);
+        p.teardown().await;
+    }
+
     /// The number of views (plain and materialized) in the project schema.
     async fn view_count(p: &Project) -> i64 {
         p.client()
