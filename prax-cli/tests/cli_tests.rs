@@ -4909,6 +4909,100 @@ model Doc {{
         ));
     }
 
+    /// A table without a primary key cannot be a model (every model needs
+    /// an `@id`): `db pull` writes it commented out with a warning and
+    /// lists it as commented out, and leaves out (with a warning) a
+    /// foreign key referencing it. The pulled schema validates, and
+    /// `migrate dev` (twice) finds nothing to do, warning about it and
+    /// never touching it or the foreign key.
+    #[tokio::test]
+    async fn db_pull_comments_out_a_keyless_table_and_dev_leaves_it_alone() {
+        let Some(url) = e2e_url() else { return };
+        let db = ScratchDb::create(&url).await;
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "CREATE TABLE noprimary (a int); \
+                 INSERT INTO noprimary VALUES (7); \
+                 CREATE TABLE code (code int UNIQUE NOT NULL, label text); \
+                 INSERT INTO code VALUES (1, 'one'); \
+                 CREATE TABLE customer (id serial PRIMARY KEY, name text NOT NULL, \
+                     code int REFERENCES code (code)); \
+                 INSERT INTO customer (name, code) VALUES ('Ada', 1); \
+                 CREATE TABLE tag (id serial PRIMARY KEY);",
+            )
+            .await
+            .unwrap();
+        let dir = public_project(&db);
+        let out = prax_in(dir.path(), &["db", "pull"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let pulled = fs::read_to_string(dir.path().join("prax/schema.prax")).unwrap();
+        for expected in [
+            "// prax: unsupported table \"noprimary\" (it has no primary key",
+            "// model \"noprimary\" {",
+            "//     \"a\" integer",
+            "// prax: unsupported table \"code\" (it has no primary key",
+            "@@map(\"customer\")",
+            "@@map(\"tag\")",
+        ] {
+            assert!(pulled.contains(expected), "{expected}:\n{pulled}");
+        }
+        assert!(!pulled.contains("customer_code_fkey"), "{pulled}");
+        let warned = |text: &str| {
+            for expected in [
+                "table \"noprimary\" is unsupported: it has no primary key",
+                "table \"code\" is unsupported: it has no primary key",
+                "foreign key \"customer_code_fkey\" of table \"customer\" uses an unsupported \
+                 table or column",
+            ] {
+                assert!(text.contains(expected), "{expected}:\n{text}");
+            }
+        };
+        let text = all_output(&out);
+        warned(&text);
+        assert!(
+            text.contains("customer (3 columns)")
+                && text.contains("tag (1 column)")
+                && !text.contains("noprimary (")
+                && text.contains("Tables Commented Out"),
+            "{text}"
+        );
+
+        prax_in(dir.path(), &["validate"]).assert().success();
+        for _ in 0..2 {
+            let out = prax_in(
+                dir.path(),
+                &["migrate", "dev", "--name", "again", "--skip-seed"],
+            )
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "No changes: the database already matches the schema",
+            ))
+            .get_output()
+            .clone();
+            warned(&all_output(&out));
+        }
+        let a: Option<i32> = client
+            .query_one("SELECT a FROM noprimary", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(a, Some(7));
+        let fk: i64 = client
+            .query_one(
+                "SELECT count(*) FROM pg_constraint WHERE conname = 'customer_code_fkey'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(fk, 1);
+    }
+
     /// `db pull` declares the installed extensions the pulled objects use
     /// (a `vector` column, a `gin_trgm_ops` index), so `diff --from-empty`
     /// of the pulled schema creates them first and the pulled schema builds

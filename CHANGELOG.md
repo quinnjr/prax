@@ -638,6 +638,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cli**: `prax db pull` writes a table without a primary key commented
+  out, with a warning, and lists it under the tables commented out (a
+  model needs an `@id`; the pulled model had none, so `validate` and `dev`
+  failed with exit 3 while the pull exited 0 silently). A foreign key
+  referencing it is left out with a warning, and `migrate dev` never
+  creates, alters or drops either, warning about each.
 - **cli**: a partitioned table is one table to `prax db pull` and `prax
   migrate dev`/`diff`: its partitions are no models of their own, a
   partition's index attached to the table's is no index of its own, and a

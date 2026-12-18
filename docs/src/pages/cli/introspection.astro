@@ -230,6 +230,25 @@ const typeMapping = `// Type mapping from database to Prax types
             database to bring them under the schema.
           </p>
         </div>
+        <div class="p-4 mb-6 rounded-xl bg-warning-500/10 border border-warning-500/30">
+          <p class="text-warning-400 text-sm">
+            <strong>Tables without a primary key:</strong> every model needs an
+            <code>&#64;id</code>, so a table without a primary key is written commented out, with a
+            warning, and listed under the tables commented out; a foreign key referencing it is
+            left out of its table's model, with a warning. <code>prax migrate dev</code> leaves
+            them alone (never creating, altering or dropping the table or the foreign key) and
+            warns about each. Add a primary key in the database to bring the table under the
+            schema.
+          </p>
+        </div>
+        <div class="p-4 mb-6 rounded-xl bg-warning-500/10 border border-warning-500/30">
+          <p class="text-warning-400 text-sm">
+            <strong>Partitioned tables:</strong> a partitioned table is one model; its partitions,
+            their indexes attached to the table's and a foreign key's per-partition copies are
+            part of it, never pulled or migrated on their own. A migration changing the table or
+            its indexes changes them on every partition.
+          </p>
+        </div>
         <div class="grid md:grid-cols-3 gap-4">
           <div class="p-4 rounded-xl bg-surface border border-border">
             <div class="text-2xl mb-2">📊</div>

@@ -627,7 +627,8 @@ pub(crate) enum UnsupportedKind {
 }
 
 /// A table, column or enum prax leaves alone because its name (or the name
-/// of what it depends on) is no supported name.
+/// of what it depends on) is no supported name, or (a table) because it has
+/// no primary key.
 #[derive(Debug, Clone)]
 pub(crate) struct UnsupportedObject {
     pub kind: UnsupportedKind,
@@ -638,7 +639,8 @@ pub(crate) struct UnsupportedObject {
 }
 
 /// `db` without the tables, columns and enums whose database names prax
-/// cannot use ([`is_supported_name`]), with what was left out. A table
+/// cannot use ([`is_supported_name`]), and without the tables that have no
+/// primary key (a model needs an `@id`), with what was left out. A table
 /// whose primary key has such a column, a column of such an enum, and the
 /// foreign keys, indexes, unique and check constraints that use a left-out
 /// column or table are left out with it. Neither `db pull` (which writes
@@ -703,13 +705,15 @@ pub(crate) fn split_unsupported_names(
             .map(|c| c.name.clone())
             .collect();
         let key_column = table.primary_key.iter().find(|c| columns.contains(*c));
-        if !is_supported_name(&table.name) || key_column.is_some() {
+        let keyless = table.primary_key.is_empty();
+        if !is_supported_name(&table.name) || key_column.is_some() || keyless {
             let why = match key_column {
-                Some(column) if is_supported_name(&table.name) => format!(
+                _ if !is_supported_name(&table.name) => WHY.to_string(),
+                Some(column) => format!(
                     "its primary key column \"{column}\" is unsupported (its name, or its enum's, \
                      holds characters other than letters, digits, `_` and `.`)"
                 ),
-                _ => WHY.to_string(),
+                None => "it has no primary key, which every prax model needs".to_string(),
             };
             let mut commented = vec![comment_safe(&format!(
                 "// prax: unsupported table \"{}\" ({why}); {LEFT_ALONE}.",
@@ -2230,6 +2234,7 @@ mod tests {
                     include,
                     nulls_first,
                 ],
+                primary_key: vec!["a".to_string()],
                 ..Default::default()
             }],
             ..Default::default()

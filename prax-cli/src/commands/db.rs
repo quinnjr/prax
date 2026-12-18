@@ -220,8 +220,9 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
         }
     }
 
-    // A PostgreSQL `.prax` pull writes a table with an unsupported name
-    // commented out: listed on its own, not as pulled.
+    // A PostgreSQL `.prax` pull writes a table with an unsupported name, or
+    // without a primary key, commented out: listed on its own, not as
+    // pulled.
     let commented = matches!(args.format, OutputFormat::Prax)
         && db_type == prax_query::sql::DatabaseType::PostgreSQL;
     let (pulled, commented_out) = summary_tables(&db_schema, commented);
@@ -244,7 +245,10 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     }
     if !commented_out.is_empty() {
         output::newline();
-        output::section("Tables Commented Out (unsupported names; migrations leave them alone)");
+        output::section(
+            "Tables Commented Out (unsupported names or no primary key; migrations leave them \
+             alone)",
+        );
         for name in &commented_out {
             output::list_item(name);
         }
@@ -259,8 +263,8 @@ fn pulled_table_line(name: &str, columns: usize) -> String {
 }
 
 /// The tables `db pull`'s summary lists as pulled, and, when the output
-/// writes tables with unsupported names commented out (`commented`), the
-/// names of those, which are not pulled.
+/// writes tables with unsupported names or without a primary key commented
+/// out (`commented`), the names of those, which are not pulled.
 fn summary_tables(
     db: &prax_query::introspection::DatabaseSchema,
     commented: bool,
@@ -524,26 +528,37 @@ mod tests {
         assert_eq!(pulled_table_line("empty", 0), "empty (0 columns)");
     }
 
-    /// A table written commented out (its name is unsupported) is not
-    /// counted as pulled: the summary lists it on its own. Without
-    /// commenting (JSON, SQL, other providers) every table is pulled.
+    /// A table written commented out (its name is unsupported, or it has
+    /// no primary key) is not counted as pulled: the summary lists it on
+    /// its own. Without commenting (JSON, SQL, other providers) every table
+    /// is pulled.
     #[test]
     fn commented_out_tables_are_not_counted_as_pulled() {
         use prax_query::introspection::{DatabaseSchema, TableInfo};
         let table = |name: &str| TableInfo {
             name: name.to_string(),
+            primary_key: vec!["id".to_string()],
+            ..Default::default()
+        };
+        let keyless = TableInfo {
+            name: "log".to_string(),
             ..Default::default()
         };
         let db = DatabaseSchema {
-            tables: vec![table("customer"), table("Order Line"), table("item")],
+            tables: vec![
+                table("customer"),
+                table("Order Line"),
+                table("item"),
+                keyless,
+            ],
             ..Default::default()
         };
         let (pulled, commented) = summary_tables(&db, true);
         let pulled: Vec<&str> = pulled.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(pulled, ["customer", "item"]);
-        assert_eq!(commented, ["Order Line"]);
+        assert_eq!(commented, ["Order Line", "log"]);
         let (pulled, commented) = summary_tables(&db, false);
-        assert_eq!(pulled.len(), 3);
+        assert_eq!(pulled.len(), 4);
         assert!(commented.is_empty());
     }
 }
