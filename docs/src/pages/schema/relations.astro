@@ -550,8 +550,9 @@ model Order {
         </p>
         <CodeBlock code={deferrableRelation} lang="prax" filename="prax/schema.prax" />
         <p class="text-muted mt-4 mb-4">
-          <code>prax migrate dev</code> compares it with the database's: changing it drops the foreign
-          key and adds it again with the new deferral, and rollback restores the old one. A foreign key
+          <code>prax migrate dev</code> compares it with the database's: changing it alone alters the
+          foreign key in place (<code>ALTER TABLE ... ALTER CONSTRAINT ... DEFERRABLE ...</code>, which
+          checks no rows again), and rollback restores the old one. A foreign key
           that <code>dev</code> drops and adds again for another reason (a changed
           <code>onDelete</code> or <code>onUpdate</code>, or a primary key it references that moves)
           keeps its deferral. <code>prax db pull</code> writes a deferrable foreign key's
