@@ -6316,6 +6316,93 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The views `pg_stat_statements` creates in the migrate schema
+    /// (`pg_stat_statements`, `pg_stat_statements_info`) are the
+    /// extension's, not the project's: `dev` neither drops them nor counts
+    /// them as a change (with or without `--allow-destructive`), `migrate
+    /// diff` shows nothing, and `db pull` leaves them out.
+    #[tokio::test]
+    async fn objects_an_extension_creates_in_the_schema_are_left_out() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE SCHEMA \"{s}\"; CREATE EXTENSION pg_stat_statements SCHEMA \"{s}\";",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        p.schema_file("model Item {\n  id Int @id @auto\n}\n");
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let up = latest_up(&p);
+        assert!(!up.contains("pg_stat_statements"), "{up}");
+        dev_no_op(&p);
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "again",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "No changes: the database already matches the schema",
+        ));
+        let diff = p.prax(&["migrate", "diff"]).output().unwrap();
+        let stdout = String::from_utf8_lossy(&diff.stdout);
+        assert!(
+            diff.status.success()
+                && stdout.contains("No DDL generated")
+                && !stdout.contains("pg_stat_statements"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&diff.stderr)
+        );
+        let pull = p
+            .prax(&[
+                "db",
+                "pull",
+                "--schema",
+                &p.schema,
+                "--include-views",
+                "--include-materialized-views",
+                "--output",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        let pulled = String::from_utf8_lossy(&pull.stdout);
+        assert!(
+            pull.status.success() && pulled.contains("model Item") && !pulled.contains("view "),
+            "{pulled}{}",
+            String::from_utf8_lossy(&pull.stderr)
+        );
+        assert_eq!(
+            view_count(&p).await,
+            2,
+            "the extension's views are still there"
+        );
+        p.teardown().await;
+    }
+
+    /// The number of views (plain and materialized) in the project schema.
+    async fn view_count(p: &Project) -> i64 {
+        p.client()
+            .await
+            .query_one(
+                "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relkind IN ('v', 'm')",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    }
+
     /// The documented enum with mapped values and a default naming one:
     /// `dev` on an empty database creates the type with the mapped values
     /// (the default is one of them), and the next `dev` is a no-op.

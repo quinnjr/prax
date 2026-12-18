@@ -638,6 +638,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cli/query**: introspection (`migrate dev`/`diff`, `db pull`) leaves
+  out what an extension created in the schema (`pg_depend` `deptype =
+  'e'`): its tables, views, materialized views and enums. A schema with
+  `pg_stat_statements` (or PostGIS's `geometry_columns`) installed in it
+  never reached "No changes" (the extension's views were undeclared views
+  to drop), and `--allow-destructive` failed with `2BP01`.
 - **migrate**: a PostgreSQL migration drops what something depends on
   after that something: an enum after the table, column or column type
   using it (removing a model, a column or a column's type with its enum

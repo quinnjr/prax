@@ -434,6 +434,19 @@ pub mod queries {
     use super::*;
 
     /// Get tables query.
+    /// A PostgreSQL condition that the object `oid` of catalog `catalog`
+    /// (`'pg_class'`, `'pg_type'`, ...) is no member of an extension
+    /// (`pg_depend` `deptype = 'e'`): what `CREATE EXTENSION` creates (the
+    /// views of `pg_stat_statements`, PostGIS's `spatial_ref_sys`) belongs
+    /// to the extension, not to the schema it was installed in.
+    pub fn not_extension_member(catalog: &str, oid: &str) -> String {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend ext_member \
+             WHERE ext_member.classid = {catalog}::regclass AND ext_member.objid = {oid} \
+             AND ext_member.deptype = 'e')"
+        )
+    }
+
     pub fn tables_query(db_type: DatabaseType, schema: Option<&str>) -> String {
         match db_type {
             DatabaseType::PostgreSQL => {
@@ -442,8 +455,13 @@ pub mod queries {
                     "SELECT table_name, obj_description((quote_ident(table_schema) || '.' || quote_ident(table_name))::regclass) as comment \
                      FROM information_schema.tables \
                      WHERE table_schema = '{}' AND table_type = 'BASE TABLE' \
+                     AND {} \
                      ORDER BY table_name",
-                    schema_filter
+                    schema_filter,
+                    not_extension_member(
+                        "'pg_class'",
+                        "(quote_ident(table_schema) || '.' || quote_ident(table_name))::regclass"
+                    )
                 )
             }
             DatabaseType::MySQL => {
@@ -754,9 +772,10 @@ pub mod queries {
              FROM pg_type t \
              JOIN pg_enum e ON t.oid = e.enumtypid \
              JOIN pg_namespace n ON n.oid = t.typnamespace \
-             WHERE n.nspname = '{}' \
+             WHERE n.nspname = '{}' AND {} \
              ORDER BY t.typname, e.enumsortorder",
-            schema_filter
+            schema_filter,
+            not_extension_member("'pg_type'", "t.oid")
         )
     }
 
@@ -768,13 +787,22 @@ pub mod queries {
                 format!(
                     "SELECT table_name as view_name, view_definition, false as is_materialized \
                      FROM information_schema.views \
-                     WHERE table_schema = '{}' \
+                     WHERE table_schema = '{}' AND {} \
                      UNION ALL \
                      SELECT matviewname as view_name, definition as view_definition, true as is_materialized \
                      FROM pg_matviews \
-                     WHERE schemaname = '{}' \
+                     WHERE schemaname = '{}' AND {} \
                      ORDER BY view_name",
-                    schema_filter, schema_filter
+                    schema_filter,
+                    not_extension_member(
+                        "'pg_class'",
+                        "(quote_ident(table_schema) || '.' || quote_ident(table_name))::regclass"
+                    ),
+                    schema_filter,
+                    not_extension_member(
+                        "'pg_class'",
+                        "(quote_ident(schemaname) || '.' || quote_ident(matviewname))::regclass"
+                    )
                 )
             }
             DatabaseType::MySQL => {
@@ -2295,6 +2323,27 @@ mod tests {
 
         let sqlite = queries::tables_query(DatabaseType::SQLite, None);
         assert!(sqlite.contains("sqlite_master"));
+    }
+
+    /// PostgreSQL's tables, views and enums leave out what an extension
+    /// created (`pg_depend` `deptype = 'e'`).
+    #[test]
+    fn postgres_queries_leave_out_extension_members() {
+        let member = "ext_member.deptype = 'e'";
+        let tables = queries::tables_query(DatabaseType::PostgreSQL, Some("app"));
+        assert!(
+            tables.contains(member) && tables.contains("'pg_class'"),
+            "{tables}"
+        );
+        let enums = queries::enums_query(Some("app"));
+        assert!(
+            enums.contains(member) && enums.contains("'pg_type'"),
+            "{enums}"
+        );
+        let views = queries::views_query(DatabaseType::PostgreSQL, Some("app"));
+        assert_eq!(views.matches(member).count(), 2, "{views}");
+        // The others have no extensions.
+        assert!(!queries::tables_query(DatabaseType::MySQL, None).contains(member));
     }
 
     #[test]
