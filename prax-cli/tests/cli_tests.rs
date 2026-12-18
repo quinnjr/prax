@@ -5176,6 +5176,61 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A value added to an enum and used in the same `dev` (a changed
+    /// default, a new column defaulting to it, an index predicate naming
+    /// it) applies: the `ADD VALUE`s are committed as a step of their own
+    /// before the statements that use them (PostgreSQL refuses a new value
+    /// used in the transaction that added it, 55P04). The next `dev` is a
+    /// no-op.
+    #[tokio::test]
+    async fn an_enum_value_added_and_used_in_one_dev_applies() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(
+            "enum Role {\n  USER\n  ADMIN\n}\n\n\
+             model Account {\n  id   Int  @id @auto\n  role Role @default(USER)\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file(
+            "enum Role {\n  USER\n  ADMIN\n  MEMBER\n}\n\n\
+             model Account {\n  id    Int  @id @auto\n  role  Role @default(MEMBER)\n  \
+             level Role @default(MEMBER)\n\n  \
+             @@index([role], where: \"role = 'MEMBER'\", map: \"account_members\")\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "member", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(enum_labels(&p, "Role").await, ["USER", "ADMIN", "MEMBER"]);
+        let dir = p.migration_dirs().pop().unwrap();
+        let manifest = fs::read_to_string(dir.join("migration.toml")).unwrap();
+        let values = fs::read_to_string(dir.join("enum_values.sql")).unwrap();
+        let up = fs::read_to_string(dir.join("up.sql")).unwrap();
+        assert!(
+            manifest.find("enum_values.sql").unwrap() < manifest.find("up.sql").unwrap(),
+            "{manifest}"
+        );
+        assert!(
+            values.contains("ALTER TYPE \"Role\" ADD VALUE IF NOT EXISTS 'MEMBER';"),
+            "{values}"
+        );
+        assert!(
+            !up.lines().any(|l| l.starts_with("ALTER TYPE")) && up.contains("DEFAULT 'MEMBER'"),
+            "{up}"
+        );
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO \"{}\".\"Account\" DEFAULT VALUES",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// Replacing a variant (`ADMIN` with `OWNER`) never renames the label:
     /// `dev` adds `OWNER`, holds the removal of `ADMIN` back as destructive,
     /// and the `ADMIN` rows still read `ADMIN`.
