@@ -2316,6 +2316,69 @@ mod tests {
         assert!(diff.is_empty(), "{pulled}\n{}", diff.summary());
     }
 
+    /// Tables whose names make one model name (`order_line` and
+    /// `"OrderLine"` are both `OrderLine`) each get a model of their own,
+    /// the later one suffixed, each with its `@@map`, with a warning; a
+    /// relation to the suffixed one names it. The pulled schema validates
+    /// and diffs empty against the database.
+    #[test]
+    fn tables_whose_model_names_collide_each_get_a_model() {
+        use prax_query::introspection::{ForeignKeyInfo, RenderExtras};
+        let table = |name: &str| TableInfo {
+            name: name.to_string(),
+            schema: Some("public".to_string()),
+            columns: vec![pg("int4").info("id")],
+            primary_key: vec!["id".to_string()],
+            ..Default::default()
+        };
+        let mut item = table("item");
+        item.columns.push(pg("int4").info("line_id"));
+        item.foreign_keys.push(ForeignKeyInfo {
+            name: "item_line_id_fkey".to_string(),
+            columns: vec!["line_id".to_string()],
+            referenced_table: "order_line".to_string(),
+            referenced_columns: vec!["id".to_string()],
+            ..Default::default()
+        });
+        let db = DatabaseSchema {
+            name: "db".to_string(),
+            schema: Some("public".to_string()),
+            tables: vec![table("order_line"), table("OrderLine"), item],
+            ..Default::default()
+        };
+        let (pulled, warnings) = render_postgres_pull(&db, &RenderExtras::default()).unwrap();
+        prax_schema::validate_schema(&pulled).unwrap_or_else(|e| panic!("{e}\n{pulled}"));
+        let target = prax_schema::parse_schema(&pulled).unwrap();
+        assert_eq!(target.models.len(), 3, "{pulled}");
+        assert_eq!(
+            target.get_model("OrderLine").map(|m| m.table_name()),
+            Some("OrderLine"),
+            "{pulled}"
+        );
+        assert_eq!(
+            target.get_model("OrderLine2").map(|m| m.table_name()),
+            Some("order_line"),
+            "{pulled}"
+        );
+        assert!(pulled.contains("OrderLine2 @relation("), "{pulled}");
+        assert!(
+            warnings.iter().any(|w| w.contains(
+                "tables \"OrderLine\" and \"order_line\" both make model name OrderLine: \
+                 table \"order_line\" is model OrderLine2"
+            )),
+            "{warnings:?}"
+        );
+        let target = prax_schema::validate_schema(&pulled).unwrap();
+        let source = postgres_schema_from_database(&db, IntrospectionConfig::default())
+            .unwrap()
+            .schema;
+        let diff = prax_migrate::SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.is_empty(), "{pulled}\n{}", diff.summary());
+    }
+
     /// A table, column or enum whose database name holds characters other
     /// than letters, digits, `_` and `.` is unsupported: `db pull` writes it
     /// commented out with a warning, the pulled schema validates, and

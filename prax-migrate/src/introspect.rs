@@ -355,6 +355,11 @@ impl SchemaBuilder {
             }
         }
 
+        // Each table's model name: tables whose names make one (`order_line`
+        // and `"OrderLine"`) each get one of their own.
+        let (model_names, name_warnings) = self.model_names();
+        warnings.extend(name_warnings);
+
         // Build models from tables
         for table in &self.tables {
             if !self.config.should_include_table(&table.name) {
@@ -388,7 +393,7 @@ impl SchemaBuilder {
                 continue;
             }
 
-            match self.build_model(table, &mut unmanaged) {
+            match self.build_model(table, &model_names, &mut unmanaged) {
                 Ok(model) => {
                     schema.add_model(model);
                 }
@@ -410,6 +415,51 @@ impl SchemaBuilder {
             skipped_tables,
             warnings,
         })
+    }
+
+    /// The model name of each table the schema gets (not a view, not
+    /// excluded): its name PascalCased, unless tables' names make one name
+    /// (`order_line` and `"OrderLine"` are both `OrderLine`). Then the one
+    /// named so exactly (else the first by name) keeps it and the others
+    /// are suffixed (`OrderLine2`, ...), each with a warning: none is
+    /// dropped, and each model's `@@map` names its table.
+    fn model_names(&self) -> (HashMap<String, String>, Vec<String>) {
+        let mut by_name: std::collections::BTreeMap<String, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for table in self
+            .tables
+            .iter()
+            .filter(|t| t.table_type != "VIEW" && self.config.should_include_table(&t.name))
+        {
+            let tables = by_name.entry(to_pascal_case(&table.name)).or_default();
+            if !tables.contains(&table.name.as_str()) {
+                tables.push(&table.name);
+            }
+        }
+        let mut taken: std::collections::HashSet<String> = by_name.keys().cloned().collect();
+        let mut names = HashMap::new();
+        let mut warnings = Vec::new();
+        for (name, mut tables) in by_name {
+            tables.sort_by_key(|t| (*t != name, *t));
+            let mut suffix = 2;
+            for table in &tables[1..] {
+                let model = loop {
+                    let candidate = format!("{name}{suffix}");
+                    suffix += 1;
+                    if taken.insert(candidate.clone()) {
+                        break candidate;
+                    }
+                };
+                warnings.push(format!(
+                    "tables \"{}\" and \"{table}\" both make model name {name}: table \"{table}\" \
+                     is model {model} (@@map(\"{table}\")); rename the model if you like",
+                    tables[0]
+                ));
+                names.insert((*table).to_string(), model);
+            }
+            names.insert(tables[0].to_string(), name);
+        }
+        (names, warnings)
     }
 
     /// Build an enum from database enum info.
@@ -464,10 +514,17 @@ impl SchemaBuilder {
     fn build_model(
         &self,
         table: &TableInfo,
+        model_names: &HashMap<String, String>,
         unmanaged: &mut Vec<((String, String), String)>,
     ) -> MigrateResult<Model> {
         let span = Span::new(0, 0);
-        let name = Ident::new(to_pascal_case(&table.name), span);
+        let model_of = |table: &str| {
+            model_names
+                .get(table)
+                .cloned()
+                .unwrap_or_else(|| to_pascal_case(table))
+        };
+        let name = Ident::new(model_of(&table.name), span);
         let mut model = Model::new(name, span);
 
         // Always emit @@map with the real table name. The AST `table_name()`
@@ -572,7 +629,8 @@ impl SchemaBuilder {
                 .and_then(|t| self.columns.get(t))
                 .map(|c| column_field_names(c))
                 .unwrap_or_default();
-            let field = Self::build_relation_field(fk, &columns, &model, &field_of, &referenced);
+            let field =
+                Self::build_relation_field(fk, &columns, &model, &field_of, &referenced, &model_of);
             model.add_field(field);
         }
 
@@ -775,13 +833,15 @@ impl SchemaBuilder {
     /// require it.
     ///
     /// `field_of` names the field of one of the table's columns;
-    /// `referenced` maps the referenced table's columns to their fields.
+    /// `referenced` maps the referenced table's columns to their fields;
+    /// `model_of` names a table's model.
     fn build_relation_field(
         fk: &ConstraintInfo,
         columns: &[ColumnInfo],
         model: &Model,
         field_of: &dyn Fn(&str) -> String,
         referenced: &HashMap<String, String>,
+        model_of: &dyn Fn(&str) -> String,
     ) -> Field {
         let span = Span::new(0, 0);
         let referenced_table = fk.referenced_table.as_deref().unwrap_or_default();
@@ -902,7 +962,7 @@ impl SchemaBuilder {
 
         Field::new(
             Ident::new(field_name, span),
-            FieldType::Model(to_pascal_case(referenced_table).into()),
+            FieldType::Model(model_of(referenced_table).into()),
             modifier,
             attributes,
             span,
@@ -1979,6 +2039,39 @@ mod tests {
         assert_eq!(field_name_for_column("2fa_code"), "col_2fa_code");
         assert_eq!(field_name_for_column("ID"), "id");
         assert_eq!(field_name_for_column("_leading"), "leading");
+    }
+
+    /// Tables whose names make one model name each get a model: the one
+    /// named so exactly keeps it, the other is suffixed past any name
+    /// another table already makes (`OrderLine2` here), with a warning.
+    #[test]
+    fn colliding_model_names_are_suffixed_not_dropped() {
+        let result = SchemaBuilder::new(IntrospectionConfig::default())
+            .with_tables(vec![
+                table("order_line", "BASE TABLE"),
+                table("OrderLine", "BASE TABLE"),
+                table("OrderLine2", "BASE TABLE"),
+            ])
+            .build()
+            .unwrap();
+        let mapped = |model: &str| {
+            result
+                .schema
+                .get_model(model)
+                .map(|m| m.table_name().to_string())
+        };
+        assert_eq!(result.schema.models.len(), 3);
+        assert_eq!(mapped("OrderLine").as_deref(), Some("OrderLine"));
+        assert_eq!(mapped("OrderLine2").as_deref(), Some("OrderLine2"));
+        assert_eq!(mapped("OrderLine3").as_deref(), Some("order_line"));
+        assert!(
+            result.warnings.iter().any(|w| w.contains(
+                "tables \"OrderLine\" and \"order_line\" both make model name OrderLine: table \
+                 \"order_line\" is model OrderLine3"
+            )),
+            "{:?}",
+            result.warnings
+        );
     }
 
     #[test]
