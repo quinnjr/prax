@@ -80,6 +80,35 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     }
     output::newline();
 
+    // Where the schema goes: printed (`--print`, `--output -`), the
+    // `--output` path, or by default the project's schema file
+    // (`prax/schema.prax`, which every other command reads; `schema.json`
+    // or `schema.sql` for the other formats). An existing file is
+    // overwritten only with `--force`, checked before the database is
+    // read.
+    let print = args.print || args.output.as_deref() == Some(Path::new("-"));
+    let output_path = (!print).then(|| {
+        args.output.clone().map_or_else(
+            || match args.format {
+                OutputFormat::Prax => cwd.join(SCHEMA_FILE_PATH),
+                OutputFormat::Json => cwd.join("schema.json"),
+                OutputFormat::Sql => cwd.join("schema.sql"),
+            },
+            |path| cwd.join(path),
+        )
+    });
+    if let Some(path) = &output_path
+        && path.exists()
+        && !args.force
+    {
+        let shown = path.strip_prefix(&cwd).unwrap_or(path);
+        return Err(CliError::Command(format!(
+            "{} already exists. Pass --force to overwrite it, --output <path> to write \
+             elsewhere, or --output - to print the schema. Nothing was written.",
+            shown.display()
+        )));
+    }
+
     // Build introspection options
     let options = IntrospectionOptions {
         schema: args.schema.clone(),
@@ -137,33 +166,18 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     // Output schema
     output::step(3, 3, "Writing output...");
 
-    if args.print {
-        output::newline();
-        output::section("Generated Schema");
-        println!("{}", schema_content);
-    } else {
-        let output_path = args.output.unwrap_or_else(|| {
-            let ext = match args.format {
-                OutputFormat::Prax => "prax",
-                OutputFormat::Json => "json",
-                OutputFormat::Sql => "sql",
-            };
-            cwd.join(format!("schema.{}", ext))
-        });
-
-        if output_path.exists() && !args.force {
-            warn(&format!("{} already exists!", output_path.display()));
-            if !output::confirm("Overwrite existing file?") {
-                output::newline();
-                output::info("Pull cancelled.");
-                return Ok(());
-            }
+    if let Some(output_path) = output_path {
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-
         std::fs::write(&output_path, &schema_content)?;
 
         output::newline();
         success(&format!("Schema written to {}", output_path.display()));
+    } else {
+        output::newline();
+        output::section("Generated Schema");
+        println!("{}", schema_content);
     }
 
     output::newline();

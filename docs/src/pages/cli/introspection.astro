@@ -5,14 +5,16 @@ import CodeBlock from '../../components/CodeBlock.astro';
 const basicPull = `# Generate schema from existing database
 prax db pull
 
-# Outputs to ./schema.prax (current directory) by default
-# Introspects tables, columns, indexes, relations, views
+# Writes the project's schema file, prax/schema.prax, by default
+# (the file every other prax command reads). Introspects tables, columns,
+# indexes, relations, views
 
-# Specify output file
+# Refuses to overwrite an existing file: replace it with --force
+prax db pull --force
+
+# Or write elsewhere, or print the schema to stdout
 prax db pull --output ./my-schema.prax
-
-# Overwrite existing without prompting
-prax db pull --force`;
+prax db pull --output -`;
 
 const filteringTables = `# Filter by table pattern
 prax db pull --tables "user*"          # Tables starting with "user"
@@ -362,12 +364,12 @@ const typeMapping = `// Type mapping from database to Prax types
             <tbody class="text-muted">
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code>--output, -o</code></td>
-                <td class="py-3 px-4">Output file path</td>
-                <td class="py-3 px-4">./schema.&lt;ext&gt;</td>
+                <td class="py-3 px-4">Output file path; <code>-</code> prints to stdout</td>
+                <td class="py-3 px-4">prax/schema.prax (<code>--format prax</code>), else ./schema.json or ./schema.sql</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code>--force, -f</code></td>
-                <td class="py-3 px-4">Overwrite without prompting</td>
+                <td class="py-3 px-4">Overwrite the output file if it exists (without it, pull refuses and writes nothing)</td>
                 <td class="py-3 px-4">false</td>
               </tr>
               <tr class="border-b border-border">

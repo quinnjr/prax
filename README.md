@@ -344,7 +344,7 @@ prax migrate resolve <id> --checksum --reason "reformatted"
 # Drop and recreate [migrate].schema (the event log's schema), then redeploy
 prax migrate reset
 
-# Introspect existing database
+# Introspect existing database into prax/schema.prax (--force to replace it)
 prax db pull
 ```
 

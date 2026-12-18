@@ -216,7 +216,7 @@ fn init_url_goes_in_a_gitignored_env_file() {
     prax_cmd()
         .current_dir(&project)
         .env_remove("DATABASE_URL")
-        .args(["db", "pull"])
+        .args(["db", "pull", "--output", "-"])
         .assert()
         .failure()
         .stdout(predicate::str::contains("someone:****@127.0.0.1:1/nodb"));
@@ -224,7 +224,7 @@ fn init_url_goes_in_a_gitignored_env_file() {
     prax_cmd()
         .current_dir(&project)
         .env("DATABASE_URL", "postgres://fromenv@127.0.0.1:1/envdb")
-        .args(["db", "pull"])
+        .args(["db", "pull", "--output", "-"])
         .assert()
         .failure()
         .stdout(predicate::str::contains("fromenv@127.0.0.1:1/envdb"));
@@ -238,6 +238,28 @@ fn init_url_goes_in_a_gitignored_env_file() {
         .failure()
         .stderr(predicate::str::contains("${DATABASE_URL}"))
         .stderr(predicate::str::contains("DATABASE_URL is not set"));
+}
+
+/// `db pull` writes the project's schema file (`prax/schema.prax`) by
+/// default, and refuses to overwrite one that exists without `--force`
+/// (before reading the database): nothing is written.
+#[test]
+fn db_pull_refuses_to_overwrite_the_schema_without_force() {
+    let dir = dev_project(Some("postgres://u:p@127.0.0.1:1/db"));
+    let schema = dir.path().join("prax/schema.prax");
+    let before = fs::read_to_string(&schema).unwrap();
+    prax_cmd()
+        .current_dir(dir.path())
+        .env_remove("DATABASE_URL")
+        .args(["db", "pull"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("prax/schema.prax already exists"))
+        .stderr(predicate::str::contains("--force"))
+        .stderr(predicate::str::contains("--output -"))
+        .stderr(predicate::str::contains("Nothing was written"));
+    assert_eq!(fs::read_to_string(&schema).unwrap(), before);
+    assert!(!dir.path().join("schema.prax").exists());
 }
 
 /// `prax init -u` writes the URL so it reads back exactly: a password
@@ -261,7 +283,7 @@ fn init_url_with_special_characters_reads_back() {
             .current_dir(&project)
             .env_remove("DATABASE_URL")
             .env("HOME", "/expanded")
-            .args(["db", "pull"])
+            .args(["db", "pull", "--output", "-"])
             .assert()
             .failure()
             .stdout(predicate::str::contains("someone:****@127.0.0.1:1/nodb"))
@@ -6498,6 +6520,49 @@ model Thing {
             assert!(flat.contains(expected), "{expected}:\n{pulled}");
         }
         assert!(!pulled.contains("Unsupported<"), "{pulled}");
+        p.teardown().await;
+    }
+
+    /// `db pull` with no `--output` writes the project's schema file
+    /// (`prax/schema.prax`, its directory created), then refuses to
+    /// overwrite it unless `--force`; `--output -` prints the schema
+    /// instead.
+    #[tokio::test]
+    async fn db_pull_writes_the_project_schema_by_default() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE SCHEMA \"{s}\"; CREATE TABLE \"{s}\".widget (id serial PRIMARY KEY);",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        let schema = p.dir.path().join("prax/schema.prax");
+        assert!(!schema.exists());
+        p.prax(&["db", "pull", "--schema", &p.schema])
+            .assert()
+            .success();
+        let pulled = fs::read_to_string(&schema).unwrap();
+        assert!(pulled.contains("model Widget"), "{pulled}");
+        assert!(!p.dir.path().join("schema.prax").exists());
+
+        fs::write(&schema, "// mine\n").unwrap();
+        p.prax(&["db", "pull", "--schema", &p.schema])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("already exists"));
+        assert_eq!(fs::read_to_string(&schema).unwrap(), "// mine\n");
+        p.prax(&["db", "pull", "--schema", &p.schema, "--output", "-"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("model Widget"));
+        assert_eq!(fs::read_to_string(&schema).unwrap(), "// mine\n");
+        p.prax(&["db", "pull", "--schema", &p.schema, "--force"])
+            .assert()
+            .success();
+        assert_eq!(fs::read_to_string(&schema).unwrap(), pulled);
         p.teardown().await;
     }
 

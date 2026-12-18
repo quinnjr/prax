@@ -383,11 +383,13 @@ pub struct DbPushArgs {
 /// Arguments for `db pull`
 #[derive(Args, Debug)]
 pub struct DbPullArgs {
-    /// Output path for generated schema
+    /// Output path for the generated schema (default: the project's
+    /// prax/schema.prax; schema.json or schema.sql for those formats);
+    /// `-` prints it
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
-    /// Overwrite existing schema without prompting
+    /// Overwrite the output file if it exists (otherwise pull refuses)
     #[arg(short, long)]
     pub force: bool,
 
