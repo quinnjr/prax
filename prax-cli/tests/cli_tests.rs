@@ -4136,6 +4136,99 @@ model Doc {{
     /// extension exists once per database, and a teardown drops it.
     static EXTENSION_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+    /// A migration whose second step fails is partly applied: its first
+    /// step stays committed. `status` shows it as such and exits non-zero,
+    /// and `rollback` (and `rollback --to`) refuse, naming it and the
+    /// recovery, instead of rolling back the migration before it and
+    /// dropping its data. Once it is resolved as rolled back, rollback runs.
+    #[tokio::test]
+    async fn rollback_is_refused_while_a_migration_is_partly_applied() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let s = p.schema.clone();
+        p.migration(
+            "20260101000000_one",
+            &[
+                ("up.sql", &format!("CREATE TABLE \"{s}\".keep (id INT);")),
+                ("down.sql", &format!("DROP TABLE \"{s}\".keep;")),
+            ],
+        );
+        p.prax(&["migrate", "deploy"]).assert().success();
+        p.client()
+            .await
+            .batch_execute(&format!("INSERT INTO \"{s}\".keep VALUES (1)"))
+            .await
+            .unwrap();
+        p.migration(
+            "20260102000000_two",
+            &[
+                (
+                    "migration.toml",
+                    "[[steps]]\nsql = \"first.sql\"\n\n[[steps]]\nsql = \"second.sql\"\n",
+                ),
+                ("first.sql", &format!("CREATE TABLE \"{s}\".half (id INT);")),
+                ("second.sql", "SELECT 1/0;"),
+                ("down.sql", &format!("DROP TABLE IF EXISTS \"{s}\".half;")),
+            ],
+        );
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "20260102000000_two is partly applied",
+            ))
+            .stderr(predicate::str::contains("--rolled-back"));
+        assert!(p.table_exists("half").await);
+
+        p.prax(&["migrate", "status"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains(
+                "20260102000000_two - ◐ Partly applied (step 2 of 2 failed)",
+            ))
+            .stderr(predicate::str::contains("partly applied"));
+
+        for args in [
+            &["migrate", "rollback"][..],
+            &["migrate", "rollback", "--to", "20260101000000"][..],
+        ] {
+            p.prax(args)
+                .assert()
+                .failure()
+                .stderr(predicate::str::contains(
+                    "'20260102000000_two' (step 2 of 2 failed) is partly applied",
+                ))
+                .stderr(predicate::str::contains(
+                    "prax migrate resolve 20260102000000_two --rolled-back",
+                ));
+        }
+        assert!(
+            p.table_exists("keep").await,
+            "the earlier migration was rolled back"
+        );
+        let kept: i64 = p
+            .client()
+            .await
+            .query_one(&format!("SELECT count(*) FROM \"{s}\".keep"), &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(kept, 1);
+
+        // Reverted by hand and resolved: rollback runs again.
+        p.client()
+            .await
+            .batch_execute(&format!("DROP TABLE \"{s}\".half"))
+            .await
+            .unwrap();
+        p.prax(&["migrate", "resolve", "20260102000000_two", "--rolled-back"])
+            .assert()
+            .success();
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert!(!p.table_exists("keep").await);
+        p.teardown().await;
+    }
+
     /// `migrate dev` run again reports no changes.
     fn dev_no_op(p: &Project) {
         p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])

@@ -731,6 +731,8 @@ impl PgMigrator {
             // current checksum (adoption records exactly that).
             modified: Vec::new(),
             pending_adoption,
+            // Without an event log no step can have been recorded.
+            partly_applied: Vec::new(),
         })
     }
 
@@ -971,6 +973,7 @@ impl PgMigrator {
         if self.dry_run && !self.store.event_log_exists().await? {
             return Ok(None);
         }
+        self.refuse_while_partly_applied().await?;
         let Some(last) = self.store.get_last_applied().await? else {
             return Ok(None);
         };
@@ -1044,6 +1047,7 @@ impl PgMigrator {
             .await
             .map_err(early)?;
         let applied = if self.store.event_log_exists().await.map_err(early)? {
+            self.refuse_while_partly_applied().await.map_err(early)?;
             self.store.get_applied().await.map_err(early)?
         } else {
             Vec::new()
@@ -1078,6 +1082,25 @@ impl PgMigrator {
             completed.push(file.id.clone());
         }
         Ok(completed)
+    }
+
+    /// Refuse to roll anything back while a migration is partly applied
+    /// (a failed run committed some of its steps): the rollback would undo
+    /// an earlier migration underneath it, whose objects its applied steps
+    /// may use. The error names it and how to recover. Reads the event
+    /// log, which must exist.
+    async fn refuse_while_partly_applied(&self) -> MigrateResult<()> {
+        let state = MigrationState::from_events(self.store.get_all_events().await?);
+        if state.partly_applied().is_empty() {
+            return Ok(());
+        }
+        let files = self.files.list_migrations().await?;
+        let partly = crate::engine::partly_applied_in(&state, &files, self.resolutions());
+        Err(partly_applied_rollback_error(
+            &partly,
+            &files,
+            self.resolutions(),
+        ))
     }
 
     /// Whether migration `id`, applied with checksum `recorded`, can be
@@ -1141,9 +1164,66 @@ impl PgMigrator {
     }
 }
 
+/// The error refusing a rollback while `partly` (not empty) are partly
+/// applied, each named by its directory when it has one in `files`.
+fn partly_applied_rollback_error(
+    partly: &[crate::engine::PartlyApplied],
+    files: &[MigrationFile],
+    resolutions: &ResolutionConfig,
+) -> MigrationError {
+    let directories = crate::engine::directories_by_id(files, resolutions);
+    let named: Vec<String> = partly
+        .iter()
+        .map(|p| {
+            let name = directories.get(&p.id).map_or(p.id.as_str(), String::as_str);
+            format!("'{name}' ({} failed)", p.failed_step_label())
+        })
+        .collect();
+    let first = directories
+        .get(&partly[0].id)
+        .map_or(partly[0].id.as_str(), String::as_str);
+    let (what, it) = if partly.len() == 1 {
+        ("migration", "it")
+    } else {
+        ("migrations", "each")
+    };
+    MigrationError::Other(format!(
+        "nothing was rolled back: {what} {} {} partly applied (a failed deploy committed \
+         some of {}'s steps), and rolling back now would undo an earlier migration \
+         underneath {it}. Recover {it} first: fix the failing step and run `prax migrate \
+         deploy` to finish {it}, or revert the steps {it} applied by hand and mark {it} \
+         rolled back with `prax migrate resolve {first} --rolled-back` \
+         (`PgMigrator::resolve`); then roll back",
+        named.join(", "),
+        if partly.len() == 1 { "is" } else { "are" },
+        if partly.len() == 1 { "its" } else { "their" },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_partly_applied_rollback_error_names_the_migration_and_recovery() {
+        let partly = vec![crate::engine::PartlyApplied {
+            id: "20260101000000".to_string(),
+            steps_applied: vec![0],
+            total_steps: Some(2),
+        }];
+        let msg =
+            partly_applied_rollback_error(&partly, &[], &ResolutionConfig::default()).to_string();
+        assert!(
+            msg.contains("'20260101000000' (step 2 of 2 failed)"),
+            "{msg}"
+        );
+        assert!(msg.contains("prax migrate deploy"), "{msg}");
+        assert!(
+            msg.contains("prax migrate resolve 20260101000000 --rolled-back"),
+            "{msg}"
+        );
+        assert!(msg.contains("nothing was rolled back"), "{msg}");
+    }
 
     /// Once an operation holds the lock, an unreachable database was lost
     /// part-way: `ConnectionLost`, whose message does not claim nothing

@@ -202,9 +202,10 @@ async fn discard_failed_dev_migration(
     };
     let what = if partly_applied {
         format!(
-            "The migration `dev` generated ({}) was kept: part of it may have been applied. \
-             Inspect `prax migrate history`, then fix and deploy it, or roll it back.",
-            path.display()
+            "The migration `dev` generated ({}) was kept: part of it may have been applied \
+             (see `prax migrate history`). {}",
+            path.display(),
+            partly_applied_recovery(&dir_name)
         )
     } else {
         match std::fs::remove_dir_all(path) {
@@ -385,11 +386,45 @@ async fn run_deploy(args: crate::cli::MigrateDeployArgs) -> CliResult<()> {
     let result = migrator
         .deploy()
         .await
-        .map_err(|e| cli_migrate_error(with_directory_names(e, &dir)))?;
+        .map_err(|e| deploy_failure(with_directory_names(e, &dir), &dir))?;
 
     output::step(2, 2, "Done");
     report_deploy(&result, args.dry_run);
     Ok(())
+}
+
+/// A failed deploy's error: when a step after a migration's first failed,
+/// its earlier steps stay committed, so the error says the migration is
+/// partly applied and how to recover (never a rollback, which is refused
+/// until it is finished or resolved).
+fn deploy_failure(error: prax_migrate::MigrationError, dir: &Path) -> CliError {
+    let hint = match &error {
+        prax_migrate::MigrationError::StepFailed {
+            migration_id,
+            step_index,
+            ..
+        } if *step_index > 0 => Some(partly_applied_recovery(
+            &directory_name_of(dir, migration_id).unwrap_or_else(|| migration_id.clone()),
+        )),
+        _ => None,
+    };
+    match (cli_migrate_error(error), hint) {
+        (CliError::Migration(message), Some(hint)) => {
+            CliError::Migration(format!("{message}\n\n{hint}"))
+        }
+        (other, _) => other,
+    }
+}
+
+/// How to recover migration `name` (a directory name) a failed run applied
+/// part of.
+fn partly_applied_recovery(name: &str) -> String {
+    format!(
+        "Migration {name} is partly applied: the steps before the failed one stay \
+         committed. Fix the failing step and run `prax migrate deploy` to finish it (deploy \
+         resumes at that step), or revert the steps it applied by hand and run `prax migrate \
+         resolve {name} --rolled-back`. `prax migrate rollback` refuses to run until then."
+    )
 }
 
 /// Print the outcome of a deploy.
@@ -677,6 +712,9 @@ async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
         output::kv("Adopt pending", &adopting.to_string());
     }
     output::kv("Pending", &status.total_pending.to_string());
+    if !status.partly_applied.is_empty() {
+        output::kv("Partly applied", &status.partly_applied.len().to_string());
+    }
     if !status.modified.is_empty() {
         output::kv("Modified", &status.modified.len().to_string());
     }
@@ -693,6 +731,9 @@ async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
     // applied migration without its directory cannot be rolled back
     // (usually the wrong checkout or migrations directory).
     let mut problems = Vec::new();
+    if !status.partly_applied.is_empty() {
+        problems.push(partly_applied_status_error(&status));
+    }
     if !status.modified.is_empty() {
         problems.push(modified_status_error(&status.modified));
     }
@@ -736,6 +777,34 @@ fn missing_status_error(missing: &[String]) -> String {
          your migrations, or, if it was removed on purpose (squashed into a baseline), \
          acknowledge it with `prax migrate resolve <id> --removed`",
         missing.join(", ")
+    )
+}
+
+/// The `migrate status` error for migrations a failed deploy applied part
+/// of: rollback is refused until each is finished or resolved.
+fn partly_applied_status_error(status: &prax_migrate::MigrationStatus) -> String {
+    let named: Vec<String> = status
+        .partly_applied
+        .iter()
+        .map(|p| {
+            format!(
+                "{} ({} failed)",
+                status.display_name(&p.id),
+                p.failed_step_label()
+            )
+        })
+        .collect();
+    let (what, it) = if named.len() == 1 {
+        ("migration is", "it")
+    } else {
+        ("migrations are", "each")
+    };
+    format!(
+        "{} {what} partly applied: {}. Fix the failing step and run `prax migrate deploy` to \
+         finish {it}, or revert the steps {it} applied by hand and run `prax migrate resolve \
+         <migration> --rolled-back`; `prax migrate rollback` refuses to run until then",
+        named.len(),
+        named.join(", ")
     )
 }
 
@@ -786,11 +855,14 @@ fn status_rows(status: &prax_migrate::MigrationStatus) -> Vec<(String, String)> 
             )
         })
         .chain(status.pending.iter().map(|id| {
-            (
-                id.as_str(),
-                status.display_name(id).to_string(),
-                output::style_pending("○ Pending"),
-            )
+            let state = match status.partly_applied.iter().find(|p| &p.id == id) {
+                Some(p) => output::style_error(&format!(
+                    "◐ Partly applied ({} failed)",
+                    p.failed_step_label()
+                )),
+                None => output::style_pending("○ Pending"),
+            };
+            (id.as_str(), status.display_name(id).to_string(), state)
         }))
         .collect();
     rows.sort_by(|a, b| a.0.cmp(b.0));

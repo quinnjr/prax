@@ -184,6 +184,23 @@ impl MigrationState {
         steps
     }
 
+    /// Migrations a run applied part of: not applied, with steps applied
+    /// since their last rollback (each transactional step commits with
+    /// its `StepApplied` event, so a later step's failure leaves the
+    /// earlier ones in place). Sorted by id, each with its completed step
+    /// indices in ascending order.
+    pub fn partly_applied(&self) -> Vec<(String, Vec<usize>)> {
+        let mut partly: Vec<(String, Vec<usize>)> = self
+            .completed_steps
+            .keys()
+            .filter(|id| !self.is_applied(id))
+            .map(|id| (id.clone(), self.completed_steps(id)))
+            .filter(|(_, steps)| !steps.is_empty())
+            .collect();
+        partly.sort_by(|a, b| a.0.cmp(&b.0));
+        partly
+    }
+
     /// Get status for a migration.
     pub fn get_status(&self, migration_id: &str) -> Option<&MigrationStatus> {
         self.applied_migrations.get(migration_id)
@@ -385,6 +402,24 @@ mod tests {
         );
         assert!(!state.is_applied("m1"));
         assert!(state.completed_steps("unknown").is_empty());
+    }
+
+    #[test]
+    fn partly_applied_lists_unapplied_migrations_with_steps() {
+        let mut events = vec![
+            step_event(1, "m2", 0),
+            step_event(2, "m1", 0),
+            step_event(3, "m1", 1),
+        ];
+        assert_eq!(
+            MigrationState::from_events(events.clone()).partly_applied(),
+            vec![("m1".to_string(), vec![0, 1]), ("m2".to_string(), vec![0])]
+        );
+        events.push(create_apply_event(4, "m1"));
+        assert_eq!(
+            MigrationState::from_events(events).partly_applied(),
+            vec![("m2".to_string(), vec![0])]
+        );
     }
 
     #[test]

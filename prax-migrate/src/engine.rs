@@ -860,10 +860,12 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
         let files = self.file_manager.list_migrations().await?;
         check_rename_ambiguity(&files, &self.resolutions)?;
 
+        let mut partly_applied = Vec::new();
         let applied: Vec<MigrationRecord> = if events.is_empty() {
             self.history.get_applied().await?
         } else {
             let state = MigrationState::from_events(events);
+            partly_applied = partly_applied_in(&state, &files, &self.resolutions);
             state
                 .get_applied()
                 .into_iter()
@@ -932,6 +934,7 @@ impl<H: MigrationHistoryRepository, S: MigrationEventStore> MigrationEngine<H, S
             missing,
             directories,
             pending_adoption: None,
+            partly_applied,
         })
     }
 
@@ -1181,6 +1184,66 @@ pub struct MigrationStatus {
     /// [`applied`](Self::applied), as deploy treats it, but nothing is
     /// recorded yet.
     pub pending_adoption: Option<String>,
+    /// Pending migrations a failed run applied part of (see
+    /// [`MigrationState::partly_applied`]), sorted by id. Each is listed in
+    /// [`pending`](Self::pending) too: deploy resumes it after its
+    /// completed steps. Rolling back is refused while any is listed.
+    pub partly_applied: Vec<PartlyApplied>,
+}
+
+/// A migration a failed run applied part of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartlyApplied {
+    /// The id the event log records it under.
+    pub id: String,
+    /// The indices of its steps applied, ascending.
+    pub steps_applied: Vec<usize>,
+    /// How many steps its file has, when its file is on disk.
+    pub total_steps: Option<usize>,
+}
+
+impl PartlyApplied {
+    /// The zero-based index of the step the next deploy runs first: the
+    /// first step not applied.
+    pub fn next_step(&self) -> usize {
+        (0..)
+            .find(|i| !self.steps_applied.contains(i))
+            .unwrap_or_default()
+    }
+
+    /// `step N of M` (or `step N` when its file is gone), N one-based: the
+    /// step that failed, which the next deploy runs first.
+    pub fn failed_step_label(&self) -> String {
+        let n = self.next_step() + 1;
+        match self.total_steps {
+            Some(total) => format!("step {n} of {total}"),
+            None => format!("step {n}"),
+        }
+    }
+}
+
+/// The migrations in `state` a failed run applied part of, with each one's
+/// step count from its file in `files` (matched by recorded id).
+pub(crate) fn partly_applied_in(
+    state: &MigrationState,
+    files: &[MigrationFile],
+    resolutions: &ResolutionConfig,
+) -> Vec<PartlyApplied> {
+    state
+        .partly_applied()
+        .into_iter()
+        .map(|(id, steps_applied)| {
+            let total_steps = files
+                .iter()
+                .find(|f| recorded_id(resolutions, f) == id)
+                .map(|f| f.steps.len());
+            PartlyApplied {
+                id,
+                steps_applied,
+                total_steps,
+            }
+        })
+        .collect()
 }
 
 impl MigrationStatus {

@@ -197,7 +197,7 @@ pub use diff::{
 };
 pub use engine::{
     DevResult, MigrationConfig, MigrationEngine, MigrationPlan, MigrationResult, MigrationStatus,
-    ModifiedMigration, RollbackResult,
+    ModifiedMigration, PartlyApplied, RollbackResult,
 };
 pub use error::{MigrateResult, MigrationError, is_session_ended_sqlstate, is_transient_sqlstate};
 pub use event::{EventData, EventType, MigrationEvent};
