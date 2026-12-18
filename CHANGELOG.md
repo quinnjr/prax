@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-17
+
 ### Breaking
 
 - **schema**: prax-schema, prax-migrate and prax-orm-cli move from `toml`
@@ -2361,7 +2363,8 @@ partial-struct complexity. Leave `.select(...)` unset to keep the old
 - N/A
 -->
 
-[Unreleased]: https://github.com/quinnjr/prax/compare/v0.15.0...HEAD
+[Unreleased]: https://github.com/quinnjr/prax/compare/v0.16.0...HEAD
+[0.16.0]: https://github.com/quinnjr/prax/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/quinnjr/prax/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/quinnjr/prax/compare/v0.13.3...v0.14.0
 [0.11.0]: https://github.com/quinnjr/prax/compare/v0.10.0...v0.11.0
