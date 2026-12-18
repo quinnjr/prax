@@ -1990,6 +1990,57 @@ mod tests {
         }
     }
 
+    /// `db pull` names a column whose name starts with an acronym
+    /// (`HTTPCode`, `URL`) in camelCase as a person would (`httpCode`,
+    /// `url`), keeping the column with `@map`; a serial column of a
+    /// composite primary key is `@auto` without `@id` (the key is the
+    /// model's `@@id`). The pulled schema validates and diffs empty against
+    /// the database it came from.
+    #[test]
+    fn pulled_acronym_columns_and_a_serial_key_part_round_trip() {
+        use prax_migrate::SchemaDiffer;
+        use prax_query::introspection::RenderExtras;
+        let db = DatabaseSchema {
+            name: "db".to_string(),
+            schema: Some("public".to_string()),
+            tables: vec![TableInfo {
+                name: "hit".to_string(),
+                schema: Some("public".to_string()),
+                columns: vec![
+                    pg("int8")
+                        .default("nextval('hit_id_seq'::regclass)")
+                        .info("id"),
+                    pg("int4").info("part"),
+                    pg("int4").info("HTTPCode"),
+                    pg("text").info("URL"),
+                ],
+                primary_key: vec!["id".to_string(), "part".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (pulled, _) = render_postgres_pull(&db, &RenderExtras::default()).unwrap();
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "id BigInt @auto part Int",
+            "httpCode Int @map(\"HTTPCode\")",
+            "url String @map(\"URL\")",
+            "@@id([id, part])",
+        ] {
+            assert!(flat.contains(expected), "{expected}:\n{pulled}");
+        }
+        assert!(!flat.contains("hTTP"), "{pulled}");
+        let target = prax_schema::validate_schema(&pulled).unwrap();
+        let source = postgres_schema_from_database(&db, IntrospectionConfig::default())
+            .unwrap()
+            .schema;
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.is_empty(), "{pulled}\n{}", diff.summary());
+    }
+
     /// `db pull` of a database whose foreign key references a unique index
     /// a schema cannot declare as it is (DESC) writes a schema whose
     /// relation references a unique key: `relation_reference_problems`

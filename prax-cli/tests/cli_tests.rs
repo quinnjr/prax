@@ -6566,6 +6566,87 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A serial column of a composite primary key is pulled `@auto` without
+    /// `@id` (the key is `@@id`), and an acronym column (`HTTPCode`) as
+    /// `httpCode @map("HTTPCode")`: `dev` against the database is a no-op,
+    /// and the pulled schema builds a fresh database with the same columns
+    /// and key.
+    #[tokio::test]
+    async fn a_pulled_serial_key_part_and_acronym_columns_round_trip() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE SCHEMA \"{s}\";
+                 CREATE TABLE \"{s}\".hit (
+                     id bigserial,
+                     part int NOT NULL,
+                     \"HTTPCode\" int NOT NULL,
+                     \"URL\" text,
+                     PRIMARY KEY (id, part)
+                 );",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        p.prax(&["db", "pull", "--schema", &p.schema])
+            .assert()
+            .success();
+        let pulled = fs::read_to_string(p.dir.path().join("prax/schema.prax")).unwrap();
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "id BigInt @auto part Int",
+            "httpCode Int @map(\"HTTPCode\")",
+            "url String? @map(\"URL\")",
+            "@@id([id, part])",
+        ] {
+            assert!(flat.contains(expected), "{expected}:\n{pulled}");
+        }
+        p.prax(&["validate"]).assert().success();
+        dev_no_op(&p);
+
+        async fn columns(p: &Project) -> Vec<(String, String, bool)> {
+            p.client()
+                .await
+                .query(
+                    "SELECT column_name::text, data_type::text, \
+                     coalesce(column_default, '') LIKE 'nextval%' \
+                     FROM information_schema.columns \
+                     WHERE table_schema = $1 AND table_name = 'hit' ORDER BY ordinal_position",
+                    &[&p.schema],
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+                .collect()
+        }
+        let expected = columns(&p).await;
+        let fresh = Project::with_search_path(&url);
+        fresh.schema_file(&pulled);
+        fresh
+            .prax(&["migrate", "dev", "--name", "pulled", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(columns(&fresh).await, expected, "{pulled}");
+        let key: String = fresh
+            .client()
+            .await
+            .query_one(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint \
+                 WHERE conrelid = format('%I.hit', $1::text)::regclass AND contype = 'p'",
+                &[&fresh.schema],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(key, "PRIMARY KEY (id, part)");
+        dev_no_op(&fresh);
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
     /// `db pull` reads the database over the same session as `migrate dev`:
     /// behind a table another session holds `ACCESS EXCLUSIVE`, each read
     /// (the catalog read for the Prax format, its fallback, and the plain

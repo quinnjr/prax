@@ -1663,13 +1663,32 @@ pub fn pascal_case(s: &str) -> String {
 }
 
 /// Convert a snake_case identifier to camelCase.
+///
+/// A leading run of capitals (an acronym) is lowercased as a whole: `ID`
+/// is `id`, `HTTP2Code` is `http2Code`, and `HTTPCode` is `httpCode` (the
+/// last capital, which starts the next word, is kept).
 pub fn camel_case(s: &str) -> String {
     let pascal = pascal_case(s);
-    let mut chars = pascal.chars();
-    match chars.next() {
-        None => String::new(),
-        Some(c) => c.to_lowercase().chain(chars).collect(),
-    }
+    let chars: Vec<char> = pascal.chars().collect();
+    let run = chars.iter().take_while(|c| c.is_uppercase()).count();
+    // The run's last capital starts the next word when a lowercase letter
+    // follows it (`HTTPCode`); a lone leading capital is just lowercased.
+    let lowered = if run > 1 && chars.get(run).is_some_and(|c| c.is_lowercase()) {
+        run - 1
+    } else {
+        run.max(1)
+    };
+    chars
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| {
+            if i < lowered {
+                c.to_lowercase().collect::<Vec<_>>()
+            } else {
+                vec![*c]
+            }
+        })
+        .collect()
 }
 
 fn simplify_default(default: &str) -> String {
@@ -1931,8 +1950,18 @@ mod tests {
     #[test]
     fn test_camel_case() {
         assert_eq!(camel_case("user_profile"), "userProfile");
-        assert_eq!(camel_case("ID"), "iD");
         assert_eq!(camel_case("created_at"), "createdAt");
+        assert_eq!(camel_case("createdAt"), "createdAt");
+        // A leading run of capitals (an acronym) is lowercased: all of it
+        // when the name is all capitals or a digit follows, else all but
+        // the capital that starts the next word.
+        assert_eq!(camel_case("ID"), "id");
+        assert_eq!(camel_case("URL"), "url");
+        assert_eq!(camel_case("HTTPCode"), "httpCode");
+        assert_eq!(camel_case("HTTP2Code"), "http2Code");
+        assert_eq!(camel_case("HTTP_code"), "httpCode");
+        assert_eq!(camel_case("UserID"), "userID");
+        assert_eq!(camel_case("Users"), "users");
     }
 
     #[test]

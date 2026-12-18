@@ -309,8 +309,15 @@ const typeMapping = `// Type mapping from database to Prax types
           <code>@@map</code>, and <code>@map</code> on values renamed to valid identifiers), index
           and constraint names (<code>map:</code>), partial indexes (<code>where:</code>), index
           methods and operator classes, foreign key names and actions, and primary key names.
-          Fields are named in camelCase with <code>@map</code> to their columns. Some types are
-          written in the schema's own form:
+          Fields are named in camelCase with <code>@map</code> to their columns; a leading acronym
+          is lowercased as a word (<code>HTTPCode</code> is <code>httpCode
+          @map("HTTPCode")</code>, <code>URL</code> is <code>url</code>). A deferrable foreign key's
+          relation carries <code>deferrable:</code>. A single-column primary key is the field's
+          <code>@id</code> and a composite one the model's <code>@@id([...])</code>; a serial
+          column (<code>serial</code>, <code>bigserial</code>) is <code>@auto</code>, also when it
+          is one column of a composite key (<code>id BigInt @auto</code> with
+          <code>@@id([id, part])</code>), which round-trips: <code>@auto</code> needs no
+          <code>@id</code>. Some types are written in the schema's own form:
         </p>
         <ul class="list-disc pl-6 text-muted mb-4 space-y-1">
           <li><code>uuid</code> is <code>String @db.Uuid</code>.</li>
