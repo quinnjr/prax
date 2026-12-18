@@ -657,6 +657,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`@@map`), their SQL compared whitespace aside. A PostgreSQL view prax
   creates records its SQL as written in its `COMMENT` (`prax:view:v1`),
   which `dev` and `db pull` read as its definition.
+- **migrate**: a migration directory that cannot be read (a manifest that
+  does not parse, ...) says "Invalid migration:" once (it was repeated
+  inside the message).
 - **cli**: `prax db pull` writes a table without a primary key commented
   out, with a warning, and lists it under the tables commented out (a
   model needs an `@id`; the pulled model had none, so `validate` and `dev`

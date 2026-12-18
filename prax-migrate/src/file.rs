@@ -390,10 +390,15 @@ impl MigrationFileManager {
         let mut seen: std::collections::HashMap<String, PathBuf> = std::collections::HashMap::new();
         for path in paths {
             let migration = self.read_migration(&path).await.map_err(|e| {
+                // An invalid migration's own message, without its
+                // "Invalid migration:" prefix: the wrapper states it.
+                let detail = match e {
+                    MigrationError::InvalidMigration(msg) => msg,
+                    other => other.to_string(),
+                };
                 MigrationError::InvalidMigration(format!(
-                    "Failed to read migration at '{}': {}",
+                    "Failed to read migration at '{}': {detail}",
                     path.display(),
-                    e
                 ))
             })?;
             if let Some(first) = seen.insert(migration.id.clone(), path.clone()) {
@@ -874,6 +879,27 @@ mod tests {
             assert!(msg.contains("no SQL statement"), "{msg}");
             assert!(msg.contains("20240101000000_empty"), "{msg}");
         }
+    }
+
+    /// A manifest that does not parse is reported once as an invalid
+    /// migration: "Invalid migration:" is not repeated inside it.
+    #[tokio::test]
+    async fn an_unparseable_manifest_says_invalid_migration_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let d = temp.path().join("20240101000000_bad");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("migration.toml"), "[[steps]\n").unwrap();
+        let msg = MigrationFileManager::new(temp.path())
+            .list_migrations()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            msg.starts_with("Invalid migration: Failed to read migration at '"),
+            "{msg}"
+        );
+        assert_eq!(msg.matches("Invalid migration").count(), 1, "{msg}");
+        assert!(msg.contains("invalid manifest '"), "{msg}");
     }
 
     /// A manifest whose steps are all Rust steps has no SQL to check.
