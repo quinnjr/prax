@@ -3663,6 +3663,59 @@ mod tests {
         assert!(second.join("down.sql").exists());
     }
 
+    /// A second `@map` change on a mapped variant (`Active @map("act")` to
+    /// `@map("live")`) is a removal and an addition: the database's label
+    /// `act`, read back as variant `act`, does not name `Active`. Naming
+    /// the variant after its current label for one `dev` (`act
+    /// @map("live")`) renames the label, as the enum docs describe; the
+    /// variant can then be renamed back without changing the database.
+    #[test]
+    fn a_second_map_change_is_a_rename_only_when_the_variant_names_the_label() {
+        let schema = |variants: &str| {
+            format!("enum Status {{ {variants} }}\nmodel M {{\n  id Int @id\n  s Status\n}}\n")
+        };
+        // The database after `Active @map("act")`, as introspection reads it.
+        let source = || parse(&schema("act"));
+        let generated = generate_migration_sql(
+            &parse(&schema("Active @map(\"live\")")),
+            Some(source().into()),
+            &pg_config(),
+            false,
+        )
+        .unwrap();
+        assert!(!generated.sql.contains("RENAME VALUE"), "{}", generated.sql);
+        assert_eq!(
+            generated.skipped,
+            vec!["Remove value \"act\" from enum \"Status\"".to_string()]
+        );
+
+        let generated = generate_migration_sql(
+            &parse(&schema("act @map(\"live\")")),
+            Some(source().into()),
+            &pg_config(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            generated
+                .sql
+                .contains("ALTER TYPE \"Status\" RENAME VALUE 'act' TO 'live';"),
+            "{}",
+            generated.sql
+        );
+        assert!(generated.skipped.is_empty());
+
+        // Renaming the variant back changes nothing in the database.
+        let generated = generate_migration_sql(
+            &parse(&schema("Active @map(\"live\")")),
+            Some(parse(&schema("live")).into()),
+            &pg_config(),
+            false,
+        )
+        .unwrap();
+        assert!(!generated.has_statements, "{}", generated.sql);
+    }
+
     /// Replacing an enum variant (`ADMIN` with `OWNER`) adds the new value
     /// and holds the removal back as destructive: it is never a label
     /// rename that would relabel the `ADMIN` rows `OWNER`.
