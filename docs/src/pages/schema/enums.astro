@@ -330,7 +330,10 @@ enum Role {
           it: every column of the type is rewritten, keeping its default, the partial indexes and
           check constraints naming the enum; the migration has no down, and it fails, changing
           nothing, while a row still holds the value (the error names the value, table and
-          column). A view, function or domain using the type stops it too: change those first.
+          column). A view, function or domain using the type stops it too: change those first,
+          as does a default, check constraint or index naming the removed value (the error names
+          it and the value). A partitioned table's indexes are recreated on every partition, and
+          a TimescaleDB hypertable's on every chunk; an index made on one chunk alone stops it.
           A new value used in the same
           migration (a default, an index predicate) is committed first: <code>prax migrate dev</code>
           writes the <code>ADD VALUE</code>s as a migration of their own

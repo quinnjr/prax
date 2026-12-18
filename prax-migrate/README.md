@@ -196,6 +196,21 @@ interrupted migration resumes where it stopped; resume is refused if a
 completed step has changed. The checksum covers the manifest and every SQL
 step.
 
+A migration whose run failed at a step after its first is **partly
+applied**: the steps before the failed one stay committed. It is still
+pending, and `MigrationStatus::partly_applied` lists it (with the step that
+failed; also when its directory is gone). The CLI's `prax migrate status`
+shows it as `◐ Partly applied (step N of M failed)` and exits non-zero.
+`rollback_last` and `rollback_to` refuse to run while one is partly applied,
+since they would undo an earlier migration its committed steps may use.
+Recover it in one of two ways:
+
+- fix the failing step and `deploy` again: it resumes at that step and
+  finishes the migration (CLI: `prax migrate deploy`);
+- revert the steps it applied by hand, then mark it rolled back with
+  `resolve(id, false, reason)` (CLI: `prax migrate resolve <migration>
+  --rolled-back`).
+
 ```toml
 # migrations/20260301000000_backfill_emails/migration.toml
 baseline = false          # optional; true marks the [migrate.adopt] baseline
@@ -312,7 +327,8 @@ prax migrate deploy --dry-run
 prax migrate diff
 
 # Applied and pending migrations, sorted by id; flags modified ones and
-# then exits non-zero (deploy refuses to run until they are resolved)
+# then exits non-zero (deploy refuses to run until they are resolved), as
+# it does for a partly applied one ("◐ Partly applied", see above)
 prax migrate status
 
 # Record a decision without running anything

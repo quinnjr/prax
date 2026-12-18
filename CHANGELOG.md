@@ -477,6 +477,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **migrate**: `prax_migrate::postgres::RESOLVE_API_REFERENCE`, the text
+  naming `PgMigrator::resolve` in the partly-applied rollback refusal, which
+  a front end with its own resolve command (the CLI) removes.
 - **schema**: `Unsupported("type")` parses as a field type (a column of a
   type prax cannot map, which migrations leave alone).
 - **migrate**: `Deferrability` (`NotDeferrable`, `Immediate`, `Deferred`).
@@ -634,6 +637,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   event log's schema it drops.
 
 ### Fixed
+
+- **migrate**: removing an enum value no longer loses a partitioned table's
+  index: it was recreated `ON ONLY` the parent, invalid and without its
+  partitions' indexes (a unique one enforced nothing) while the migration
+  succeeded. It is recreated on every partition, and every recreated index
+  (each partition's too) must be valid or the removal fails naming it. On
+  TimescaleDB a hypertable's index and its chunks' copies are recreated
+  (an index made on one chunk alone is refused up front), and a
+  partition's own default is kept. A default, check constraint or index
+  naming a removed value fails it before anything changes, naming the
+  object and the value (it was a bare `22P02`).
+- **migrate**: `migrate reset` (`PgMigrator::reset`, `reset_schema`) no
+  longer hangs while another session holds a lock on a table in the
+  schema: the drop waits only `lock_timeout_ms`, is retried
+  `lock_retries` times, then fails naming the schema and the lock, with
+  nothing dropped.
+- **migrate**: a shadow database's statement timeout applies to the
+  connections that run migrations only, not to its `CREATE` and `DROP
+  DATABASE`, which wait for a checkpoint and failed under load.
+- **migrate/cli**: introspection gives tables whose names make one model
+  name (`order_line` and `"OrderLine"`) a model each (`OrderLine2`, with
+  its `@@map` and a warning); `db pull` dropped one silently and `migrate
+  dev`'s diff source lost it.
+- **cli**: `db pull`'s summary does not count a table written commented
+  out (an unsupported name) as pulled; it is listed on its own.
+- **cli**: the partly-applied rollback refusal reads "some of its steps"
+  (was "its's"), is shown once under "Migration error:" (it was doubled),
+  and names `prax migrate resolve`, not the library's `PgMigrator::resolve`.
+  `migrate dev` reports a pending migration it applied part of with the
+  recovery `deploy` prints; `migrate status` lists a partly applied
+  migration whose directory is gone on a row of its own; `migrate
+  rollback` stopped at an `_enum_values` migration says why (PostgreSQL
+  cannot drop an enum value) and what to do instead.
 
 - **migrate**: enum variants are created, added and compared by the value
   the database stores (`@map`, else the name), as defaults and the

@@ -42,7 +42,8 @@ prax migrate dev --name add_user_roles --create-only
 prax generate`;
 
 const prodWorkflow = `# Show applied and pending migrations (exits non-zero when an applied
-# migration's file changed since it was applied, which deploy refuses)
+# migration's file changed since it was applied, which deploy refuses, or
+# when a migration is partly applied)
 prax migrate status
 
 # Apply every pending migration (under an advisory lock)
@@ -285,6 +286,22 @@ sql = "up.sql"
           recorded, so an interrupted migration resumes at its first incomplete step (refused if a
           completed step changed). The checksum covers the manifest and every SQL step.
         </p>
+        <p class="text-muted mb-4">
+          A migration whose run failed at a step after its first is <strong>partly applied</strong>:
+          the steps before the failed one stay committed. <code>prax migrate deploy</code> (and
+          <code>prax migrate dev</code>, which applies pending migrations first) fails saying so;
+          <code>prax migrate status</code> lists it as <code>◐ Partly applied (step N of M
+          failed)</code> (on a row of its own when its directory is gone) and exits 5; and
+          <code>prax migrate rollback</code> refuses to run, since it would undo an earlier
+          migration underneath it. Recover it in one of two ways:
+        </p>
+        <ul class="list-disc pl-6 text-muted mb-4 space-y-1">
+          <li>fix the failing step and run <code>prax migrate deploy</code>: it resumes at that
+            step and finishes the migration;</li>
+          <li>revert the steps it applied by hand and run <code>prax migrate resolve
+            &lt;migration&gt; --rolled-back</code> (library: <code>PgMigrator::resolve(id, false,
+            reason)</code>).</li>
+        </ul>
         <ul class="list-disc pl-6 text-muted mb-4 space-y-1">
           <li><code>baseline</code> (default <code>false</code>): marks the migration
             <code>[migrate.adopt].baseline</code> names. Adoption refuses a baseline without it.</li>
@@ -377,7 +394,7 @@ sql = "up.sql"
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate status</code></td>
-                <td class="py-3 px-4">Applied and pending migrations sorted by id, from the event log (PostgreSQL); an applied migration whose file changed is marked, with the <code>resolve --checksum</code> command to accept it, and makes <code>status</code> exit non-zero (pending migrations do not). Before a legacy tracking table is adopted (<code>[migrate.adopt]</code>), the baseline is listed as <code>Adopt pending (baseline)</code>: the next <code>deploy</code> records it as applied without running it</td>
+                <td class="py-3 px-4">Applied and pending migrations sorted by id, from the event log (PostgreSQL); an applied migration whose file changed is marked, with the <code>resolve --checksum</code> command to accept it, and makes <code>status</code> exit non-zero (pending migrations do not), as does a partly applied migration, listed as <code>◐ Partly applied (step N of M failed)</code> (see Multi-step migrations). Before a legacy tracking table is adopted (<code>[migrate.adopt]</code>), the baseline is listed as <code>Adopt pending (baseline)</code>: the next <code>deploy</code> records it as applied without running it</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate resolve</code></td>
@@ -389,11 +406,11 @@ sql = "up.sql"
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate rollback</code></td>
-                <td class="py-3 px-4">Roll back the last applied migration, or all newer than <code>--to</code>; records <code>--reason</code> and <code>--user</code>. Refuses a migration changed since it was applied until the change is accepted (<code>resolve --checksum</code>)</td>
+                <td class="py-3 px-4">Roll back the last applied migration, or all newer than <code>--to</code>; records <code>--reason</code> and <code>--user</code>. Refuses a migration changed since it was applied until the change is accepted (<code>resolve --checksum</code>), and refuses to run at all while a migration is partly applied. Stops at a migration without a <code>down.sql</code>; for an <code>_enum_values</code> migration it says why (PostgreSQL cannot drop an enum value): leave it applied, or start over locally with <code>reset</code></td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate reset</code></td>
-                <td class="py-3 px-4">Drop and recreate <code>[migrate].schema</code> (the event log's schema), then deploy, under the advisory lock; local databases only unless <code>--force-remote</code></td>
+                <td class="py-3 px-4">Drop and recreate <code>[migrate].schema</code> (the event log's schema), then deploy, under the advisory lock; local databases only unless <code>--force-remote</code>. A table in the schema another session keeps locked fails it after <code>lock_timeout_ms</code> and <code>lock_retries</code>, dropping nothing</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax db push</code></td>

@@ -182,7 +182,12 @@ not parse is reported with its file and line (and not read).
 | 2    | Configuration error (`prax.toml`, `.env`, an unset `${VAR}`) |
 | 3    | Schema validation error (the schema does not parse or validate) |
 | 4    | Database connection error (no server answered, or it refused the connection: wrong password, missing database, too many connections) |
-| 5    | Migration error (a failed or refused migration, a modified applied migration, a connection lost part-way, `migrate dev` finding only changes that need `--allow-destructive`; `migrate status` also exits 5 for an applied migration whose directory is missing) |
+| 5    | Migration error (a failed or refused migration, a modified applied migration, a connection lost part-way, `migrate dev` finding only changes that need `--allow-destructive`; `migrate status` also exits 5 for an applied migration whose directory is missing and for a partly applied migration) |
+
+A migration is **partly applied** when a run failed at a step after its first: the steps before the failed one stay committed. `prax migrate deploy` (and `prax migrate dev`, which applies pending migrations first) fails with exit code 5 and says how to recover; `prax migrate status` lists it as `◐ Partly applied (step N of M failed)` (on a row of its own when its directory is gone) and exits 5; `prax migrate rollback` refuses to run, because it would undo an earlier migration underneath it. Recover it either way:
+
+- fix the failing step and run `prax migrate deploy`, which resumes at that step and finishes the migration; or
+- revert the steps it applied by hand and run `prax migrate resolve <migration> --rolled-back`.
 
 An applied migration whose directory is missing (and not acknowledged with `prax migrate resolve <id> --removed`) fails `prax migrate status` with exit code 5, but `prax migrate deploy` and `prax migrate dev` only warn about it: they apply what is pending and exit 0. Gate a pipeline on `prax migrate status`, not on deploy's exit code, to catch it.
 
