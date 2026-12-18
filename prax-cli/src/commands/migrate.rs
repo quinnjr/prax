@@ -2050,10 +2050,12 @@ async fn introspect_source_schema(
             } else {
                 schema_from_database(&db_schema, introspection)?
             };
-            let view_dependencies = is_postgres_provider(&config.database.provider).then(|| {
-                add_database_views(&mut result.schema, &db_schema.views);
-                database_view_dependencies(&db_schema.views)
-            });
+            let view_dependencies = if is_postgres_provider(&config.database.provider) {
+                add_database_views(&mut result.schema, &db_schema)?;
+                Some(database_view_dependencies(&db_schema.views))
+            } else {
+                None
+            };
             for warning in &result.warnings {
                 output::warn(warning);
             }
@@ -2108,45 +2110,27 @@ fn dev_introspection_options(
     options
 }
 
-/// Add the database's `views` to `schema` (the diff source), by their
+/// Add the database's views to `schema` (the diff source), by their
 /// database name, with their definition as `@@sql`: what prax recorded
-/// when it created the view (its SQL as written), else PostgreSQL's, and
-/// the text of their comment that is not prax's record as their
-/// documentation.
+/// when it created the view (its SQL as written), else PostgreSQL's; a
+/// materialized view's indexes as `@@index`/`@@unique`; and the text of
+/// their comment that is not prax's record as their documentation.
 fn add_database_views(
     schema: &mut prax_schema::ast::Schema,
-    views: &[prax_query::introspection::ViewInfo],
-) {
-    use prax_schema::ast::{
-        Attribute, AttributeArg, AttributeValue, Documentation, Ident, Span, View,
-    };
+    db: &prax_query::introspection::DatabaseSchema,
+) -> CliResult<()> {
+    use prax_schema::ast::{Documentation, Span};
 
-    let span = Span::new(0, 0);
-    for info in views {
-        let mut view = View::new(Ident::new(info.name.clone(), span), span);
+    for info in &db.views {
+        let mut view =
+            crate::commands::schema_from_db::view_from_database(db, info, &info.name, false)?;
         // Its comment text that is not prax's, kept when it is recreated.
         if let Some(text) = &info.comment {
-            view.documentation = Some(Documentation::new(text.clone(), span));
-        }
-        if let Some(sql) = &info.definition {
-            view.attributes.push(Attribute::new(
-                Ident::new("sql", span),
-                vec![AttributeArg::positional(
-                    AttributeValue::String(sql.clone()),
-                    span,
-                )],
-                span,
-            ));
-        }
-        if info.is_materialized {
-            view.attributes.push(Attribute::new(
-                Ident::new("materialized", span),
-                vec![],
-                span,
-            ));
+            view.documentation = Some(Documentation::new(text.clone(), Span::new(0, 0)));
         }
         schema.add_view(view);
     }
+    Ok(())
 }
 
 /// What the database's `views` read, as the differ takes it.
@@ -2859,10 +2843,31 @@ fn strip_destructive(
     for name in std::mem::take(&mut diff.drop_enums) {
         notes.push(format!("Drop enum \"{name}\""));
     }
-    let kept_views = std::mem::take(&mut diff.drop_views);
+    let mut kept_views = std::mem::take(&mut diff.drop_views);
     for name in &kept_views {
         notes.push(format!("Drop view \"{name}\""));
     }
+    // A materialized view recreated loses the indexes the schema does not
+    // declare: kept as it is.
+    diff.alter_views.retain(|view| {
+        if view.lost_indexes.is_empty() {
+            return true;
+        }
+        let names: Vec<String> = view
+            .lost_indexes
+            .iter()
+            .map(|i| format!("\"{i}\""))
+            .collect();
+        notes.push(format!(
+            "Recreate materialized view \"{}\" (it would lose {} {}, which the schema does \
+             not declare)",
+            view.view_name,
+            if names.len() == 1 { "index" } else { "indexes" },
+            names.join(", ")
+        ));
+        kept_views.push(view.view_name.clone());
+        false
+    });
     hold_back_under_kept_views(diff, kept_views, &mut notes);
     for name in std::mem::take(&mut diff.drop_extensions) {
         notes.push(format!("Drop extension \"{name}\""));
@@ -3556,6 +3561,53 @@ mod tests {
             destructive.contains("DROP INDEX") && destructive.contains("post_title_idx"),
             "destructive should drop the index: {destructive}"
         );
+    }
+
+    /// A materialized view whose recreation would lose an index the schema
+    /// does not declare is kept as it is (with what it reads) until
+    /// `--allow-destructive`.
+    #[test]
+    fn a_materialized_view_losing_an_index_is_held_back() {
+        let mut diff = prax_migrate::SchemaDiff::default();
+        diff.alter_views.push(prax_migrate::ViewDiff {
+            name: "Stats".to_string(),
+            view_name: "stats".to_string(),
+            sql_query: "SELECT 1".to_string(),
+            is_materialized: true,
+            lost_indexes: vec!["stats_hand".to_string()],
+            ..Default::default()
+        });
+        diff.alter_models.push(prax_migrate::ModelAlterDiff {
+            name: "Person".to_string(),
+            table_name: "people".to_string(),
+            alter_fields: vec![prax_migrate::FieldAlterDiff {
+                name: "age".to_string(),
+                column_name: "age".to_string(),
+                old_type: Some("INTEGER".to_string()),
+                new_type: Some("BIGINT".to_string()),
+                old_nullable: None,
+                new_nullable: None,
+                old_default: None,
+                new_default: None,
+            }],
+            ..Default::default()
+        });
+        diff.view_dependencies = vec![prax_migrate::ViewDependency {
+            view: "stats".to_string(),
+            relation: "people".to_string(),
+            column: Some("age".to_string()),
+        }];
+        let notes = strip_destructive(&mut diff, None);
+        assert_eq!(
+            notes,
+            [
+                "Recreate materialized view \"stats\" (it would lose index \"stats_hand\", which \
+                 the schema does not declare)",
+                "Change the type of column \"age\" of table \"people\" (view \"stats\", which is \
+                 kept, reads it)",
+            ]
+        );
+        assert!(diff.alter_views.is_empty() && diff.alter_models.is_empty());
     }
 
     /// A view not dropped (it needs `--allow-destructive`) keeps what it

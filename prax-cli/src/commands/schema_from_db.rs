@@ -481,6 +481,80 @@ pub fn render_postgres_pull(
     Ok((output, warnings))
 }
 
+/// View `info` of database `db` as a schema's `view` named `name`: `@@map`
+/// to its database name when that differs, its columns as fields (as a
+/// table's become a model's fields; camelCase, with `@map`, when `camel`),
+/// `@@materialized`, a materialized view's indexes as `@@index`/`@@unique`
+/// (with `map:`), and its definition as `@@sql`.
+pub(crate) fn view_from_database(
+    db: &DatabaseSchema,
+    info: &prax_query::introspection::ViewInfo,
+    name: &str,
+    camel: bool,
+) -> CliResult<prax_schema::ast::View> {
+    use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Ident, Span, View};
+
+    let span = Span::new(0, 0);
+    // Its columns and indexes are a table's, read as one (kept without a
+    // primary key, as a declared table is).
+    let table = TableInfo {
+        name: info.name.clone(),
+        schema: info.schema.clone(),
+        columns: info.columns.clone(),
+        indexes: info.indexes.clone(),
+        ..Default::default()
+    };
+    let as_table = DatabaseSchema {
+        tables: vec![table],
+        enums: db.enums.clone(),
+        ..Default::default()
+    };
+    let declared: HashSet<String> = std::iter::once(info.name.clone()).collect();
+    let mut built =
+        postgres_schema_declaring(&as_table, IntrospectionConfig::default(), &declared)?.schema;
+    if camel {
+        camel_case_fields(&mut built);
+    }
+    let mut view = View::new(Ident::new(name, span), span);
+    let mut indexes = Vec::new();
+    if let Some(model) = built.models.values().next() {
+        view.fields = model.fields.clone();
+        indexes.extend(
+            model
+                .attributes
+                .iter()
+                .filter(|a| a.is("index") || a.is("unique"))
+                .cloned(),
+        );
+    }
+    if name != info.name {
+        view.attributes.push(Attribute::new(
+            Ident::new("map", span),
+            vec![AttributeArg::positional(
+                AttributeValue::String(info.name.clone()),
+                span,
+            )],
+            span,
+        ));
+    }
+    if info.is_materialized {
+        view.attributes
+            .push(Attribute::simple(Ident::new("materialized", span), span));
+        view.attributes.extend(indexes);
+    }
+    if let Some(sql) = &info.definition {
+        view.attributes.push(Attribute::new(
+            Ident::new("sql", span),
+            vec![AttributeArg::positional(
+                AttributeValue::String(sql.clone()),
+                span,
+            )],
+            span,
+        ));
+    }
+    Ok(view)
+}
+
 /// Name each field of `schema` in camelCase (`created_at` is `createdAt
 /// @map("created_at")`), as `prax db pull` always has and as its
 /// TimescaleDB attributes refer to them, and every reference to it with

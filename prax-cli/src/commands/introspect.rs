@@ -954,6 +954,77 @@ pub mod postgres {
             result
         }
 
+        /// The indexes of one relation from its rows of the index query
+        /// (one per key or `INCLUDE` column, in key order), sorted by name.
+        fn index_infos(rows: Vec<Row>) -> Vec<IndexInfo> {
+            let mut idx_map: HashMap<String, IndexInfo> = HashMap::new();
+            for idx_row in rows {
+                let idx_name: String = idx_row.get(0);
+                let col_name: Option<String> = idx_row.get(1);
+                let is_unique: bool = idx_row.get(2);
+                let is_primary: bool = idx_row.get(3);
+                let idx_type: Option<String> = idx_row.try_get(4).ok();
+                let filter: Option<String> = idx_row.try_get(5).ok().flatten();
+                let opclass: Option<String> = idx_row.try_get(7).ok().flatten();
+                let opclass_is_default: bool = idx_row.try_get(8).unwrap_or(true);
+                let options: String = idx_row.try_get(9).unwrap_or_default();
+                let nulls_not_distinct: bool = idx_row.try_get(10).unwrap_or(false);
+                let is_constraint: bool = idx_row.try_get(11).unwrap_or(false);
+                let has_expressions: bool = idx_row.try_get(12).unwrap_or(false);
+                let is_key: bool = idx_row.try_get(13).unwrap_or(true);
+                let sort_option: i32 = idx_row.try_get(14).unwrap_or(0);
+                let collation: Option<String> = idx_row.try_get(15).ok().flatten();
+
+                let idx = idx_map
+                    .entry(idx_name.clone())
+                    .or_insert_with(|| IndexInfo {
+                        name: idx_name,
+                        columns: Vec::new(),
+                        is_unique,
+                        is_primary,
+                        index_type: idx_type,
+                        filter,
+                        nulls_not_distinct,
+                        is_constraint,
+                        options: options
+                            .split(',')
+                            .filter(|o| !o.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                        has_expressions,
+                        include: Vec::new(),
+                    });
+
+                let Some(col_name) = col_name else {
+                    continue;
+                };
+                if !is_key {
+                    idx.include.push(col_name);
+                    continue;
+                }
+                idx.columns.push(IndexColumn {
+                    name: col_name,
+                    order: if sort_option & 1 != 0 {
+                        SortOrder::Desc
+                    } else {
+                        SortOrder::Asc
+                    },
+                    nulls: if sort_option & 2 != 0 {
+                        NullsOrder::First
+                    } else {
+                        NullsOrder::Last
+                    },
+                    opclass,
+                    opclass_is_default,
+                    collation,
+                });
+            }
+
+            let mut indexes: Vec<IndexInfo> = idx_map.into_values().collect();
+            indexes.sort_by(|a, b| a.name.cmp(&b.name));
+            indexes
+        }
+
         /// Introspect the tables, enums and views of `options.schema`
         /// (default `public`) over an open connection.
         async fn introspect_schema(
@@ -1328,71 +1399,8 @@ pub mod postgres {
                 table.foreign_keys = fk_map.into_values().collect();
                 table.foreign_keys.sort_by(|a, b| a.name.cmp(&b.name));
 
-                let mut idx_map: HashMap<String, IndexInfo> = HashMap::new();
-                for idx_row in indexes_by_table.remove(&table.name).unwrap_or_default() {
-                    let idx_name: String = idx_row.get(0);
-                    let col_name: Option<String> = idx_row.get(1);
-                    let is_unique: bool = idx_row.get(2);
-                    let is_primary: bool = idx_row.get(3);
-                    let idx_type: Option<String> = idx_row.try_get(4).ok();
-                    let filter: Option<String> = idx_row.try_get(5).ok().flatten();
-                    let opclass: Option<String> = idx_row.try_get(7).ok().flatten();
-                    let opclass_is_default: bool = idx_row.try_get(8).unwrap_or(true);
-                    let options: String = idx_row.try_get(9).unwrap_or_default();
-                    let nulls_not_distinct: bool = idx_row.try_get(10).unwrap_or(false);
-                    let is_constraint: bool = idx_row.try_get(11).unwrap_or(false);
-                    let has_expressions: bool = idx_row.try_get(12).unwrap_or(false);
-                    let is_key: bool = idx_row.try_get(13).unwrap_or(true);
-                    let sort_option: i32 = idx_row.try_get(14).unwrap_or(0);
-                    let collation: Option<String> = idx_row.try_get(15).ok().flatten();
-
-                    let idx = idx_map
-                        .entry(idx_name.clone())
-                        .or_insert_with(|| IndexInfo {
-                            name: idx_name,
-                            columns: Vec::new(),
-                            is_unique,
-                            is_primary,
-                            index_type: idx_type,
-                            filter,
-                            nulls_not_distinct,
-                            is_constraint,
-                            options: options
-                                .split(',')
-                                .filter(|o| !o.is_empty())
-                                .map(str::to_string)
-                                .collect(),
-                            has_expressions,
-                            include: Vec::new(),
-                        });
-
-                    let Some(col_name) = col_name else {
-                        continue;
-                    };
-                    if !is_key {
-                        idx.include.push(col_name);
-                        continue;
-                    }
-                    idx.columns.push(IndexColumn {
-                        name: col_name,
-                        order: if sort_option & 1 != 0 {
-                            SortOrder::Desc
-                        } else {
-                            SortOrder::Asc
-                        },
-                        nulls: if sort_option & 2 != 0 {
-                            NullsOrder::First
-                        } else {
-                            NullsOrder::Last
-                        },
-                        opclass,
-                        opclass_is_default,
-                        collation,
-                    });
-                }
-
-                table.indexes = idx_map.into_values().collect();
-                table.indexes.sort_by(|a, b| a.name.cmp(&b.name));
+                table.indexes =
+                    Self::index_infos(indexes_by_table.remove(&table.name).unwrap_or_default());
             }
 
             // Get enums
@@ -1479,6 +1487,76 @@ pub mod postgres {
                         comment: read.text,
                         ..Default::default()
                     });
+                }
+
+                // Their columns, from `pg_attribute` (`information_schema`
+                // has no materialized view's), in `information_schema`'s
+                // terms, as a table's are read.
+                let column_rows = client
+                    .query(
+                        "SELECT c.relname::text, a.attname::text, \
+                            CASE WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY' \
+                                WHEN tn.nspname = 'pg_catalog' \
+                                    THEN format_type(a.atttypid, NULL) \
+                                ELSE 'USER-DEFINED' END, \
+                            t.typname::text, NOT a.attnotnull, \
+                            information_schema._pg_char_max_length(a.atttypid, a.atttypmod), \
+                            information_schema._pg_numeric_precision(a.atttypid, a.atttypmod), \
+                            information_schema._pg_numeric_scale(a.atttypid, a.atttypmod), \
+                            information_schema._pg_datetime_precision(a.atttypid, a.atttypmod), \
+                            format_type(a.atttypid, a.atttypmod) \
+                         FROM pg_attribute a \
+                         JOIN pg_class c ON c.oid = a.attrelid \
+                         JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         JOIN pg_type t ON t.oid = a.atttypid \
+                         JOIN pg_namespace tn ON tn.oid = t.typnamespace \
+                         WHERE n.nspname = $1 AND c.relkind IN ('v', 'm') \
+                            AND a.attnum > 0 AND NOT a.attisdropped \
+                         ORDER BY c.relname, a.attnum",
+                        &[&schema_name],
+                    )
+                    .await
+                    .map_err(|e| db_err("view columns", e))?;
+                for row in column_rows {
+                    let view_name: String = row.get(0);
+                    let Some(view) = db_schema.views.iter_mut().find(|v| v.name == view_name)
+                    else {
+                        continue;
+                    };
+                    let data_type: String = row.get(2);
+                    let udt_name: String = row.get(3);
+                    let full_type: Option<String> = row.get(9);
+                    let (max_length, precision, scale, datetime_precision) =
+                        postgres_type_modifiers(
+                            &data_type,
+                            &udt_name,
+                            full_type.as_deref(),
+                            (row.get(5), row.get(6), row.get(7), row.get(8)),
+                        );
+                    view.columns.push(ColumnInfo {
+                        name: row.get(1),
+                        normalized_type: normalize_type(
+                            DatabaseType::PostgreSQL,
+                            &postgres_column_type(&data_type, &udt_name),
+                            max_length,
+                            precision,
+                            scale,
+                        ),
+                        db_type: data_type,
+                        udt_name: Some(udt_name),
+                        nullable: row.get(4),
+                        max_length,
+                        precision,
+                        scale,
+                        datetime_precision,
+                        ..Default::default()
+                    });
+                }
+
+                // A materialized view's indexes, read with the tables'.
+                for view in &mut db_schema.views {
+                    view.indexes =
+                        Self::index_infos(indexes_by_table.remove(&view.name).unwrap_or_default());
                 }
 
                 // What each view reads of the schema, exactly, as its

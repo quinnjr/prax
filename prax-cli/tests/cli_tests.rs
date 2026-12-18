@@ -6759,6 +6759,123 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The names of the indexes on relation `table` of the project schema.
+    async fn indexes_on(p: &Project, table: &str) -> Vec<String> {
+        p.client()
+            .await
+            .query(
+                "SELECT indexname::text FROM pg_indexes WHERE schemaname = $1 AND tablename = $2 \
+                 ORDER BY 1",
+                &[&p.schema, &table],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect()
+    }
+
+    /// A materialized view's `@@index`/`@@unique` are created with it and
+    /// kept: an index someone added that a recreation (a column it reads
+    /// retyped) would lose holds the recreation (and the retype) back until
+    /// `--allow-destructive`; the recreated view gets its declared indexes
+    /// back; one the schema stops declaring is dropped.
+    #[tokio::test]
+    async fn materialized_view_indexes_are_declared_and_recreated() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let oldest = |indexes: &str| {
+            format!(
+                "view Oldest {{\n  id Int @unique\n  n  Int\n\n  @@map(\"oldest\")\n  \
+                 @@materialized\n{indexes}  @@sql(\"SELECT max(id) AS id, max(age)::int AS n \
+                 FROM people\")\n}}\n"
+            )
+        };
+        let both = "  @@index([n])\n  @@unique([id], map: \"oldest_id\")\n";
+        p.schema_file(&people_schema("Int", "", &oldest(both)));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        assert_eq!(
+            indexes_on(&p, "oldest").await,
+            ["idx_oldest_n", "oldest_id"]
+        );
+        dev_no_op(&p);
+
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE INDEX oldest_hand ON \"{}\".oldest (n)",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        p.schema_file(&people_schema("BigInt", "", &oldest(both)));
+        let gated = p
+            .prax(&["migrate", "dev", "--name", "bigger", "--skip-seed"])
+            .output()
+            .unwrap();
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&gated.stdout),
+            String::from_utf8_lossy(&gated.stderr)
+        );
+        assert!(!gated.status.success(), "{out}");
+        assert!(
+            out.contains(
+                "Recreate materialized view \"oldest\" (it would lose index \"oldest_hand\", \
+                 which the schema does not declare)"
+            ),
+            "{out}"
+        );
+        assert_eq!(column_type(&p, "people", "age").await, "integer");
+        assert_eq!(p.migration_dirs().len(), 1);
+
+        let applied = p
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "bigger",
+                "--skip-seed",
+                "--allow-destructive",
+            ])
+            .output()
+            .unwrap();
+        let out = format!(
+            "{}{}",
+            String::from_utf8_lossy(&applied.stdout),
+            String::from_utf8_lossy(&applied.stderr)
+        );
+        assert!(applied.status.success(), "{out}");
+        assert!(
+            out.contains(
+                "Recreating materialized view 'oldest' drops its index 'oldest_hand', which the \
+                 schema does not declare"
+            ),
+            "{out}"
+        );
+        assert_eq!(column_type(&p, "people", "age").await, "bigint");
+        assert_eq!(
+            indexes_on(&p, "oldest").await,
+            ["idx_oldest_n", "oldest_id"]
+        );
+        dev_no_op(&p);
+
+        p.schema_file(&people_schema(
+            "BigInt",
+            "",
+            &oldest("  @@unique([id], map: \"oldest_id\")\n"),
+        ));
+        p.prax(&["migrate", "dev", "--name", "one_index", "--skip-seed"])
+            .assert()
+            .success();
+        assert!(latest_up(&p).contains("DROP INDEX IF EXISTS \"idx_oldest_n\""));
+        assert_eq!(indexes_on(&p, "oldest").await, ["oldest_id"]);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// The number of views (plain and materialized) in the project schema.
     async fn view_count(p: &Project) -> i64 {
         p.client()

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **migrate**: `ViewDiff` gains `indexes` and `lost_indexes`;
+  `prax_query::introspection::ViewInfo` gains `indexes`, and PostgreSQL
+  introspection fills `columns` (from `pg_attribute`).
 - **migrate**: `SchemaDiff` gains `view_dependencies`
   (`ViewDependency`, from `SchemaDiffer::with_view_dependencies`); the
   PostgreSQL generator drops views without `CASCADE`.
@@ -488,6 +491,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **schema/migrate/cli**: a materialized view takes `@@index` and
+  `@@unique` on its fields (as a model does; a plain view's is a schema
+  error). `migrate dev` creates them with the view, creates and drops them
+  as the schema changes, and creates them again whenever it recreates the
+  view. An undeclared index a recreation would lose holds the recreation
+  (and a column type change it is needed for) back until
+  `--allow-destructive`, which warns that it drops it.
 - **migrate**: `prax_migrate::postgres::RESOLVE_API_REFERENCE`, the text
   naming `PgMigrator::resolve` in the partly-applied rollback refusal, which
   a front end with its own resolve command (the CLI) removes.

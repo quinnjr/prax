@@ -673,6 +673,37 @@ impl Validator {
         for field in v.fields.values() {
             self.validate_field(field, v.name(), schema);
         }
+
+        // A materialized view's indexes, on its fields.
+        for attr in v
+            .attributes
+            .iter()
+            .filter(|a| a.is("index") || a.is("unique"))
+        {
+            if !v.is_materialized() {
+                self.errors.push(SchemaError::invalid_model(
+                    v.name(),
+                    format!(
+                        "@@{} needs @@materialized: only a materialized view has indexes",
+                        attr.name()
+                    ),
+                ));
+            }
+            if let Some(AttributeValue::FieldRefList(fields)) = attr.first_arg() {
+                for field_name in fields {
+                    if !v.fields.contains_key(field_name.as_str()) {
+                        self.errors.push(SchemaError::invalid_model(
+                            v.name(),
+                            format!(
+                                "@@{} references non-existent field '{}'",
+                                attr.name(),
+                                field_name
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     /// Validate a server group definition.
@@ -1060,6 +1091,39 @@ mod tests {
         .unwrap();
 
         assert_eq!(schema.models.len(), 1);
+    }
+
+    /// A materialized view takes `@@index`/`@@unique` on its fields; a
+    /// plain view has no indexes, and a field that is not the view's is
+    /// an error.
+    #[test]
+    fn test_validate_view_indexes() {
+        let view = |materialized: &str, index: &str| {
+            format!(
+                "view Stats {{\n  id Int @unique\n  total Int\n{materialized}{index}  \
+                 @@sql(\"SELECT 1 AS id, 2 AS total\")\n}}\n"
+            )
+        };
+        let indexes = "  @@index([total])\n  @@unique([id], map: \"stats_id\")\n";
+        validate_schema(&view("  @@materialized\n", indexes)).unwrap();
+        let errors = |src: &str| match validate_schema(src) {
+            Err(SchemaError::ValidationFailed { errors, .. }) => errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+            other => panic!("{other:?}"),
+        };
+        let plain = errors(&view("", indexes));
+        assert!(
+            plain.contains("@@index needs @@materialized: only a materialized view has indexes"),
+            "{plain}"
+        );
+        let unknown = errors(&view("  @@materialized\n", "  @@index([count])\n"));
+        assert!(
+            unknown.contains("@@index references non-existent field 'count'"),
+            "{unknown}"
+        );
     }
 
     #[test]

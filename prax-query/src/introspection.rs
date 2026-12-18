@@ -401,6 +401,9 @@ pub struct ViewInfo {
     /// (PostgreSQL: `pg_depend`).
     #[serde(default)]
     pub dependencies: Vec<ViewDependencyInfo>,
+    /// Its indexes (a materialized view's).
+    #[serde(default)]
+    pub indexes: Vec<IndexInfo>,
 }
 
 /// A relation a view reads, as the database records it.

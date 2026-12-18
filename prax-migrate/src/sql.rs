@@ -869,11 +869,24 @@ impl PostgresSqlGenerator {
         // Create views (after tables they depend on), and the new form of
         // altered views (their old one was dropped before the tables
         // changed).
+        // A materialized view's indexes follow it (dropped with it).
         for &i in &view_order {
             let view = new_views[i];
             up.push(self.create_view(view));
+            for index in &view.indexes {
+                up.push(self.create_index(index));
+            }
             if i < diff.create_views.len() {
                 down.undo(self.drop_view_restrict(&view.view_name, view.is_materialized));
+            }
+        }
+        for view in &diff.alter_views {
+            for index in &view.lost_indexes {
+                warnings.push(format!(
+                    "Recreating materialized view '{}' drops its index '{index}', which the \
+                     schema does not declare",
+                    view.view_name
+                ));
             }
         }
 
@@ -6748,6 +6761,43 @@ mod tests {
             ),
             "{}",
             sql.up
+        );
+    }
+
+    /// A materialized view created or recreated gets its indexes after it
+    /// (and its comment); one it loses (the schema does not declare it) is
+    /// a warning.
+    #[test]
+    fn test_postgres_materialized_view_indexes_follow_it() {
+        let mut diff = SchemaDiff::default();
+        let mut index = IndexDiff::new("idx_stats_total", "stats", vec!["total".to_string()]);
+        index.unique = true;
+        diff.alter_views.push(ViewDiff {
+            name: "Stats".to_string(),
+            view_name: "stats".to_string(),
+            sql_query: "SELECT 1 AS total".to_string(),
+            is_materialized: true,
+            indexes: vec![index],
+            lost_indexes: vec!["stats_hand".to_string()],
+            ..Default::default()
+        });
+        let sql = PostgresSqlGenerator.generate(&diff);
+        let at = |needle: &str| {
+            sql.up
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {}", sql.up))
+        };
+        assert!(at("CREATE MATERIALIZED VIEW \"stats\" AS") < at("COMMENT ON MATERIALIZED VIEW"));
+        assert!(
+            at("COMMENT ON MATERIALIZED VIEW")
+                < at("CREATE UNIQUE INDEX \"idx_stats_total\" ON \"stats\"")
+        );
+        assert!(
+            sql.warnings.iter().any(|w| w
+                == "Recreating materialized view 'stats' drops its index 'stats_hand', which the \
+                    schema does not declare"),
+            "{:?}",
+            sql.warnings
         );
     }
 

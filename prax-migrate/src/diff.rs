@@ -925,6 +925,13 @@ pub struct ViewDiff {
     /// The text of the view's comment that is not prax's record of it
     /// (someone's `COMMENT ON VIEW`): kept when the view is recreated.
     pub comment: Option<String>,
+    /// A materialized view's indexes (`@@index`, `@@unique`), created
+    /// after it.
+    pub indexes: Vec<IndexDiff>,
+    /// The indexes the database has on a materialized view this recreates
+    /// that the schema does not declare: lost with the old view
+    /// (destructive).
+    pub lost_indexes: Vec<String>,
 }
 
 /// A relation an existing view (or materialized view) reads, as the
@@ -2349,6 +2356,79 @@ impl SchemaDiffer {
         self.diff_against(target)
     }
 
+    /// The indexes of the materialized views: a view created or recreated
+    /// gets the ones the target declares (and, recreated, loses the ones
+    /// the database has that it does not declare); on one kept as it is,
+    /// those the target adds are created and those it no longer declares
+    /// dropped (an index whose definition changes is both).
+    fn diff_view_indexes(
+        &self,
+        result: &mut SchemaDiff,
+        source_views: &HashMap<&str, &View>,
+        target_views: &HashMap<&str, &View>,
+    ) -> MigrateResult<()> {
+        for view in result
+            .create_views
+            .iter_mut()
+            .chain(&mut result.alter_views)
+        {
+            let Some(target_view) = target_views.get(view.view_name.as_str()) else {
+                continue;
+            };
+            if !target_view.is_materialized() {
+                continue;
+            }
+            view.indexes = view_indexes(target_view)?;
+            if let Some(source_view) = source_views.get(view.view_name.as_str()) {
+                view.lost_indexes = view_indexes(source_view)?
+                    .into_iter()
+                    .map(|i| i.name)
+                    .filter(|name| !view.indexes.iter().any(|i| i.name == *name))
+                    .collect();
+            }
+        }
+        let recreated: HashSet<&str> = result
+            .create_views
+            .iter()
+            .chain(&result.alter_views)
+            .map(|v| v.view_name.as_str())
+            .collect();
+        let mut kept: Vec<&&str> = target_views
+            .keys()
+            .filter(|name| !recreated.contains(**name))
+            .collect();
+        kept.sort_unstable();
+        for name in kept {
+            let (Some(target_view), Some(source_view)) =
+                (target_views.get(*name), source_views.get(*name))
+            else {
+                continue;
+            };
+            if !source_view.is_materialized() || !target_view.is_materialized() {
+                continue;
+            }
+            let declared = view_indexes(target_view)?;
+            let existing = view_indexes(source_view)?;
+            for index in &existing {
+                let same = declared
+                    .iter()
+                    .any(|d| d.name == index.name && index_matches(index, d, &self.canonical));
+                if !index.unmanaged && !same {
+                    result.drop_indexes.push(index.clone());
+                }
+            }
+            for index in declared {
+                let same = existing
+                    .iter()
+                    .any(|e| e.name == index.name && index_matches(e, &index, &self.canonical));
+                if !same {
+                    result.create_indexes.push(index);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Recreate (into `result.alter_views`) every existing view a change
     /// in `result` reaches, by the database's `dependencies`: a view
     /// reading a column retyped or dropped or a table dropped, and every
@@ -2894,6 +2974,7 @@ impl SchemaDiffer {
                 .and_then(|v| v.documentation.as_ref())
                 .map(|d| d.text.clone());
         }
+        self.diff_view_indexes(&mut result, &source_views, &target_views)?;
 
         // Diff procedures
         let source_procedures: Vec<ProcedureDefinition> = self
@@ -4951,6 +5032,28 @@ fn pair_foreign_keys(
     let drops: Vec<ForeignKeyDiff> = sources.into_iter().flatten().cloned().collect();
     renames.sort_by(|a, b| a.new.constraint_name.cmp(&b.new.constraint_name));
     (adds, drops, renames, alters)
+}
+
+/// A materialized view's indexes: its `@@index` and `@@unique`, read as a
+/// model's (named, and their fields mapped to columns, the same way).
+fn view_indexes(view: &View) -> MigrateResult<Vec<IndexDiff>> {
+    let mut model = Model::new(view.name.clone(), view.span);
+    model.fields = view.fields.clone();
+    model.attributes = view
+        .attributes
+        .iter()
+        .filter(|a| a.is("map") || a.is("index") || a.is("unique"))
+        .cloned()
+        .collect();
+    extract_index_diffs(&model).map_err(|e| match e {
+        MigrationError::InvalidMigration(message) => {
+            MigrationError::InvalidMigration(message.replace(
+                &format!(" on model {}", view.name()),
+                &format!(" on view {}", view.name()),
+            ))
+        }
+        other => other,
+    })
 }
 
 /// Convert a view to a diff for creation.
@@ -7118,6 +7221,77 @@ mod tests {
             .collect();
         altered.sort_unstable();
         assert_eq!(altered, ["everyone", "top"]);
+    }
+
+    /// A materialized view `stats` defined by `sql` with the `extra`
+    /// attribute lines.
+    fn stats_view(sql: &str, extra: &str) -> String {
+        format!(
+            "view Stats {{\n  id Int @unique\n  total Int @map(\"sum_total\")\n  \
+             @@map(\"stats\")\n  @@materialized\n{extra}  @@sql(\"{sql}\")\n}}\n"
+        )
+    }
+
+    /// A materialized view's `@@index`/`@@unique` are its indexes: on one
+    /// kept as it is, those it gains are created and those it no longer
+    /// declares dropped; one created or recreated gets them all after it.
+    #[test]
+    fn test_materialized_view_indexes() {
+        let source = prax_schema::parse_schema(&stats_view(
+            "SELECT 1 AS id, 2 AS sum_total",
+            "  @@index([total], map: \"stats_hand\")\n  @@index([id], map: \"stats_by_id\")\n",
+        ))
+        .unwrap();
+        let declared = "  @@index([total])\n  @@unique([id], map: \"stats_by_id\")\n";
+        let kept =
+            prax_schema::parse_schema(&stats_view("SELECT 1 AS id, 2 AS sum_total", declared))
+                .unwrap();
+        let diff = SchemaDiffer::new(kept)
+            .with_source(source.clone())
+            .diff()
+            .unwrap();
+        assert!(diff.alter_views.is_empty(), "{:?}", diff.alter_views);
+        let created: Vec<(&str, &str, &[String], bool)> = diff
+            .create_indexes
+            .iter()
+            .map(|i| {
+                (
+                    i.name.as_str(),
+                    i.table_name.as_str(),
+                    i.columns.as_slice(),
+                    i.unique,
+                )
+            })
+            .collect();
+        assert_eq!(
+            created,
+            [
+                (
+                    "idx_stats_sum_total",
+                    "stats",
+                    &["sum_total".to_string()][..],
+                    false
+                ),
+                ("stats_by_id", "stats", &["id".to_string()][..], true),
+            ]
+        );
+        let dropped: Vec<&str> = diff.drop_indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(dropped, ["stats_hand", "stats_by_id"]);
+
+        // Recreated: the declared indexes come with it; the one it does
+        // not declare is lost.
+        let changed =
+            prax_schema::parse_schema(&stats_view("SELECT 1 AS id, 3 AS sum_total", declared))
+                .unwrap();
+        let diff = SchemaDiffer::new(changed)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.create_indexes.is_empty() && diff.drop_indexes.is_empty());
+        let view = &diff.alter_views[0];
+        let names: Vec<&str> = view.indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["idx_stats_sum_total", "stats_by_id"]);
+        assert_eq!(view.lost_indexes, ["stats_hand"]);
     }
 
     #[test]

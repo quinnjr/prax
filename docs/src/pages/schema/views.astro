@@ -77,6 +77,9 @@ view MonthlyRevenue {
 
     @@materialized          // Create as MATERIALIZED VIEW
     @@refreshInterval("1h") // Refresh every hour (if supported)
+
+    @@unique([month])       // Indexes on a materialized view, created with it
+    @@index([year])         // (and again each time it is recreated)
 }`;
 
 const viewWithRelations = `// Base models
@@ -308,6 +311,24 @@ view AdminDashboardStats {
           </p>
         </div>
       </section>
+      <section>
+        <h3 class="text-xl font-semibold mb-3">Indexes on materialized views</h3>
+        <p class="text-muted mb-4">
+          A materialized view takes <code class="px-1 bg-surface-elevated rounded">&#64;&#64;index</code> and
+          <code class="px-1 bg-surface-elevated rounded">&#64;&#64;unique</code> on its fields, as a model does (same
+          options and derived names; <code class="px-1 bg-surface-elevated rounded">map:</code> names one).
+          <code class="px-1 bg-surface-elevated rounded">prax migrate dev</code> creates them after the view, creates
+          and drops them as the schema changes, and creates them again whenever it recreates the view (its SQL
+          changed, or a column it reads was retyped). A plain view has no indexes: an
+          <code class="px-1 bg-surface-elevated rounded">&#64;&#64;index</code> on one is a schema error.
+        </p>
+        <p class="text-muted mb-4">
+          An index the database has on a materialized view that the schema does not declare is dropped when the view
+          is kept as it is (as a model's is). Recreating the view would lose it, so the recreation (and any column
+          type change it is needed for) is listed as skipped until you declare the index or run with
+          <code class="px-1 bg-surface-elevated rounded">--allow-destructive</code>.
+        </p>
+      </section>
 
       <!-- Views with Base Models -->
       <section>
@@ -373,6 +394,11 @@ view AdminDashboardStats {
                 <td class="py-3 px-4"><code class="text-primary-400">&#64;&#64;map("name")</code></td>
                 <td class="py-3 px-4">Custom view name in database</td>
                 <td class="py-3 px-4"><code>&#64;&#64;map("user_statistics")</code></td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">&#64;&#64;index / &#64;&#64;unique</code></td>
+                <td class="py-3 px-4">Indexes on a materialized view (as a model's)</td>
+                <td class="py-3 px-4"><code>&#64;&#64;index([year])</code></td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">&#64;&#64;refreshInterval</code></td>
