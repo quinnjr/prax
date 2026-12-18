@@ -261,7 +261,12 @@ sql = "up.sql"
           reading every column of that table (not of the other relations it reads). Views are dropped
           without <code>CASCADE</code>, readers first. A declared view whose unchanged SQL reads a
           column or table the schema drops is refused before anything is written: change its
-          <code>&#64;&#64;sql</code>, or keep the column.
+          <code>&#64;&#64;sql</code>, or keep the column. A recreated view's down creates its
+          previous form again (a materialized one filled, with its indexes and what was set on
+          it) when its previous SQL is known: prax's record of it, written when <code>dev</code>
+          created it. A view whose record is missing or stale (made or changed by hand), or that
+          becomes materialized or stops being so, has no previous SQL prax can rely on, and the
+          migration gets no <code>down.sql</code>.
         </p>
         <p class="text-muted mb-4">
           A view recreated keeps what was set on it in the database: its privileges (column

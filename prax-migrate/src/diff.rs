@@ -963,10 +963,12 @@ pub struct ViewDiff {
     /// A view no change still made reaches is not recreated: `migrate dev`
     /// holds it back with the changes it holds back.
     pub reached_by: Vec<ViewReach>,
-    /// The view as the database has it, for one recreated only because a
-    /// change reaches it: the down drops the new form and creates this one
-    /// again (with its indexes), so the recreation is reversible. `None`
-    /// when not known (the recreation then has no down).
+    /// The view as the database has it, for one recreated because a
+    /// change reaches it or because its SQL changed (its previous SQL
+    /// known: prax's record of it, not PostgreSQL's definition): the down
+    /// drops the new form and creates this one again (with its indexes),
+    /// so the recreation is reversible. `None` when not known, or when the
+    /// view changes kind (the recreation then has no down).
     pub previous: Option<Box<ViewDiff>>,
 }
 
@@ -3181,10 +3183,27 @@ impl SchemaDiffer {
                                 self.canonical.view_of(target_view.view_name(), sql)
                             }) == Some(viewdef.as_str())
                         });
-                let Some(view_diff) = view_to_diff(target_view, target) else {
+                let Some(mut view_diff) = view_to_diff(target_view, target) else {
                     continue;
                 };
                 if materialized_changed || (sql_changed && !same_definition) {
+                    // Its previous SQL known (prax's record, or a source
+                    // schema read without PostgreSQL's definitions; not
+                    // PostgreSQL's definition, which names the schema of
+                    // this one database), the down recreates its previous
+                    // form. Not across a change of kind.
+                    let known = source_sql.is_some_and(|sql| {
+                        self.view_definitions
+                            .get(target_view.view_name())
+                            .is_none_or(|viewdef| viewdef != sql)
+                    });
+                    if known && !materialized_changed {
+                        view_diff.previous = self
+                            .source
+                            .as_ref()
+                            .and_then(|source| view_to_diff(source_view, source))
+                            .map(Box::new);
+                    }
                     result.alter_views.push(view_diff);
                 } else if same_definition {
                     result.record_views.push(view_diff);
@@ -7436,6 +7455,61 @@ mod tests {
         let requests = canonical_requests(&source(viewdef), &target);
         assert_eq!(requests, [request]);
         assert!(canonical_requests(&source(sql), &target).is_empty());
+    }
+
+    /// A view recreated because its SQL changed knows its previous form
+    /// when its previous SQL is known (prax's record, or a source schema
+    /// read without PostgreSQL's definitions), so its down recreates it;
+    /// not when the database's SQL is only PostgreSQL's definition (it
+    /// names the schema of that one database), nor when the view changes
+    /// kind.
+    #[test]
+    fn test_a_view_whose_sql_changed_knows_its_previous_form() {
+        let people = "model Person {\n  id Int @id\n  @@map(\"people\")\n}\n";
+        let schema = |sql: &str, materialized: bool| {
+            prax_schema::parse_schema(&format!(
+                "{people}{}",
+                people_view("ids", sql, materialized)
+            ))
+            .unwrap()
+        };
+        let old = "SELECT id FROM people";
+        let new = "SELECT id FROM people WHERE id > 1";
+        let viewdef = " SELECT id\n   FROM app.people;";
+        let differ = |source: Schema, target: Schema, definitions: bool| {
+            let mut differ = SchemaDiffer::new(target).with_source(source);
+            if definitions {
+                differ = differ.with_view_definitions(vec![ViewDefinition {
+                    view: "ids".to_string(),
+                    viewdef: viewdef.to_string(),
+                }]);
+            }
+            differ.diff().unwrap()
+        };
+        for (materialized, definitions) in [(false, true), (true, true), (false, false)] {
+            let diff = differ(
+                schema(old, materialized),
+                schema(new, materialized),
+                definitions,
+            );
+            assert_eq!(diff.alter_views.len(), 1, "{materialized}");
+            let view = &diff.alter_views[0];
+            assert_eq!(view.sql_query, new);
+            let previous = view.previous.as_deref().unwrap();
+            assert_eq!(
+                (previous.sql_query.as_str(), previous.is_materialized),
+                (old, materialized)
+            );
+            assert!(view.reached_by.is_empty());
+        }
+        // The database's SQL is PostgreSQL's definition: not known.
+        let unknown = differ(schema(viewdef, false), schema(new, false), true);
+        assert_eq!(unknown.alter_views.len(), 1);
+        assert!(unknown.alter_views[0].previous.is_none());
+        // Made materialized: not mirrored.
+        let kind = differ(schema(old, false), schema(old, true), true);
+        assert_eq!(kind.alter_views.len(), 1);
+        assert!(kind.alter_views[0].previous.is_none());
     }
 
     /// With the database's view dependencies, a column retyped (or

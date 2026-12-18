@@ -7555,6 +7555,85 @@ model Thing {
         (0..6).map(|i| row.get::<_, String>(i)).collect()
     }
 
+    /// A view and a materialized view whose SQL changed are recreated with
+    /// a mirrored down: rollback drops the new forms and creates the
+    /// previous ones again (the materialized one filled), keeping their
+    /// privileges and settings; deploying again recreates the new forms.
+    #[tokio::test]
+    async fn a_view_whose_sql_changed_rolls_back() {
+        let Some(url) = e2e_url() else { return };
+        let roles = Roles::create(&url, 1).await;
+        let reader = &roles.names[0];
+        let p = Project::with_search_path(&url);
+        let s = &p.schema;
+        let views = |age: u32| {
+            let sql = format!("SELECT id, age FROM people WHERE age > {age}");
+            format!(
+                "{}{}",
+                view_block("adults", "", &sql),
+                view_block("oldest", "  @@materialized\n", &sql)
+            )
+        };
+        p.schema_file(&people_schema("Int", "", &views(17)));
+        dev_ok(&p, "init", false);
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "INSERT INTO \"{s}\".people (age) VALUES (18), (30);
+             REVOKE ALL ON \"{s}\".adults, \"{s}\".oldest FROM PUBLIC;
+             GRANT SELECT ON \"{s}\".adults, \"{s}\".oldest TO \"{reader}\";
+             ALTER VIEW \"{s}\".adults SET (security_barrier = true);
+             REFRESH MATERIALIZED VIEW \"{s}\".oldest;"
+        ))
+        .await
+        .unwrap();
+        let before = (
+            view_definition(&p, "adults").await,
+            view_definition(&p, "oldest").await,
+            view_state(&c, s, "adults").await,
+            view_state(&c, s, "oldest").await,
+        );
+        let rows = async || -> i64 {
+            c.query_one(&format!("SELECT count(*) FROM \"{s}\".oldest"), &[])
+                .await
+                .unwrap()
+                .get(0)
+        };
+        assert_eq!(rows().await, 2);
+
+        p.schema_file(&people_schema("Int", "", &views(20)));
+        dev_ok(&p, "older", false);
+        let dir = p.migration_dirs().pop().unwrap();
+        let down = fs::read_to_string(dir.join("down.sql")).expect("a down.sql");
+        assert!(
+            down.contains("WHERE age > 17") && down.contains("VIEW \"oldest\""),
+            "{down}"
+        );
+        assert!(!down.contains(&p.schema), "{down}");
+        assert_eq!(rows().await, 1);
+        let after = view_definition(&p, "adults").await;
+        assert!(after.contains("20"), "{after}");
+        assert_eq!(view_state(&c, s, "adults").await, before.2);
+        assert_eq!(view_state(&c, s, "oldest").await, before.3);
+        dev_no_op(&p);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        let restored = (
+            view_definition(&p, "adults").await,
+            view_definition(&p, "oldest").await,
+            view_state(&c, s, "adults").await,
+            view_state(&c, s, "oldest").await,
+        );
+        assert_eq!(restored, before);
+        assert_eq!(rows().await, 2);
+        p.prax(&["migrate", "deploy"]).assert().success();
+        assert_eq!(view_definition(&p, "adults").await, after);
+        assert_eq!(view_state(&c, s, "adults").await, before.2);
+        dev_no_op(&p);
+        drop(c);
+        p.teardown().await;
+        drop(roles);
+    }
+
     /// A view and a materialized view recreated around a column type
     /// change keep what was set on them: privileges granted to a role (a
     /// column's too), their owner, options (`security_barrier`;

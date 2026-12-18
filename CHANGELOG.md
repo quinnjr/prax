@@ -36,6 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without the TEMP privilege (`REVOKE TEMP ... FROM PUBLIC`) fails with a
   message naming the privilege and the `GRANT` that gives it (still
   42501), for `deploy` as for `dev`.
+- **migrate**: a PostgreSQL view or materialized view recreated because
+  its SQL changed gets a mirrored down when its previous SQL is known
+  (prax's record of it): the down drops the new form and creates the
+  previous one again, with its privileges, options and indexes; such a
+  migration now has a `down.sql` and rolls back. `ViewDiff::previous` is
+  set for such views too.
 - **docs**: the gated drop of an undeclared materialized-view index is
   "as dropping a table is" (a table's index drops are not gated);
   removing a materialized view's own `@@unique`/`@@index` needs
