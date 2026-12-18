@@ -4243,6 +4243,70 @@ model Doc {{
         cmd
     }
 
+    /// `db pull` declares the installed extensions the pulled objects use
+    /// (a `vector` column, a `gin_trgm_ops` index), so `diff --from-empty`
+    /// of the pulled schema creates them first and the pulled schema builds
+    /// a fresh database.
+    #[tokio::test]
+    async fn db_pull_declares_the_extensions_the_schema_uses() {
+        let Some(url) = e2e_url() else { return };
+        let db = ScratchDb::create(&url).await;
+        db.client()
+            .await
+            .batch_execute(
+                "CREATE EXTENSION vector; CREATE EXTENSION pg_trgm; \
+                 CREATE TABLE doc (id serial PRIMARY KEY, body text NOT NULL, \
+                 embedding vector(3)); \
+                 CREATE INDEX doc_body_trgm ON doc USING gin (body gin_trgm_ops);",
+            )
+            .await
+            .unwrap();
+        let dir = public_project(&db);
+        prax_in(dir.path(), &["db", "pull", "--output", "pulled.prax"])
+            .assert()
+            .success();
+        let pulled = fs::read_to_string(dir.path().join("pulled.prax")).unwrap();
+        assert!(
+            pulled.contains("extensions = [pg_trgm, vector]"),
+            "{pulled}"
+        );
+
+        let fresh = ScratchDb::create(&url).await;
+        let fresh_dir = public_project(&fresh);
+        fs::write(fresh_dir.path().join("prax/schema.prax"), &pulled).unwrap();
+        prax_in(
+            fresh_dir.path(),
+            &["migrate", "diff", "--from-empty", "--output", "full.sql"],
+        )
+        .assert()
+        .success();
+        let ddl = fs::read_to_string(fresh_dir.path().join("full.sql")).unwrap();
+        let first_table = ddl.find("CREATE TABLE").unwrap();
+        for ext in ["\"pg_trgm\"", "\"vector\""] {
+            let at = ddl
+                .find(&format!("CREATE EXTENSION IF NOT EXISTS {ext}"))
+                .unwrap_or_else(|| panic!("{ext}:\n{ddl}"));
+            assert!(at < first_table, "{ddl}");
+        }
+        prax_in(
+            fresh_dir.path(),
+            &["migrate", "dev", "--name", "pulled", "--skip-seed"],
+        )
+        .assert()
+        .success();
+        let index: String = fresh
+            .client()
+            .await
+            .query_one(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = 'doc_body_trgm'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(index.contains("gin_trgm_ops"), "{index}");
+    }
+
     /// The datasource's extensions are written into the migration even when
     /// the development database already has them (installed by hand), so
     /// `migrate reset` (which drops the schema, and the extensions in it)
@@ -6664,7 +6728,8 @@ model Thing {
     /// a partial unique index and a named index, two foreign keys to one
     /// table and a nullable self-relation. The pulled schema validates
     /// (`prax validate` exits 0) and `migrate dev` against the same
-    /// database finds no changes.
+    /// database finds no changes but the declared extension (`vector`),
+    /// which no migration file creates yet.
     #[tokio::test]
     async fn db_pull_round_trips_a_postgres_database() {
         let Some(url) = e2e_url() else { return };
@@ -6740,12 +6805,25 @@ model Thing {
             ])
             .output()
             .unwrap();
+        // The pulled schema declares the extension its `vector` column
+        // needs, which no migration file creates yet: the only change is
+        // that (`CREATE EXTENSION IF NOT EXISTS`), so the files rebuild a
+        // database alone. Nothing else differs.
         let stdout = String::from_utf8_lossy(&dev.stdout);
         assert!(
-            dev.status.success()
-                && stdout.contains("No changes: the database already matches the schema"),
+            dev.status.success() && pulled.contains("extensions = [vector]"),
             "{pulled}\n{stdout}{}",
             String::from_utf8_lossy(&dev.stderr)
+        );
+        let up = latest_up(&p);
+        let statements: Vec<&str> = up
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with("--"))
+            .collect();
+        assert_eq!(
+            statements,
+            ["CREATE EXTENSION IF NOT EXISTS \"vector\";"],
+            "{pulled}\n{up}"
         );
         // Compared with runs of whitespace (the field alignment) as one
         // space.

@@ -102,6 +102,11 @@ pub fn default_schema(db_type: DatabaseType) -> &'static str {
 pub struct PostgresCatalog {
     /// Names of the installed extensions.
     pub extensions: Vec<String>,
+    /// The installed extensions (but `plpgsql`) the introspected schema
+    /// holds or its objects use: a column's type, an index's operator
+    /// class or method, a function a column default calls. `db pull`
+    /// declares them, so the pulled schema builds a fresh database.
+    pub used_extensions: Vec<String>,
     /// TimescaleDB state; `None` when the extension is not installed or the
     /// state was not requested. When the installed version is older than 2.18
     /// only the version is populated.
@@ -819,6 +824,55 @@ pub mod postgres {
         }
 
         /// [`Self::read_catalog`] over an open connection.
+        /// The installed extensions (but `plpgsql`) schema `schema` holds
+        /// (installed in it) or whose objects its relations use: a
+        /// column's type (or array of it), an index's operator class or
+        /// access method, a function a column default calls. Sorted.
+        async fn used_extensions(client: &Client, schema: &str) -> CliResult<Vec<String>> {
+            const USED_EXTENSIONS: &str = "\
+                SELECT e.extname::text FROM pg_extension e \
+                WHERE e.extname <> 'plpgsql' AND ( \
+                  e.extnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1) \
+                  OR EXISTS ( \
+                    SELECT 1 FROM pg_depend m \
+                    WHERE m.refclassid = 'pg_extension'::regclass AND m.refobjid = e.oid \
+                      AND m.deptype = 'e' AND ( \
+                        (m.classid = 'pg_type'::regclass AND EXISTS ( \
+                          SELECT 1 FROM pg_attribute a \
+                          JOIN pg_class c ON c.oid = a.attrelid \
+                          JOIN pg_namespace n ON n.oid = c.relnamespace \
+                          JOIN pg_type t ON t.oid = a.atttypid \
+                          WHERE n.nspname = $1 AND a.attnum > 0 AND NOT a.attisdropped \
+                            AND (a.atttypid = m.objid OR t.typelem = m.objid))) \
+                        OR (m.classid = 'pg_opclass'::regclass AND EXISTS ( \
+                          SELECT 1 FROM pg_index i \
+                          JOIN pg_class c ON c.oid = i.indrelid \
+                          JOIN pg_namespace n ON n.oid = c.relnamespace \
+                          WHERE n.nspname = $1 AND m.objid = ANY (i.indclass::oid[]))) \
+                        OR (m.classid = 'pg_am'::regclass AND EXISTS ( \
+                          SELECT 1 FROM pg_class ic \
+                          JOIN pg_namespace n ON n.oid = ic.relnamespace \
+                          WHERE n.nspname = $1 AND ic.relkind = 'i' AND ic.relam = m.objid)) \
+                        OR (m.classid = 'pg_proc'::regclass AND EXISTS ( \
+                          SELECT 1 FROM pg_depend d \
+                          JOIN pg_attrdef ad ON ad.oid = d.objid \
+                          JOIN pg_class c ON c.oid = ad.adrelid \
+                          JOIN pg_namespace n ON n.oid = c.relnamespace \
+                          WHERE d.classid = 'pg_attrdef'::regclass \
+                            AND d.refclassid = 'pg_proc'::regclass \
+                            AND d.refobjid = m.objid AND n.nspname = $1))))) \
+                ORDER BY 1";
+            let rows = client
+                .query(USED_EXTENSIONS, &[&schema])
+                .await
+                .map_err(|e| {
+                    CliError::Database(format!(
+                        "Failed to read the extensions schema \"{schema}\" uses: {e}"
+                    ))
+                })?;
+            Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
+        }
+
         async fn read_catalog_with(
             client: &mut Client,
             schema: &str,
@@ -837,9 +891,11 @@ pub mod postgres {
             })??;
 
             let extensions: Vec<String> = rows.extensions.iter().map(|e| e.name.clone()).collect();
+            let used_extensions = Self::used_extensions(client, schema).await?;
             if !with_timescale {
                 return Ok(PostgresCatalog {
                     extensions,
+                    used_extensions,
                     timescale: None,
                 });
             }
@@ -849,6 +905,7 @@ pub mod postgres {
             })?;
             Ok(PostgresCatalog {
                 extensions,
+                used_extensions,
                 timescale,
             })
         }

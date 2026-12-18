@@ -159,13 +159,31 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     output::step(2, 3, "Generating schema...");
     let schema_content = match args.format {
         OutputFormat::Prax => {
-            let (extensions, extras) = match supported_timescale(catalog) {
+            // The extensions the pulled objects need (a vector column, a
+            // trigram index), so the schema builds a fresh database.
+            let used = catalog
+                .as_ref()
+                .map(|c| c.used_extensions.clone())
+                .unwrap_or_default();
+            let (mut extensions, extras) = match supported_timescale(catalog) {
                 Some(timescale) => (
-                    vec!["timescaledb"],
+                    vec!["timescaledb".to_string()],
                     crate::commands::timescale_pull::render_extras(&timescale),
                 ),
                 None => (Vec::new(), RenderExtras::default()),
             };
+            for name in used {
+                match extension_identifier(&name) {
+                    Some(declared) if !extensions.contains(&declared) => extensions.push(declared),
+                    Some(_) => {}
+                    None => warn(&format!(
+                        "The pulled schema uses extension \"{name}\", whose name a schema's \
+                         `extensions` cannot write; install it by hand before building a \
+                         database from the pulled schema."
+                    )),
+                }
+            }
+            let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
             // PostgreSQL's is the schema `migrate dev` diffs against, so it
             // round-trips; the other providers' is `prax_query`'s.
             if db_type == prax_query::sql::DatabaseType::PostgreSQL {
@@ -218,6 +236,23 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     }
 
     Ok(())
+}
+
+/// How a datasource's `extensions` writes installed extension `name`: as
+/// is when it is an identifier, else with `-` as `_` when that is an alias
+/// of it (`uuid-ossp` is `uuid_ossp`); `None` when it cannot be written.
+fn extension_identifier(name: &str) -> Option<String> {
+    let identifier = |s: &str| {
+        let mut chars = s.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if identifier(name) {
+        return Some(name.to_string());
+    }
+    let alias = name.replace('-', "_");
+    (identifier(&alias) && prax_schema::ast::canonical_extension_name(&alias) == name)
+        .then_some(alias)
 }
 
 /// Introspect the database for `db pull`, reading the TimescaleDB catalog on
@@ -421,5 +456,24 @@ fn load_config(cwd: &Path) -> CliResult<Config> {
         Config::load(&config_path)
     } else {
         Ok(Config::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An installed extension is declared under a name the schema's
+    /// `extensions` can write and that names it: `uuid-ossp` as `uuid_ossp`.
+    #[test]
+    fn extensions_are_declared_as_identifiers() {
+        assert_eq!(extension_identifier("vector").as_deref(), Some("vector"));
+        assert_eq!(extension_identifier("pg_trgm").as_deref(), Some("pg_trgm"));
+        assert_eq!(
+            extension_identifier("uuid-ossp").as_deref(),
+            Some("uuid_ossp")
+        );
+        assert_eq!(extension_identifier("some-ext"), None);
+        assert_eq!(extension_identifier("_x"), None);
     }
 }

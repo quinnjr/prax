@@ -2939,6 +2939,7 @@ mod tests {
     fn ts_catalog(version: &str) -> crate::commands::introspect::PostgresCatalog {
         crate::commands::introspect::PostgresCatalog {
             extensions: vec!["timescaledb".to_string()],
+            used_extensions: Vec::new(),
             timescale: prax_migrate::TimescaleCatalog::from_rows(prax_migrate::CatalogRows {
                 extensions: vec![prax_migrate::timescale::catalog::ExtensionRow {
                     name: "timescaledb".to_string(),
@@ -3051,6 +3052,7 @@ mod tests {
         use prax_migrate::timescale::catalog::{DimensionRow, ExtensionRow, HypertableRow};
         crate::commands::introspect::PostgresCatalog {
             extensions: vec!["timescaledb".to_string()],
+            used_extensions: Vec::new(),
             timescale: prax_migrate::TimescaleCatalog::from_rows(prax_migrate::CatalogRows {
                 extensions: vec![ExtensionRow {
                     name: "timescaledb".to_string(),
@@ -3138,6 +3140,7 @@ mod tests {
             schema: parse(""),
             catalog: Some(crate::commands::introspect::PostgresCatalog {
                 extensions: vec!["timescaledb".to_string()],
+                used_extensions: Vec::new(),
                 timescale: None,
             }),
             canonical: None,
