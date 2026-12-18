@@ -6949,6 +6949,54 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A table and a view made by hand that the schema does not declare
+    /// are drops: `dev` lists them as skipped and exits 5 (the migration
+    /// code), writing nothing, until `--allow-destructive` drops them.
+    #[tokio::test]
+    async fn hand_made_objects_the_schema_does_not_declare_need_allow_destructive() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file("model Item {\n  id Int @id @auto\n}\n");
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE TABLE \"{s}\".notes (id int PRIMARY KEY);
+                 CREATE VIEW \"{s}\".note_ids AS SELECT id FROM \"{s}\".notes;",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+                .assert()
+                .code(5)
+                .stdout(predicate::str::contains("Drop table \"notes\""))
+                .stdout(predicate::str::contains("Drop view \"note_ids\""))
+                .stderr(predicate::str::contains(
+                    "the database does not match the schema: 2 changes need \
+                     --allow-destructive, so no migration was created",
+                ));
+        }
+        assert_eq!(p.migration_dirs().len(), 1);
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "drop_hand_made",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        assert!(!p.table_exists("notes").await);
+        assert_eq!(view_count(&p).await, 0);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// The number of views (plain and materialized) in the project schema.
     async fn view_count(p: &Project) -> i64 {
         p.client()
