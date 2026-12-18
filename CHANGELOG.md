@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **query/cli**: `prax_query::introspection::camel_case` lowercases a
   leading acronym as a word (`HTTPCode` is `httpCode`, `ID` is `id`; it
   was `hTTPCode`, `iD`), so `prax db pull` names such fields differently.
+- **migrate**: `MigrationStatus` gains `partly_applied`
+  (`PartlyApplied`: migrations a failed deploy applied part of).
+- **query/migrate**: `prax_query::introspection::pascal_case` and
+  `prax_migrate::introspect::to_pascal_case` split words on every character
+  an identifier cannot hold (not only `_`) and prefix a leading digit with
+  `V`: `Order Line` is `OrderLine`, `1099-forms` is `V1099Forms`.
+- **cli**: `migrate dev` writes enum values added and used in one run as a
+  migration of their own (`<timestamp>_<name>_enum_values`) followed by the
+  rest, instead of one migration with `enum_values.sql` and a
+  `migration.toml`.
 - **migrate/query**: `ForeignKeyDiff` gains `deferrability`, the
   introspected `ConstraintInfo` gains `deferrability`, and
   `prax_query::introspection::ForeignKeyInfo` gains `deferrable` and
@@ -645,10 +655,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   added to it is an `ALTER TYPE "user_role" ADD VALUE`.
 - **cli**: an enum value added and used in one `migrate dev` (a default, a
   new column defaulting to it, an index predicate naming it) applies: the
-  `ADD VALUE`s are written as `enum_values.sql`, committed as a step of its
-  own before `up.sql` (a `migration.toml` runs them in order), since
-  PostgreSQL refuses a new value used in the transaction that added it
-  (55P04).
+  `ADD VALUE`s are a migration of their own
+  (`<timestamp>_<name>_enum_values`), applied and committed before the
+  migration with the rest, since PostgreSQL refuses a new value used in the
+  transaction that added it (55P04). Each is atomic: when the rest fails,
+  only its directory is removed, the applied enum values migration stays on
+  disk, and the next `dev` generates only the rest, so the migrations still
+  build a fresh database. `migrate diff` prints the two as separate scripts
+  (and `--output` writes them as marked parts), the first to be committed
+  before the second runs.
+- **migrate/cli**: removing an enum value with `--allow-destructive` works on
+  PostgreSQL (it produced no SQL, so `dev` said "No changes" while plain
+  `dev` failed): the type is recreated in one `DO` block, rewriting every
+  column (and enum array column) of it and keeping their defaults, partial
+  index predicates and check constraints. A row still holding a removed
+  value fails it, naming the value, table and column, and nothing changes;
+  a view, function or domain using the type stops it with an error naming
+  it. The migration has no down.
+- **migrate/cli**: `migrate rollback` (and `--to`) refuses while a migration
+  is partly applied (a failed deploy committed some of its steps), naming
+  it and the recovery (finish it with `deploy`, or revert it by hand and
+  `resolve --rolled-back`); it used to roll back the migration before it
+  and drop its data. `migrate status` shows such a migration as
+  "◐ Partly applied (step N of M failed)" and exits non-zero, and the
+  `deploy` and `dev` failure messages give that recovery, suggesting a
+  rollback only for an applied migration with a `down.sql`.
+- **migrate/cli**: the event log's own statements (reading and appending
+  events, creating the log) wait for a lock only `lock_timeout_ms` and are
+  retried `lock_retries` times: an `ACCESS EXCLUSIVE` lock on
+  `_prax_migrations` no longer hangs `deploy` or `status`, which fail with
+  an error naming the event log and the lock.
+- **cli**: a new migration's id avoids every id the event log records, not
+  only those on disk (a migration `dev` removed after it failed keeps its
+  `Failed` events).
+- **cli**: `db pull` writes the database's real name in its header (it read
+  `// Database: database`), never the URL; a table, column or enum whose
+  name is no identifier (`"Order Line"`) is pulled under a sanitised name
+  (`OrderLine`) with `@@map` / `@map`, instead of breaking the schema's
+  syntax, and the pull warns about each table or column name `prax
+  validate` refuses (characters outside `[A-Za-z0-9_.]`).
 - **schema**: a syntax error names its line and column and what was
   expected (it read only "syntax error in schema"); an extension written
   with a `-` says to write `_` (`uuid_ossp`). An `extensions` array may
