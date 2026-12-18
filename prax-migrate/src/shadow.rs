@@ -80,9 +80,11 @@ pub struct ShadowConfig {
     /// leaves the driver's default. A migrator from
     /// [`ShadowDatabase::migrator_builder`] uses its own settings instead.
     pub timeout_seconds: u64,
-    /// Statement timeout, in seconds, on those connections. `None` (the
-    /// default) sets none, like `PgMigrator::deploy`, so a shadow run
-    /// behaves as deploy will; opt in with
+    /// Statement timeout, in seconds, on the connections that run
+    /// migrations (not on the admin connection's `CREATE` and `DROP
+    /// DATABASE`, which wait for a checkpoint). `None` (the default) sets
+    /// none, like `PgMigrator::deploy`, so a shadow run behaves as deploy
+    /// will; opt in with
     /// [`with_statement_timeout`](Self::with_statement_timeout).
     pub statement_timeout_seconds: Option<u64>,
 }
@@ -136,7 +138,7 @@ impl ShadowConfig {
         self
     }
 
-    /// Set a statement timeout on shadow connections
+    /// Set a statement timeout on the shadow connections that run migrations
     /// ([`statement_timeout_seconds`](Self::statement_timeout_seconds));
     /// off by default.
     pub fn with_statement_timeout(mut self, seconds: u64) -> Self {
@@ -635,12 +637,16 @@ mod pg {
         MigrationError::ShadowDatabaseError(message)
     }
 
-    /// Connect to `url`, with `shadow`'s connect timeout and its statement
-    /// timeout, if one is set.
-    pub(super) async fn connect_url(
+    /// The connection settings for `url`: `shadow`'s connect timeout, and,
+    /// unless `admin`, its statement timeout, if one is set. An admin
+    /// session's `CREATE` and `DROP DATABASE` wait for a checkpoint, which
+    /// takes seconds while other databases are created or dropped: the
+    /// statement timeout bounds the migrations, not that wait.
+    pub(super) fn connection_config(
         url: &str,
         shadow: &ShadowConfig,
-    ) -> MigrateResult<tokio_postgres::Client> {
+        admin: bool,
+    ) -> MigrateResult<PgConfig> {
         let mut config = PgConfig::from_url(url).map_err(|e| {
             MigrationError::ShadowDatabaseError(format!("invalid database url: {e}"))
         })?;
@@ -648,21 +654,38 @@ mod pg {
             config.connect_timeout = Duration::from_secs(shadow.timeout_seconds);
         }
         // No statement timeout unless asked for, as in `PgMigrator::deploy`.
-        config.statement_timeout = shadow
-            .statement_timeout_seconds
-            .filter(|seconds| *seconds > 0)
-            .map(Duration::from_secs);
-        prax_postgres::connect_standalone(&config)
+        config.statement_timeout = if admin {
+            None
+        } else {
+            shadow
+                .statement_timeout_seconds
+                .filter(|seconds| *seconds > 0)
+                .map(Duration::from_secs)
+        };
+        Ok(config)
+    }
+
+    /// Connect to `url` to run migrations ([`connection_config`]).
+    pub(super) async fn connect_url(
+        url: &str,
+        shadow: &ShadowConfig,
+    ) -> MigrateResult<tokio_postgres::Client> {
+        connect_with(&connection_config(url, shadow, false)?).await
+    }
+
+    async fn connect_with(config: &PgConfig) -> MigrateResult<tokio_postgres::Client> {
+        prax_postgres::connect_standalone(config)
             .await
             .map_err(|e| db_error("connect", &e))
     }
 
-    /// Connection to the admin (maintenance) database from the base URL.
+    /// Connection to the admin (maintenance) database from the base URL,
+    /// without the statement timeout ([`connection_config`]).
     pub(super) async fn admin_client(
         config: &ShadowConfig,
     ) -> MigrateResult<tokio_postgres::Client> {
         config.validate_base_url()?;
-        connect_url(&config.base_url, config).await
+        connect_with(&connection_config(&config.base_url, config, true)?).await
     }
 
     /// Run every step of `migration` on `client`, as `PgMigrator::deploy`
@@ -1183,6 +1206,28 @@ mod tests {
         let config = ShadowConfig::new("postgresql://localhost").with_statement_timeout(30);
         assert_eq!(config.statement_timeout_seconds, Some(30));
         assert_eq!(config.timeout_seconds, 300);
+    }
+
+    /// The statement timeout bounds the migrations a shadow runs, not its
+    /// admin statements: `CREATE` and `DROP DATABASE` wait for checkpoints,
+    /// which take seconds while other databases are created or dropped,
+    /// and must not fail for it. The connect timeout applies to both.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn statement_timeout_applies_to_migration_connections_only() {
+        let config = ShadowConfig::new("postgres://u:p@localhost/postgres")
+            .with_timeout(7)
+            .with_statement_timeout(1);
+        let url = "postgres://u:p@localhost/shadow";
+        let migration = pg::connection_config(url, &config, false).unwrap();
+        assert_eq!(
+            migration.statement_timeout,
+            Some(std::time::Duration::from_secs(1))
+        );
+        assert_eq!(migration.connect_timeout, std::time::Duration::from_secs(7));
+        let admin = pg::connection_config(url, &config, true).unwrap();
+        assert_eq!(admin.statement_timeout, None);
+        assert_eq!(admin.connect_timeout, std::time::Duration::from_secs(7));
     }
 
     /// Auto-cleanup on drop is bounded by its own short timeout, not
