@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **migrate**: `EnumAlterDiff` gains `rename_values` (and `Default`);
+  `EnumDiff` and `EnumAlterDiff` values are the values the database stores
+  (a variant's `@map`, else its name), not the variants' names.
+- **migrate**: `Deferrability::Immediate` renders `DEFERRABLE INITIALLY
+  IMMEDIATE` (the same constraint PostgreSQL made of `DEFERRABLE`).
+- **migrate/cli**: `prax validate`, `prax migrate dev`/`diff` and
+  `SchemaDiffer::diff` reject a schema whose objects share a name in one
+  namespace (see Fixed); a schema PostgreSQL would have refused is now a
+  schema error (exit 3) before anything is written.
+- **cli**: `prax db pull` writes `prax/schema.prax` by default (was
+  `./schema.prax`), and refuses to overwrite an existing output file unless
+  `--force` is given (it used to ask); `--output -` prints the schema.
+- **query/cli**: `prax_query::introspection::camel_case` lowercases a
+  leading acronym as a word (`HTTPCode` is `httpCode`, `ID` is `id`; it
+  was `hTTPCode`, `iD`), so `prax db pull` names such fields differently.
 - **migrate/query**: `ForeignKeyDiff` gains `deferrability`, the
   introspected `ConstraintInfo` gains `deferrability`, and
   `prax_query::introspection::ForeignKeyInfo` gains `deferrable` and
@@ -451,10 +466,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **schema**: `Unsupported("type")` parses as a field type (a column of a
   type prax cannot map, which migrations leave alone).
 - **migrate**: `Deferrability` (`NotDeferrable`, `Immediate`, `Deferred`).
-  A foreign key the database declares `DEFERRABLE` (or `DEFERRABLE
-  INITIALLY DEFERRED`) keeps it when a migration rebuilds it, and the down
-  restores it; introspection carries it as `@relation(deferrable:
-  Immediate|Deferred)`. A schema cannot declare it on a new foreign key.
+  `@relation(..., deferrable: Deferred|Immediate)` creates the foreign key
+  `DEFERRABLE INITIALLY DEFERRED|IMMEDIATE` (PostgreSQL); `migrate dev`
+  compares it with the database's, so changing it drops and adds the
+  foreign key (the down restores it), and a foreign key rebuilt for another
+  reason keeps it. Introspection and `prax db pull` write it as the same
+  argument, so a pulled schema rebuilds it. The schema validator rejects
+  any other value.
+- **migrate**: `namespace_conflicts` and `name_conflicts` are public.
 
 - **migrate**: `relation_reference_problems` and `foreign_keys_of` are
   public.
@@ -600,6 +619,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: enum variants are created, added and compared by the value
+  the database stores (`@map`, else the name), as defaults and the
+  generated client already used it: the documented `ACTIVE @map("active")`
+  with `@default(ACTIVE)` no longer fails on an empty database (22P02), a
+  database with the mapped labels no longer gets irreversible `ADD VALUE`s,
+  and a pulled `Very_Sad @map("Very Sad")` rebuilds a fresh database with
+  the right label. Adding, changing or removing a variant's `@map` renames
+  the label (`ALTER TYPE ... RENAME VALUE`, renamed back by the down).
+  Labels are quoted as SQL literals (`'it''s'`).
+- **migrate/cli**: `prax validate` and `prax migrate dev` (exit 3) list
+  every name clash PostgreSQL would refuse: tables, views, materialized
+  views, serial columns' sequences and composite types (relations); enums,
+  composite types and tables' and views' row types (types); a table's
+  columns (two fields mapped to one column); an index named as a view or a
+  sequence; all compared as PostgreSQL cuts names (63 bytes). The
+  project's provider decides the rules: MySQL, SQLite and SQL Server get
+  their own (tables and views, columns, their index rules), and a primary
+  key name is no longer an object on SQLite.
+- **cli**: a serial column of a composite primary key is pulled as `@auto`
+  without `@id`, which validates and round-trips (now pinned by tests).
 - **migrate**: a unique on a column of a composite primary key (or a
   `@@unique` repeating the primary key's columns) converges: PostgreSQL
   folds such a UNIQUE into the key in `CREATE TABLE`, so it is added after
