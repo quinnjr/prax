@@ -239,7 +239,7 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
         output::newline();
         output::section("Tables Introspected");
         for table in &pulled {
-            output::list_item(&format!("{} ({} columns)", table.name, table.columns.len()));
+            output::list_item(&pulled_table_line(&table.name, table.columns.len()));
         }
     }
     if !commented_out.is_empty() {
@@ -251,6 +251,11 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     }
 
     Ok(())
+}
+
+/// `db pull`'s summary line for a pulled table of `columns` columns.
+fn pulled_table_line(name: &str, columns: usize) -> String {
+    format!("{name} ({})", output::count(columns, "column", "columns"))
 }
 
 /// The tables `db pull`'s summary lists as pulled, and, when the output
@@ -508,6 +513,15 @@ mod tests {
         );
         assert_eq!(extension_identifier("some-ext"), None);
         assert_eq!(extension_identifier("_x"), None);
+    }
+
+    /// A pulled table's summary line counts its columns in the right
+    /// number: `1 column`, `3 columns`.
+    #[test]
+    fn a_pulled_tables_line_pluralises_its_columns() {
+        assert_eq!(pulled_table_line("tag", 1), "tag (1 column)");
+        assert_eq!(pulled_table_line("customer", 3), "customer (3 columns)");
+        assert_eq!(pulled_table_line("empty", 0), "empty (0 columns)");
     }
 
     /// A table written commented out (its name is unsupported) is not

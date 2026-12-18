@@ -638,6 +638,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cli**: `prax db pull`'s summary says `tag (1 column)`, not `1 columns`.
 - **migrate**: removing a value from an enum that is a partition key (of a
   table or a sub-partitioned partition, a key column or expression) stops
   before changing anything with `enum X is the partition key of table T;
