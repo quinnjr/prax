@@ -192,7 +192,7 @@ pub use diff::{
     Deferrability, EnumAlterDiff, EnumDiff, ExtensionDiff, FieldAlterDiff, FieldDiff,
     ForeignKeyDiff, ForeignKeyRename, IndexChange, IndexDiff, ModelAlterDiff, ModelDiff,
     PrimaryKeyChange, PrimaryKeyDiff, SchemaDiff, SchemaDiffer, UniqueConstraint, ViewDependency,
-    ViewDiff, extensions_created_by, foreign_keys_of, identifier_length_problems,
+    ViewDiff, ViewReach, extensions_created_by, foreign_keys_of, identifier_length_problems,
     index_name_conflicts, name_conflicts, namespace_conflicts, relation_reference_problems,
     sequence_name_warnings,
 };

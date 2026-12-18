@@ -2929,7 +2929,25 @@ fn strip_destructive(
     }
 
     notes.extend(diff.strip_timescale_gated());
+    hold_back_views_no_change_reaches(diff, &mut notes);
     notes
+}
+
+/// Hold back every view recreated only because changes reach it
+/// ([`prax_migrate::ViewDiff::reached_by`]) when none of them is still
+/// made (all held back): its definition is unchanged, so recreating it
+/// would only rewrite it (and what was granted on it) on every `dev`. A
+/// view reached through one held back follows it. One note each.
+fn hold_back_views_no_change_reaches(diff: &mut prax_migrate::SchemaDiff, notes: &mut Vec<String>) {
+    while let Some(i) = diff.alter_views.iter().position(|view| {
+        !view.reached_by.is_empty() && !view.reached_by.iter().any(|r| r.is_made_by(diff))
+    }) {
+        let view = diff.alter_views.remove(i);
+        notes.push(format!(
+            "Recreate view \"{}\" (only changes held back reach it)",
+            view.view_name
+        ));
+    }
 }
 
 /// Hold back what the views `kept` (not dropped) stand in the way of, by
@@ -3688,6 +3706,87 @@ mod tests {
             .map(|v| v.view_name.as_str())
             .collect();
         assert_eq!(altered, ["other"]);
+        let retyped: Vec<&str> = diff.alter_models[0]
+            .alter_fields
+            .iter()
+            .map(|f| f.column_name.as_str())
+            .collect();
+        assert_eq!(retyped, ["size"]);
+    }
+
+    /// A view recreated only because a change reaches it (a column it
+    /// reads retyped, or a view it reads recreated) is held back with that
+    /// change: dropping and creating it again for nothing would write a
+    /// migration on every `dev` (losing what was granted on it). A view
+    /// recreated for its own change (its SQL) goes ahead, as does one a
+    /// change still made reaches.
+    #[test]
+    fn a_view_reached_only_by_changes_held_back_is_held_back() {
+        use prax_migrate::ViewReach;
+        let mut diff = prax_migrate::SchemaDiff::default();
+        diff.drop_views.push("hand".to_string());
+        let view = |name: &str, reached_by: Vec<ViewReach>| prax_migrate::ViewDiff {
+            name: name.to_string(),
+            view_name: name.to_string(),
+            sql_query: "SELECT 1".to_string(),
+            reached_by,
+            ..Default::default()
+        };
+        let column = |column: &str| ViewReach::Column {
+            table: "things".to_string(),
+            column: column.to_string(),
+        };
+        diff.alter_views = vec![
+            view("thing_qty", vec![column("qty")]),
+            view("on_top", vec![ViewReach::View("thing_qty".to_string())]),
+            view("own", Vec::new()),
+            view("both", vec![column("qty"), column("size")]),
+        ];
+        let retype = |column: &str| prax_migrate::FieldAlterDiff {
+            name: column.to_string(),
+            column_name: column.to_string(),
+            old_type: Some("INTEGER".to_string()),
+            new_type: Some("BIGINT".to_string()),
+            old_nullable: None,
+            new_nullable: None,
+            old_default: None,
+            new_default: None,
+        };
+        diff.alter_models.push(prax_migrate::ModelAlterDiff {
+            name: "Thing".to_string(),
+            table_name: "things".to_string(),
+            alter_fields: vec![retype("qty"), retype("size")],
+            ..Default::default()
+        });
+        let dep = |view: &str, relation: &str, column: &str| prax_migrate::ViewDependency {
+            view: view.to_string(),
+            relation: relation.to_string(),
+            column: Some(column.to_string()),
+        };
+        diff.view_dependencies = vec![
+            dep("hand", "things", "qty"),
+            dep("thing_qty", "things", "qty"),
+            dep("on_top", "thing_qty", "qty"),
+            dep("both", "things", "qty"),
+            dep("both", "things", "size"),
+        ];
+        let notes = strip_destructive(&mut diff, None);
+        assert_eq!(
+            notes,
+            [
+                "Drop view \"hand\"",
+                "Change the type of column \"qty\" of table \"things\" (view \"hand\", which \
+                 is kept, reads it)",
+                "Recreate view \"thing_qty\" (only changes held back reach it)",
+                "Recreate view \"on_top\" (only changes held back reach it)",
+            ]
+        );
+        let altered: Vec<&str> = diff
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        assert_eq!(altered, ["own", "both"]);
         let retyped: Vec<&str> = diff.alter_models[0]
             .alter_fields
             .iter()

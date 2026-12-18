@@ -7093,6 +7093,73 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A retype held back (a view made by hand reads the column, and
+    /// `--allow-destructive` is not given) holds back the recreation of the
+    /// declared view it alone reaches: `dev` writes nothing, twice (it
+    /// converges), listing both as skipped and exiting 5; with
+    /// `--allow-destructive` the hand-made view is dropped, the column
+    /// retyped and the declared view recreated, and `dev` then finds no
+    /// changes.
+    #[tokio::test]
+    async fn a_view_reached_only_by_a_held_back_retype_is_held_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |qty: &str| {
+            format!(
+                "model Thing {{\n  id Int @id @auto\n  qty {qty}\n  @@map(\"things\")\n}}\n\n{}",
+                view_block("thing_qty", "", "SELECT id, qty FROM things")
+            )
+        };
+        p.schema_file(&schema("Int"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE VIEW \"{s}\".hand AS SELECT id, qty FROM \"{s}\".things",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        p.schema_file(&schema("BigInt"));
+        for _ in 0..2 {
+            p.prax(&["migrate", "dev", "--name", "bigger", "--skip-seed"])
+                .assert()
+                .code(5)
+                .stdout(predicate::str::contains("Drop view \"hand\""))
+                .stdout(predicate::str::contains(
+                    "Change the type of column \"qty\" of table \"things\" (view \"hand\", \
+                     which is kept, reads it)",
+                ))
+                .stdout(predicate::str::contains(
+                    "Recreate view \"thing_qty\" (only changes held back reach it)",
+                ))
+                .stderr(predicate::str::contains(
+                    "the database does not match the schema: 3 changes need \
+                     --allow-destructive, so no migration was created",
+                ));
+        }
+        assert_eq!(p.migration_dirs().len(), 1);
+        assert_eq!(column_type(&p, "things", "qty").await, "integer");
+
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "bigger",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        assert!(latest_up(&p).contains("VIEW \"thing_qty\" AS"));
+        assert_eq!(column_type(&p, "things", "qty").await, "bigint");
+        assert_eq!(view_count(&p).await, 1);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// The number of views (plain and materialized) in the project schema.
     async fn view_count(p: &Project) -> i64 {
         p.client()

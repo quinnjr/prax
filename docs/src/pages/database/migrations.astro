@@ -243,7 +243,9 @@ sql = "up.sql"
           non-zero (exit code 5) when nothing else changed (other changes are applied, the drop
           listed as skipped). What the kept object stands in the way of is held back with it,
           listed as skipped too: a column type change of a column a kept view reads, or the
-          recreation of a view it reads.
+          recreation of a view it reads. So is the recreation of a declared view that only a
+          change held back reaches (it reads the column whose type change is held back), so
+          <code>dev</code> writes nothing until you decide, run after run.
         </p>
         <p class="text-muted mb-4">
           A view is recreated (dropped and created again from the schema) when its SQL changes,

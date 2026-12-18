@@ -945,6 +945,50 @@ pub struct ViewDiff {
     /// that the schema does not declare: lost with the old view
     /// (destructive).
     pub lost_indexes: Vec<String>,
+    /// What reaches an existing view recreated only because a change
+    /// reaches it (its own definition unchanged); empty for one recreated
+    /// for a change of its own (its SQL, its kind, or a change by hand).
+    /// A view no change still made reaches is not recreated: `migrate dev`
+    /// holds it back with the changes it holds back.
+    pub reached_by: Vec<ViewReach>,
+}
+
+/// A change that reaches an existing view, recreating it
+/// ([`ViewDiff::reached_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewReach {
+    /// Column `column` of table `table`, which it reads, is retyped (or,
+    /// for a view reading the table's whole row, retyped or dropped).
+    Column {
+        /// The table's database name.
+        table: String,
+        /// The column's database name.
+        column: String,
+    },
+    /// The view it reads (its database name) is recreated or dropped.
+    View(String),
+}
+
+impl ViewReach {
+    /// Whether `diff` still makes the change.
+    pub fn is_made_by(&self, diff: &SchemaDiff) -> bool {
+        match self {
+            Self::Column { table, column } => diff
+                .alter_models
+                .iter()
+                .filter(|a| a.table_name == *table)
+                .any(|a| {
+                    a.drop_fields.iter().any(|c| c == column)
+                        || a.alter_fields
+                            .iter()
+                            .any(|f| f.column_name == *column && f.new_type.is_some())
+                }),
+            Self::View(name) => {
+                diff.alter_views.iter().any(|v| v.view_name == *name)
+                    || diff.drop_views.iter().any(|v| v == name)
+            }
+        }
+    }
 }
 
 /// A relation an existing view (or materialized view) reads, as the
@@ -2458,8 +2502,10 @@ impl SchemaDiffer {
         target: &Schema,
     ) -> MigrateResult<()> {
         // The view a change reaches directly -> what it reads that the
-        // target drops, if anything (else a column retyped).
+        // target drops, if anything (else a column retyped), and the
+        // changes reaching it.
         let mut reached: BTreeMap<&str, Option<String>> = BTreeMap::new();
+        let mut reaches: BTreeMap<&str, Vec<ViewReach>> = BTreeMap::new();
         for dep in dependencies {
             let hit: Option<Option<String>> = if result.drop_models.contains(&dep.relation) {
                 Some(Some(format!("table \"{}\"", dep.relation)))
@@ -2491,6 +2537,16 @@ impl SchemaDiffer {
                 if entry.is_none() {
                     *entry = dropped;
                 }
+                if let Some(column) = &dep.column {
+                    let reach = ViewReach::Column {
+                        table: dep.relation.clone(),
+                        column: column.clone(),
+                    };
+                    let list = reaches.entry(dep.view.as_str()).or_default();
+                    if !list.contains(&reach) {
+                        list.push(reach);
+                    }
+                }
             }
         }
         // Then every view reading a view reached, altered or dropped.
@@ -2507,6 +2563,16 @@ impl SchemaDiffer {
             changed.insert(dep.view.as_str());
             reached.entry(dep.view.as_str()).or_default();
         }
+        // A view reached also through the views it reads that change.
+        for name in reached.keys() {
+            for dep in dependencies.iter().filter(|d| d.view == *name) {
+                let reach = ViewReach::View(dep.relation.clone());
+                let list = reaches.entry(name).or_default();
+                if changed.contains(dep.relation.as_str()) && !list.contains(&reach) {
+                    list.push(reach);
+                }
+            }
+        }
         for (name, dropped) in reached {
             if !source_views.contains_key(name)
                 || result.alter_views.iter().any(|a| a.view_name == name)
@@ -2522,7 +2588,8 @@ impl SchemaDiffer {
                      view's SQL (`@@sql`) so it no longer reads it, or remove the view"
                 )));
             }
-            if let Some(view_diff) = view_to_diff(view, target) {
+            if let Some(mut view_diff) = view_to_diff(view, target) {
+                view_diff.reached_by = reaches.remove(name).unwrap_or_default();
                 result.alter_views.push(view_diff);
             }
         }
@@ -7123,6 +7190,21 @@ mod tests {
             .collect();
         altered.sort_unstable();
         assert_eq!(altered, ["adults", "stats", "top"]);
+        // Each records what reaches it (it is recreated for nothing else).
+        let reached_by = |name: &str| {
+            diff.alter_views
+                .iter()
+                .find(|v| v.view_name == name)
+                .map(|v| v.reached_by.clone())
+                .unwrap()
+        };
+        let age = ViewReach::Column {
+            table: "people".to_string(),
+            column: "age".to_string(),
+        };
+        assert_eq!(reached_by("adults"), [age.clone()]);
+        assert_eq!(reached_by("stats"), [age]);
+        assert_eq!(reached_by("top"), [ViewReach::View("adults".to_string())]);
         assert_eq!(diff.drop_views, ["hand"]);
         assert_eq!(diff.view_dependencies, deps);
         // Without them, nothing is known of what reads the column.
