@@ -232,7 +232,7 @@ impl Schema {
     ///
     /// Items whose `source_id` is `None` (built outside the loader, e.g. in
     /// tests) are reported with `SourceId(u32::MAX)`. In production usage the
-    /// loader stamps every item via [`crate::loader::stamp_source`] first.
+    /// loader stamps every item with its source file first (`loader::stamp_source`).
     pub fn try_merge(&mut self, other: Schema) -> Result<(), Vec<crate::loader::MergeConflict>> {
         use crate::loader::MergeConflict;
         use crate::loader::merge::loc;
