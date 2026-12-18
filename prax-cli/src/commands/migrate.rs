@@ -2990,10 +2990,14 @@ fn hold_back_under_kept_views(
             if field.new_type.is_none() {
                 return true;
             }
+            // A view reading the table's whole row (no column recorded)
+            // reads every column of it.
             let Some(reader) = dependencies.iter().find(|d| {
                 kept.contains(&d.view)
                     && d.relation == table
-                    && d.column.as_deref() == Some(field.column_name.as_str())
+                    && d.column
+                        .as_deref()
+                        .is_none_or(|c| c == field.column_name.as_str())
             }) else {
                 return true;
             };
@@ -3712,6 +3716,39 @@ mod tests {
             .map(|f| f.column_name.as_str())
             .collect();
         assert_eq!(retyped, ["size"]);
+    }
+
+    /// A view kept that reads a table's whole row (no column recorded)
+    /// reads every column of it: each column type change of the table is
+    /// held back with it.
+    #[test]
+    fn a_whole_row_view_kept_holds_back_every_retype_of_its_table() {
+        let mut diff = prax_migrate::SchemaDiff::default();
+        diff.drop_views.push("hand".to_string());
+        let retype = |column: &str| prax_migrate::FieldAlterDiff {
+            name: column.to_string(),
+            column_name: column.to_string(),
+            old_type: Some("INTEGER".to_string()),
+            new_type: Some("BIGINT".to_string()),
+            old_nullable: None,
+            new_nullable: None,
+            old_default: None,
+            new_default: None,
+        };
+        diff.alter_models.push(prax_migrate::ModelAlterDiff {
+            name: "Person".to_string(),
+            table_name: "people".to_string(),
+            alter_fields: vec![retype("age"), retype("score")],
+            ..Default::default()
+        });
+        diff.view_dependencies = vec![prax_migrate::ViewDependency {
+            view: "hand".to_string(),
+            relation: "people".to_string(),
+            column: None,
+        }];
+        let notes = strip_destructive(&mut diff, None);
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
     }
 
     /// A view recreated only because a change reaches it (a column it

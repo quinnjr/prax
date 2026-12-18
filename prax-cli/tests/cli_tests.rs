@@ -7160,6 +7160,59 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A view reading a table's whole row (`row_to_json(p)`; PostgreSQL
+    /// records the table, no column) reads every column: retyping one
+    /// recreates the declared view around the change (its output then
+    /// has the new type), and an undeclared one holds the change back
+    /// until `--allow-destructive`.
+    #[tokio::test]
+    async fn retyping_a_column_under_a_whole_row_view() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let whole = "view Whole {\n  id Int @unique\n  j  String\n\n  @@map(\"whole\")\n  \
+                     @@sql(\"SELECT id, row_to_json(p)::text AS j FROM people p\")\n}\n";
+        p.schema_file(&people_schema("Int", "", whole));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "INSERT INTO \"{s}\".people (age) VALUES (4000000000 / 2);",
+            s = p.schema
+        ))
+        .await
+        .unwrap();
+        p.schema_file(&people_schema("BigInt", "", whole));
+        p.prax(&["migrate", "dev", "--name", "bigger", "--skip-seed"])
+            .assert()
+            .success();
+        let up = latest_up(&p);
+        let at = |needle: &str| up.find(needle).unwrap_or_else(|| panic!("{needle}: {up}"));
+        assert!(at("DROP VIEW IF EXISTS \"whole\"") < at("TYPE BIGINT"));
+        assert!(at("TYPE BIGINT") < at("VIEW \"whole\" AS"));
+        assert_eq!(column_type(&p, "people", "age").await, "bigint");
+        dev_no_op(&p);
+
+        // Made by hand, it holds the next retype back.
+        c.batch_execute(&format!(
+            "CREATE VIEW \"{s}\".hand AS SELECT row_to_json(p)::text AS j FROM \"{s}\".people p",
+            s = p.schema
+        ))
+        .await
+        .unwrap();
+        p.schema_file(&people_schema("Int", "", whole));
+        p.prax(&["migrate", "dev", "--name", "smaller", "--skip-seed"])
+            .assert()
+            .code(5)
+            .stdout(predicate::str::contains(
+                "Change the type of column \"age\" of table \"people\" (view \"hand\", which \
+                 is kept, reads it)",
+            ));
+        assert_eq!(column_type(&p, "people", "age").await, "bigint");
+        assert_eq!(p.migration_dirs().len(), 2);
+        p.teardown().await;
+    }
+
     /// The number of views (plain and materialized) in the project schema.
     async fn view_count(p: &Project) -> i64 {
         p.client()

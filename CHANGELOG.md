@@ -686,6 +686,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   migration dropping and recreating it on every run. Both are listed as
   skipped, and `dev` exits 5 having written nothing, as for any skipped
   destructive change.
+- **migrate/cli**: a view reading a table's whole row (`row_to_json(p)`,
+  `SELECT p FROM people p`), for which PostgreSQL records no column
+  dependency, is taken to read every column of the table: retyping or
+  dropping any recreates it around the change (it was left in place, its
+  output keeping the old row type), and an undeclared one holds the
+  retype back until `--allow-destructive`.
 - **migrate**: removing a materialized view's `@@unique`, or changing its
   definition, emitted `ALTER TABLE ... DROP CONSTRAINT` on the view and
   failed (42809); a materialized view's indexes are now dropped with `DROP

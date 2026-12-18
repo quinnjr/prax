@@ -2507,45 +2507,53 @@ impl SchemaDiffer {
         let mut reached: BTreeMap<&str, Option<String>> = BTreeMap::new();
         let mut reaches: BTreeMap<&str, Vec<ViewReach>> = BTreeMap::new();
         for dep in dependencies {
-            let hit: Option<Option<String>> = if result.drop_models.contains(&dep.relation) {
-                Some(Some(format!("table \"{}\"", dep.relation)))
-            } else {
-                result
-                    .alter_models
+            // What it reads that the target drops, and the columns it
+            // reads that change: the one it reads (`column`), or, reading
+            // the table's whole row (no column recorded: `row_to_json(p)`,
+            // `SELECT p FROM people p`), every one retyped or dropped,
+            // none of which it reads by name.
+            let mut dropped: Option<String> = None;
+            let mut columns: Vec<&str> = Vec::new();
+            if result.drop_models.contains(&dep.relation) {
+                dropped = Some(format!("table \"{}\"", dep.relation));
+            } else if let Some(alter) = result
+                .alter_models
+                .iter()
+                .find(|a| a.table_name == dep.relation)
+            {
+                let retyped = alter
+                    .alter_fields
                     .iter()
-                    .find(|a| a.table_name == dep.relation)
-                    .and_then(|alter| {
-                        let column = dep.column.as_deref()?;
-                        if alter.drop_fields.iter().any(|c| c == column) {
-                            Some(Some(format!(
-                                "column \"{column}\" of table \"{}\"",
-                                dep.relation
-                            )))
-                        } else if alter
-                            .alter_fields
-                            .iter()
-                            .any(|f| f.column_name == column && f.new_type.is_some())
-                        {
-                            Some(None)
-                        } else {
-                            None
-                        }
-                    })
-            };
-            if let Some(dropped) = hit {
-                let entry = reached.entry(dep.view.as_str()).or_default();
-                if entry.is_none() {
-                    *entry = dropped;
-                }
-                if let Some(column) = &dep.column {
-                    let reach = ViewReach::Column {
-                        table: dep.relation.clone(),
-                        column: column.clone(),
-                    };
-                    let list = reaches.entry(dep.view.as_str()).or_default();
-                    if !list.contains(&reach) {
-                        list.push(reach);
+                    .filter(|f| f.new_type.is_some())
+                    .map(|f| f.column_name.as_str());
+                match dep.column.as_deref() {
+                    Some(column) if alter.drop_fields.iter().any(|c| c == column) => {
+                        dropped =
+                            Some(format!("column \"{column}\" of table \"{}\"", dep.relation));
+                        columns.push(column);
                     }
+                    Some(column) => columns.extend(retyped.filter(|c| *c == column)),
+                    None => {
+                        columns.extend(retyped);
+                        columns.extend(alter.drop_fields.iter().map(String::as_str));
+                    }
+                }
+            }
+            if dropped.is_none() && columns.is_empty() {
+                continue;
+            }
+            let entry = reached.entry(dep.view.as_str()).or_default();
+            if entry.is_none() {
+                *entry = dropped;
+            }
+            let list = reaches.entry(dep.view.as_str()).or_default();
+            for column in columns {
+                let reach = ViewReach::Column {
+                    table: dep.relation.clone(),
+                    column: column.to_string(),
+                };
+                if !list.contains(&reach) {
+                    list.push(reach);
                 }
             }
         }
@@ -7214,6 +7222,50 @@ mod tests {
             .unwrap();
         assert!(blind.alter_views.is_empty(), "{:?}", blind.alter_views);
         assert!(blind.view_dependencies.is_empty());
+    }
+
+    /// A view reading a table's whole row (`row_to_json(p)`: `pg_depend`
+    /// records the table, no column) reads every column of it: retyping or
+    /// dropping any recreates it (dropping one is no error: it reads no
+    /// column by name).
+    #[test]
+    fn test_a_whole_row_view_is_reached_by_every_column() {
+        let people = |age: &str, extra: &str| {
+            format!(
+                "model Person {{\n  id Int @id\n  age {age}\n{extra}  @@map(\"people\")\n}}\n\
+                 view Whole {{\n  j Json\n  @@map(\"whole\")\n  \
+                 @@sql(\"SELECT row_to_json(p) AS j FROM people p\")\n}}\n"
+            )
+        };
+        let source = prax_schema::parse_schema(&people("Int", "  name String\n")).unwrap();
+        let deps = view_dependencies(&[("whole", "people", None)]);
+        for target in [people("BigInt", "  name String\n"), people("Int", "")] {
+            let diff = SchemaDiffer::new(prax_schema::parse_schema(&target).unwrap())
+                .with_source(source.clone())
+                .with_view_dependencies(deps.clone())
+                .diff()
+                .unwrap();
+            let altered: Vec<(&str, &[ViewReach])> = diff
+                .alter_views
+                .iter()
+                .map(|v| (v.view_name.as_str(), v.reached_by.as_slice()))
+                .collect();
+            let column = if target.contains("BigInt") {
+                "age"
+            } else {
+                "name"
+            };
+            assert_eq!(
+                altered,
+                [(
+                    "whole",
+                    &[ViewReach::Column {
+                        table: "people".to_string(),
+                        column: column.to_string(),
+                    }][..]
+                )]
+            );
+        }
     }
 
     /// A column dropped under a view that reads it: the view is recreated
