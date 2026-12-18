@@ -135,7 +135,7 @@ rust_decimal = {{ version = "1", features = ["serde"] }}
     fs::copy(root.join("Cargo.lock"), krate.join("Cargo.lock")).unwrap();
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let target_dir = root.join("target").join("generated-compile-check");
+    let target_dir = check_target_dir(&root);
     let output = Command::new(&cargo)
         .args(["check", "--offline", "--quiet", "--manifest-path"])
         .arg(krate.join("Cargo.toml"))
@@ -172,4 +172,16 @@ rust_decimal = {{ version = "1", features = ["serde"] }}
         "generated client is not clippy-clean (-D warnings):\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Where the generated crate is built: under `CARGO_TARGET_DIR` when set
+/// (relative to the workspace root when relative), so a worktree sharing
+/// one target directory does not grow its own `target/`; else under the
+/// workspace's `target/`.
+fn check_target_dir(root: &Path) -> PathBuf {
+    let base = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) if !dir.is_empty() => root.join(dir),
+        _ => root.join("target"),
+    };
+    base.join("generated-compile-check")
 }

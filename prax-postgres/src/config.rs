@@ -266,6 +266,39 @@ fn is_safe_guc_value(value: &str) -> bool {
         .any(|c| c.is_whitespace() || c == '\\' || c == '\'')
 }
 
+/// Parse libpq's `options` connection parameter into `(key, value)` GUC
+/// assignments. Accepts `-c key=value`, `-ckey=value` and `--key=value`,
+/// separated by whitespace; anything else (other command-line switches,
+/// backslash escapes) is a configuration error naming the parameter.
+fn parse_libpq_options(value: &str) -> PgResult<Vec<(String, String)>> {
+    let invalid = || {
+        PgError::config(
+            "invalid options: expected space-separated `-c key=value` (or `--key=value`) \
+             assignments",
+        )
+    };
+    let mut pairs = Vec::new();
+    let mut tokens = value.split_whitespace();
+    while let Some(token) = tokens.next() {
+        let assignment = if token == "-c" {
+            tokens.next().ok_or_else(invalid)?
+        } else if let Some(rest) = token.strip_prefix("--") {
+            rest
+        } else if let Some(rest) = token.strip_prefix("-c") {
+            rest
+        } else {
+            return Err(invalid());
+        };
+        let (key, value) = assignment.split_once('=').ok_or_else(invalid)?;
+        if key.is_empty() || assignment.contains('\\') {
+            return Err(invalid());
+        }
+        // libpq accepts `-` for `_` in names given this way.
+        pairs.push((key.replace('-', "_"), value.to_string()));
+    }
+    Ok(pairs)
+}
+
 /// Parse a libpq-style non-negative integer URL parameter, naming `key` (but
 /// not the value) in the error.
 fn parse_client_param<T: std::str::FromStr>(key: &str, value: &str) -> PgResult<T> {
@@ -341,9 +374,11 @@ impl PgConfig {
     /// parameters `keepalives`, `keepalives_idle` (seconds),
     /// `keepalives_interval` (seconds), `keepalives_count` (alias
     /// `keepalives_retries`) and `tcp_user_timeout` (milliseconds) configure
-    /// the client socket; an invalid value is a configuration error. Other
-    /// unrecognised parameters become [`options`](Self::options) (server
-    /// GUCs).
+    /// the client socket; an invalid value is a configuration error. The
+    /// libpq `options` parameter (`-c key=value` assignments, e.g.
+    /// `?options=-csearch_path%3Dapp`) adds its assignments to
+    /// [`options`](Self::options). Other unrecognised parameters become
+    /// [`options`](Self::options) (server GUCs) themselves.
     pub fn from_url(url: impl Into<String>) -> PgResult<Self> {
         let url = url.into();
         let parsed = url::Url::parse(&url).map_err(|e| {
@@ -474,6 +509,12 @@ impl PgConfig {
                 }
                 // Credentials, taken above; never a server startup option.
                 "user" | "password" => {}
+                // libpq's `options` startup parameter (`-c key=value` ...),
+                // as tokio-postgres and psql take it: its assignments become
+                // options of their own.
+                "options" => {
+                    options.extend(parse_libpq_options(value_str)?);
+                }
                 _ => {
                     options.push((key_str.to_string(), value_str.to_string()));
                 }
@@ -910,6 +951,32 @@ mod tests {
                 .unwrap();
         let pg_config = config.to_pg_config();
         assert_eq!(pg_config.get_options(), None);
+    }
+
+    #[test]
+    fn libpq_options_parameter_becomes_gucs() {
+        // The libpq `options` parameter (as tokio-postgres and psql accept
+        // it) sets GUCs; it is not itself a GUC.
+        let config = PgConfig::from_url(
+            "postgresql://localhost/db?options=-csearch_path%3Dapp%20-c%20work_mem%3D64MB%20--lock_timeout%3D5s",
+        )
+        .unwrap();
+        assert_eq!(
+            config.options,
+            vec![
+                ("search_path".to_string(), "app".to_string()),
+                ("work_mem".to_string(), "64MB".to_string()),
+                ("lock_timeout".to_string(), "5s".to_string()),
+            ]
+        );
+        assert_eq!(
+            config.to_pg_config().get_options(),
+            Some("-c search_path=app -c work_mem=64MB -c lock_timeout=5s")
+        );
+        for bad in ["search_path%3Dapp", "-c", "-c%20noequals", "-x%20a%3Db"] {
+            let url = format!("postgresql://localhost/db?options={bad}");
+            assert!(PgConfig::from_url(&url).is_err(), "{url}");
+        }
     }
 
     #[test]

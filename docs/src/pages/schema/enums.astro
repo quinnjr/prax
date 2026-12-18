@@ -294,6 +294,63 @@ enum Role {
           or when you need human-readable database values.
         </p>
         <CodeBlock code={enumWithValues} lang="prax" filename="prax/schema.prax" />
+        <p class="text-muted mt-4">
+          The mapped value is the one the database stores everywhere: <code>prax migrate dev</code>
+          creates the PostgreSQL type with it (<code>CREATE TYPE "Status" AS ENUM ('active', ...)</code>),
+          a <code>&#64;default(ACTIVE)</code> writes <code>'active'</code>, and the generated client
+          reads and writes it. Adding, changing or removing a variant's <code>&#64;map</code> renames
+          the label in place (<code>ALTER TYPE ... RENAME VALUE</code>, which rollback renames back), so
+          the rows keep their value, as long as the database's label names the variant (see below
+          for a second change). A database label is paired with the variant whose name it
+          identifies (case and <code>_</code> aside: <code>ACTIVE</code> is the label
+          <code>ACTIVE</code>, <code>Active &#64;map("act")</code> the label <code>active</code>),
+          never by its place: a variant replaced by another (<code>ADMIN</code> by
+          <code>OWNER</code>) adds the new value, and removing the old one is destructive
+          (<code>--allow-destructive</code>), so no row is relabelled.
+        </p>
+        <p class="text-muted mt-4">
+          Because the database's label is paired by the name it identifies, a second
+          <code>&#64;map</code> change on a variant that is already mapped is a removal and an
+          addition, not a rename: after <code>Active &#64;map("act")</code>, the label is
+          <code>act</code>, which does not name <code>Active</code>, so changing it to
+          <code>Active &#64;map("live")</code> adds <code>live</code> and holds the removal of
+          <code>act</code> back as destructive. To rename it, say so explicitly: name the variant
+          after its current label for one <code>prax migrate dev</code>
+          (<code>act &#64;map("live")</code>, which renames <code>act</code> to <code>live</code>
+          in place), then rename the variant back (<code>Active &#64;map("live")</code>), which
+          changes nothing in the database. Or write the migration by hand: a new migration
+          directory whose <code>up.sql</code> is
+          <code>ALTER TYPE "Status" RENAME VALUE 'act' TO 'live';</code> and whose
+          <code>down.sql</code> renames it back, applied with <code>prax migrate deploy</code>; with
+          the schema changed to <code>Active &#64;map("live")</code>, <code>dev</code> then finds
+          nothing to do.
+        </p>
+        <p class="text-muted mt-4">
+          With <code>--allow-destructive</code>, a removed value recreates the PostgreSQL type without
+          it: every column of the type is rewritten, keeping its default, the partial indexes and
+          check constraints naming the enum; the migration has no down, and it fails, changing
+          nothing, while a row still holds the value (the error names the value, table and
+          column). A view, function or domain using the type stops it too: change those first,
+          as does a default, check constraint or index naming the removed value (the error names
+          it and the value). An index of a partitioned table naming the type is dropped and
+          rebuilt on the table and every partition (a large table's rebuild takes time, under
+          the migration's lock); each partition's index comes back under the name PostgreSQL
+          chooses for it, not the name it had, and an index made <code>ON ONLY</code> the parent
+          (left invalid on purpose, to attach partitions' indexes later) comes back complete
+          and valid, on every partition. A TimescaleDB hypertable's indexes are recreated on
+          every chunk; an index made on one chunk alone stops it. An enum that is a partition
+          key (a column of the key, or used by a key expression) cannot lose a value: PostgreSQL
+          cannot change a partition key's type, so the removal stops before changing anything,
+          naming the enum and the table; keep the value, or recreate the table with another key.
+          A new value used in the same
+          migration (a default, an index predicate) is committed first: <code>prax migrate dev</code>
+          writes the <code>ADD VALUE</code>s as a migration of their own
+          (<code>&lt;timestamp&gt;_&lt;name&gt;_enum_values</code>) and the rest as the next one. If
+          the rest fails, the enum values migration stays applied and on disk, the rest is removed,
+          and the next <code>dev</code> generates only the rest. <code>prax migrate diff</code>
+          prints the two as separate scripts, the first to be committed before the second runs.
+          The enum itself is matched by its database name (<code>&#64;&#64;map</code>).
+        </p>
       </section>
 
       <!-- Documentation -->
@@ -388,9 +445,10 @@ enum Role {
           <div class="p-4 rounded-xl bg-surface border border-border">
             <h4 class="font-semibold mb-2 text-primary-400">Adding New Values</h4>
             <p class="text-muted text-sm">
-              When adding new enum values, always add them at the end. Removing or reordering values
-              may cause issues with existing data. Consider using soft-deprecation with documentation
-              instead of removing values.
+              When adding new enum values, always add them at the end. Reordering values changes
+              nothing in the database, and removing one needs <code>--allow-destructive</code> and
+              fails while rows hold it. Consider using soft-deprecation with documentation instead
+              of removing values.
             </p>
           </div>
           <div class="p-4 rounded-xl bg-surface border border-border">

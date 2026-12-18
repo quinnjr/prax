@@ -75,6 +75,7 @@ fn make_model(table_name: &str, fields: Vec<FieldDiff>) -> ModelDiff {
         table_name: table_name.to_string(),
         fields,
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),

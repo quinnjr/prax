@@ -5,14 +5,16 @@ import CodeBlock from '../../components/CodeBlock.astro';
 const basicPull = `# Generate schema from existing database
 prax db pull
 
-# Outputs to ./schema.prax (current directory) by default
-# Introspects tables, columns, indexes, relations, views
+# Writes the project's schema file, prax/schema.prax, by default
+# (the file every other prax command reads). Introspects tables, columns,
+# indexes, relations, views
 
-# Specify output file
+# Refuses to overwrite an existing file: replace it with --force
+prax db pull --force
+
+# Or write elsewhere, or print the schema to stdout
 prax db pull --output ./my-schema.prax
-
-# Overwrite existing without prompting
-prax db pull --force`;
+prax db pull --output -`;
 
 const filteringTables = `# Filter by table pattern
 prax db pull --tables "user*"          # Tables starting with "user"
@@ -87,17 +89,32 @@ model Post {
   @@index([authorId])
 }
 
-// Introspected view
+// Introspected view (a view's columns are nullable)
 view UserStats {
-  userId     Int     @map("user_id")
-  postCount  Int     @map("post_count")
-  totalViews Int     @map("total_views")
+  userId     Int?    @map("user_id")
+  postCount  BigInt? @map("post_count")
+  totalViews BigInt? @map("total_views")
 
-  @@sql("""
-    SELECT user_id, COUNT(*) as post_count, SUM(views) as total_views
-    FROM posts GROUP BY user_id
-  """)
   @@map("user_stats")
+  @@sql(" SELECT user_id,
+    count(*) AS post_count,
+    sum(views) AS total_views
+   FROM app.posts
+  GROUP BY user_id;")
+}
+
+// Introspected materialized view, with its indexes
+view DailyTotals {
+  day   DateTime? @db.Date
+  total BigInt?
+
+  @@map("daily_totals")
+  @@materialized
+  @@unique([day], map: "daily_totals_day")
+  @@sql(" SELECT (created_at)::date AS day,
+    count(*) AS total
+   FROM app.posts
+  GROUP BY ((created_at)::date);")
 }`;
 
 const programmaticApi = `// The introspector lives in the CLI crate (requires the "postgres" feature):
@@ -218,6 +235,40 @@ const typeMapping = `// Type mapping from database to Prax types
             <code>postgres</code> feature. Other providers are rejected before connecting.
           </p>
         </div>
+        <div class="p-4 mb-6 rounded-xl bg-warning-500/10 border border-warning-500/30">
+          <p class="text-warning-400 text-sm">
+            <strong>Unsupported names:</strong> a table, column or enum whose name has characters
+            other than letters, digits, <code>_</code> and <code>.</code> (such as
+            <code>"Order Line"</code> or <code>"first name"</code>) is written to the pulled schema
+            commented out, with a warning. <code>prax migrate dev</code> leaves such objects alone:
+            it never creates, alters or drops them, and warns about each one. Rename them in the
+            database to bring them under the schema.
+          </p>
+        </div>
+        <div class="p-4 mb-6 rounded-xl bg-warning-500/10 border border-warning-500/30">
+          <p class="text-warning-400 text-sm">
+            <strong>Tables without a primary key:</strong> every model needs an
+            <code>&#64;id</code>, so a table without a primary key is written commented out, with a
+            warning, and listed under the tables commented out; a foreign key referencing it is
+            left out of its table's model, with a warning. <code>prax migrate dev</code> leaves
+            them alone (never creating, altering or dropping the table or the foreign key) and
+            warns about each. To bring the table under the schema, add a primary key in the
+            database, or declare its model with an <code>&#64;id</code>: <code>prax migrate
+            dev</code> then adds that primary key (and the model's other changes) instead of
+            creating the table, and keeps the foreign keys into it.
+          </p>
+        </div>
+        <div class="p-4 mb-6 rounded-xl bg-warning-500/10 border border-warning-500/30">
+          <p class="text-warning-400 text-sm">
+            <strong>Partitioned tables:</strong> a partitioned table is one model; its partitions,
+            their indexes attached to the table's and a foreign key's per-partition copies are
+            part of it, never pulled or migrated on their own. A migration changing the table or
+            its indexes changes them on every partition. A foreign key referencing one
+            partition (not the table) is left out of its table's model, with a warning, and
+            never migrated; <code>prax migrate dev</code> refuses a model declared for a
+            partition (declare the partitioned table instead).
+          </p>
+        </div>
         <div class="grid md:grid-cols-3 gap-4">
           <div class="p-4 rounded-xl bg-surface border border-border">
             <div class="text-2xl mb-2">📊</div>
@@ -262,6 +313,15 @@ const typeMapping = `// Type mapping from database to Prax types
           Optionally include views and materialized views in the generated schema.
         </p>
         <CodeBlock code={includeViews} lang="bash" />
+        <p class="text-muted mt-4">
+          Each is written as a <code>view</code> block (a materialized one with
+          <code>&#64;&#64;materialized</code> and its indexes as <code>&#64;&#64;index</code>/<code>&#64;&#64;unique</code>),
+          named after it with <code>&#64;&#64;map</code> to its real name, its columns as typed fields, and its SQL as
+          <code>&#64;&#64;sql</code>: the SQL as written for a view <code>prax migrate dev</code> created, else
+          PostgreSQL's definition of it (every name qualified with its schema). The pulled schema validates, and
+          <code>prax migrate dev</code> finds no changes in its views. Views an extension created (such as
+          <code>pg_stat_statements</code>'s) are the extension's, and are not pulled.
+        </p>
       </section>
 
       <!-- Output Formats -->
@@ -293,6 +353,46 @@ const typeMapping = `// Type mapping from database to Prax types
           Here's what an introspected schema looks like:
         </p>
         <CodeBlock code={generatedSchema} lang="prax" filename="prax/schema.prax" />
+      </section>
+
+      <!-- Round trip -->
+      <section id="round-trip">
+        <h2 class="text-2xl font-semibold mb-4">Pulling a PostgreSQL Database to Migrate</h2>
+        <p class="text-muted mb-4">
+          For PostgreSQL, <code>prax db pull</code> writes the schema <code>prax migrate dev</code>
+          compares the database with, so the pulled file passes <code>prax validate</code> and
+          <code>migrate dev</code> against the same database reports no changes (but for the
+          extensions it declares, below, which the first migration creates). It keeps native
+          types (<code>@db.VarChar(n)</code>, <code>@db.Decimal(p, s)</code>,
+          <code>@db.TsVector</code>), defaults, enum columns (an <code>enum</code> block with
+          <code>@@map</code>, and <code>@map</code> on values renamed to valid identifiers), index
+          and constraint names (<code>map:</code>), partial indexes (<code>where:</code>), index
+          methods and operator classes, foreign key names and actions, and primary key names.
+          Fields are named in camelCase with <code>@map</code> to their columns; a leading acronym
+          is lowercased as a word (<code>HTTPCode</code> is <code>httpCode
+          @map("HTTPCode")</code>, <code>URL</code> is <code>url</code>). A deferrable foreign key's
+          relation carries <code>deferrable:</code>. A single-column primary key is the field's
+          <code>@id</code> and a composite one the model's <code>@@id([...])</code>; a serial
+          column (<code>serial</code>, <code>bigserial</code>) is <code>@auto</code>, also when it
+          is one column of a composite key (<code>id BigInt @auto</code> with
+          <code>@@id([id, part])</code>), which round-trips: <code>@auto</code> needs no
+          <code>@id</code>. Some types are written in the schema's own form:
+        </p>
+        <ul class="list-disc pl-6 text-muted mb-4 space-y-1">
+          <li><code>uuid</code> is <code>String @db.Uuid</code>.</li>
+          <li>pgvector's <code>vector(n)</code> is <code>Vector @dim(n)</code> (<code>halfvec</code> and <code>sparsevec</code> likewise).</li>
+          <li>A type prax cannot map is <code>Unsupported("type")</code>: the column is kept and migrations leave it alone.</li>
+          <li>Two relations to the same model (or a relation of a model to itself) are named after their foreign keys: <code>@relation("transfers_to_user_fkey", ...)</code>.</li>
+          <li>An index a schema cannot declare (an expression key, <code>INCLUDE</code> columns) is a comment; migrations leave it alone.</li>
+          <li>Columns whose names differ only in case (<code>"id"</code> and <code>"ID"</code>) are each a field (<code>id_2 &#64;map("ID")</code>).</li>
+          <li>The installed extensions the pulled objects use (a <code>vector</code> column, a <code>gin_trgm_ops</code> index) are the datasource's <code>extensions</code> (<code>uuid-ossp</code> as <code>uuid_ossp</code>), so the pulled schema builds a fresh database.</li>
+        </ul>
+        <p class="text-muted mb-4">
+          With <code>--output -</code> or <code>--print</code>, stdout is the schema alone and every
+          message goes to stderr: <code>prax db pull --output - &gt; schema.prax</code> works. Migration
+          tracking tables (<code>_prax_migrations</code>) are never pulled. The schema
+          <code>prax init</code> wrote, unchanged, is replaced without <code>--force</code>.
+        </p>
       </section>
 
       <!-- Programmatic API -->
@@ -338,12 +438,12 @@ const typeMapping = `// Type mapping from database to Prax types
             <tbody class="text-muted">
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code>--output, -o</code></td>
-                <td class="py-3 px-4">Output file path</td>
-                <td class="py-3 px-4">./schema.&lt;ext&gt;</td>
+                <td class="py-3 px-4">Output file path; <code>-</code> prints to stdout</td>
+                <td class="py-3 px-4">prax/schema.prax (<code>--format prax</code>), else ./schema.json or ./schema.sql</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code>--force, -f</code></td>
-                <td class="py-3 px-4">Overwrite without prompting</td>
+                <td class="py-3 px-4">Overwrite the output file if it exists (without it, pull refuses and writes nothing)</td>
                 <td class="py-3 px-4">false</td>
               </tr>
               <tr class="border-b border-border">

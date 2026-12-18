@@ -4,8 +4,9 @@ use std::path::Path;
 
 use crate::cli::{DbArgs, OutputFormat};
 use crate::commands::introspect::{
-    IntrospectionOptions, format_as_json, format_as_prax_with, format_as_sql, get_database_type,
-    introspect_database, introspect_database_with_catalog,
+    IntrospectionOptions, format_as_json, format_as_prax_with, format_as_sql,
+    format_postgres_as_prax_with, get_database_type, introspect_database,
+    introspect_database_with_catalog,
 };
 use crate::commands::seed::{SeedRunner, find_seed_file, get_database_url};
 use crate::config::{CONFIG_FILE_NAME, Config, SCHEMA_FILE_PATH};
@@ -23,7 +24,7 @@ pub async fn run(args: DbArgs) -> CliResult<()> {
     }
 }
 
-/// Run `prax db push` - Push schema to database without migrations
+/// Run `prax db push`: not yet available; points at `prax migrate dev`.
 async fn run_push(args: crate::cli::DbPushArgs) -> CliResult<()> {
     output::header("Database Push");
 
@@ -50,21 +51,25 @@ async fn run_push(args: crate::cli::DbPushArgs) -> CliResult<()> {
     output::step(1, 1, "Parsing schema...");
     crate::schema_loader::load_schema(args.schema.as_deref())?;
 
-    // Pushing requires diffing the parsed schema against the introspected
-    // database state and executing the resulting SQL. The CLI has no
-    // introspected database state to feed prax-migrate's differ here, so
-    // fail honestly instead of claiming the database is in sync.
+    // Not built yet: a push without a migration would bypass the event
+    // log. `migrate dev` diffs against the database and applies the result
+    // as a recorded migration.
     Err(CliError::Command(
-        "`prax db push` is not yet implemented: computing schema changes requires database \
-         introspection and diffing, which are not available yet. Use \
-         `prax migrate dev --create-only` to generate migration SQL, then apply it with an \
-         external tool (psql, mysql, sqlite3)."
+        "`prax db push` is not yet available. Use `prax migrate dev` to generate a migration \
+         from the schema and apply it (PostgreSQL), or `prax migrate dev --create-only` and \
+         then `prax migrate deploy`."
             .to_string(),
     ))
 }
 
 /// Run `prax db pull` - Introspect database and generate schema
 async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
+    // Printing the schema (`--print`, `--output -`): stdout is the schema
+    // (or JSON, or SQL) alone, every message goes to stderr.
+    let print = args.print || args.output.as_deref() == Some(Path::new("-"));
+    if print {
+        output::chrome_to_stderr();
+    }
     output::header("Database Pull (Introspection)");
 
     let cwd = std::env::current_dir()?;
@@ -81,6 +86,41 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     }
     output::newline();
 
+    // Where the schema goes: printed (`--print`, `--output -`), the
+    // `--output` path, or by default the project's schema file
+    // (`prax/schema.prax`, which every other command reads; `schema.json`
+    // or `schema.sql` for the other formats). An existing file is
+    // overwritten only with `--force`, checked before the database is
+    // read.
+    let output_path = (!print).then(|| {
+        args.output.clone().map_or_else(
+            || match args.format {
+                OutputFormat::Prax => cwd.join(SCHEMA_FILE_PATH),
+                OutputFormat::Json => cwd.join("schema.json"),
+                OutputFormat::Sql => cwd.join("schema.sql"),
+            },
+            |path| cwd.join(path),
+        )
+    });
+    // The schema `prax init` wrote, unchanged, holds nothing of the user's:
+    // it is replaced without `--force`.
+    let untouched_template = |path: &Path| {
+        std::fs::read_to_string(path)
+            .is_ok_and(|content| crate::commands::init::is_untouched_init_schema(&content))
+    };
+    if let Some(path) = &output_path
+        && path.exists()
+        && !args.force
+        && !untouched_template(path)
+    {
+        let shown = path.strip_prefix(&cwd).unwrap_or(path);
+        return Err(CliError::Command(format!(
+            "{} already exists. Pass --force to overwrite it, --output <path> to write \
+             elsewhere, or --output - to print the schema. Nothing was written.",
+            shown.display()
+        )));
+    }
+
     // Build introspection options
     let options = IntrospectionOptions {
         schema: args.schema.clone(),
@@ -90,6 +130,7 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
         exclude_pattern: args.exclude.clone(),
         include_comments: args.comments,
         sample_size: args.sample_size,
+        ..Default::default()
     };
 
     // Introspect database. Dispatch matches the provider against the canonical
@@ -99,7 +140,7 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     // provider string that used to match loosely now errors as unsupported.
     output::step(1, 3, "Introspecting database...");
 
-    let (db_schema, catalog) = introspect_for_pull(
+    let (mut db_schema, catalog) = introspect_for_pull(
         &config,
         &database_url,
         &options,
@@ -107,18 +148,56 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     )
     .await?;
 
+    // Migration tracking tables (`_prax_migrations`, the legacy and backup
+    // ones) are prax's bookkeeping, not the project's: never pulled, nor
+    // listed.
+    let tracking = crate::commands::migrate::dev_introspection_config(&config);
+    db_schema
+        .tables
+        .retain(|t| tracking.should_include_table(&t.name));
+
     // Generate output
     output::step(2, 3, "Generating schema...");
     let schema_content = match args.format {
-        OutputFormat::Prax => match supported_timescale(catalog) {
-            Some(timescale) => format_as_prax_with(
-                &db_schema,
-                &config,
-                &["timescaledb"],
-                &crate::commands::timescale_pull::render_extras(&timescale),
-            ),
-            None => format_as_prax_with(&db_schema, &config, &[], &RenderExtras::default()),
-        },
+        OutputFormat::Prax => {
+            // The extensions the pulled objects need (a vector column, a
+            // trigram index), so the schema builds a fresh database.
+            let used = catalog
+                .as_ref()
+                .map(|c| c.used_extensions.clone())
+                .unwrap_or_default();
+            let (mut extensions, extras) = match supported_timescale(catalog) {
+                Some(timescale) => (
+                    vec!["timescaledb".to_string()],
+                    crate::commands::timescale_pull::render_extras(&timescale),
+                ),
+                None => (Vec::new(), RenderExtras::default()),
+            };
+            for name in used {
+                match extension_identifier(&name) {
+                    Some(declared) if !extensions.contains(&declared) => extensions.push(declared),
+                    Some(_) => {}
+                    None => warn(&format!(
+                        "The pulled schema uses extension \"{name}\", whose name a schema's \
+                         `extensions` cannot write; install it by hand before building a \
+                         database from the pulled schema."
+                    )),
+                }
+            }
+            let extensions: Vec<&str> = extensions.iter().map(String::as_str).collect();
+            // PostgreSQL's is the schema `migrate dev` diffs against, so it
+            // round-trips; the other providers' is `prax_query`'s.
+            if db_type == prax_query::sql::DatabaseType::PostgreSQL {
+                let (content, warnings) =
+                    format_postgres_as_prax_with(&db_schema, &config, &extensions, &extras)?;
+                for warning in &warnings {
+                    warn(warning);
+                }
+                content
+            } else {
+                format_as_prax_with(&db_schema, &config, &extensions, &extras)
+            }
+        }
         OutputFormat::Json => format_as_json(&db_schema)?,
         OutputFormat::Sql => format_as_sql(&db_schema, db_type),
     };
@@ -126,51 +205,97 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     // Output schema
     output::step(3, 3, "Writing output...");
 
-    if args.print {
-        output::newline();
-        output::section("Generated Schema");
-        println!("{}", schema_content);
-    } else {
-        let output_path = args.output.unwrap_or_else(|| {
-            let ext = match args.format {
-                OutputFormat::Prax => "prax",
-                OutputFormat::Json => "json",
-                OutputFormat::Sql => "sql",
-            };
-            cwd.join(format!("schema.{}", ext))
-        });
-
-        if output_path.exists() && !args.force {
-            warn(&format!("{} already exists!", output_path.display()));
-            if !output::confirm("Overwrite existing file?") {
-                output::newline();
-                output::info("Pull cancelled.");
-                return Ok(());
-            }
+    if let Some(output_path) = output_path {
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
-
         std::fs::write(&output_path, &schema_content)?;
 
         output::newline();
         success(&format!("Schema written to {}", output_path.display()));
+    } else {
+        // The schema alone on stdout, ending in one newline.
+        print!("{schema_content}");
+        if !schema_content.ends_with('\n') {
+            println!();
+        }
     }
 
+    // A PostgreSQL `.prax` pull writes a table with an unsupported name, or
+    // without a primary key, commented out: listed on its own, not as
+    // pulled.
+    let commented = matches!(args.format, OutputFormat::Prax)
+        && db_type == prax_query::sql::DatabaseType::PostgreSQL;
+    let (pulled, commented_out) = summary_tables(&db_schema, commented);
     output::newline();
     output::section("Summary");
-    output::kv("Tables", &db_schema.tables.len().to_string());
+    output::kv("Tables", &pulled.len().to_string());
+    if !commented_out.is_empty() {
+        output::kv("Tables commented out", &commented_out.len().to_string());
+    }
     output::kv("Enums", &db_schema.enums.len().to_string());
     output::kv("Views", &db_schema.views.len().to_string());
 
     // Show table names
-    if !db_schema.tables.is_empty() {
+    if !pulled.is_empty() {
         output::newline();
         output::section("Tables Introspected");
-        for table in &db_schema.tables {
-            output::list_item(&format!("{} ({} columns)", table.name, table.columns.len()));
+        for table in &pulled {
+            output::list_item(&pulled_table_line(&table.name, table.columns.len()));
+        }
+    }
+    if !commented_out.is_empty() {
+        output::newline();
+        output::section(
+            "Tables Commented Out (unsupported names or no primary key; migrations leave them \
+             alone)",
+        );
+        for name in &commented_out {
+            output::list_item(name);
         }
     }
 
     Ok(())
+}
+
+/// `db pull`'s summary line for a pulled table of `columns` columns.
+fn pulled_table_line(name: &str, columns: usize) -> String {
+    format!("{name} ({})", output::count(columns, "column", "columns"))
+}
+
+/// The tables `db pull`'s summary lists as pulled, and, when the output
+/// writes tables with unsupported names or without a primary key commented
+/// out (`commented`), the names of those, which are not pulled.
+fn summary_tables(
+    db: &prax_query::introspection::DatabaseSchema,
+    commented: bool,
+) -> (Vec<&prax_query::introspection::TableInfo>, Vec<&str>) {
+    if !commented {
+        return (db.tables.iter().collect(), Vec::new());
+    }
+    let (supported, _) = crate::commands::schema_from_db::split_unsupported_names(db);
+    let (pulled, out): (Vec<_>, Vec<_>) = db
+        .tables
+        .iter()
+        .partition(|t| supported.tables.iter().any(|s| s.name == t.name));
+    (pulled, out.into_iter().map(|t| t.name.as_str()).collect())
+}
+
+/// How a datasource's `extensions` writes installed extension `name`: as
+/// is when it is an identifier, else with `-` as `_` when that is an alias
+/// of it (`uuid-ossp` is `uuid_ossp`); `None` when it cannot be written.
+fn extension_identifier(name: &str) -> Option<String> {
+    let identifier = |s: &str| {
+        let mut chars = s.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    if identifier(name) {
+        return Some(name.to_string());
+    }
+    let alias = name.replace('-', "_");
+    (identifier(&alias) && prax_schema::ast::canonical_extension_name(&alias) == name)
+        .then_some(alias)
 }
 
 /// Introspect the database for `db pull`, reading the TimescaleDB catalog on
@@ -178,7 +303,8 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
 ///
 /// When the catalog cannot be read, warns and falls back to a plain
 /// introspection: the tables and views are still pulled, only their TimescaleDB
-/// state is not.
+/// state is not. A read that gave up behind a locked table
+/// ([`CliError::Locked`]) is not retried: it would wait on the lock again.
 async fn introspect_for_pull(
     config: &Config,
     database_url: &str,
@@ -197,6 +323,8 @@ async fn introspect_for_pull(
     }
     match introspect_database_with_catalog(provider, database_url, options, true).await {
         Ok(pulled) => Ok(pulled),
+        // A table stays locked: reading again would only wait again.
+        Err(e @ CliError::Locked(_)) => Err(e),
         Err(e) => {
             let schema = introspect_database(provider, database_url, options).await?;
             warn(&format!(
@@ -371,5 +499,67 @@ fn load_config(cwd: &Path) -> CliResult<Config> {
         Config::load(&config_path)
     } else {
         Ok(Config::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An installed extension is declared under a name the schema's
+    /// `extensions` can write and that names it: `uuid-ossp` as `uuid_ossp`.
+    #[test]
+    fn extensions_are_declared_as_identifiers() {
+        assert_eq!(extension_identifier("vector").as_deref(), Some("vector"));
+        assert_eq!(extension_identifier("pg_trgm").as_deref(), Some("pg_trgm"));
+        assert_eq!(
+            extension_identifier("uuid-ossp").as_deref(),
+            Some("uuid_ossp")
+        );
+        assert_eq!(extension_identifier("some-ext"), None);
+        assert_eq!(extension_identifier("_x"), None);
+    }
+
+    /// A pulled table's summary line counts its columns in the right
+    /// number: `1 column`, `3 columns`.
+    #[test]
+    fn a_pulled_tables_line_pluralises_its_columns() {
+        assert_eq!(pulled_table_line("tag", 1), "tag (1 column)");
+        assert_eq!(pulled_table_line("customer", 3), "customer (3 columns)");
+        assert_eq!(pulled_table_line("empty", 0), "empty (0 columns)");
+    }
+
+    /// A table written commented out (its name is unsupported, or it has
+    /// no primary key) is not counted as pulled: the summary lists it on
+    /// its own. Without commenting (JSON, SQL, other providers) every table
+    /// is pulled.
+    #[test]
+    fn commented_out_tables_are_not_counted_as_pulled() {
+        use prax_query::introspection::{DatabaseSchema, TableInfo};
+        let table = |name: &str| TableInfo {
+            name: name.to_string(),
+            primary_key: vec!["id".to_string()],
+            ..Default::default()
+        };
+        let keyless = TableInfo {
+            name: "log".to_string(),
+            ..Default::default()
+        };
+        let db = DatabaseSchema {
+            tables: vec![
+                table("customer"),
+                table("Order Line"),
+                table("item"),
+                keyless,
+            ],
+            ..Default::default()
+        };
+        let (pulled, commented) = summary_tables(&db, true);
+        let pulled: Vec<&str> = pulled.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(pulled, ["customer", "item"]);
+        assert_eq!(commented, ["Order Line", "log"]);
+        let (pulled, commented) = summary_tables(&db, false);
+        assert_eq!(pulled.len(), 4);
+        assert!(commented.is_empty());
     }
 }

@@ -155,13 +155,11 @@ const cargoTomlBin = `# Cargo.toml - Add seed binary
 name = "seed"
 path = "seed.rs"`;
 
-const migrateIntegration = `# v0.11: the migrate commands do NOT seed.
-#  - "prax migrate dev" without --create-only errors at the apply step
-#    ("not yet implemented") before any seeding would happen
-#  - "prax migrate dev --create-only" skips the seed step entirely
-#  - "prax migrate reset" always errors ("not yet implemented")
+const migrateIntegration = `# "prax migrate dev" runs the seed after applying a migration
+# (skip with --skip-seed; --create-only skips both apply and seed).
+# "prax migrate reset --seed" re-seeds after recreating the schema.
 
-# Seeding runs standalone:
+# Seeding also runs standalone:
 prax db seed`;
 
 const fileLocations = `# Prax looks for seed files in these locations (in order):
@@ -368,8 +366,9 @@ const specialFunctions = `# Special functions in JSON/TOML seed files:
       <section>
         <h2 class="text-2xl font-semibold mb-4">Migration Integration</h2>
         <p class="text-muted mb-4">
-          In v0.11, seeding runs standalone via <code class="text-primary-400">prax db seed</code> —
-          the migrate commands currently neither apply migrations nor seed:
+          Seeding runs standalone via <code class="text-primary-400">prax db seed</code>, after
+          <code class="text-primary-400">prax migrate dev</code>, and with
+          <code class="text-primary-400">prax migrate reset --seed</code>:
         </p>
         <CodeBlock code={migrateIntegration} lang="bash" />
       </section>

@@ -685,7 +685,7 @@ impl SqlTemplateCache {
     ///
     /// This is the fastest way to get cached SQL:
     /// - Hash lookup: ~5ns
-    /// - Returns Arc<SqlTemplate> (no allocation)
+    /// - Returns `Arc<SqlTemplate>` (no allocation)
     #[inline]
     pub fn get(&self, key: &str) -> Option<Arc<SqlTemplate>> {
         let hash = {

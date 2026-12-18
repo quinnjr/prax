@@ -266,7 +266,7 @@ fn format_generator(output: &mut String, generator: &prax_schema::ast::Generator
     output.push_str("}\n");
 }
 
-fn format_enum(output: &mut String, enum_def: &prax_schema::ast::Enum) {
+pub(crate) fn format_enum(output: &mut String, enum_def: &prax_schema::ast::Enum) {
     // Documentation
     if let Some(doc) = &enum_def.documentation {
         for line in doc.text.lines() {
@@ -294,10 +294,14 @@ fn format_enum(output: &mut String, enum_def: &prax_schema::ast::Enum) {
         output.push('\n');
     }
 
-    // Enum-level attributes
+    // Enum-level attributes, after a blank line, each on a line of its own
+    // (the closing brace too).
+    if !enum_def.attributes.is_empty() {
+        output.push('\n');
+    }
     for attr in &enum_def.attributes {
         output.push_str(&format!(
-            "\n    {}",
+            "    {}\n",
             format_attribute(attr, AttrLevel::Block)
         ));
     }
@@ -305,7 +309,7 @@ fn format_enum(output: &mut String, enum_def: &prax_schema::ast::Enum) {
     output.push_str("}\n");
 }
 
-fn format_model(output: &mut String, model: &prax_schema::ast::Model) {
+pub(crate) fn format_model(output: &mut String, model: &prax_schema::ast::Model) {
     // Documentation
     if let Some(doc) = &model.documentation {
         for line in doc.text.lines() {
@@ -369,7 +373,7 @@ fn format_model(output: &mut String, model: &prax_schema::ast::Model) {
     output.push_str("}\n");
 }
 
-fn format_view(output: &mut String, view: &prax_schema::ast::View) {
+pub(crate) fn format_view(output: &mut String, view: &prax_schema::ast::View) {
     // Documentation
     if let Some(doc) = &view.documentation {
         for line in doc.text.lines() {
@@ -399,12 +403,11 @@ fn format_view(output: &mut String, view: &prax_schema::ast::View) {
         let padded_name = format!("{:width$}", field.name(), width = max_name_len);
         let padded_type = format!("{:width$}", type_str, width = max_type_len);
 
-        output.push_str(&format!("    {} {}", padded_name, padded_type));
-
+        let mut line = format!("    {} {}", padded_name, padded_type);
         for attr in &field.attributes {
-            output.push_str(&format!(" {}", format_attribute(attr, AttrLevel::Field)));
+            line.push_str(&format!(" {}", format_attribute(attr, AttrLevel::Field)));
         }
-
+        output.push_str(line.trim_end());
         output.push('\n');
     }
 
@@ -551,8 +554,13 @@ fn format_attribute_value(value: &prax_schema::ast::AttributeValue) -> String {
     use prax_schema::ast::AttributeValue;
 
     match value {
-        AttributeValue::String(s) => format!("\"{}\"", s),
+        // Escaped as the grammar reads it back (`\"`, `\\`), so a value
+        // with a quote or a backslash survives a write and parse.
+        AttributeValue::String(s) => format!("\"{}\"", prax_schema::escape_prax_string(s)),
         AttributeValue::Int(i) => i.to_string(),
+        // A whole float keeps its point (`1.0`), or it would read back as
+        // an integer.
+        AttributeValue::Float(f) if f.is_finite() && f.fract() == 0.0 => format!("{f:.1}"),
         AttributeValue::Float(f) => f.to_string(),
         AttributeValue::Boolean(b) => b.to_string(),
         AttributeValue::Ident(id) => id.to_string(),

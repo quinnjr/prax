@@ -61,12 +61,14 @@ cargo prax generate
 # Or use the CLI directly
 prax generate`;
 
-const step5Code = `# Create a new migration (generates SQL only)
-prax migrate dev --name init --create-only
+const step5Code = `# Create a new migration and apply it (PostgreSQL)
+prax migrate dev --name init
 
-# Apply the generated SQL with your database tool, e.g.:
-# psql "$DATABASE_URL" -f prax/migrations/<timestamp>_init/migration.sql
-# (or mysql / sqlite3 for other backends)
+# Apply pending migrations on another database
+prax migrate deploy
+
+# For MySQL / SQLite: generate only, then apply up.sql with your database tool
+# prax migrate dev --name init --create-only
 
 # Then regenerate the Prax client
 prax generate`;
@@ -181,14 +183,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
           Run migrations
         </h2>
         <p class="text-muted mb-4">
-          Create a database migration and apply the generated SQL:
+          Create a database migration and apply it:
         </p>
         <CodeBlock code={step5Code} lang="bash" />
         <p class="text-muted mt-4 text-sm">
-          In v0.11 the CLI generates migration SQL but does not apply it — run the generated
-          file with your database's own tool (<code class="px-1 bg-surface-elevated rounded">psql</code>,
-          <code class="px-1 bg-surface-elevated rounded">mysql</code>, or
-          <code class="px-1 bg-surface-elevated rounded">sqlite3</code>).
+          On PostgreSQL the CLI applies migrations itself. For MySQL and SQLite it generates the
+          migration SQL (<code class="px-1 bg-surface-elevated rounded">up.sql</code>) with
+          <code class="px-1 bg-surface-elevated rounded">--create-only</code>; run that file with your
+          database's own tool.
         </p>
       </section>
 

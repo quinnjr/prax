@@ -101,7 +101,7 @@ const extensionsBasic = `// Enable PostgreSQL extensions in your datasource bloc
 // Note: Database URL is configured in prax.toml, not in the schema
 datasource db {
     provider   = "postgresql"
-    extensions = [pg_trgm, vector, uuid-ossp]
+    extensions = [pg_trgm, vector, uuid_ossp]  // uuid_ossp is uuid-ossp
 }`;
 
 const extensionsList = `// Common PostgreSQL extensions
@@ -110,7 +110,7 @@ datasource db {
     extensions = [
         pg_trgm,      // Trigram similarity for fuzzy text search
         vector,       // pgvector for AI/ML embeddings
-        uuid-ossp,    // UUID generation functions
+        uuid_ossp,    // uuid-ossp: UUID generation functions (write - as _)
         pgcrypto,     // Cryptographic functions
         postgis,      // Geographic objects and spatial queries
         hstore,       // Key-value store
@@ -135,10 +135,8 @@ CREATE EXTENSION IF NOT EXISTS "pg_trgm";
 CREATE EXTENSION IF NOT EXISTS "vector";
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
 
--- Down migration (rollback)
-DROP EXTENSION IF EXISTS "uuid-ossp" CASCADE;
-DROP EXTENSION IF EXISTS "vector" CASCADE;
-DROP EXTENSION IF EXISTS "pg_trgm" CASCADE;`;
+-- Down migration (rollback): extensions are never dropped, since other
+-- objects may use them; the down migration only undoes the rest.`;
 
 // ============================================================
 // VECTOR TYPES
@@ -157,7 +155,7 @@ model Document {
 
     // Dense vector - most common for embeddings
     // Dimension matches your embedding model output
-    embedding Vector(1536)  // OpenAI text-embedding-ada-002
+    embedding Vector @dim(1536)  // OpenAI text-embedding-ada-002
 }
 
 model ImageFeatures {
@@ -165,27 +163,27 @@ model ImageFeatures {
     imageUrl  String
 
     // Different embedding dimensions for different models
-    clip      Vector(512)    // CLIP ViT-B/32
-    resnet    Vector(2048)   // ResNet-50 features
+    clip      Vector @dim(512)    // CLIP ViT-B/32
+    resnet    Vector @dim(2048)   // ResNet-50 features
 }
 
 model EfficientEmbeddings {
     id        Int              @id @auto
 
     // Half-precision vector - 50% storage savings
-    halfVec   HalfVector(768)  // BERT-base dimension
+    halfVec   HalfVector @dim(768)  // BERT-base dimension
 
     // Sparse vector - for sparse embeddings (SPLADE, BM25)
-    sparse    SparseVector(30000)
+    sparse    SparseVector @dim(30000)
 
     // Binary vector - for quantized/hashed embeddings
     binary    Bit(256)
 }`;
 
 const vectorTypesTable = [
-  { type: 'Vector(dim)', rust: 'Vec<f32>', storage: '4 bytes × dim', use: 'Dense embeddings (OpenAI, Cohere, etc.)' },
-  { type: 'HalfVector(dim)', rust: 'Vec<f32>', storage: '2 bytes × dim', use: '50% smaller, slight precision loss' },
-  { type: 'SparseVector(dim)', rust: 'Vec<(u32, f32)>', storage: 'Variable', use: 'Sparse embeddings (SPLADE, learned sparse)' },
+  { type: 'Vector @dim(n)', rust: 'Vec<f32>', storage: '4 bytes × dim', use: 'Dense embeddings (OpenAI, Cohere, etc.)' },
+  { type: 'HalfVector @dim(n)', rust: 'Vec<f32>', storage: '2 bytes × dim', use: '50% smaller, slight precision loss' },
+  { type: 'SparseVector @dim(n)', rust: 'Vec<(u32, f32)>', storage: 'Variable', use: 'Sparse embeddings (SPLADE, learned sparse)' },
   { type: 'Bit(dim)', rust: 'Vec<u8>', storage: '⌈dim/8⌉ bytes', use: 'Binary quantization, LSH' },
 ];
 
@@ -197,7 +195,7 @@ const vectorIndexHnsw = `// HNSW Index - Hierarchical Navigable Small World
 // Best for: Most use cases, excellent recall
 model Document {
     id        Int          @id @auto
-    embedding Vector(1536)
+    embedding Vector @dim(1536)
 
     // Basic HNSW index with cosine distance
     @@index([embedding], type: Hnsw, ops: Cosine)
@@ -205,7 +203,7 @@ model Document {
 
 model HighQualitySearch {
     id        Int          @id @auto
-    embedding Vector(768)
+    embedding Vector @dim(768)
 
     // HNSW with tuned parameters for better recall
     @@index([embedding], type: Hnsw, ops: Cosine, m: 32, ef_construction: 128)
@@ -217,7 +215,7 @@ const vectorIndexIvfflat = `// IVFFlat Index - Inverted File with Flat quantizat
 // Best for: Large datasets, faster index builds
 model LargeDataset {
     id        Int          @id @auto
-    embedding Vector(1536)
+    embedding Vector @dim(1536)
 
     // IVFFlat with 100 lists (good for ~100k-1M vectors)
     @@index([embedding], type: IvfFlat, ops: L2, lists: 100)
@@ -226,7 +224,7 @@ model LargeDataset {
 
 model VeryLargeDataset {
     id        Int          @id @auto
-    embedding Vector(768)
+    embedding Vector @dim(768)
 
     // More lists for larger datasets (10M+ vectors)
     @@index([embedding], type: IvfFlat, ops: Cosine, lists: 1000)
@@ -291,42 +289,42 @@ const vectorBestPractices = `// ✅ Best Practices for Vector Search
 
 // 1. Choose the right index type
 model SmallDataset {       // < 100k vectors
-    embedding Vector(1536)
+    embedding Vector @dim(1536)
     @@index([embedding], type: Hnsw, ops: Cosine)  // HNSW for best recall
 }
 
 model LargeDataset {       // > 1M vectors
-    embedding Vector(1536)
+    embedding Vector @dim(1536)
     @@index([embedding], type: IvfFlat, ops: Cosine, lists: 1000)  // IVFFlat for efficiency
 }
 
 // 2. Match distance metric to your embeddings
 model TextEmbeddings {
-    embedding Vector(1536)  // OpenAI embeddings are normalized
+    embedding Vector @dim(1536)  // OpenAI embeddings are normalized
     @@index([embedding], type: Hnsw, ops: Cosine)  // Use Cosine for normalized
 }
 
 model ImageFeatures {
-    features Vector(2048)   // ResNet features are NOT normalized
+    features Vector @dim(2048)   // ResNet features are NOT normalized
     @@index([features], type: Hnsw, ops: L2)  // Use L2 for unnormalized
 }
 
 // 3. Tune HNSW parameters based on your needs
 model HighRecall {
-    embedding Vector(768)
+    embedding Vector @dim(768)
     // Higher m and ef_construction = better recall, more resources
     @@index([embedding], type: Hnsw, ops: Cosine, m: 48, ef_construction: 200)
 }
 
 model BalancedPerformance {
-    embedding Vector(768)
+    embedding Vector @dim(768)
     // Default-ish values for balanced performance
     @@index([embedding], type: Hnsw, ops: Cosine, m: 16, ef_construction: 64)
 }
 
 // 4. Use HalfVector for storage efficiency (slight precision loss)
 model StorageOptimized {
-    embedding HalfVector(1536)  // Half the storage of Vector
+    embedding HalfVector @dim(1536)  // Half the storage of Vector
     @@index([embedding], type: Hnsw, ops: Cosine)
 }
 
@@ -335,7 +333,7 @@ model HybridSearch {
     id        Int          @id @auto
     title     String
     content   String
-    embedding Vector(1536)
+    embedding Vector @dim(1536)
 
     // Vector index for semantic search
     @@index([embedding], type: Hnsw, ops: Cosine)
@@ -549,7 +547,13 @@ SET hnsw.ef_search = 100;  -- Higher = better recall, slower`;
 
         <h3 class="text-xl font-medium mb-3 mt-8">Generated Migration</h3>
         <p class="text-muted mb-4">
-          Prax generates <code>CREATE EXTENSION</code> statements at the beginning of migrations:
+          Prax generates <code>CREATE EXTENSION</code> statements at the beginning of migrations. The
+          migration files, not the development database, decide: <code>prax migrate dev</code> writes
+          <code>CREATE EXTENSION IF NOT EXISTS</code> (with the declared <code>schema</code> and
+          <code>version</code>) for every declared extension that no existing migration file creates, even
+          when the development database already has it installed. A fresh database, or one
+          <code>prax migrate reset</code> emptied, then gets every extension from the files alone. An
+          extension an earlier migration creates is not created again.
         </p>
         <CodeBlock code={extensionsMigration} lang="sql" />
       </section>

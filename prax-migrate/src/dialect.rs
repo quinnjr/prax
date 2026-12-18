@@ -81,13 +81,18 @@ impl SqlDialect {
 
     /// Dispatch a diff to the matching vendor generator.
     fn generate_with(backend: SqlBackend, diff: &SchemaDiff) -> MigrationSql {
-        match backend {
+        let mut migration = match backend {
             SqlBackend::Postgres => PostgresSqlGenerator.generate(diff),
             SqlBackend::MySql => MySqlGenerator.generate(diff),
             SqlBackend::Sqlite => SqliteGenerator.generate(diff),
             SqlBackend::Mssql => MssqlGenerator.generate(diff),
             SqlBackend::DuckDb => DuckDbSqlGenerator.generate(diff),
-        }
+        };
+        // The differ's own warnings come first.
+        let mut warnings = diff.warnings.clone();
+        warnings.append(&mut migration.warnings);
+        migration.warnings = warnings;
+        migration
     }
 }
 
@@ -136,6 +141,7 @@ mod tests {
                 generated: None,
             }],
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),

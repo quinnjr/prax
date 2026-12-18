@@ -118,7 +118,8 @@
 //! - **Checksum Mismatches**: When a migration is modified after being applied
 //! - **Skipped Migrations**: Intentionally skip migrations (e.g., legacy tables)
 //! - **Baseline Migrations**: Mark migrations as applied without running them
-//! - **Renamed Migrations**: Map old migration IDs to new ones
+//! - **Renamed Migrations**: Map a migration directory's id to the id the
+//!   history recorded it under
 //! - **Conflict Resolution**: Handle conflicts between migrations
 //!
 //! ```rust,ignore
@@ -132,25 +133,27 @@
 //!     "old_checksum",
 //!     "new_checksum",
 //!     "Fixed column type",
-//! ));
+//! ))?;
 //!
 //! // Skip a migration
 //! resolutions.add(Resolution::skip(
 //!     "20240102_legacy_table",
 //!     "Already exists in production",
-//! ));
+//! ))?;
 //!
 //! // Mark as baseline (applied without running)
 //! resolutions.add(Resolution::baseline(
 //!     "20240103_initial",
 //!     "Database was imported from backup",
-//! ));
+//! ))?;
 //!
 //! // Save to file
 //! resolutions.save("migrations/resolutions.toml").await?;
 //! ```
 
+pub mod adopt;
 pub mod bootstrap;
+pub mod canonical;
 pub mod cql;
 pub mod dialect;
 pub mod diff;
@@ -158,18 +161,26 @@ pub mod engine;
 pub mod error;
 pub mod event;
 pub mod event_store;
+pub mod executor;
 pub mod file;
 pub mod history;
 pub mod introspect;
+#[cfg(feature = "postgres")]
+pub mod postgres;
 pub mod procedure;
 pub mod resolution;
+pub mod retry;
 pub mod shadow;
 pub mod sql;
 pub mod state;
+pub mod step;
 pub mod timescale;
+mod txscan;
 
 // Re-exports
-pub use bootstrap::Bootstrap;
+pub use adopt::AdoptionConfig;
+pub use bootstrap::{Bootstrap, TrackingTableShape, backup_table as v1_backup_table};
+pub use canonical::{CanonicalForms, CanonicalKind, CanonicalRequest, canonical_requests};
 pub use cql::{
     ClusteringKey, ClusteringOrder, CompactionStrategy, CqlDialect, CqlFieldAlterDiff,
     CqlFieldDiff, CqlIndexDiff, CqlIndexType, CqlMigrationGenerator, CqlSchemaDiff,
@@ -178,17 +189,22 @@ pub use cql::{
 };
 pub use dialect::{MigrationDialect, SqlBackend, SqlDialect};
 pub use diff::{
-    EnumAlterDiff, EnumDiff, ExtensionDiff, FieldAlterDiff, FieldDiff, ForeignKeyDiff, IndexDiff,
-    ModelAlterDiff, ModelDiff, SchemaDiff, SchemaDiffer, UniqueConstraint, ViewDiff,
+    Deferrability, EnumAlterDiff, EnumDiff, ExtensionDiff, FieldAlterDiff, FieldDiff,
+    ForeignKeyDiff, ForeignKeyRename, IndexChange, IndexDiff, ModelAlterDiff, ModelDiff,
+    PrimaryKeyChange, PrimaryKeyDiff, SchemaDiff, SchemaDiffer, UniqueConstraint, ViewDefinition,
+    ViewDependency, ViewDiff, ViewReach, extensions_created_by, foreign_keys_of,
+    identifier_length_problems, index_name_conflicts, name_conflicts, namespace_conflicts,
+    relation_reference_problems, sequence_name_warnings,
 };
 pub use engine::{
     DevResult, MigrationConfig, MigrationEngine, MigrationPlan, MigrationResult, MigrationStatus,
-    RollbackResult,
+    ModifiedMigration, PartlyApplied, RollbackResult,
 };
-pub use error::{MigrateResult, MigrationError};
+pub use error::{MigrateResult, MigrationError, is_session_ended_sqlstate, is_transient_sqlstate};
 pub use event::{EventData, EventType, MigrationEvent};
 pub use event_store::{InMemoryEventStore, MigrationEventStore};
-pub use file::{MigrationFile, MigrationFileManager};
+pub use executor::MigrationExecutor;
+pub use file::{MigrationFile, MigrationFileManager, normalize_migration_id};
 pub use history::{MigrationHistoryRepository, MigrationLock, MigrationRecord};
 pub use introspect::{
     ColumnInfo, ConstraintInfo, EnumInfo, IndexInfo, IntrospectionConfig, IntrospectionResult,
@@ -244,6 +260,10 @@ pub use resolution::{
     ConflictStrategy, Resolution, ResolutionAction, ResolutionBuilder, ResolutionConfig,
     ResolutionCounts, ResolutionWarning,
 };
+pub use retry::{
+    LOCK_RETRIES_ENV, LOCK_TIMEOUT_ENV, LockRetryPolicy, MAX_LOCK_TIMEOUT_MS,
+    is_retryable_sql_state, is_valid_lock_timeout_ms,
+};
 pub use shadow::{
     FieldDrift, IndexDrift, SchemaDrift, ShadowConfig, ShadowDatabase, ShadowDatabaseManager,
     ShadowDiffResult, ShadowState, detect_drift,
@@ -253,6 +273,7 @@ pub use sql::{
     SqliteGenerator,
 };
 pub use state::MigrationState;
+pub use step::{LegacyObject, MigrationStep};
 pub use timescale::{
     AggregateSetChange, CatalogRows, TimescaleCatalog, TimescaleChange, TimescaleChangeKind,
     TimescaleDiff,

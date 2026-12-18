@@ -62,7 +62,7 @@ model Post {
     status    Status   @default(DRAFT)
     author    User     @relation(fields: [authorId], references: [id])
     authorId  Int      @map("author_id")
-    tags      Tag[]
+    tags      PostTag[]
     createdAt DateTime @default(now())
 
     @@index([authorId, status])
@@ -78,11 +78,22 @@ model Profile {
     user   User    @relation(fields: [userId], references: [id])
 }
 
-/// Tags for posts (many-to-many)
+/// Tags for posts (many-to-many with Post, through PostTag)
 model Tag {
-    id    Int    @id @auto
-    name  String @unique
-    posts Post[]
+    id    Int       @id @auto
+    name  String    @unique
+    posts PostTag[]
+}
+
+/// Which tags a post has: the explicit join model of Post and Tag
+model PostTag {
+    post   Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+    postId Int
+    tag    Tag  @relation(fields: [tagId], references: [id], onDelete: Cascade)
+    tagId  Int
+
+    @@id([postId, tagId])
+    @@index([tagId])
 }
 
 // =============================================================================
@@ -139,12 +150,12 @@ edit prax/schema.prax
 # 2. Generate the Rust client
 prax generate
 
-# 3. Create a migration (SQL only — the CLI does not apply it in v0.11)
-prax migrate dev --name init --create-only
+# 3. Create a migration and apply it (PostgreSQL)
+prax migrate dev --name init
 
-# 4. Apply the generated SQL with your database tool
-psql "$DATABASE_URL" -f prax/migrations/<timestamp>_init/migration.sql
-# (or mysql / sqlite3 for other backends)
+# 4. Later, apply pending migrations elsewhere
+prax migrate deploy
+# (for MySQL / SQLite use --create-only and apply up.sql with your database tool)
 
 # 5. Use in your Rust code
 use generated::*;`;
@@ -338,14 +349,14 @@ use generated::*;`;
             <div class="w-8 h-8 rounded-full bg-primary-500 text-white flex items-center justify-center flex-shrink-0 font-bold">3</div>
             <div>
               <h4 class="font-semibold mb-1">Create Migration</h4>
-              <p class="text-muted text-sm">Run <code class="px-1 bg-surface-elevated rounded">prax migrate dev --create-only</code> to generate SQL migration files</p>
+              <p class="text-muted text-sm">Run <code class="px-1 bg-surface-elevated rounded">prax migrate dev</code> to generate (and apply) SQL migration files</p>
             </div>
           </div>
           <div class="flex items-start gap-4 p-4 rounded-xl bg-surface border border-border">
             <div class="w-8 h-8 rounded-full bg-primary-500 text-white flex items-center justify-center flex-shrink-0 font-bold">4</div>
             <div>
               <h4 class="font-semibold mb-1">Apply</h4>
-              <p class="text-muted text-sm">Apply the generated SQL with your database tool (psql, mysql, sqlite3) — <code class="px-1 bg-surface-elevated rounded">prax migrate deploy</code> is not yet implemented</p>
+              <p class="text-muted text-sm">Run <code class="px-1 bg-surface-elevated rounded">prax migrate deploy</code> to apply pending migrations (PostgreSQL); for other databases apply the generated SQL with your database tool</p>
             </div>
           </div>
         </div>

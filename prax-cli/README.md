@@ -78,7 +78,8 @@ prax migrate reset
 ### Direct Database Operations
 
 ```bash
-# Push schema to database (creates tables without migrations)
+# Push schema to database without migrations: not yet available
+# (use `prax migrate dev`)
 prax db push
 
 # Pull schema from existing database
@@ -137,7 +138,38 @@ plugins = ["serde", "graphql"]
 
 ## Environment Variables
 
-- `DATABASE_URL`: Database connection URL (overrides config file)
+- `DATABASE_URL`: Database connection URL. `prax init` writes
+  `url = "${DATABASE_URL}"` in `prax.toml` and the URL given with
+  `prax init -u <url>` in `.env` (adding `.env` to `.gitignore`), so the URL
+  and its password never land in `prax.toml`.
+
+Which URL the CLI uses:
+
+1. `[database] url` in `prax.toml`, when set. Each `${VAR}` in it (also
+   written `${env('VAR')}`) is replaced from the environment, else from
+   `.env` in the project root; a variable set in neither is an error naming
+   it. A literal URL here beats `DATABASE_URL`.
+2. Otherwise `DATABASE_URL`, from the environment, else from `.env`.
+
+The CLI reads `.env` without changing its environment, so a variable the
+environment already sets always wins over `.env`. A `[database] url` that
+references a variable set nowhere is a configuration error; only a project
+with no `url` and no `DATABASE_URL` has no database (`migrate dev` then
+writes a migration for a new database).
+
+`.env` follows the usual dotenv rules: a value in single quotes is taken
+literally, while an unquoted or double-quoted value expands `$VAR` and
+`${VAR}` (an unset one becomes empty) and treats `\` as an escape. Quote a
+URL whose password holds `$`, `\`, `'`, `"`, `#` or a space:
+
+```dotenv
+DATABASE_URL='postgres://app:pa$$w0rd@localhost:5432/app'
+# A password with a single quote: double quotes, escaping \ " and $
+DATABASE_URL="postgres://app:it's\$ecret@localhost:5432/app"
+```
+
+`prax init -u <url>` writes the URL quoted this way. A `.env` line that does
+not parse is reported with its file and line (and not read).
 - `PRAX_SCHEMA`: Path to schema file (overrides config file)
 - `PRAX_OUTPUT`: Output directory for generated code
 
@@ -146,11 +178,18 @@ plugins = ["serde", "graphql"]
 | Code | Meaning |
 |------|---------|
 | 0    | Success |
-| 1    | General error |
-| 2    | Configuration error |
-| 3    | Schema validation error |
-| 4    | Database connection error |
-| 5    | Migration error |
+| 1    | General error, including a read of the database that gave up behind another session's lock on a table (`migrate dev`/`diff` and `db pull` name the table; nothing was written, run the command again once the lock is released) |
+| 2    | Configuration error (`prax.toml`, `.env`, an unset `${VAR}`) |
+| 3    | Schema validation error (the schema does not parse or validate) |
+| 4    | Database connection error (no server answered, or it refused the connection: wrong password, missing database, too many connections) |
+| 5    | Migration error (a failed or refused migration, a modified applied migration, a connection lost part-way, `migrate dev` finding only changes that need `--allow-destructive`; `migrate status` also exits 5 for an applied migration whose directory is missing and for a partly applied migration) |
+
+A migration is **partly applied** when a run failed at a step after its first: the steps before the failed one stay committed. `prax migrate deploy` (and `prax migrate dev`, which applies pending migrations first) fails with exit code 5 and says how to recover (when its directory is gone too: deploy cannot finish it, so it applies nothing until the directory is restored or the migration is resolved); `prax migrate status` lists it as `◐ Partly applied (step N of M failed)` (on a row of its own when its directory is gone) and exits 5; `prax migrate rollback` refuses to run, because it would undo an earlier migration underneath it. Recover it either way:
+
+- fix the failing step and run `prax migrate deploy`, which resumes at that step and finishes the migration; or
+- revert the steps it applied by hand and run `prax migrate resolve <migration> --rolled-back`.
+
+An applied migration whose directory is missing (and not acknowledged with `prax migrate resolve <id> --removed`) fails `prax migrate status` with exit code 5, but `prax migrate deploy` and `prax migrate dev` only warn about it: they apply what is pending and exit 0. Gate a pipeline on `prax migrate status`, not on deploy's exit code, to catch it.
 
 ## License
 

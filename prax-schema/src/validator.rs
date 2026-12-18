@@ -342,6 +342,22 @@ impl Validator {
                         ),
                     });
                 }
+                // When PostgreSQL checks the foreign key: `Deferred`
+                // (`DEFERRABLE INITIALLY DEFERRED`) or `Immediate`
+                // (`DEFERRABLE INITIALLY IMMEDIATE`).
+                if let Some(value) = attr.get_arg("deferrable")
+                    && !matches!(value, AttributeValue::Ident(v)
+                        if v.as_str() == "Deferred" || v.as_str() == "Immediate")
+                {
+                    self.errors.push(SchemaError::InvalidAttribute {
+                        attribute: "relation".to_string(),
+                        message: format!(
+                            "@relation on '{}.{}': deferrable must be Deferred or Immediate",
+                            model_name,
+                            field.name()
+                        ),
+                    });
+                }
             }
             "updated_at" => {
                 // @updated_at should only be on DateTime
@@ -386,6 +402,28 @@ impl Validator {
         model_name: &str,
         schema: &Schema,
     ) {
+        // A list's default is a list of its element type: check each element
+        // as a default of the element.
+        if field.is_list() {
+            // `[A, B]` and `[true, false]` (bare words) parse as a field
+            // reference list; `list_items` reads them as values.
+            if let Some(items) = value.list_items() {
+                let mut element = field.clone();
+                element.modifier = TypeModifier::Required;
+                for item in &items {
+                    self.validate_default_value(item, &element, model_name, schema);
+                }
+                return;
+            }
+            if !matches!(value, AttributeValue::Function(_, _)) {
+                self.errors.push(SchemaError::invalid_field(
+                    model_name,
+                    field.name(),
+                    "the default of a list field must be a list, e.g. `@default([])`".to_string(),
+                ));
+                return;
+            }
+        }
         match (&field.field_type, value) {
             // Functions are generally allowed (now(), uuid(), etc.)
             (_, AttributeValue::Function(_, _)) => {}
@@ -415,6 +453,19 @@ impl Validator {
 
             // Boolean fields should have boolean defaults
             (FieldType::Scalar(ScalarType::Boolean), AttributeValue::Boolean(_)) => {}
+
+            // Date/time, UUID and bytes literals are written as strings
+            // (`"2024-01-01T00:00:00Z"`, `"00000000-..."`, `""`).
+            (
+                FieldType::Scalar(
+                    ScalarType::DateTime
+                    | ScalarType::Date
+                    | ScalarType::Time
+                    | ScalarType::Uuid
+                    | ScalarType::Bytes,
+                ),
+                AttributeValue::String(_),
+            ) => {}
 
             // Enum fields should have ident defaults matching a variant
             (FieldType::Enum(enum_name), AttributeValue::Ident(variant)) => {
@@ -621,6 +672,37 @@ impl Validator {
         // Validate field types
         for field in v.fields.values() {
             self.validate_field(field, v.name(), schema);
+        }
+
+        // A materialized view's indexes, on its fields.
+        for attr in v
+            .attributes
+            .iter()
+            .filter(|a| a.is("index") || a.is("unique"))
+        {
+            if !v.is_materialized() {
+                self.errors.push(SchemaError::invalid_model(
+                    v.name(),
+                    format!(
+                        "@@{} needs @@materialized: only a materialized view has indexes",
+                        attr.name()
+                    ),
+                ));
+            }
+            if let Some(AttributeValue::FieldRefList(fields)) = attr.first_arg() {
+                for field_name in fields {
+                    if !v.fields.contains_key(field_name.as_str()) {
+                        self.errors.push(SchemaError::invalid_model(
+                            v.name(),
+                            format!(
+                                "@@{} references non-existent field '{}'",
+                                attr.name(),
+                                field_name
+                            ),
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -1011,6 +1093,39 @@ mod tests {
         assert_eq!(schema.models.len(), 1);
     }
 
+    /// A materialized view takes `@@index`/`@@unique` on its fields; a
+    /// plain view has no indexes, and a field that is not the view's is
+    /// an error.
+    #[test]
+    fn test_validate_view_indexes() {
+        let view = |materialized: &str, index: &str| {
+            format!(
+                "view Stats {{\n  id Int @unique\n  total Int\n{materialized}{index}  \
+                 @@sql(\"SELECT 1 AS id, 2 AS total\")\n}}\n"
+            )
+        };
+        let indexes = "  @@index([total])\n  @@unique([id], map: \"stats_id\")\n";
+        validate_schema(&view("  @@materialized\n", indexes)).unwrap();
+        let errors = |src: &str| match validate_schema(src) {
+            Err(SchemaError::ValidationFailed { errors, .. }) => errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+            other => panic!("{other:?}"),
+        };
+        let plain = errors(&view("", indexes));
+        assert!(
+            plain.contains("@@index needs @@materialized: only a materialized view has indexes"),
+            "{plain}"
+        );
+        let unknown = errors(&view("  @@materialized\n", "  @@index([count])\n"));
+        assert!(
+            unknown.contains("@@index references non-existent field 'count'"),
+            "{unknown}"
+        );
+    }
+
     #[test]
     fn test_validate_model_missing_id() {
         let result = validate_schema(
@@ -1107,6 +1222,100 @@ mod tests {
             .get("role")
             .unwrap();
         assert_eq!(role.field_type, FieldType::Enum("Role".into()));
+    }
+
+    /// `@relation(deferrable: ...)` is `Deferred` or `Immediate`.
+    #[test]
+    fn relation_deferrable_takes_deferred_or_immediate() {
+        let src = |value: &str| {
+            format!(
+                "model Org {{\n id Int @id\n members Member[]\n}}\n\
+                 model Member {{\n id Int @id\n orgId Int\n \
+                 org Org @relation(fields: [orgId], references: [id], deferrable: {value})\n}}\n"
+            )
+        };
+        for good in ["Deferred", "Immediate"] {
+            validate_schema(&src(good)).unwrap();
+        }
+        for bad in ["Later", "\"Deferred\"", "true"] {
+            let err = validate_schema(&src(bad)).unwrap_err().to_string();
+            assert!(err.contains("validation"), "{bad}: {err}");
+        }
+    }
+
+    /// A list field's default is a list of its element type (the docs'
+    /// `tags String[] @default([])`).
+    #[test]
+    fn test_validate_list_defaults() {
+        validate_schema(
+            r#"
+            enum Role {
+                User
+                Admin
+            }
+
+            model Post {
+                id    Int      @id @auto
+                tags  String[] @default([])
+                more  String[] @default(["a", "b"])
+                nums  Int[]    @default([1, 2])
+                roles Role[]   @default([User])
+            }
+        "#,
+        )
+        .unwrap();
+        for bad in [
+            "tags String[] @default([1])",
+            "tags String[] @default(\"a\")",
+            "tags String @default([])",
+            "roles Role[] @default([Nope])",
+        ] {
+            let src =
+                format!("enum Role {{\n User\n}}\nmodel Post {{\n id Int @id @auto\n {bad}\n}}\n");
+            assert!(validate_schema(&src).is_err(), "{bad}");
+        }
+    }
+
+    /// Every list element type takes a list default of its own literals:
+    /// `[true, false]` (which parses as bare identifiers) is a Boolean list.
+    #[test]
+    fn test_validate_list_defaults_of_every_element_type() {
+        validate_schema(
+            r#"
+            enum Role {
+                User
+                Admin
+            }
+
+            model Post {
+                id     Int        @id @auto
+                flags  Boolean[]  @default([true, false])
+                flag1  Boolean[]  @default([false])
+                big    BigInt[]   @default([1, 2])
+                dec    Decimal[]  @default([1.5, 2])
+                times  DateTime[] @default(["2024-01-01T00:00:00Z"])
+                docs   Json[]     @default(["{}", "[]"])
+                blobs  Bytes[]    @default([""])
+                ids    Uuid[]     @default(["00000000-0000-0000-0000-000000000000"])
+                floats Float[]    @default([1, 2.5])
+                roles  Role[]     @default([User, Admin])
+                empty  Boolean[]  @default([])
+            }
+        "#,
+        )
+        .unwrap();
+        for bad in [
+            "flags Boolean[] @default([1])",
+            "flags Boolean[] @default([\"true\"])",
+            "flags Boolean[] @default([yes])",
+            "big BigInt[] @default([1.5])",
+            "times DateTime[] @default([1])",
+            "roles Role[] @default([true])",
+        ] {
+            let src =
+                format!("enum Role {{\n User\n}}\nmodel Post {{\n id Int @id @auto\n {bad}\n}}\n");
+            assert!(validate_schema(&src).is_err(), "{bad}");
+        }
     }
 
     #[test]

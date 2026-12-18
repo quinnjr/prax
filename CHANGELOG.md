@@ -7,6 +7,1201 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- **migrate/cli**: `migrate dev` drops an index of a materialized view the
+  schema does not declare (one it stopped declaring, or one made by hand,
+  such as the unique index `REFRESH MATERIALIZED VIEW CONCURRENTLY` needs)
+  only with `--allow-destructive`, as it does a table: without it the drop
+  is listed as skipped (exit 5 when nothing else changed). `SchemaDiff`
+  gains `drop_view_indexes` (a materialized view's indexes to drop, apart
+  from `drop_indexes`).
+- **migrate**: `SchemaDiff` gains `record_views` (views whose record
+  alone is written again), `CanonicalKind` gains `View`, and
+  `SchemaDiffer::with_view_definitions` takes the database's definitions
+  (`ViewDefinition`); `prax_query::introspection::ViewInfo` gains `viewdef`.
+- **migrate**: `ViewDiff` gains `reached_by` (`ViewReach`: the changes
+  reaching a view recreated only because of them) and `previous` (the
+  view as the database has it, which the down recreates).
+- **migrate**: widening an integer column (`SMALLINT` -> `INTEGER` ->
+  `BIGINT`) is reversible: its down narrows it back (failing, rather than
+  losing a value, when one no longer fits), so such a migration now gets a
+  `down.sql`.
+- **migrate**: `ViewDiff` gains `indexes` and `lost_indexes`;
+  `prax_query::introspection::ViewInfo` gains `indexes`, and PostgreSQL
+  introspection fills `columns` (from `pg_attribute`).
+- **migrate**: `SchemaDiff` gains `view_dependencies`
+  (`ViewDependency`, from `SchemaDiffer::with_view_dependencies`); the
+  PostgreSQL generator drops views without `CASCADE`.
+  `prax_query::introspection::ViewInfo` gains `dependencies`
+  (`ViewDependencyInfo`).
+- **migrate**: `ViewDiff` derives `Default` and gains `index_changes`
+  (the index changes of a materialized view kept in place,
+  `ViewDiff::keep`);
+  `prax_migrate::sql::view_record`/`parse_view_record` are
+  `view_comment`/`parse_view_comment` (`ViewComment`), the record format
+  `prax:view:v2` (`prax:view:v1` records are still read).
+  `prax_query::introspection::ViewInfo` gains `comment`.
+- **migrate**: `EnumAlterDiff` gains `rename_values` (and `Default`);
+  `EnumDiff` and `EnumAlterDiff` values are the values the database stores
+  (a variant's `@map`, else its name), not the variants' names.
+- **migrate**: `Deferrability::Immediate` renders `DEFERRABLE INITIALLY
+  IMMEDIATE` (the same constraint PostgreSQL made of `DEFERRABLE`).
+- **migrate/cli**: `prax validate`, `prax migrate dev`/`diff` and
+  `SchemaDiffer::diff` reject a schema whose objects share a name in one
+  namespace (see Fixed); a schema PostgreSQL would have refused is now a
+  schema error (exit 3) before anything is written.
+- **cli**: `prax db pull` writes `prax/schema.prax` by default (was
+  `./schema.prax`), and refuses to overwrite an existing output file unless
+  `--force` is given (it used to ask), except the schema `prax init` wrote,
+  unchanged; `--output -` prints the schema.
+- **migrate**: `ModelAlterDiff` gains `alter_foreign_keys` (a foreign key
+  whose only change is its deferrability); `SchemaError::SyntaxError`'s
+  message (now part of its `Display`) names the line and column.
+- **query/cli**: `prax_query::introspection::camel_case` lowercases a
+  leading acronym as a word (`HTTPCode` is `httpCode`, `ID` is `id`; it
+  was `hTTPCode`, `iD`), so `prax db pull` names such fields differently.
+- **migrate**: `MigrationStatus` gains `partly_applied`
+  (`PartlyApplied`: migrations a failed deploy applied part of).
+- **query/migrate**: `prax_query::introspection::pascal_case` and
+  `prax_migrate::introspect::to_pascal_case` split words on every character
+  an identifier cannot hold (not only `_`) and prefix a leading digit with
+  `V`: `Order Line` is `OrderLine`, `1099-forms` is `V1099Forms`.
+- **cli**: `migrate dev` writes enum values added and used in one run as a
+  migration of their own (`<timestamp>_<name>_enum_values`) followed by the
+  rest, instead of one migration with `enum_values.sql` and a
+  `migration.toml`.
+- **migrate/query**: `ForeignKeyDiff` gains `deferrability`, the
+  introspected `ConstraintInfo` gains `deferrability`, and
+  `prax_query::introspection::ForeignKeyInfo` gains `deferrable` and
+  `initially_deferred` (both `#[serde(default)]`); struct literals need the
+  new fields (`Default::default()` keeps the old behaviour).
+- **migrate**: an introspected composite primary key is the model's
+  `@@id([...])`, and its columns are not `@id`; a unique on one of them is
+  its own `@unique`/`@@unique`, compared alike on both sides.
+- **cli**: `prax db pull` for PostgreSQL names fields in camelCase with
+  `@map` to their columns (as before) but now writes the schema `migrate
+  dev` diffs against, so its output differs in places: enum columns are
+  their enum, `uuid` is `String @db.Uuid`, `vector(n)` is `Vector @dim(n)`,
+  other unmapped types are `Unsupported("type")`, and a relation to a model
+  another relation (or the model itself) also targets is named after its
+  foreign key.
+- **cli**: `prax validate` reports its errors in the failure message
+  (stderr), `Found N validation error(s):` followed by each error, instead
+  of a separate stdout section.
+
+- **migrate**: migration checksums are now lowercase hex SHA-256
+  (`compute_checksum` is public). The old `DefaultHasher` value is kept as
+  `legacy_checksum`; migrations recorded with a legacy checksum still match,
+  and legacy `AcceptChecksum` resolutions are still honoured.
+- **migrate**: `MigrationError` is not `#[non_exhaustive]`, and gains the
+  variants `Sql`, `StepFailed`, `RustStepNeedsApplication`,
+  `ConnectionFailed`, `ConnectionRefused`, `ConnectionLost`,
+  `ConnectionLostInStep` and `InvalidDatabaseUrl` (a URL that does not
+  parse or is not a PostgreSQL URL; the CLI exits 2 for it, as for any
+  configuration error). One rule
+  classifies connection errors on every path (a pool checkout for a store
+  query, the advisory-lock session, the reset session), with the same
+  message on each: a new connection the server answered and refused with a
+  SQLSTATE (`3D000` missing database, `53300` too many connections, `57P03`
+  starting up, class `28` authentication, class `08`) is
+  `ConnectionRefused { message, sqlstate }` with the server's message; no
+  server response at all (refused, unreachable, timed out, TLS handshake)
+  is `ConnectionFailed`, including on the advisory-lock session that used
+  to report this as `LockFailed`; a connection lost after a `PgMigrator`
+  operation took the advisory lock, or a session the server ended
+  (`57P01` admin shutdown, `57P02` crash shutdown, also inside a failed
+  step), is `ConnectionLost`, whose message says that transactional steps
+  commit with their event while a running non-transactional step may have
+  partly run. An exhausted pool is `Database`. `is_recoverable()` is true
+  for `ConnectionFailed`, `ConnectionLost` and any error carrying a
+  transient SQLSTATE (class `08`, `53300`, `57P01`, `57P02`, `57P03`; see
+  the new `is_transient_sqlstate`); step retries still cover only `55P03`
+  and `40P01`. A connection lost while a non-transactional step was running
+  is `ConnectionLostInStep { message, migration_id, step_index, step_name }`
+  instead, which is not recoverable: the step may have partly run and was
+  not recorded, so its effects must be checked before a retry. Exhaustive
+  matches must handle the new variants.
+- **migrate**: `MigrationStatus` gains `modified: Vec<ModifiedMigration>`
+  (applied migrations whose file changed without an accepted checksum
+  change), `missing: Vec<String>` (applied migrations with no directory on
+  disk) and `directories` (each migration's directory name by id, see
+  `MigrationStatus::display_name`); code building a `MigrationStatus` by
+  hand needs the fields.
+  `MigrationStatus::applied` and `MigrationState::get_applied` are sorted
+  by id. `MigrationStatus::pending` lists a migration a `Rename` resolution
+  renames under its recorded id (the id deploy records it under and its
+  dry run reports), sorted, in `MigrationEngine::status` and in
+  `PgMigrator::status` alike, with or without an event log and while a
+  legacy table awaits adoption; it used to list the directory id.
+- **migrate**: `EventType::StepApplied` and `EventData::StepApplied` are new
+  variants; exhaustive matches on `EventType` / `EventData` must handle them.
+- **migrate**: `MigrationFile` gains the fields `steps`, `baseline`,
+  `snapshot` and `has_manifest`, and the engine's state projection tracks
+  completed steps; code building a `MigrationFile` by hand needs the new
+  fields. Serialized values from earlier versions still deserialize (the
+  new fields default, and `steps` is rebuilt from `up_sql`).
+- **migrate**: the new public enums `MigrationStep`, `LegacyObject` and
+  `TrackingTableShape` are `#[non_exhaustive]`: matches on them need a
+  wildcard arm.
+- **migrate**: `CHECK_V1_FORMAT_SQL` and `CHECK_V2_FORMAT_SQL` take the
+  schema as a `$1` parameter (they read `pg_catalog`, so the answer no
+  longer depends on privileges on the table).
+- **migrate**: `POSTGRES_EVENT_LOG_INIT_SQL` creates the `valid_event_type`
+  constraint with `step_applied` and no longer contains an `ALTER TABLE`;
+  upgrading a table created by an earlier version needs the new
+  `POSTGRES_EVENT_LOG_CONSTRAINT_UPGRADE_SQL` (`PgMigrationStore::initialize`
+  runs it only when the constraint lacks `step_applied`).
+- **migrate**: `ShadowDatabase::drop_sql` uses `DROP DATABASE ... WITH
+  (FORCE)`, which needs PostgreSQL 13 or later. `ShadowConfig::base_url`
+  must be a `postgres://` URL (key=value strings are refused), and
+  `auto_cleanup` now really drops a still-`Ready` shadow when its
+  `ShadowDatabase` is dropped, waiting at most 10 seconds (then it logs a
+  warning naming the database, which may be left behind). `ShadowConfig`
+  gains the public field `statement_timeout_seconds`, so struct literals
+  need it (or `..Default::default()`).
+- **migrate**: `ChecksumMismatch`'s message (and the plan's warning) reads
+  "recorded ..., file now ..." and names both remedies: an `AcceptChecksum`
+  entry in `resolutions.toml`, or on PostgreSQL `prax migrate resolve
+  --checksum` / `PgMigrator::accept_checksum`; when the recorded checksum
+  is in the legacy form, `actual` also shows the file's legacy form.
+- **migrate**: two migration directories with the same id, and an empty
+  `drop_legacy = []` step, are now errors. So is an `up.sql` (or
+  `migration.sql`, or a manifest's SQL step) holding no statement (empty,
+  or only whitespace, comments and `;`): it is refused when the migration
+  is loaded, naming the step and the migration, instead of being recorded
+  as applied having done nothing. Manifests whose steps are all Rust steps
+  are unaffected.
+- **migrate**: a failed non-transactional step (`transactional = false`)
+  is never retried, whatever its SQLSTATE: deploy records exactly one
+  `Failed` event and returns the error with its SQLSTATE, plus guidance on
+  finding an `INVALID` index left by `CREATE INDEX CONCURRENTLY`
+  (`pg_index.indisvalid`). A retry used to build on the failed attempt's
+  partial effects (`CREATE INDEX CONCURRENTLY IF NOT EXISTS` "succeeded"
+  and kept the invalid index). Transactional steps are retried as before.
+- **migrate**: `PgMigratorBuilder::build` fails when the migrations
+  directory does not exist or is not a directory (it used to succeed and
+  every operation then saw no migrations), and `PgMigrator::deploy`,
+  `status` and `reset` check it again. `ShadowDatabase::migrator` (default
+  `./migrations`) fails the same way. Applied migrations with no directory
+  on disk add a warning to `deploy`'s result and are logged with the
+  `tracing` feature (by `status` too).
+- **migrate**: a `ForceApply` re-run of an applied migration that fails
+  part-way resumes, on the next deploy, after the steps it completed (its
+  `StepApplied` events since the last `Applied` event) instead of starting
+  again at step 0. `MigrationState::steps_since_last_applied` exposes those
+  steps.
+- **migrate**: `PgMigrator::rollback_last` and `rollback_to` (and their
+  dry runs) refuse a migration whose file changed since it was applied
+  (checksum differs from the recorded one) unless the change was accepted
+  with `accept_checksum` / `prax migrate resolve --checksum` or an
+  `AcceptChecksum` resolution; they used to run the current `down.sql`.
+- **migrate**: `MigrationEngine::migrate`, `plan` and `status`, and
+  `PgMigrator::deploy` (dry run included) and `status`, refuse a
+  `Rename` resolution whose recorded id is another migration directory's
+  own id (the same ambiguity check id lookups such as `accept_checksum`
+  already ran), instead of applying both directories under one id. A
+  directory with its own `Rename` is known by its recorded id only, so a
+  rename chain (`b` recorded as `a`, `a` recorded as `z`) is not
+  ambiguous.
+- **migrate**: a generated down migration is the exact inverse of its up
+  migration, statement by statement in reverse order, for every dialect:
+  an added column is dropped, an index or foreign key added to an existing
+  table is dropped, a tightened `NOT NULL` is relaxed, a changed default is
+  restored, and new tables, enum types, views, indexes and procedures are
+  dropped after everything that depends on them. An extension the up
+  migration installs (`CREATE EXTENSION IF NOT EXISTS`) is never dropped by
+  the down migration (it may have been installed already, and other objects
+  may use it) and does not make the migration irreversible. It used to
+  undo only creations: rolling back left added columns, indexes and foreign
+  keys behind (the next deploy then failed, e.g. `42701` duplicate
+  column), failed to drop a new enum type still used by an added column,
+  or dropped a table `CASCADE` together with a foreign key from an older
+  table. Down migrations no longer use `CASCADE` (PostgreSQL `DROP TABLE`,
+  `DROP VIEW`, `DROP EXTENSION`): a dependency left behind fails the
+  rollback, in its transaction, instead of being dropped silently. When any
+  up statement has no safe inverse (a dropped table, column, enum type,
+  index, view, extension, foreign key, procedure or trigger, an added enum
+  value, a column type change, relaxing `NOT NULL`, a recreated view; on
+  MySQL and SQL Server every column alter, on MySQL a foreign key added to
+  an existing table (MySQL may create an index for it, which dropping the
+  constraint would leave behind; a warning says so), on SQLite an added
+  `UNIQUE` column, on SQL Server an added column with a default, on DuckDB
+  an added foreign key), there is no down migration at all and
+  `MigrationSql::irreversible` (a new public field) names those
+  statements. `MigrationSql` derives `Default`; struct literals need the
+  new field (or `..Default::default()`). `ProcedureSqlGenerator`'s down
+  migration now runs in reverse order too (triggers before the functions
+  they call).
+- **cli**: `prax migrate dev` writes no `down.sql` for a migration with an
+  irreversible statement; it warns "No down.sql written", naming each such
+  statement (also listed as `-- IRREVERSIBLE (no down.sql):` comments at
+  the top of `up.sql`), and `prax migrate rollback` refuses the migration.
+- **cli**: `prax migrate status` lists applied and pending migrations
+  together, sorted by id (they used to come out in hash order), and marks
+  an applied migration whose file changed since it was applied ("✗
+  Modified since applied — run `prax migrate resolve --checksum <dir>`"),
+  each named by its directory (`20240101000000_init`, not the bare id).
+  When any is modified, or an applied migration's directory is missing
+  (warned about, as deploy does), `status` then exits non-zero naming them;
+  pending migrations alone still exit 0.
+- **cli**: `prax migrate dev` refuses, before generating anything, when an
+  applied migration's file changed (the checksum mismatch `deploy`
+  reports), and when the migrations directory is missing while the
+  database has applied migrations (it used to report "No changes").
+- **migrate**: `PgMigrationStore::event_log_exists` is public.
+- **postgres**: `PgError` renders the server's message for driver and
+  pool errors (`FATAL 28P01: password authentication failed for user
+  "app"`) instead of tokio-postgres' bare "db error", via the new public
+  `describe_pg_error`; a pool checkout refused with SQLSTATE class 28 maps
+  to `ErrorCode::AuthenticationFailed` instead of `ConnectionFailed`.
+- **cli**: `prax migrate` (`status`, `history`, `deploy`, `rollback`,
+  `dev`) and `prax db pull` on PostgreSQL report a refusal by the server (a
+  wrong password, a missing database, too many connections) with the
+  server's message and SQLSTATE, and a database that does not answer as
+  "Could not connect to the database: ..."; the separate "Database
+  unreachable" / "Database not reachable" wording is gone. A missing
+  database (`3D000`) on a pool checkout used to read "Could not connect",
+  and `migrate dev` then treated it as a new database.
+- **cli**: `prax migrate` output is pluralised ("Applied 1 migration
+  successfully!", "1 pending migration found:", "1 change skipped", "Seeded
+  1 record"), and a deploy that only adopted a legacy table says "Adopted 1
+  legacy migration successfully!" instead of "Applied 0 migrations".
+  `MigrationPlan::summary` reads "1 pending migration; 1 baseline".
+- **query**: `QueryError::invalid_input` and `constraint_violation` given
+  an empty field or model leave it out ("Invalid input: ...",
+  "Constraint violation: ...") instead of printing "Invalid input for :
+  ...", and do not record an empty field/model in the context. The
+  PostgreSQL driver now passes the column (not-null violations) and table
+  (unique, foreign key and check violations) the server reports, so a
+  failed `migrate dev` apply reads "Invalid input for email: ERROR 23502:
+  column \"email\" of relation ... contains null values".
+- **query**: `prax_query::tenant::UnverifiedJwtClaimExtractor` is now
+  exported (only its `JwtClaimExtractor` alias was reachable), and the
+  crate's docs build with `RUSTDOCFLAGS="-D warnings"` (broken intra-doc
+  links and unescaped generics in doc comments fixed).
+- **cli**: `prax init -u <url>` no longer writes the URL (and its
+  password) into `prax.toml`: `prax.toml` gets `url = "${DATABASE_URL}"`,
+  the URL goes in `.env` (appended to an existing `.env` that does not set
+  DATABASE_URL, or replacing an empty `DATABASE_URL=`; one that sets it, or
+  has a DATABASE_URL line that does not parse, is left alone with a
+  warning, never given a second line), and `.env` is added to
+  `.gitignore`. The URL is quoted so it reads back exactly (single quotes,
+  or double quotes escaping `\`, `"` and `$`): unquoted, a password with
+  `$` was expanded and one with `\`, `'` or a space dropped the line. A
+  `.env` line that does not parse is reported with its file and line
+  instead of being skipped silently. Without `-u`, `.env`'s DATABASE_URL is a
+  commented-out example. The CLI now reads `.env` from the project root
+  when resolving `${VAR}` in `[database] url` and the DATABASE_URL
+  fallback (the process environment wins over `.env`); a `${VAR}` set in
+  neither is an error naming it, instead of silently falling back to
+  DATABASE_URL. `${env('VAR')}` is accepted as a spelling of `${VAR}`.
+- **cli**: errors end the CLI with the exit codes the README documents: 2
+  configuration, 3 schema, 4 database connection (unreachable or refused),
+  5 migration, 1 anything else (it always exited 1). `prax migrate dev`
+  whose only changes need `--allow-destructive` (it creates nothing, "the
+  database does not match the schema") exits 5.
+- **cli**: a `[database] url` referencing a variable set nowhere is a
+  configuration error for every command, `migrate dev` and `migrate diff`
+  included, before anything is written; only a project with no `url` and
+  no DATABASE_URL is treated as having no database ("No database URL
+  configured"). `dev` used to report "No DATABASE_URL configured", write a
+  full-schema migration and then fail.
+- **cli**: `${VAR}` / `$VAR` in `[database] url` are expanded in one pass:
+  a `$` inside a substituted value (a password) is no longer expanded
+  again.
+- **cli**: `prax migrate dev` / `diff` on PostgreSQL converge for columns
+  with `@db.*` native types (`VarChar(n)`, `Char(n)`, `Decimal(p, s)`,
+  `Real`, `SmallInt`, `Timestamp`, a `Time` / `Timestamp` / `Timestamptz`
+  precision, ...) and for defaults PostgreSQL rewrites (`'it''s'::text`,
+  `'-1'::integer`): a second run finds no changes instead of writing an
+  `ALTER` migration every time. `@db.Time(p)`, `@db.Timestamp(p)` and
+  `@db.Timestamptz(p)` now create the precision asked for, and
+  `@db.Decimal(p)` creates `DECIMAL(p)`. `prax_migrate::ColumnInfo` gains
+  `numeric_scale` and `datetime_precision`, `SchemaBuilder` gains
+  `with_postgres_native_types`, and `prax_query::introspection::ColumnInfo`
+  gains `datetime_precision` (struct literals need the fields).
+- **cli**: a server that refuses the connection reads the same on every
+  `prax migrate` command ("The database refused the connection: ..."), and
+  a database that does not answer the same ("Could not connect to the
+  database: ..."); `deploy`, `rollback` and `reset` no longer prefix the
+  message with "connect for advisory lock" / "connect for reset".
+- **migrate**: refusing to roll back a migration marked applied by a
+  resolution reads "migration 'x' was marked applied (resolution:
+  adopted), not run".
+- **cli**: `prax migrate dev` warns about list relations no foreign key
+  backs: implicit many-to-many relations such as `Post.tags Tag[]` /
+  `Tag.posts Post[]` (not supported yet: no join table is generated and the
+  generated client cannot load them; the warning shows the explicit join
+  model to write) and list fields whose target has no field pointing back.
+- **cli**: `prax init`'s example schema relates Post and Tag through an
+  explicit join model, `PostTag` (`post_tags`: a foreign key to each side
+  with `onDelete: Cascade`, composite `@@id([postId, tagId])`, an index on
+  `tagId`), instead of an implicit many-to-many relation that produced no
+  join table. The schema docs (overview, relations, examples) show the same
+  pattern. `prax validate` accepts a model-level `@@id([...])` as a primary
+  key (it required a field-level `@id`, refusing join models).
+- **cli**: colored output honours `NO_COLOR` (and `FORCE_COLOR` /
+  `CLICOLOR_FORCE`), and is plain when stdout/stderr is not a terminal.
+- **docs**: the `prax-migrate` README lists the real `prax migrate`
+  commands (`dev`, `deploy`, `diff`, `reset`, `status`, `resolve`,
+  `rollback`, `history`), not `generate`/`up`/`down`.
+- **cli**: `[migrations].table_name` was never honoured (the event log
+  table is always `_prax_migrations`). Any other value is now a
+  configuration error naming the fixed table; `prax init` no longer writes
+  the key, and its `[migrate]` table documents every key in comments.
+- **query**: new `postgres_column_type(data_type, udt_name)` turns
+  PostgreSQL's array udt names (`_int4`, `_Role`) into `element[]`, so
+  `normalize_type` reads an array column as an array of its element
+  (user-defined element names keep their case); `prax db pull` uses it, so
+  array columns come out as `Int[]` instead of `Unsupported<_int4>`. The
+  unreachable `[]` branch inside the PostgreSQL built-in mapping is gone.
+- **migrate**: ids an operator types (`PgMigrator::resolve`,
+  `accept_checksum`, `rollback_to`, `history_of`; `prax migrate resolve`,
+  `rollback --to`, `history --migration`) are matched by full directory
+  name exactly; a full directory name no directory has is
+  `MigrationFileNotFound` (it used to fall back to its bare id, which in a
+  rename chain can be another migration's recorded id). In a rename chain, a bare id that is one directory's
+  recorded id and another directory's own id is refused as ambiguous,
+  naming both directories, instead of silently naming the renamed one.
+- **migrate**: a `<timestamp>_<name>` migration directory with none of
+  `up.sql`, `migration.sql` or `migration.toml` is an `InvalidMigration`
+  error naming the directory instead of being skipped. A directory without
+  a timestamp name is ignored unless it holds one of those files; then it
+  is refused too.
+- **migrate**: a transactional SQL step (`up.sql`, or a manifest step
+  without `transactional = false`) that contains a top-level `BEGIN`,
+  `START TRANSACTION`, `COMMIT`, `ROLLBACK`, `ABORT`, `END` or `PREPARE
+  TRANSACTION` statement is refused when the migration is loaded, with an
+  error suggesting `transactional = false`; so is such a statement in
+  `down.sql`, which rollback runs in one transaction with its `RolledBack`
+  event. Strings, quoted identifiers, comments, dollar-quoted bodies,
+  `BEGIN ATOMIC ... END` bodies and routine bodies (`CREATE FUNCTION /
+  PROCEDURE / TRIGGER ... BEGIN ... END`) are not scanned; a `BEGIN`
+  elsewhere in a statement is an identifier (`ADD COLUMN begin date`), as
+  is one in a routine's signature (`CREATE FUNCTION f(begin date)`,
+  `RETURNS TABLE (begin date)`, `UPDATE OF x, begin`), so a later
+  top-level `COMMIT` is still found.
+- **migrate**: `ResolutionConfig::add` returns `MigrateResult<()>` and
+  never replaces an entry silently: adding an identical resolution (same
+  action and same `expires_at`; `reason` and `created_by` are not compared)
+  is a no-op, and any other resolution for a migration that already has one
+  is a `ResolutionConflict`, as is a resolution keyed by the directory id a
+  `Rename` maps (or a `Rename` whose `from_id` is another entry's key;
+  two `Rename`s forming a chain are fine), or a second `Rename` from a
+  directory id another `Rename` maps.
+  `ResolutionConfig::load` refuses an entry whose `migration_id` differs
+  from its key, and the same conflicts. `ResolutionConfig::merge` returns
+  `MigrateResult<()>` and adds through the same checks, all or nothing
+  (it used to keep existing entries and skip the checks). The new
+  `ResolutionConfig::check_consistency` applies these rules to a whole
+  config; `ResolutionConfig::save` refuses to write a config that fails it,
+  and `MigrationEngine::plan`, `migrate` and `status` run it first, so
+  resolutions installed with `with_resolutions` or `resolutions_mut` cannot
+  bypass them.
+- **migrate**: `ResolutionWarning::BaselineNotFound` and
+  `RenameSourceNotFound` are removed: nothing ever produced them (there is
+  no check of resolutions against the migration files that reports
+  warnings).
+- **cli**: `prax migrate dev` on PostgreSQL applies pending migrations
+  (listing each one applied) before it diffs the schema against the
+  database, so the new migration no longer repeats their DDL. With
+  `--create-only`, pending migrations are an error asking to apply them
+  first (`prax migrate deploy`); nothing is generated. A status that cannot
+  be read stops `dev` before anything is written (an invalid migration
+  directory, a refused adoption, an ambiguous `Rename`, a build without the
+  `postgres` feature, or an unreachable database while migrations exist);
+  it is skipped only when no database URL is configured, or when the
+  database is unreachable and there are no migrations yet.
+- **cli**: PostgreSQL introspection (`prax db pull`, `prax migrate dev`)
+  also accepts URLs that only `PgConfig` understands,
+  such as `?search_path=app`, so it connects with every URL the migration
+  runtime connects with.
+- **query**: `normalize_type` keeps the case of a PostgreSQL type it does
+  not know (an enum, domain or composite type, also as an array element):
+  `NormalizedType::Unknown("Role")`, no longer `Unknown("role")`. Built-in
+  type names still match case-insensitively. `prax migrate dev` therefore
+  resolves columns of a mixed-case enum (`prax init`'s example `Role`,
+  created as `"Role"`), which it used to leave out of the diff source, so
+  every later `dev` re-added the column and failed.
+- **cli**: on PostgreSQL, `prax migrate dev` introspects `[migrate].schema`
+  (default `public`) instead of always `public`, and leaves the adoption
+  rename target (`[migrate.adopt].rename_to`) out of the comparison, so it
+  never proposes to drop it. `IntrospectionConfig::default()` also excludes
+  `_prax_migrations_legacy`; `IntrospectionConfig::exclude_table` adds one
+  exclusion.
+- **cli**: `prax migrate` writes `up.sql` and `down.sql` instead of
+  `migration.sql`. A new migration never reuses an existing directory's id
+  (a second migration within one second takes the next free second) and
+  never overwrites an existing directory. `migration.sql` is still read, as an alias for `up.sql`.
+- **cli**: on PostgreSQL, `migrate deploy`, `resolve`, `history`,
+  `rollback`, `reset`, `status` and `dev` now run against the database
+  instead of printing a stub. Other providers get an "unsupported" error.
+  A build without the `postgres` feature tells a PostgreSQL project to
+  rebuild with `--features postgres` (and `status` no longer falls back to
+  marker files for it).
+- **cli**: `MigrateConfig::lock_retry_policy` returns a `CliResult`: a
+  `[migrate].lock_timeout_ms` outside 1..=2147483647 is a configuration
+  error. `migrate resolve` needs exactly one of `--applied`,
+  `--rolled-back` or `--checksum`.
+
+- **migrate**: `ModelAlterDiff` gains `change_indexes: Vec<IndexChange>`
+  (an index recreated because its definition changed), and its
+  `drop_indexes` is now `Vec<IndexDiff>` (the dropped indexes as the
+  database has them, so a UNIQUE constraint's is dropped as a constraint),
+  not their names. `IndexDiff` gains `opclasses` and `default_opclasses`
+  (one operator class for every column, or one per column; see
+  `column_opclasses`), `predicate`, `nulls_not_distinct` and `constraint`
+  (a UNIQUE constraint's index), and `introspect::IndexInfo` gains
+  `opclasses`, `default_opclasses`, `predicate`, `nulls_not_distinct`,
+  `options` and `is_constraint` (it now derives `Default`). In
+  prax-query, `introspection::IndexInfo` gains `nulls_not_distinct`,
+  `options` and `is_constraint`, and `IndexColumn` gains `opclass` and
+  `opclass_is_default`. Code building these by hand needs the fields.
+- **migrate**: `ModelAlterDiff` gains `rename_indexes: Vec<IndexChange>`
+  and now derives `Default`; `IndexDiff` gains `explicit_name` and
+  `unmanaged`; `introspect::IndexInfo` gains `unsupported`;
+  `MigrationStatus` gains `pending_adoption`. In prax-query,
+  `introspection::IndexInfo` gains `has_expressions` and `include`. Code
+  building these by hand needs the fields.
+- **migrate**: dropping an `@@index`, `@@unique` or `@unique` is no longer
+  held back for `--allow-destructive` (an index holds no data), and every
+  dialect's down migration recreates it from the database's definition
+  instead of marking the migration irreversible.
+- **migrate**: two indexes of a table whose names clash (two
+  `@@index([name])` with different options derive `idx_<Model>_name`; also
+  `@@unique`, `@unique` and explicit names) are an error from `migrate dev`,
+  `migrate diff` and `prax validate`, naming both declarations; set `map:`
+  on one of them. Such a schema used to keep only one of the indexes.
+- **migrate**: `ModelAlterDiff::drop_foreign_keys` is a
+  `Vec<ForeignKeyDiff>` (it was the constraint names); `UniqueConstraint`
+  gains `nulls_not_distinct`; prax-query's `introspection::IndexColumn`
+  gains `collation`. Code building these by hand needs the changes.
+- **migrate**: dropping a foreign key (removing a relation) is no longer
+  held back for `--allow-destructive` (a foreign key holds no data); the
+  down adds it back when its columns and the ones it references still
+  exist (PostgreSQL, MySQL, SQL Server), else the migration is
+  irreversible. A drop held back for the flag holds back what still depends
+  on it: a table kept keeps its foreign keys, so the unique one of them
+  references is not dropped either (the SKIPPED note names the foreign
+  key).
+- **migrate**: index name clashes are checked across every model on
+  PostgreSQL (indexes, UNIQUE constraints, primary keys and tables share
+  one namespace per schema) and as PostgreSQL keeps names, cut to 63 bytes;
+  a relation whose `references:` is neither the primary key nor a unique key
+  (a `@unique` removed while the relation stays) is an error naming the
+  relation and the field. `migrate dev` and `migrate diff` report both as
+  schema errors, exit code 3 (they exited 5), as `prax validate` does.
+- **migrate**: a plain `@@unique` (no `where:`, method, operator class or
+  parameters; `nulls: NotDistinct` allowed) is a UNIQUE constraint both in
+  `CREATE TABLE` and when added to an existing table (it was a `CREATE
+  UNIQUE INDEX` there, and a `NULLS NOT DISTINCT` one was an index in
+  `CREATE TABLE`). A database that has it either way does not change.
+- **migrate**: PostgreSQL creates new tables without their foreign keys and
+  adds every foreign key last, after column adds and index/unique creates
+  (the down drops them first).
+
+- **migrate**: `ModelAlterDiff` gains `rename_foreign_keys:
+  Vec<ForeignKeyRename>` and `primary_key: Option<PrimaryKeyChange>`, and
+  `ModelDiff` gains `primary_key_name: Option<String>`
+  (`ForeignKeyRename`, `PrimaryKeyChange` and `PrimaryKeyDiff` are new).
+  `SchemaDiffer::diff` fails on a schema with an explicit PostgreSQL name
+  over 63 bytes (see `identifier_length_problems`).
+
+### Added
+
+- **schema/migrate/cli**: a materialized view takes `@@index` and
+  `@@unique` on its fields (as a model does; a plain view's is a schema
+  error). `migrate dev` creates them with the view, creates and drops them
+  as the schema changes, and creates them again whenever it recreates the
+  view. An undeclared index a recreation would lose holds the recreation
+  (and a column type change it is needed for) back until
+  `--allow-destructive`, which warns that it drops it.
+- **migrate**: `prax_migrate::postgres::RESOLVE_API_REFERENCE`, the text
+  naming `PgMigrator::resolve` in the partly-applied rollback refusal, which
+  a front end with its own resolve command (the CLI) removes.
+- **schema**: `Unsupported("type")` parses as a field type (a column of a
+  type prax cannot map, which migrations leave alone).
+- **migrate**: `Deferrability` (`NotDeferrable`, `Immediate`, `Deferred`).
+  `@relation(..., deferrable: Deferred|Immediate)` creates the foreign key
+  `DEFERRABLE INITIALLY DEFERRED|IMMEDIATE` (PostgreSQL); `migrate dev`
+  compares it with the database's, so changing it alone alters the foreign
+  key in place (`ALTER TABLE ... ALTER CONSTRAINT ... [NOT] DEFERRABLE`, no
+  revalidation; the down restores it), and a foreign key rebuilt for
+  another reason keeps it. Introspection and `prax db pull` write it as the same
+  argument, so a pulled schema rebuilds it. The schema validator rejects
+  any other value.
+- **migrate**: `namespace_conflicts`, `name_conflicts` and
+  `sequence_name_warnings` are public.
+
+- **migrate**: `relation_reference_problems` and `foreign_keys_of` are
+  public.
+
+- **migrate**: an explicit `map:`/`name:` (or `@unique(map:)`) that differs
+  from the database's name on an otherwise identical index renames it
+  (`ALTER INDEX ... RENAME TO`, or `RENAME CONSTRAINT` for a UNIQUE
+  constraint's), undone by the down; a name it frees can be taken by
+  another index in the same migration. `extensions_created_by` and
+  `index_name_conflicts` are public.
+
+- **migrate**: `@@index` / `@@unique` options on PostgreSQL, end to end
+  (generated, introspected, compared, recreated when changed): `type:`
+  (`BTree`, `Hash`, `Gin`, `Gist`, `SpGist`, `Brin`, `Hnsw`, `IvfFlat`),
+  `ops:` (a pgvector distance or any operator class, e.g.
+  `jsonb_path_ops`: one for every column, or a list of one per column,
+  `ops: [int4_ops, gin_trgm_ops]`), `where:` (partial indexes and partial
+  uniques),
+  `nulls: NotDistinct`, and `m:`, `ef_construction:`, `lists:`. An option
+  the database cannot honour, or a malformed one, is an error naming the
+  model and the index. Changing an index's method, operator class,
+  predicate or parameters drops and recreates it, reversibly; a UNIQUE
+  constraint is dropped and restored as a constraint, and one a foreign
+  key references is not recreated (`dev` stops, naming the foreign key).
+  Indexes pair one to one, so two indexes on the same columns (a B-tree
+  and a partial one, HNSW cosine and inner product) stay two. A pgvector
+  parameter left out compares as pgvector's default (`m` 16,
+  `ef_construction` 64, `lists` 100). A well-known operator class on a
+  column of another type (`gin_trgm_ops` on an `Int`) is an error naming
+  the column. GiST and SP-GiST are exercised end to end. MySQL, SQLite
+  and SQL Server alters now also create added indexes.
+- **migrate**: SQL-expression defaults (`@default(dbgenerated(...))`,
+  `now() + interval '1 day'`, casts, arithmetic) and partial index
+  predicates are compared in PostgreSQL's own form, rendered in one
+  rolled-back round trip, so `dev` converges on expressions PostgreSQL
+  rewrites (`CanonicalForms`, `canonical_requests`). Offline they are
+  compared as written. The rendering resolves names in `[migrate].schema`
+  first (it need not be on the connection's `search_path`) and waits at
+  most 5 s for a lock and 10 s for a statement
+  (`CANONICAL_LOCK_TIMEOUT_MS`, `CANONICAL_STATEMENT_TIMEOUT_MS`); past
+  that `dev` warns and compares as written.
+- **cli**: `prax migrate diff --from-empty` prints the schema's full DDL
+  without connecting to the database (e.g. for squashing migrations).
+
+- **migrate**: refusing to adopt a legacy table because the baseline
+  migration is not marked `baseline = true` now names its `migration.toml`
+  and prints the exact manifest to write (its steps, or `sql = "up.sql"`
+  for a migration without a manifest). The `migration.toml` format
+  (`baseline`, `snapshot`, `[[steps]]` with `sql` / `rust` / `drop_legacy`
+  and `transactional`) is documented in the migrations guide and the
+  `prax-migrate` README, with a worked adoption example; `prax init`'s
+  `[migrate.adopt]` comments say the baseline needs `baseline = true`.
+- **migrate**: `migration.toml` manifest for multi-step migrations
+  (`MigrationStep::{Sql, Rust, DropLegacy}`), with `baseline` and `snapshot`
+  flags. Paths are confined to the migration directory and unknown keys are
+  rejected (`deny_unknown_fields`). `MigrationStep::sql_batch` renders a
+  step's SQL.
+- **migrate**: `StepApplied` events. An interrupted migration resumes at its
+  first incomplete step; resume is refused if a completed step has changed.
+  All checks run up front.
+- **migrate**: `postgres` feature with `PgMigrator`
+  (`PgMigrator::builder()`): `deploy`, dry-run, `status`, `history`,
+  `resolve`, `accept_checksum`, `reset`, `reset_schema`, `rollback_last`,
+  `rollback_last_with` and `rollback_to` (`RollbackToError`). Backed by
+  `PgMigrationStore`, `PgExecutor` and Rust data steps (`DataStepFn`,
+  registered with `PgMigratorBuilder::data_step`).
+- **migrate**: `PgMigrator::accept_checksum(id, reason)` accepts the current
+  content of an applied migration whose file changed, recording
+  `Resolved { "checksum" }`; baselined and adopted migrations stay protected
+  from rollback. `accept_checksum`, `resolve` and `reset` are refused on a
+  dry-run migrator.
+- **migrate**: `PgMigratorBuilder::build` loads
+  `<migrations_dir>/resolutions.toml`, like `MigrationEngine`; deploy, dry
+  run, status and the unregistered-Rust-step check honour it. Baseline
+  resolutions are recorded as `Resolved { "baseline" }` through the new
+  `MigrationHistoryRepository::record_baseline` (defaulted), so they are
+  never rolled back. `MigrationEngine::status` honours skip and rename
+  resolutions.
+- **migrate**: a migration renamed by a `Rename` resolution is now applied
+  and baselined under the id the resolution records, so the next deploy no
+  longer runs it again. `PgMigrator::accept_checksum`, `resolve` and the
+  rollbacks, and the new `PgMigrator::history_of` (used by `prax migrate
+  history --migration`), accept its directory's id or its recorded id; an id that more
+  than one file maps to is refused as an ambiguous configuration.
+  `Resolution::rename`'s parameters are now named `recorded_id` and
+  `file_id` (same order), and the `Rename` docs say which is which.
+- **migrate**: `PgMigrator::reset` / `reset_schema` drop and recreate the
+  event log's schema (`PgMigratorBuilder::schema`) on a TLS-aware session
+  under the advisory lock. Migration SQL itself runs under the
+  connection's `search_path`; objects in other schemas are not dropped.
+  `reset` loads the migration files and checks that every Rust step is
+  registered before it drops anything.
+- **migrate**: `pg_advisory_lock` on a dedicated session, released by closing
+  the session when the `MigrationLock` drops. `statement_timeout`,
+  `lock_timeout` and `idle_session_timeout` (PostgreSQL 14+) are cleared on
+  that session, and TCP keepalives are enabled on it. Deploy checks the
+  session before each migration and stops with `LockFailed` if it died
+  (`MigrationEngine::migrate_with_lock_check`); `rollback_to` and
+  `rollback_last` check it before each rollback.
+- **migrate**: `LockRetryPolicy` (5s lock timeout, 9 retries, 4s backoff by
+  default; retries SQLSTATE 55P03 and 40P01), with `from_env_vars`,
+  `from_values`, `override_from_env_vars`, `override_from_values`,
+  `validate` and `timeout_ms` (a sub-millisecond timeout never renders as
+  `0ms`), plus `LOCK_TIMEOUT_ENV`, `LOCK_RETRIES_ENV`,
+  `MAX_LOCK_TIMEOUT_MS` and `is_valid_lock_timeout_ms`.
+  `PgMigratorBuilder::build` refuses a lock timeout outside
+  1ms..=`i32::MAX` ms.
+- **migrate**: adoption of a foreign legacy tracking table
+  (`AdoptionConfig`, `AdoptionVerifier`, `EntrySetVerifier`). Deploy-only and
+  atomic; the old table is renamed to `_prax_migrations_legacy` and the
+  baseline migration is recorded as `Resolved { "adopted" }` (the legacy
+  table's entries are verified, not recorded). Rolling back adopted or
+  baseline migrations is refused.
+- **migrate**: `normalize_migration_id` accepts a migration id or its
+  directory name; working Postgres shadow databases (`ShadowDatabase`,
+  `ShadowDatabaseManager`) that run steps the way deploy does (transactional
+  steps in a transaction with `SET LOCAL lock_timeout`, non-transactional
+  ones as a plain batch, `RESET ALL` between steps), use `timeout_seconds`
+  as the connect timeout, set no statement timeout unless
+  `ShadowConfig::with_statement_timeout` (`statement_timeout_seconds`) asks
+  for one, as deploy does, and mark the shadows `cleanup_all` drops as
+  `Dropped`. `cleanup_all` (and `ShadowDatabaseManager::is_shadow_database`)
+  match only names of the exact generated shape, the prefix, 11 lowercase
+  hex digits (the millisecond timestamp), `_` and 8 lowercase hex digits
+  (`generate_name` now zero-pads both parts), so a prefix such as `app`
+  never matches `app_production`, nor `app_` match `app_dead_beef`. `ShadowConfig::validate_base_url`.
+- **postgres**: `PgConfig::from_url` honours libpq's `options` parameter
+  (`?options=-csearch_path%3Dapp`, as tokio-postgres and psql take it):
+  its `-c key=value` / `--key=value` assignments become `options` entries.
+  It used to be sent as a GUC named `options`, which the server refused, so
+  every connection (pool, migration lock, steps) failed; a malformed value
+  is now a configuration error.
+- **postgres**: `PgEngine::batch_execute`, `connect_standalone`, and
+  SQLSTATE on `QueryError` via `QueryError::sqlstate()`.
+  `connect_standalone` logs a driver error that ends the connection.
+- **cli**: `[migrate]` and `[migrate.adopt]` sections in `prax.toml`
+  (lock timeout, retries, adoption). `PRAX_MIGRATE_LOCK_TIMEOUT_MS` and
+  `PRAX_MIGRATE_LOCK_RETRIES` override `[migrate]`.
+- **cli**: `prax migrate resolve <id> --checksum` accepts a changed
+  migration; `--reason` is recorded for every kind of resolution.
+  `prax migrate reset` holds the advisory lock and its warning names the
+  event log's schema it drops.
+
+### Fixed
+
+- **cli/query**: `db pull --include-views/--include-materialized-views`
+  writes views the schema can read: a `view` block (`@@materialized` for a
+  materialized one; it wrote an unparseable `materializedView`), its
+  columns as typed fields (read from `pg_attribute`; there were none),
+  `@@map` to its real name, a materialized view's indexes, and its SQL
+  (prax's record for a view `migrate dev` created, else PostgreSQL's
+  definition). The pulled schema validates and `migrate dev` finds no
+  changes in its views. The other providers' views are written the same
+  way. Pulled indexes (a table's or a materialized view's) leave their
+  default operator classes out (no `defaultOps:`); a non-default one is
+  `ops:`.
+- **migrate**: a PostgreSQL view or materialized view a migration
+  recreates keeps what was set on it in the database: its privileges
+  (column ones too, and no other: what the schema's default privileges
+  grant on the new view is revoked), owner, options (`security_barrier`,
+  `security_invoker`, `check_option`, storage parameters), comments,
+  column defaults, rules and `INSTEAD OF` triggers; a materialized one its
+  statistics targets and that it holds no data (`WITH NO DATA`: it is
+  not filled). What cannot be set again (a rule using a column the view
+  no longer has) fails the migration, naming the view. The migration captures them just before the
+  drop (into a temporary table dropped at commit) and sets them again after
+  the view and its indexes are created, so each database it is deployed
+  to keeps its own; a comment in the migration says so. They were lost.
+- **migrate**: views recreated around a column type change only it reaches
+  are recreated by the down too (around the type change back, keeping
+  their privileges and settings, from the schema's SQL) when the change is
+  reversible, instead of making the migration irreversible. A rollback no
+  longer fails on a view whose name holds a quote.
+- **migrate**: view SQL ending in a `--` comment no longer makes the
+  migration creating the view a syntax error.
+- **migrate/cli**: a view reading a partition itself is recreated around a
+  change of its partitioned table's column types, as one reading the table
+  is.
+- **migrate/cli**: the index changes of a materialized view whose
+  recreation is held back are made in place instead of being held back
+  unmentioned.
+- **migrate/cli**: a declared view recreated only because a column type
+  change reaches it is held back with that change when the change is held
+  back (an undeclared view reading the column, without
+  `--allow-destructive`): `migrate dev` no longer writes and applies a
+  migration dropping and recreating it on every run. Both are listed as
+  skipped, and `dev` exits 5 having written nothing, as for any skipped
+  destructive change.
+- **migrate/cli**: a view reading a table's whole row (`row_to_json(p)`,
+  `SELECT p FROM people p`), for which PostgreSQL records no column
+  dependency, is taken to read every column of the table: retyping or
+  dropping any recreates it around the change (it was left in place, its
+  output keeping the old row type), and an undeclared one holds the
+  retype back until `--allow-destructive`.
+- **migrate/cli**: removing an enum value under a view using the enum (a
+  column of the type or an array of it read in any way, the table's whole
+  row, or a value of it in its SQL) no longer fails
+  (`cannot remove values from enum ...: column ... of view ... uses it`):
+  a declared view, materialized or not, is dropped before the type is
+  recreated and created again after; an undeclared one is dropped with
+  `--allow-destructive` (the removal is held back with it until then).
+  Introspection reads the enum types a view uses as dependencies
+  (`ViewDependencyInfo`/`ViewDependency` by the type's name); `ViewReach`
+  gains `Enum`.
+- **migrate**: removing a materialized view's `@@unique`, or changing its
+  definition, emitted `ALTER TABLE ... DROP CONSTRAINT` on the view and
+  failed (42809); a materialized view's indexes are now dropped with `DROP
+  INDEX` alone, and never created or dropped as constraints.
+- **migrate/cli**: retyping or dropping a column (or dropping a table) an
+  unchanged view reads no longer fails (`0A000 cannot alter type of a
+  column used by a view`, `2BP01`). `migrate dev`/`diff` read what each
+  existing view reads from `pg_depend` and drop every view the change
+  reaches (directly or through other views, materialized ones included)
+  before it, in dependency order, and recreate the declared ones from the
+  schema after; a view reading the table but not the column is left
+  alone. A view the schema does not declare is dropped only with
+  `--allow-destructive`: without it, the type change it stands in the way
+  of (and a recreation of a view it reads) is held back with it, listed as
+  skipped. A declared view whose unchanged SQL reads a column or table the
+  schema drops is refused, naming both. Views are dropped without
+  `CASCADE` (what reads one is dropped first), so nothing is dropped
+  silently.
+- **migrate/cli**: the comment of a PostgreSQL view prax creates keeps
+  someone's comment text: prax's record follows it, after a
+  `prax:view:v2` marker line, and a recreated view gets the text back.
+  The record also holds PostgreSQL's definition of the view as created
+  (`pg_get_viewdef`, read with only `pg_catalog` searched): a view
+  changed by hand (`CREATE OR REPLACE VIEW`) no longer matches it, so
+  `migrate dev` recreates it from the schema instead of reporting no
+  changes.
+- **migrate/cli**: whether a PostgreSQL view changed is decided on
+  PostgreSQL's definitions: the schema's SQL, rendered through a temporary
+  view (rolled back), against the view's current `pg_get_viewdef`. prax's
+  record in the view's comment is only a cache, so a comment removed or
+  replaced by hand, a definition a major PostgreSQL upgrade prints
+  otherwise, or a schema whose SQL is only reworded no longer recreates
+  the view: `migrate dev` writes the record again (`COMMENT ON`, any
+  comment text kept) and leaves the view in place. When the schema's SQL
+  cannot be rendered, it is compared as written.
+- **migrate**: the order views are created in reads only the relations a
+  view's SQL reads (after `FROM`, `JOIN` or a comma of a `FROM` list,
+  quoted or qualified): a column, alias, function or `E'...'` string named
+  like another view no longer orders it after that view. A `FROM` inside a
+  function call (`EXTRACT(year FROM col)`, `TRIM(BOTH FROM col)`,
+  `SUBSTRING(s FROM 1)`, `OVERLAY(... FROM ...)`) or in `IS [NOT] DISTINCT
+  FROM` reads no relation.
+- **cli**: `migrate dev` with a partly applied migration whose directory
+  is missing stops at the pending-migrations check, naming it and its
+  recovery, before generating anything (it generated a migration, failed
+  to apply it and removed it).
+- **cli/query**: introspection (`migrate dev`/`diff`, `db pull`) leaves
+  out what an extension created in the schema (`pg_depend` `deptype =
+  'e'`): its tables, views, materialized views and enums. A schema with
+  `pg_stat_statements` (or PostGIS's `geometry_columns`) installed in it
+  never reached "No changes" (the extension's views were undeclared views
+  to drop), and `--allow-destructive` failed with `2BP01`.
+- **migrate**: a PostgreSQL migration drops what something depends on
+  after that something: an enum after the table, column or column type
+  using it (removing a model, a column or a column's type with its enum
+  failed with `2BP01 cannot drop type ... because other objects depend on
+  it`), and after the views and functions it changes; dropped and altered
+  views before the tables and columns they read; tables before the new
+  ones are created and dropped indexes before new ones (a name either
+  frees can be taken); extensions last.
+- **migrate/cli**: views are created in dependency order (a view after the
+  views its SQL reads, else in schema order) and dropped in reverse, and a
+  kept view reading an altered one is recreated with it (the altered
+  view's drop takes it along). `migrate dev` reads the database's views:
+  a view the schema declares unchanged is left alone (it was recreated on
+  every run, so `dev` never reported "No changes"), one it no longer
+  declares is dropped (held back as destructive without
+  `--allow-destructive`), and views are matched by their database name
+  (`@@map`), their SQL compared whitespace aside. A PostgreSQL view prax
+  creates records its SQL as written in its `COMMENT` (`prax:view:v1`),
+  which `dev` and `db pull` read as its definition.
+- **migrate**: a dropped or recreated PostgreSQL view is dropped as a
+  materialized view when the database has one, else as a view (`DROP VIEW`
+  refused a removed materialized view, and a view made materialized was
+  dropped with `DROP MATERIALIZED VIEW`).
+- **migrate**: a migration directory that cannot be read (a manifest that
+  does not parse, ...) says "Invalid migration:" once (it was repeated
+  inside the message).
+- **cli**: `prax migrate status` counts a partly applied migration once,
+  as partly applied (it was also counted as pending, and one whose
+  directory is gone was left out of the total), and for one whose
+  directory is missing says to restore the directory before finishing it
+  with `deploy`, or to resolve it with `--rolled-back`.
+- **migrate**: `shadow::detect_drift` reports drift in schema order (models,
+  then each model's fields and indexes as declared); it followed hash set
+  order, so the same drift read differently from run to run.
+- **cli**: `prax db pull` leaves out (with a warning) a foreign key
+  referencing one partition of a partitioned table (a DEFAULT partition,
+  say) instead of the table: it was pulled as a relation to a model the
+  partition fold removed, an invalid schema, with exit 0. `migrate dev`
+  never touches it.
+- **cli**: `prax migrate dev` with a model declared for a table without a
+  primary key (one `db pull` leaves alone) adds the model's primary key
+  (and its other changes) instead of creating the table (which failed:
+  the table exists), and keeps the foreign keys into it rather than adding
+  a second one. A model declared for a partition is refused, naming it
+  and its partitioned table ("table ev_def is a partition of ev; declare
+  the parent instead").
+- **cli**: `prax db pull` writes a table without a primary key commented
+  out, with a warning, and lists it under the tables commented out (a
+  model needs an `@id`; the pulled model had none, so `validate` and `dev`
+  failed with exit 3 while the pull exited 0 silently). A foreign key
+  referencing it is left out with a warning, and `migrate dev` never
+  creates, alters or drops either, warning about each.
+- **cli**: a partitioned table is one table to `prax db pull` and `prax
+  migrate dev`/`diff`: its partitions are no models of their own, a
+  partition's index attached to the table's is no index of its own, and a
+  foreign key's clones (one per partition it references) are part of it.
+  `dev` tried to drop a partition's index (`cannot drop index … because
+  index … requires it`) and pulled a model per partition.
+- **cli**: `prax db pull`'s summary says `tag (1 column)`, not `1 columns`.
+- **migrate**: removing a value from an enum that is a partition key (of a
+  table or a sub-partitioned partition, a key column or expression) stops
+  before changing anything with `enum X is the partition key of table T;
+  values cannot be removed automatically…`, instead of PostgreSQL's
+  `cannot alter column … because it is part of the partition key`. The
+  enums page also says a partitioned table's indexes are rebuilt (each
+  partition's under the name PostgreSQL chooses, an `ON ONLY` one complete).
+- **migrate**: a database error is stated once: the driver's restatement
+  (`…: db error: ERROR: <the same message>`) is dropped (a hint or detail
+  it adds is kept), and the event log's lock error no longer nests a second
+  `SQL error:` (`failed (SQL error: …)`).
+- **migrate/cli**: `prax migrate deploy` (and its `--dry-run`, and `dev`)
+  fails with exit code 5, naming the migration and how to recover, while a
+  partly applied migration's directory is missing; it reported "No pending
+  migrations to apply" and exited 0.
+- **migrate/cli**: steps are numbered from 1 in every message: a failed
+  step (`Migration '…' step 2 ('second.sql') failed`), a connection lost in
+  a non-transactional step, a changed applied step, and `migrate history`'s
+  step events said `step 1` for the second step (as `status` and
+  `rollback` already counted). The event log still stores zero-based
+  indices.
+- **migrate/cli**: `migrate diff` and `migrate dev` write the same
+  migration, byte for byte, every run over the same schema and database:
+  tables, enums, views and columns to create, alter and drop, and
+  procedures and triggers, come out in the schema's order (drops by name),
+  never a hash map's iteration order, which changed from run to run.
+- **migrate**: removing an enum value no longer loses a partitioned table's
+  index: it was recreated `ON ONLY` the parent, invalid and without its
+  partitions' indexes (a unique one enforced nothing) while the migration
+  succeeded. It is recreated on every partition, and every recreated index
+  (each partition's too) must be valid or the removal fails naming it. On
+  TimescaleDB a hypertable's index and its chunks' copies are recreated
+  (an index made on one chunk alone is refused up front), and a
+  partition's own default is kept. A default, check constraint or index
+  naming a removed value fails it before anything changes, naming the
+  object and the value (it was a bare `22P02`).
+- **migrate**: `migrate reset` (`PgMigrator::reset`, `reset_schema`) no
+  longer hangs while another session holds a lock on a table in the
+  schema: the drop waits only `lock_timeout_ms`, is retried
+  `lock_retries` times, then fails naming the schema and the lock, with
+  nothing dropped.
+- **migrate**: a shadow database's statement timeout applies to the
+  connections that run migrations only, not to its `CREATE` and `DROP
+  DATABASE`, which wait for a checkpoint and failed under load.
+- **migrate/cli**: introspection gives tables whose names make one model
+  name (`order_line` and `"OrderLine"`) a model each (`OrderLine2`, with
+  its `@@map` and a warning); `db pull` dropped one silently and `migrate
+  dev`'s diff source lost it.
+- **cli**: `db pull`'s summary does not count a table written commented
+  out (an unsupported name) as pulled; it is listed on its own.
+- **cli**: the partly-applied rollback refusal reads "some of its steps"
+  (was "its's"), is shown once under "Migration error:" (it was doubled),
+  and names `prax migrate resolve`, not the library's `PgMigrator::resolve`.
+  `migrate dev` reports a pending migration it applied part of with the
+  recovery `deploy` prints; `migrate status` lists a partly applied
+  migration whose directory is gone on a row of its own; `migrate
+  rollback` stopped at an `_enum_values` migration says why (PostgreSQL
+  cannot drop an enum value) and what to do instead.
+
+- **migrate**: enum variants are created, added and compared by the value
+  the database stores (`@map`, else the name), as defaults and the
+  generated client already used it: the documented `ACTIVE @map("active")`
+  with `@default(ACTIVE)` no longer fails on an empty database (22P02), a
+  database with the mapped labels no longer gets irreversible `ADD VALUE`s,
+  and a pulled `Very_Sad @map("Very Sad")` rebuilds a fresh database with
+  the right label. Adding, changing or removing a variant's `@map` renames
+  the label (`ALTER TYPE ... RENAME VALUE`, renamed back by the down) when
+  the variant's name identifies the database's label (introspection names a
+  label after itself); a variant replaced by another (`ADMIN` by `OWNER`,
+  even in the same place) is never a rename, which would relabel its rows:
+  the new value is added and the old one's removal is destructive
+  (`--allow-destructive`). Labels are quoted as SQL literals (`'it''s'`).
+- **migrate**: enums are compared, altered and dropped by their database
+  name (`@@map`): a schema's `Role @@map("user_role")` is the `user_role`
+  type introspection names `UserRole`, so the second `migrate dev` no
+  longer wants `DROP TYPE` + `CREATE TYPE` (42710 forever), and a variant
+  added to it is an `ALTER TYPE "user_role" ADD VALUE`.
+- **cli**: an enum value added and used in one `migrate dev` (a default, a
+  new column defaulting to it, an index predicate naming it) applies: the
+  `ADD VALUE`s are a migration of their own
+  (`<timestamp>_<name>_enum_values`), applied and committed before the
+  migration with the rest, since PostgreSQL refuses a new value used in the
+  transaction that added it (55P04). Each is atomic: when the rest fails,
+  only its directory is removed, the applied enum values migration stays on
+  disk, and the next `dev` generates only the rest, so the migrations still
+  build a fresh database. `migrate diff` prints the two as separate scripts
+  (and `--output` writes them as marked parts), the first to be committed
+  before the second runs.
+- **migrate/cli**: removing an enum value with `--allow-destructive` works on
+  PostgreSQL (it produced no SQL, so `dev` said "No changes" while plain
+  `dev` failed): the type is recreated in one `DO` block, rewriting every
+  column (and enum array column) of it and keeping their defaults, partial
+  index predicates and check constraints. A row still holding a removed
+  value fails it, naming the value, table and column, and nothing changes;
+  a view, function or domain using the type stops it with an error naming
+  it. The migration has no down.
+- **migrate/cli**: `migrate rollback` (and `--to`) refuses while a migration
+  is partly applied (a failed deploy committed some of its steps), naming
+  it and the recovery (finish it with `deploy`, or revert it by hand and
+  `resolve --rolled-back`); it used to roll back the migration before it
+  and drop its data. `migrate status` shows such a migration as
+  "◐ Partly applied (step N of M failed)" and exits non-zero, and the
+  `deploy` and `dev` failure messages give that recovery, suggesting a
+  rollback only for an applied migration with a `down.sql`.
+- **migrate/cli**: the event log's own statements (reading and appending
+  events, creating the log) wait for a lock only `lock_timeout_ms` and are
+  retried `lock_retries` times: an `ACCESS EXCLUSIVE` lock on
+  `_prax_migrations` no longer hangs `deploy` or `status`, which fail with
+  an error naming the event log and the lock.
+- **cli**: a new migration's id avoids every id the event log records, not
+  only those on disk (a migration `dev` removed after it failed keeps its
+  `Failed` events).
+- **cli**: `db pull` writes the database's real name in its header (it read
+  `// Database: database`), never the URL. A table, column or enum whose
+  name has characters other than letters, digits, `_` and `.` (`"Order
+  Line"`, `"first name"`), which prax does not support, is written
+  commented out with an "unsupported" warning instead of breaking the
+  schema's syntax, so the pulled schema passes `prax validate`; a column
+  of such an enum, a table whose primary key is such a column, and the
+  indexes, constraints and foreign keys using them go with it. `migrate
+  dev` leaves the same objects unmanaged (never created, altered or
+  dropped), with the same warnings.
+- **schema**: a syntax error names its line and column and what was
+  expected (it read only "syntax error in schema"); an extension written
+  with a `-` says to write `_` (`uuid_ossp`). An `extensions` array may
+  span lines, with comments and a trailing comma. The PostgreSQL docs'
+  `extensions = [pg_trgm, vector, uuid-ossp]` (a syntax error) now reads
+  `uuid_ossp`.
+- **migrate/cli**: introspection never drops a column whose name differs
+  from another's only in case (`"id"` and `"ID"`): each gets a field of its
+  own (`id_2 @map("ID")`), and keys, indexes and relations reference it.
+- **cli**: `prax db pull --output -` and `--print` write only the schema
+  (or JSON, or SQL) to stdout, every message to stderr, so `prax db pull
+  --output - > schema.prax` validates and `--format json --print | jq`
+  parses; migration tracking tables (`_prax_migrations`, its legacy and
+  backup tables) are neither pulled nor listed under "Tables Introspected".
+- **cli**: `prax db pull` declares the installed extensions (but `plpgsql`)
+  the pulled schema holds or uses (a column's type, an index's operator
+  class or method, a column default's function) as the datasource's
+  `extensions`, so `diff --from-empty` of the pulled schema builds a fresh
+  database; as for any declared extension, the next `migrate dev` writes
+  `CREATE EXTENSION IF NOT EXISTS` until a migration file creates it.
+- **migrate/cli**: `prax validate` and `prax migrate dev` (exit 3) list
+  every name clash PostgreSQL would refuse: tables, views, materialized
+  views and composite types (relations); enums, composite types and
+  tables' and views' row types (types); a table's columns (two fields
+  mapped to one column); an index named as a view; all compared as
+  PostgreSQL cuts names (63 bytes). A serial column's sequence sharing a
+  relation's name is a warning (`sequence_name_warnings`), not an error:
+  PostgreSQL picks another name for the sequence when the name is taken,
+  and only the other relation created after the sequence fails. The
+  project's provider decides the rules: MySQL, SQLite and SQL Server get
+  their own (tables and views, columns, their index rules), and a primary
+  key name is no longer an object on SQLite.
+- **cli**: a serial column of a composite primary key is pulled as `@auto`
+  without `@id`, which validates and round-trips (now pinned by tests).
+- **migrate**: a unique on a column of a composite primary key (or a
+  `@@unique` repeating the primary key's columns) converges: PostgreSQL
+  folds such a UNIQUE into the key in `CREATE TABLE`, so it is added after
+  the table; moving a primary key to a composite one applies in one
+  `migrate dev` and rolls back.
+- **migrate**: name clashes are checked schema-wide by PostgreSQL's rules:
+  tables, indexes and index-backed constraints (primary keys, uniques)
+  share one namespace per schema; foreign key names are per table.
+- **cli**: a primary key change held back (`--allow-destructive` not given)
+  also holds back the new key's added columns, and the indexes and foreign
+  keys on them.
+- **cli**: `prax validate` says `1 validation error`, not `1 validation
+  errors`.
+- **cli**: `prax db pull` output for PostgreSQL passes `prax validate`, and
+  `migrate dev` against the same database finds no changes: index `map:`
+  and partial `where:` are kept, two foreign keys to one table get distinct
+  relation names, a nullable self-relation is optional, an enum default is
+  its value's name, a serial column is `@id @auto` without its sequence
+  default, and the formatter escapes quotes and backslashes in strings.
+- **migrate**: an enum default is compared and written as the value the
+  database stores (`@default(read_only)` on `read_only @map("read only")`
+  is `'read only'`).
+- **docs**: `prax migrate deploy` exits 0, with a warning, when an applied
+  migration's directory is missing; `prax migrate status` exits 5 for it.
+
+- **migrate**: removing a relation and the `@unique` it referenced in one
+  change writes a migration that applies without `--allow-destructive`
+  (the unique drop was kept while the foreign key drop was held back, so it
+  failed with 2BP01).
+- **migrate**: a new table can reference a column or `@unique` added to an
+  existing table in the same migration (it failed with 42830).
+- **migrate**: a rename (or a new index) that takes a name an identical,
+  kept index still holds renames that index to the schema's name for it
+  first (it failed with 42P07).
+- **migrate**: a step failing because a NOT NULL column meets rows without
+  a value (23502, `contains null values`, e.g. a required column added to a
+  populated table) says what to do: `@default(...)`, an optional field, or
+  a manual step that backfills before `SET NOT NULL`.
+- **migrate**: the extension scan skips dollar-quoted bodies and `E'...'`
+  strings: a `CREATE EXTENSION` inside a function body is not taken as
+  created by the migration files.
+- **cli**: an index using a collation other than its column's (`COLLATE
+  "C"`) or storage parameters other than pgvector's (`fillfactor`,
+  `fastupdate`, `deduplicate_items`, ...) is introspected as one a schema
+  cannot declare: left as it is with a warning, never taken to equal a plain
+  declaration. Warnings about such indexes come out sorted by table and
+  name, and introspected indexes, foreign keys and enums in name order.
+- **migrate**: declared datasource extensions are written into a migration
+  unless an existing migration file creates them, even when the development
+  database already has them installed, so `migrate reset` and a fresh
+  database rebuild from the files (they failed with `type "vector" does not
+  exist`).
+- **migrate**: within a migration, PostgreSQL drops foreign keys and
+  indexes (across every table) before changing columns, and creates them
+  after: a type change whose old index's operator class does not fit the
+  new type, and a relation dropped with the unique it referenced, apply.
+- **migrate**: introspection no longer reads an index as a different one: a
+  key that is an expression, `INCLUDE` columns and DESC/NULLS FIRST columns
+  are read, and such an index (or one of an unknown method) is left as it
+  is with a warning naming it, never compared, dropped or recreated; a
+  schema index of its name is taken to be it. `db pull` leaves it out with
+  a comment.
+- **cli**: composite foreign keys are introspected column by column (they
+  read as every column paired with every referenced one), so a unique a
+  composite foreign key references is not recreated: `dev` stops, naming
+  the foreign key, instead of failing at apply with 2BP01.
+- **cli**: `migrate status` shows the baseline of a legacy table not yet
+  adopted as "Adopt pending (baseline)", not "Applied".
+- **cli**: only a read that gave up waiting for a lock (SQLSTATE 55P03) is
+  reported as a locked table; other failures (a `statement_timeout`, ...)
+  surface with PostgreSQL's message. It exits with 1, as the README now
+  says.
+
+- **migrate**: a single-column `@@unique` converges (the second `dev`
+  failed with 42P07: the database's constraint reads back as a field-level
+  `@unique`, which the differ did not see as an index); adding or removing
+  `@unique` on an existing column now creates or drops the UNIQUE
+  constraint (it was ignored).
+- **cli**: `migrate dev`, `migrate diff` and `db pull` read the database
+  with a 10 s `lock_timeout`: behind another session's `ACCESS EXCLUSIVE`
+  lock on a table they used to wait indefinitely; they now fail, naming the
+  locked table and saying nothing was written. `db pull` no longer retries
+  such a read without the extension catalog (which waited on the lock
+  again).
+- **cli**: `migrate dev` removes the migration directory it generated when
+  that migration fails to apply (unless a step of it was applied), and
+  shows its SQL with the error.
+- **cli**: the generated-client compile test builds under
+  `CARGO_TARGET_DIR` when it is set.
+- **schema**: list defaults validate for every element type
+  (`Boolean[] @default([true, false])`, `DateTime[]`, `Bytes[]`, `Uuid[]`),
+  and Boolean list defaults converge.
+- **cli**: the additive-only header of `dev`/`diff` output appears only
+  when destructive statements were omitted, and says how many.
+- **cli**: `prax migrate rollback` reports migrations by directory name.
+- **migrate**: `dev` ignores the `<table>_v1_backup` table the V1 upgrade
+  leaves (and the adopted legacy table's backup), in the configured
+  schema and table.
+- **migrate**: columns of types prax cannot map keep their list marker
+  (`text[]` compares as `text[]`), an index on one is left alone with a
+  warning, and a nullability or default change on one warns instead of
+  being ignored silently.
+- **migrate**: retyping a PostgreSQL column that has a default drops the
+  default, changes the type and sets the default again (and the down
+  likewise); retyping a column to or from an enum is detected.
+- **docs**: `migrate diff` is documented as comparing with the configured
+  database (it was described as printing the full schema); the squashing
+  steps use `migrate diff --from-empty`. The index examples are valid
+  schemas (operator classes for GIN on text, no GiST on Json, partial
+  and `NULLS NOT DISTINCT` uniques), and the index-type table matches
+  what each database accepts.
+
+- **migrate**: an applied migration whose directory was removed on purpose
+  (squashed into a baseline) can be acknowledged with a `removed` entry in
+  `resolutions.toml` (`ResolutionAction::Removed`, `Resolution::removed`;
+  CLI: `prax migrate resolve <id> --removed`), after which `migrate status`
+  exits 0 and deploy no longer warns about it. `ResolutionCounts` gains
+  `removed`. The migrations docs describe squashing.
+- **cli**: `migrate dev` warns about applied migrations whose directory is
+  missing, as `status` and `deploy` do.
+- **migrate**: the refusal of a prax V1 migration table says that nothing
+  upgrades it automatically and carries the SQL to run once (new
+  `Bootstrap::upgrade_sql` / `Bootstrap::migration_instructions_for`, schema
+  qualified, in one transaction; it also renames the V1 primary key so the
+  event log can be created). It no longer points at the nonexistent
+  `prax migrate init` / `prax migrate bootstrap`. `MIGRATE_V1_TO_V2_SQL` now
+  writes the `type` tag the event log's readers need.
+
+- **migrate**: `migrate dev` no longer drops or re-adds columns whose type
+  prax cannot map (`interval`, `point`, ...): they stay as they are, a
+  field declaring the same native type (`String @db.Interval`) compares
+  equal, and a field declaring another type gets a warning instead of DDL.
+- **migrate**: every PostgreSQL type the docs list (`@db.Uuid`, `@db.Json`,
+  `@db.JsonB`, `@db.Time`/`@db.Timetz`, `@db.Inet`, `@db.Cidr`,
+  `@db.MacAddr`, `@db.MacAddr8`, `@db.Xml`, `@db.Money`, `@db.TsVector`,
+  `@db.Citext`, `@db.Bit`, ...) and scalar lists (`String[]`, `Int[]`, enum
+  lists, with `@default([...])`) are generated natively and read back the
+  same, so a second `migrate dev` is a no-op. `@db.Json` is `JSON` (not
+  `JSONB`), and json/jsonb and time/timetz no longer compare equal. A type
+  prax cannot create (a MySQL-only `@db.TinyText` on PostgreSQL, an unknown
+  `@db` type, `Unsupported("...")`, `@db.Citext` without the `citext`
+  extension) is an error naming `model.field` and the type, and no
+  migration is written.
+- **migrate**: removing a `@default` is a change: PostgreSQL and DuckDB
+  `DROP DEFAULT` (the down sets the old default again), MySQL `ALTER COLUMN
+  ... DROP DEFAULT`, SQL Server drops the column's default constraint
+  (also before replacing a default), and SQLite warns that it cannot alter
+  a column. Relaxing `NOT NULL` is reversible (`SET NOT NULL`).
+- **migrate**: `@default(cuid())`, `cuid2()`, `ulid()` and `nanoid()` emit no
+  SQL default (the client generates them); `dbgenerated("x")` emits `x`
+  verbatim; `uuid()` is `gen_random_uuid()` on PostgreSQL and DuckDB,
+  `(UUID())` on MySQL, `NEWID()` on SQL Server and a random hex string on
+  SQLite. PostgreSQL defaults that are expressions (`'a'::text ||
+  'b'::text`, `nextval(...)`, `lower('X'::text)`) are read back whole as
+  `dbgenerated(...)`; a `::` is a cast only when a type name is all that
+  follows it.
+- **cli**: a UTF-8 byte order mark at the start of `.env` is skipped instead
+  of making its first line unparseable.
+- **cli**: a migration `migrate dev` creates without `--name` is
+  `<timestamp>_migration`, no longer repeating the timestamp
+  (`<timestamp>_migration_<timestamp>`).
+- **cli**: a checksum mismatch from `migrate deploy` or `migrate dev` names
+  the migration's directory and the CLI's remedy (`prax migrate resolve
+  --checksum <directory>`), and a legacy tracking table without adoption
+  points at `[migrate.adopt]`; neither names library API
+  (`PgMigrator::accept_checksum`, `PgMigratorBuilder::adoption`) any more.
+  The library's messages are unchanged; the adoption remedy is
+  `prax_migrate::postgres::CONFIGURE_ADOPTION_HINT`.
+- **cli**: `prax db push` is listed as not yet available (in its help, the
+  CLI README and the migrations docs), and its error points at `prax migrate
+  dev` instead of external tools.
+
+- **migrate**: foreign keys are diffed on their whole definition (columns,
+  referenced table and columns, `onDelete`/`onUpdate`, `NoAction` being the
+  same as none): a changed one is dropped and added, reversibly, and one the
+  database has under another name is renamed (`RENAME CONSTRAINT` on
+  PostgreSQL) instead of recreated.
+- **migrate**: primary keys are diffed: a moved key is dropped and added in
+  one `dev` (foreign keys that reference it are dropped first and added
+  again after), a renamed one is renamed, reversibly; `@id` columns are
+  always `NOT NULL`. `dev` without `--allow-destructive` holds back a key
+  change a kept table's foreign key references.
+- **migrate**: names are compared and created as PostgreSQL keeps them (cut
+  to 63 bytes, never inside a character), so a long derived foreign key,
+  index or table name no longer changes on every `dev`. An explicit name
+  over 63 bytes is a schema error (exit code 3) from `validate`,
+  `migrate dev` and `migrate diff`, naming it and its length. Foreign key
+  and mapped primary key names are part of the name clash check.
+- **migrate**: relation references are checked on SQLite and SQL Server as
+  on PostgreSQL (a unique key or the primary key); on MySQL the referenced
+  columns need only be indexed.
+- **migrate**: dropping a partial unique index emits only `DROP INDEX`.
+- **cli**: `db pull` writes a unique index it cannot declare as it is
+  (`DESC`, a collation, storage parameters) as `@@unique(..., map:)` when a
+  foreign key references it, so the pulled schema validates.
+- **cli**: the warning for an index a schema cannot declare no longer
+  repeats its reason.
+
 ## [0.16.0] - 2026-12-17
 
 ### Breaking

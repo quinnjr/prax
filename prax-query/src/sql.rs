@@ -684,7 +684,7 @@ impl QueryCapacity {
 /// An optimized SQL builder that uses a single String buffer.
 ///
 /// This builder is more efficient than `Sql` for complex queries because:
-/// - Uses a single pre-allocated String instead of Vec<String>
+/// - Uses a single pre-allocated `String` instead of `Vec<String>`
 /// - Uses `write!` macro instead of format! + push
 /// - Provides batch placeholder generation for IN clauses
 ///

@@ -16,9 +16,14 @@ fn first_unrepresentable<'a>(
     names: impl IntoIterator<Item = &'a str>,
     convert: fn(&str) -> String,
 ) -> Option<&'a str> {
-    names
-        .into_iter()
-        .find(|name| name.chars().any(char::is_control) || !is_valid_sql_identifier(&convert(name)))
+    names.into_iter().find(|name| {
+        // The attributes and view blocks name these as written, so
+        // only a name the conversion keeps whole (letters, digits, `_`)
+        // can be rendered; a sanitised one (`device-id` as `deviceId`)
+        // would name something else.
+        !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || !is_valid_sql_identifier(&convert(name))
+    })
 }
 
 /// The reason given for a name that cannot be rendered.

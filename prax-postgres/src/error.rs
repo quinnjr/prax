@@ -9,12 +9,14 @@ pub type PgResult<T> = Result<T, PgError>;
 /// Errors that can occur during PostgreSQL operations.
 #[derive(Error, Debug)]
 pub enum PgError {
-    /// Connection pool error.
-    #[error("pool error: {0}")]
+    /// Connection pool error. A server error behind it (a refused
+    /// connection) is rendered with its message, see [`describe_pg_error`].
+    #[error("pool error: {}", describe_pool_error(.0))]
     Pool(#[from] deadpool_postgres::PoolError),
 
-    /// PostgreSQL error.
-    #[error("postgres error: {0}")]
+    /// PostgreSQL error, rendered with the server's message or the cause
+    /// chain (see [`describe_pg_error`]).
+    #[error("postgres error: {}", describe_pg_error(.0))]
     Postgres(#[from] tokio_postgres::Error),
 
     /// Configuration error.
@@ -83,6 +85,50 @@ impl PgError {
     }
 }
 
+/// Render a driver error with its cause, for logs and error messages.
+///
+/// `tokio_postgres::Error`'s own `Display` is only its kind ("db error",
+/// "error connecting to server"), which hides why it failed: a server error
+/// becomes `"{severity} {code}: {message}"` (e.g. `FATAL 28P01: password
+/// authentication failed for user "app"`), any other error gets its
+/// `source()` chain appended.
+pub fn describe_pg_error(error: &tokio_postgres::Error) -> String {
+    if let Some(db) = error.as_db_error() {
+        return format!("{} {}: {}", db.severity(), db.code().code(), db.message());
+    }
+    let mut text = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
+}
+
+/// [`describe_pg_error`] for a pool checkout error: the driver error when
+/// creating the connection failed, the pool's own message otherwise.
+fn describe_pool_error(error: &deadpool_postgres::PoolError) -> String {
+    use deadpool_postgres::{HookError, PoolError};
+    match error {
+        PoolError::Backend(e) | PoolError::PostCreateHook(HookError::Backend(e)) => {
+            format!("creating a connection: {}", describe_pg_error(e))
+        }
+        other => other.to_string(),
+    }
+}
+
+/// A connection error for a failed pool checkout carrying `sqlstate` (the
+/// server's refusal, if any). Class 28 (invalid authorization: wrong
+/// password, no such role, `pg_hba.conf` rejection) is an
+/// authentication failure, not an unreachable server.
+fn checkout_query_error(message: String, sqlstate: Option<&str>) -> QueryError {
+    match sqlstate {
+        Some(code) if code.starts_with("28") => QueryError::authentication_failed(message),
+        _ => QueryError::connection(message),
+    }
+}
+
 /// Map a PostgreSQL SQLSTATE code (and message) to a [`QueryError`].
 ///
 /// Split out from the `From<PgError>` impl so the classification can be
@@ -110,19 +156,34 @@ impl PgError {
 /// "db error" via `Display`, so the cached-plan text is only visible in the
 /// DbError. When `detail` is `None` (no DbError, e.g. a synthesized error) the
 /// gate falls back to `display`.
+#[cfg(test)]
 pub(crate) fn classify_sqlstate(
     code: Option<&str>,
     display: &str,
     detail: Option<&str>,
 ) -> QueryError {
+    classify_sqlstate_on(code, display, detail, None, None)
+}
+
+/// Classify a server error as described above (`classify_sqlstate` is the
+/// test shorthand without a table and column), naming the table and column the server reported
+/// (`DbError::table` / `DbError::column`) on constraint and not-null
+/// violations, so the message says which column instead of leaving it out.
+pub(crate) fn classify_sqlstate_on(
+    code: Option<&str>,
+    display: &str,
+    detail: Option<&str>,
+    table: Option<&str>,
+    column: Option<&str>,
+) -> QueryError {
     let gate_text = detail.unwrap_or(display);
     let error = match code {
         // Unique / foreign key / check violations.
         Some("23505") | Some("23503") | Some("23514") => {
-            QueryError::constraint_violation("", display)
+            QueryError::constraint_violation(table.unwrap_or_default(), display)
         }
         // Not null violation.
-        Some("23502") => QueryError::invalid_input("", display),
+        Some("23502") => QueryError::invalid_input(column.unwrap_or_default(), display),
         // Stale server-side prepared plan after DDL — transient, retry. The
         // 0A000 class also covers real "feature not supported" errors, which
         // are terminal, so match the specific cached-plan message.
@@ -158,7 +219,7 @@ pub(crate) fn checkout_error(error: impl Into<PgError>) -> QueryError {
         PgError::Pool(e) => pool_error_sqlstate(e),
         _ => None,
     };
-    let mapped = QueryError::connection(error.to_string()).with_source(error);
+    let mapped = checkout_query_error(error.to_string(), sqlstate.as_deref()).with_source(error);
     match sqlstate {
         Some(sqlstate) => mapped.with_sqlstate(sqlstate),
         None => mapped,
@@ -170,7 +231,8 @@ impl From<PgError> for QueryError {
         match err {
             PgError::Pool(e) => {
                 let sqlstate = pool_error_sqlstate(&e);
-                let mapped = QueryError::connection(e.to_string()).with_source(e);
+                let message = format!("pool error: {}", describe_pool_error(&e));
+                let mapped = checkout_query_error(message, sqlstate.as_deref()).with_source(e);
                 match sqlstate {
                     Some(sqlstate) => mapped.with_sqlstate(sqlstate),
                     None => mapped,
@@ -182,9 +244,18 @@ impl From<PgError> for QueryError {
                 // message, which lives in the DbError — `Display` renders a DB
                 // error as just "db error".
                 let code_str = e.code().map(|c| c.code().to_owned());
-                let display = e.to_string();
-                let detail = e.as_db_error().map(|db| db.message().to_owned());
-                let mapped = classify_sqlstate(code_str.as_deref(), &display, detail.as_deref());
+                let display = describe_pg_error(&e);
+                let db = e.as_db_error();
+                let detail = db.map(|db| db.message().to_owned());
+                let table = db.and_then(|db| db.table()).map(str::to_owned);
+                let column = db.and_then(|db| db.column()).map(str::to_owned);
+                let mapped = classify_sqlstate_on(
+                    code_str.as_deref(),
+                    &display,
+                    detail.as_deref(),
+                    table.as_deref(),
+                    column.as_deref(),
+                );
                 mapped.with_source(e)
             }
             PgError::Config(msg) => QueryError::connection(msg),
@@ -235,6 +306,18 @@ mod tests {
             classify_sqlstate(Some("23502"), "boom", None).code,
             ErrorCode::InvalidParameter
         );
+    }
+
+    /// The table and column the server reported name the violation; without
+    /// them the message leaves the name out (never "for :").
+    #[test]
+    fn test_classify_names_the_reported_column_and_table() {
+        let e = classify_sqlstate_on(Some("23502"), "boom", None, Some("users"), Some("email"));
+        assert_eq!(e.message, "Invalid input for email: boom");
+        let e = classify_sqlstate_on(Some("23505"), "dup", None, Some("users"), None);
+        assert_eq!(e.message, "Constraint violation on users: dup");
+        let e = classify_sqlstate(Some("23502"), "boom", None);
+        assert_eq!(e.message, "Invalid input: boom");
     }
 
     #[test]
