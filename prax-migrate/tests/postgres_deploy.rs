@@ -1412,6 +1412,66 @@ async fn reset_recreates_the_schema_under_the_lock() {
     env.teardown().await;
 }
 
+/// A lock another session holds on a table in the schema (the event log
+/// here) does not hang reset: its `DROP SCHEMA` waits only the policy's
+/// `lock_timeout`, retries as the policy says, then fails naming the
+/// schema and the lock, dropping nothing. Once the lock is gone it runs.
+#[tokio::test]
+async fn reset_fails_clearly_while_a_table_stays_locked() {
+    let Some(url) = e2e_url() else {
+        return;
+    };
+    let env = Env::new(&url).await;
+    write_simple(
+        env.dir.path(),
+        "20240101000000_r",
+        &format!("CREATE TABLE {} (id INT);", env.t("r")),
+    );
+    let policy = LockRetryPolicy {
+        timeout: Duration::from_millis(200),
+        retries: 1,
+        backoff: Duration::from_millis(50),
+    };
+    let migrator = env.migrator().lock_retry(policy).build().await.unwrap();
+    migrator.deploy().await.unwrap();
+
+    let config = prax_postgres::PgConfig::from_url(url.clone()).unwrap();
+    let holder = prax_postgres::connect_standalone(&config).await.unwrap();
+    holder
+        .batch_execute(&format!(
+            "SET idle_in_transaction_session_timeout = '90s'; BEGIN; \
+             LOCK TABLE {} IN ACCESS SHARE MODE",
+            env.t("_prax_migrations")
+        ))
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let err = tokio::time::timeout(Duration::from_secs(30), migrator.reset())
+        .await
+        .expect("reset must not wait for the lock forever")
+        .unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(err.sqlstate(), Some("55P03"), "{err:?}");
+    let msg = err.to_string();
+    assert!(
+        msg.contains(&format!("reset could not drop schema \"{}\"", env.schema))
+            && msg.contains("2 attempts")
+            && msg.contains("lock_timeout (200 ms)")
+            && msg.contains("nothing was dropped"),
+        "{msg}"
+    );
+    assert!(env.table_exists("r").await);
+    holder.batch_execute("ROLLBACK").await.unwrap();
+
+    let result = migrator.reset().await.unwrap();
+    assert_eq!(result.applied_migrations, vec!["20240101000000"]);
+    env.teardown().await;
+}
+
 /// A dry-run migrator never writes: resolve and accept_checksum are
 /// refused before the event log is created or an event is appended.
 #[tokio::test]

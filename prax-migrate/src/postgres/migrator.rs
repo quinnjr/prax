@@ -621,7 +621,9 @@ impl PgMigrator {
     /// `DROP SCHEMA ... CASCADE` removes everything in that schema: the
     /// event log and whatever migrations created there. Objects migrations
     /// created in other schemas (through the connection's `search_path` or
-    /// qualified names) are **not** dropped. Refused in dry-run mode.
+    /// qualified names) are **not** dropped. Refused in dry-run mode. A
+    /// table in the schema another session keeps locked fails it after the
+    /// [lock retry policy](PgMigratorBuilder::lock_retry), dropping nothing.
     ///
     /// Before the drop it runs every check that does not need the
     /// database's state, so a failing one leaves the schema untouched: the
@@ -664,23 +666,55 @@ impl PgMigrator {
 
     /// `DROP SCHEMA IF EXISTS ... CASCADE; CREATE SCHEMA ...` for the event
     /// log's schema, on a dedicated session (same TLS settings as the pool).
+    ///
+    /// The drop locks every table in the schema; one another session holds
+    /// a lock on (a long transaction that read the event log) would make
+    /// it wait forever. It waits only the lock policy's `lock_timeout`, is
+    /// retried as the policy says (`55P03`, `40P01`), then fails naming the
+    /// schema and the lock. The two statements are one transaction, so a
+    /// failed attempt drops nothing.
     async fn recreate_schema_locked(&self) -> MigrateResult<()> {
-        let client = prax_postgres::connect_standalone(&self.config)
+        let config = super::store::with_lock_timeout_option(self.config.clone(), &self.lock_retry);
+        let client = prax_postgres::connect_standalone(&config)
             .await
             .map_err(super::store::connect_err)?;
         let schema = super::store::quote_ident(self.store.schema());
-        client
-            .batch_execute(&format!(
-                "DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}"
-            ))
-            .await
-            .map_err(|e| {
-                let detail = e
-                    .as_db_error()
-                    .map(|d| d.message().to_string())
-                    .unwrap_or_else(|| e.to_string());
-                MigrationError::Database(format!("recreate schema {schema}: {detail}"))
-            })
+        let sql = format!("DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}");
+        let mut attempts = 0u32;
+        loop {
+            attempts += 1;
+            let e = match client.batch_execute(&sql).await {
+                Ok(()) => {
+                    return Ok(());
+                }
+                Err(e) => e,
+            };
+            let sqlstate = e.code().map(|c| c.code().to_string());
+            let detail = e
+                .as_db_error()
+                .map(|d| d.message().to_string())
+                .unwrap_or_else(|| e.to_string());
+            if !crate::retry::is_retryable_sql_state(sqlstate.as_deref()) {
+                return Err(MigrationError::Database(format!(
+                    "recreate schema {schema}: {detail}"
+                )));
+            }
+            if attempts > self.lock_retry.retries {
+                return Err(MigrationError::Sql {
+                    sqlstate,
+                    message: format!(
+                        "reset could not drop schema {schema}: {attempts} attempts, each \
+                         waiting up to lock_timeout ({} ms), failed ({detail}); nothing was \
+                         dropped. Another session holds a lock on a table in it (see pg_locks \
+                         and pg_stat_activity): end that session or wait for it, then run \
+                         reset again; [migrate] lock_timeout_ms and lock_retries set how long \
+                         to wait",
+                        self.lock_retry.timeout_ms(),
+                    ),
+                });
+            }
+            tokio::time::sleep(self.lock_retry.backoff).await;
+        }
     }
 
     /// Applied and pending migrations. Fails when the migrations directory
