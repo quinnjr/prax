@@ -429,7 +429,59 @@ pub fn render_postgres_pull(
         output.push('\n');
     }
     output.push_str(rest);
-    Ok((output, result.warnings))
+    let mut warnings = result.warnings;
+    warnings.extend(unsafe_name_warnings(&schema));
+    Ok((output, warnings))
+}
+
+/// Warnings for the tables and columns pulled under a sanitised name whose
+/// real name (kept by `@@map` / `@map`) holds characters other than
+/// `[A-Za-z0-9_.]`: `prax validate` refuses such a name, since the query
+/// layer splices table and column names into SQL, so the table or column
+/// must be renamed in the database before the schema can be used.
+fn unsafe_name_warnings(schema: &prax_schema::ast::Schema) -> Vec<String> {
+    let safe = |name: &str| {
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+    };
+    let mapped = |attrs: &[prax_schema::ast::Attribute]| {
+        attrs
+            .iter()
+            .find(|a| a.name() == "map")
+            .and_then(|a| a.first_arg())
+            .and_then(|v| v.as_string())
+            .map(str::to_string)
+    };
+    let mut warnings = Vec::new();
+    for model in schema.models.values() {
+        if let Some(table) = mapped(&model.attributes)
+            && !safe(&table)
+        {
+            warnings.push(prax_migrate::timescale::comment_safe(&format!(
+                "table \"{table}\" was pulled as model {} (@@map(\"{table}\")), but `prax \
+                 validate` refuses a table name with characters other than letters, digits, `_` \
+                 and `.`; rename the table to use the schema",
+                model.name()
+            )));
+        }
+        for field in model.fields.values() {
+            if let Some(column) = mapped(&field.attributes)
+                && !safe(&column)
+            {
+                warnings.push(prax_migrate::timescale::comment_safe(&format!(
+                    "column \"{column}\" of table \"{}\" was pulled as field {} \
+                     (@map(\"{column}\")), but `prax validate` refuses a column name with \
+                     characters other than letters, digits, `_` and `.`; rename the column to use \
+                     the schema",
+                    model.table_name(),
+                    field.name()
+                )));
+            }
+        }
+    }
+    warnings
 }
 
 /// Name each field of `schema` in camelCase (`created_at` is `createdAt
@@ -966,7 +1018,17 @@ mod tests {
     /// churn every run.
     #[test]
     fn pascal_case_matches_between_prax_query_and_prax_migrate() {
-        for raw in ["users_status", "role", "FooBar", "a__b", "1099-forms", ""] {
+        for raw in [
+            "users_status",
+            "role",
+            "FooBar",
+            "a__b",
+            "1099-forms",
+            "",
+            "Order Line",
+            "order-state",
+            "_x",
+        ] {
             assert_eq!(
                 prax_query::introspection::pascal_case(raw),
                 prax_migrate::introspect::to_pascal_case(raw),
@@ -2039,6 +2101,90 @@ mod tests {
             .diff()
             .unwrap();
         assert!(diff.is_empty(), "{pulled}\n{}", diff.summary());
+    }
+
+    /// A table, column and enum whose names are no valid identifiers
+    /// (`"Order Line"`, `"unit price"`, `"order state"`) are pulled under
+    /// sanitised names (`OrderLine`, `unitPrice`, `OrderState`) with `@@map`
+    /// / `@map` keeping the real ones, as `migrate dev`'s diff source names
+    /// them. The pulled schema parses; `prax validate` refuses the table and
+    /// column names (the query layer splices them into SQL), and the pull
+    /// warns about each.
+    #[test]
+    fn names_that_are_no_identifiers_are_sanitised_and_mapped() {
+        use prax_query::introspection::RenderExtras;
+        let db = DatabaseSchema {
+            name: "db".to_string(),
+            schema: Some("public".to_string()),
+            tables: vec![TableInfo {
+                name: "Order Line".to_string(),
+                schema: Some("public".to_string()),
+                columns: vec![
+                    pg("int4").info("id"),
+                    pg("int4").info("unit price"),
+                    column(
+                        "state",
+                        NormalizedType::Enum("order state".to_string()),
+                        false,
+                    ),
+                ],
+                primary_key: vec!["id".to_string()],
+                ..Default::default()
+            }],
+            enums: vec![EnumInfo {
+                name: "order state".to_string(),
+                schema: Some("public".to_string()),
+                values: vec!["open".to_string(), "closed".to_string()],
+            }],
+            ..Default::default()
+        };
+        let (pulled, warnings) = render_postgres_pull(&db, &RenderExtras::default()).unwrap();
+        // It parses; `prax validate` refuses the table and column names (the
+        // query layer splices them into SQL), and the pull says so.
+        let target =
+            prax_schema::parse_schema(&pulled).unwrap_or_else(|e| panic!("{e:?}\n{pulled}"));
+        let refused = prax_schema::validate_schema(&pulled)
+            .unwrap_err()
+            .to_string();
+        assert!(!refused.contains("order state"), "{refused}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("table \"Order Line\" was pulled as model OrderLine")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("column \"unit price\" of table \"Order Line\"")),
+            "{warnings:?}"
+        );
+        let model = target
+            .get_model("OrderLine")
+            .unwrap_or_else(|| panic!("{pulled}"));
+        assert_eq!(model.table_name(), "Order Line");
+        let enum_ = target
+            .get_enum("OrderState")
+            .unwrap_or_else(|| panic!("{pulled}"));
+        assert_eq!(enum_.database_name(), "order state");
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            flat.contains("unitPrice Int @map(\"unit price\")"),
+            "{pulled}"
+        );
+        assert!(flat.contains("state OrderState"), "{pulled}");
+        // `migrate dev`'s diff source names them the same.
+        let source = postgres_schema_from_database(&db, IntrospectionConfig::default())
+            .unwrap()
+            .schema;
+        assert_eq!(
+            source.get_model("OrderLine").unwrap().table_name(),
+            "Order Line"
+        );
+        assert_eq!(
+            source.get_enum("OrderState").unwrap().database_name(),
+            "order state"
+        );
     }
 
     /// Columns whose names differ only in case (`"id"` and `"ID"`, `"Name"`

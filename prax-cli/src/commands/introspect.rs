@@ -932,9 +932,16 @@ pub mod postgres {
             options: &IntrospectionOptions,
         ) -> CliResult<DatabaseSchema> {
             let schema_name = options.schema.as_deref().unwrap_or("public");
+            // The real database name for the pulled schema's header (never
+            // the URL, which may carry credentials).
+            let database_name: String = client
+                .query_one("SELECT current_database()::text", &[])
+                .await
+                .map_err(|e| CliError::Database(format!("Failed to read the database name: {e}")))?
+                .get(0);
 
             let mut db_schema = DatabaseSchema {
-                name: "database".to_string(),
+                name: database_name,
                 schema: Some(schema_name.to_string()),
                 ..Default::default()
             };
@@ -1526,6 +1533,26 @@ fn json_get<'a>(row: &'a serde_json::Value, key: &str) -> Option<&'a serde_json:
         .map(|(_, v)| v)
 }
 
+/// The database a SQLite URL names, for a pulled schema's header: its
+/// file name (`sqlite:./data/app.db?mode=rwc` is `app.db`), `:memory:` for
+/// an in-memory database.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+fn sqlite_database_name(url: &str) -> String {
+    let path = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))
+        .or_else(|| url.strip_prefix("file:"))
+        .unwrap_or(url);
+    let path = path.split('?').next().unwrap_or(path);
+    if path.is_empty() || path.contains(":memory:") {
+        return ":memory:".to_string();
+    }
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
 /// Read an optional string column from a serde_json object row.
 #[cfg(any(feature = "mysql", feature = "sqlite"))]
 fn json_str(row: &serde_json::Value, key: &str) -> Option<String> {
@@ -1608,8 +1635,13 @@ pub mod mysql {
             let schema = options.schema.clone();
             let schema_ref = schema.as_deref();
 
+            let database_name = Self::rows(&engine, "SELECT DATABASE() AS name")
+                .await?
+                .first()
+                .and_then(|row| json_str(row, "name"))
+                .unwrap_or_else(|| "database".to_string());
             let mut db_schema = DatabaseSchema {
-                name: "database".to_string(),
+                name: database_name,
                 schema: schema.clone(),
                 ..Default::default()
             };
@@ -2146,7 +2178,7 @@ pub mod sqlite {
             let engine = self.engine().await?;
 
             let mut db_schema = DatabaseSchema {
-                name: "database".to_string(),
+                name: sqlite_database_name(&self.connection_string),
                 schema: None,
                 ..Default::default()
             };
@@ -2418,8 +2450,14 @@ pub mod mssql {
             let schema_name = options.schema.clone().unwrap_or_else(|| "dbo".to_string());
             let schema_ref = Some(schema_name.as_str());
 
+            let database_name = conn
+                .query("SELECT DB_NAME() AS name", &[])
+                .await
+                .ok()
+                .and_then(|rows| rows.first().and_then(|row| row_str(row, "name")))
+                .unwrap_or_else(|| "database".to_string());
             let mut db_schema = DatabaseSchema {
-                name: "database".to_string(),
+                name: database_name,
                 schema: Some(schema_name.clone()),
                 ..Default::default()
             };
@@ -2887,5 +2925,22 @@ mod type_modifier_tests {
             ),
             reported
         );
+    }
+}
+
+#[cfg(test)]
+mod database_name_tests {
+    use super::sqlite_database_name;
+
+    /// A pulled SQLite schema's header names the database file.
+    #[test]
+    fn sqlite_database_name_is_the_file_name() {
+        assert_eq!(
+            sqlite_database_name("sqlite:./data/app.db?mode=rwc"),
+            "app.db"
+        );
+        assert_eq!(sqlite_database_name("sqlite:///tmp/x.sqlite"), "x.sqlite");
+        assert_eq!(sqlite_database_name("file:dev.db"), "dev.db");
+        assert_eq!(sqlite_database_name("sqlite::memory:"), ":memory:");
     }
 }

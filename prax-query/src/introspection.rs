@@ -1651,15 +1651,25 @@ pub mod mongodb {
 /// disambiguating a synthesized enum name against this same transform) can
 /// still round-trip it through here safely.
 pub fn pascal_case(s: &str) -> String {
-    s.split('_')
+    // Words are split on every character an identifier cannot hold (`_`,
+    // a space, `-`, ...), so `Order Line` is `OrderLine`; a name that would
+    // start with a digit gets a `V` (as `sanitize_identifier` does). The
+    // caller keeps the real name with `@@map`.
+    let joined: String = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
         .map(|part| {
             let mut chars = part.chars();
             match chars.next() {
                 None => String::new(),
-                Some(c) => c.to_uppercase().chain(chars).collect(),
+                Some(first) => first.to_uppercase().chain(chars).collect(),
             }
         })
-        .collect()
+        .collect();
+    match joined.chars().next() {
+        Some(c) if c.is_ascii_digit() => format!("V{joined}"),
+        _ => joined,
+    }
 }
 
 /// Convert a snake_case identifier to camelCase.

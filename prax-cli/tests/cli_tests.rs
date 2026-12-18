@@ -4398,6 +4398,59 @@ model Doc {{
         cmd
     }
 
+    /// `db pull`'s header names the real database (never the URL, so no
+    /// credentials), and a table, column and enum whose names are no
+    /// identifiers are pulled under sanitised names with `@@map` / `@map`,
+    /// with a warning for the names `prax validate` refuses.
+    #[tokio::test]
+    async fn db_pull_names_the_database_and_sanitises_names() {
+        let Some(url) = e2e_url() else { return };
+        let db = ScratchDb::create(&url).await;
+        db.client()
+            .await
+            .batch_execute(
+                "CREATE TYPE \"order state\" AS ENUM ('open', 'closed'); \
+                 CREATE TABLE \"Order Line\" (id serial PRIMARY KEY, \
+                 \"unit price\" int NOT NULL, state \"order state\" NOT NULL);",
+            )
+            .await
+            .unwrap();
+        let dir = public_project(&db);
+        let out = prax_in(dir.path(), &["db", "pull", "--output", "pulled.prax"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let pulled = fs::read_to_string(dir.path().join("pulled.prax")).unwrap();
+        assert!(
+            pulled.contains(&format!("// Database: {}\n", db.name)),
+            "{pulled}"
+        );
+        assert!(!pulled.contains("// Database: database"), "{pulled}");
+        assert!(!pulled.contains("prax_test_password"), "{pulled}");
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "model OrderLine {",
+            "@@map(\"Order Line\")",
+            "unitPrice Int @map(\"unit price\")",
+            "enum OrderState {",
+            "@@map(\"order state\")",
+            "state OrderState",
+        ] {
+            assert!(flat.contains(expected), "{expected}:\n{pulled}");
+        }
+        prax_schema::parse_schema(&pulled).unwrap_or_else(|e| panic!("{e}\n{pulled}"));
+        let output = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            output.contains("table \"Order Line\" was pulled as model OrderLine"),
+            "{output}"
+        );
+    }
+
     /// `db pull` declares the installed extensions the pulled objects use
     /// (a `vector` column, a `gin_trgm_ops` index), so `diff --from-empty`
     /// of the pulled schema creates them first and the pulled schema builds
