@@ -382,7 +382,12 @@ async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool
         return Err(CliError::Command(create_only_pending_error(&pending)));
     }
     output::info("Applying pending migrations before diffing...");
-    let result = migrator.deploy().await.map_err(cli_migrate_error)?;
+    // As deploy reports it: a migration that failed part-way is partly
+    // applied, with how to recover it.
+    let result = migrator
+        .deploy()
+        .await
+        .map_err(|e| deploy_failure(with_directory_names(e, &dir), &dir))?;
     for id in &result.baselined_migrations {
         output::list_item(&format!("Baselined {id}"));
     }
@@ -749,7 +754,7 @@ async fn run_status_pg(cwd: &Path, config: &Config) -> CliResult<()> {
     let migrator = pg::build(cwd, config, &url, false).await?;
     let status = migrator.status().await.map_err(cli_migrate_error)?;
 
-    if status.applied.is_empty() && status.pending.is_empty() {
+    if status.applied.is_empty() && status.pending.is_empty() && status.partly_applied.is_empty() {
         output::info("No migrations found.");
         output::newline();
         output::section("Getting started");
@@ -888,7 +893,8 @@ fn modified_status_error(modified: &[prax_migrate::ModifiedMigration]) -> String
 /// sorted by id, named by its directory (the id alone when it has none on
 /// disk), with its styled state. An applied migration whose file changed
 /// since it was applied says so and how to accept the change; one whose
-/// directory is missing says that.
+/// directory is missing says that, as does a partly applied one (listed
+/// among the pending, or on a row of its own when its directory is gone).
 fn status_rows(status: &prax_migrate::MigrationStatus) -> Vec<(String, String)> {
     let mut rows: Vec<(&str, String, String)> = status
         .applied
@@ -924,6 +930,25 @@ fn status_rows(status: &prax_migrate::MigrationStatus) -> Vec<(String, String)> 
             };
             (id.as_str(), status.display_name(id).to_string(), state)
         }))
+        // A partly applied migration is pending, unless its directory is
+        // gone: it gets a row of its own.
+        .chain(
+            status
+                .partly_applied
+                .iter()
+                .filter(|p| !status.pending.contains(&p.id))
+                .map(|p| {
+                    (
+                        p.id.as_str(),
+                        status.display_name(&p.id).to_string(),
+                        output::style_error(&format!(
+                            "◐ Partly applied ({} failed), but its migration directory is \
+                             missing",
+                            p.failed_step_label()
+                        )),
+                    )
+                }),
+        )
         .collect();
     rows.sort_by(|a, b| a.0.cmp(b.0));
     rows.into_iter()
@@ -1171,9 +1196,29 @@ async fn run_rollback(args: crate::cli::MigrateRollbackArgs) -> CliResult<()> {
         success(&format!("Rolled back {name}"));
     }
     match error {
-        Some(e) => Err(cli_migrate_error(e)),
+        Some(e) => Err(rollback_failure(e, &dir)),
         None => Ok(()),
     }
+}
+
+/// The error that stopped a rollback. A migration adding enum values (the
+/// `<name>_enum_values` one `dev` writes) has no down.sql because there is
+/// none to write: the error says so, and what to do instead.
+fn rollback_failure(error: prax_migrate::MigrationError, dir: &Path) -> CliError {
+    if let prax_migrate::MigrationError::NoDownMigration(id) = &error {
+        let name = directory_name_of(dir, id).unwrap_or_else(|| id.clone());
+        if name.ends_with("_enum_values") {
+            return CliError::Migration(format!(
+                "{name} adds enum values and cannot be rolled back: PostgreSQL cannot drop a \
+                 value from an enum, so it has no down.sql, and the rollback stopped there. \
+                 Leave it applied (a value no row uses is harmless; removing it from the \
+                 schema later recreates the type), or, on a local database, start over with \
+                 `prax migrate reset`, which drops the schema and applies every migration \
+                 again"
+            ));
+        }
+    }
+    cli_migrate_error(error)
 }
 
 /// Run `prax migrate history` - view migration history
@@ -2713,6 +2758,68 @@ async fn apply_migration(migration_path: &Path, _config: &Config) -> CliResult<(
 
 #[cfg(test)]
 mod tests {
+    /// A partly applied migration with no directory on disk (so not
+    /// pending) gets a row of its own, in id order.
+    #[test]
+    fn a_partly_applied_migration_without_a_directory_has_a_row() {
+        let status = prax_migrate::MigrationStatus {
+            applied: Vec::new(),
+            pending: vec!["20260103000000".to_string()],
+            total_applied: 0,
+            total_pending: 1,
+            modified: Vec::new(),
+            missing: Vec::new(),
+            directories: [(
+                "20260103000000".to_string(),
+                "20260103000000_three".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            pending_adoption: None,
+            partly_applied: vec![prax_migrate::PartlyApplied {
+                id: "20260102000000".to_string(),
+                steps_applied: vec![0],
+                total_steps: None,
+            }],
+        };
+        let rows = super::status_rows(&status);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert_eq!(rows[0].0, "20260102000000");
+        assert!(
+            rows[0].1.contains(
+                "◐ Partly applied (step 2 failed), but its migration directory is missing"
+            ),
+            "{rows:?}"
+        );
+        assert_eq!(rows[1].0, "20260103000000_three");
+    }
+
+    /// A rollback stopped by an `_enum_values` migration says why it has
+    /// no down.sql and what to do; any other migration without one keeps
+    /// the library's error.
+    #[test]
+    fn a_rollback_stopped_by_enum_values_explains_why() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("20260102000000_role_enum_values")).unwrap();
+        let msg = super::rollback_failure(
+            prax_migrate::MigrationError::NoDownMigration("20260102000000".into()),
+            dir.path(),
+        )
+        .to_string();
+        assert!(
+            msg.contains("20260102000000_role_enum_values adds enum values")
+                && msg.contains("PostgreSQL cannot drop a value from an enum")
+                && msg.contains("prax migrate reset"),
+            "{msg}"
+        );
+        let other = super::rollback_failure(
+            prax_migrate::MigrationError::NoDownMigration("20260101000000".into()),
+            dir.path(),
+        )
+        .to_string();
+        assert!(!other.contains("enum"), "{other}");
+    }
+
     /// A library `Other` error is not prefixed twice ("Migration error:
     /// Migration error: ..."), and the library's `PgMigrator::resolve`
     /// reference is dropped: the CLI's remedy is `prax migrate resolve`.

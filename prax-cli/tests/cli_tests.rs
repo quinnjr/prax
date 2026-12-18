@@ -4232,6 +4232,112 @@ model Doc {{
         p.teardown().await;
     }
 
+    /// A pending migration's two steps, the second failing.
+    fn half_failing_migration(p: &Project, name: &str) {
+        let s = p.schema.clone();
+        p.migration(
+            name,
+            &[
+                (
+                    "migration.toml",
+                    "[[steps]]\nsql = \"first.sql\"\n\n[[steps]]\nsql = \"second.sql\"\n",
+                ),
+                ("first.sql", &format!("CREATE TABLE \"{s}\".half (id INT);")),
+                ("second.sql", "SELECT 1/0;"),
+                ("down.sql", &format!("DROP TABLE IF EXISTS \"{s}\".half;")),
+            ],
+        );
+    }
+
+    /// `migrate dev` applies pending migrations before diffing; one whose
+    /// second step fails is partly applied, and dev says so with the
+    /// recovery deploy prints.
+    #[tokio::test]
+    async fn dev_reports_a_partly_applied_pending_migration_with_its_recovery() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file("model Account {\n  id Int @id @auto\n}\n");
+        half_failing_migration(&p, "20260102000000_two");
+        p.prax(&["migrate", "dev", "--name", "next", "--skip-seed"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "Migration 20260102000000_two is partly applied: the steps before the failed \
+                 one stay committed",
+            ))
+            .stderr(predicate::str::contains(
+                "prax migrate resolve 20260102000000_two --rolled-back",
+            ));
+        assert!(p.table_exists("half").await);
+        assert_eq!(p.migration_dirs().len(), 1);
+        p.teardown().await;
+    }
+
+    /// A partly applied migration whose directory is gone still has its
+    /// own row in `migrate status`.
+    #[tokio::test]
+    async fn status_lists_a_partly_applied_migration_without_its_directory() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let s = p.schema.clone();
+        p.migration(
+            "20260101000000_one",
+            &[("up.sql", &format!("CREATE TABLE \"{s}\".keep (id INT);"))],
+        );
+        half_failing_migration(&p, "20260102000000_two");
+        p.prax(&["migrate", "deploy"]).assert().failure();
+        fs::remove_dir_all(p.dir.path().join("prax/migrations/20260102000000_two")).unwrap();
+        p.prax(&["migrate", "status"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("20260101000000_one - "))
+            .stdout(predicate::str::contains(
+                "20260102000000 - ◐ Partly applied (step 2 failed), but its migration \
+                 directory is missing",
+            ))
+            .stderr(predicate::str::contains("partly applied"));
+        p.teardown().await;
+    }
+
+    /// `migrate rollback` stops at a migration adding enum values (it has
+    /// no down.sql) and says why: PostgreSQL cannot drop an enum value;
+    /// keep it applied, or start over locally with `migrate reset`.
+    #[tokio::test]
+    async fn rollback_explains_an_enum_values_migration() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let s = p.schema.clone();
+        p.migration(
+            "20260101000000_init",
+            &[
+                (
+                    "up.sql",
+                    &format!("CREATE TYPE \"{s}\".\"Role\" AS ENUM ('A');"),
+                ),
+                ("down.sql", &format!("DROP TYPE \"{s}\".\"Role\";")),
+            ],
+        );
+        p.migration(
+            "20260102000000_member_enum_values",
+            &[(
+                "up.sql",
+                &format!("ALTER TYPE \"{s}\".\"Role\" ADD VALUE IF NOT EXISTS 'B';"),
+            )],
+        );
+        p.prax(&["migrate", "deploy"]).assert().success();
+        p.prax(&["migrate", "rollback"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "20260102000000_member_enum_values adds enum values",
+            ))
+            .stderr(predicate::str::contains(
+                "PostgreSQL cannot drop a value from an enum",
+            ))
+            .stderr(predicate::str::contains("prax migrate reset"));
+        p.teardown().await;
+    }
+
     /// An `ACCESS EXCLUSIVE` lock held on `_prax_migrations` does not hang
     /// `status` or `deploy`: their event-log statements wait only
     /// `lock_timeout_ms` (2000 here), retry `lock_retries` (1) times, then
