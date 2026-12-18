@@ -199,7 +199,26 @@ fn create_project_structure(path: &Path) -> CliResult<()> {
 
 /// Create an example schema file
 fn create_example_schema(path: &Path, provider: DatabaseProvider) -> CliResult<()> {
-    let schema = match provider {
+    std::fs::write(path, example_schema(provider))?;
+    Ok(())
+}
+
+/// Whether `content` is a schema `prax init` writes, unchanged (the
+/// example or the minimal one, for any provider): `db pull` may replace
+/// it without `--force`, as it holds nothing of the user's.
+pub(crate) fn is_untouched_init_schema(content: &str) -> bool {
+    [
+        DatabaseProvider::Postgresql,
+        DatabaseProvider::Mysql,
+        DatabaseProvider::Sqlite,
+    ]
+    .into_iter()
+    .any(|provider| content == example_schema(provider) || content == minimal_schema(provider))
+}
+
+/// The example schema `prax init` writes.
+fn example_schema(provider: DatabaseProvider) -> &'static str {
+    match provider {
         DatabaseProvider::Postgresql => {
             r#"// Prax Schema File
 // Learn more at https://prax.dev/docs/schema
@@ -346,15 +365,18 @@ model User {
 }
 "#
         }
-    };
-
-    std::fs::write(path, schema)?;
-    Ok(())
+    }
 }
 
 /// Create a minimal schema file (without examples)
 fn create_minimal_schema(path: &Path, provider: DatabaseProvider) -> CliResult<()> {
-    let schema = format!(
+    std::fs::write(path, minimal_schema(provider))?;
+    Ok(())
+}
+
+/// The minimal schema (`prax init --no-example`).
+fn minimal_schema(provider: DatabaseProvider) -> String {
+    format!(
         r#"// Prax Schema File
 // Learn more at https://prax.dev/docs/schema
 
@@ -371,10 +393,7 @@ generator client {{
 // Add your models here
 "#,
         provider
-    );
-
-    std::fs::write(path, schema)?;
-    Ok(())
+    )
 }
 
 /// What `prax init` writes as prax.toml's `[database] url`: the URL itself
@@ -608,6 +627,30 @@ mod tests {
     ];
 
     /// Every URL `prax init -u` writes to a new `.env` reads back exactly.
+    /// Only a schema `prax init` writes, byte for byte, is its untouched
+    /// template: any edit makes it the user's.
+    #[test]
+    fn an_untouched_init_schema_is_recognised_exactly() {
+        for provider in [
+            DatabaseProvider::Postgresql,
+            DatabaseProvider::Mysql,
+            DatabaseProvider::Sqlite,
+        ] {
+            let example = example_schema(provider);
+            let minimal = minimal_schema(provider);
+            assert!(is_untouched_init_schema(example));
+            assert!(is_untouched_init_schema(&minimal));
+            assert!(!is_untouched_init_schema(&format!(
+                "{example}\nmodel A {{\n  id Int @id\n}}\n"
+            )));
+            assert!(!is_untouched_init_schema(
+                &minimal.replace("// Add your models here\n", "")
+            ));
+            assert!(!is_untouched_init_schema(&format!("{minimal} ")));
+        }
+        assert!(!is_untouched_init_schema(""));
+    }
+
     #[test]
     fn a_new_env_file_round_trips_the_url() {
         for url in TRICKY_URLS {

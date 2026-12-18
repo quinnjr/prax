@@ -64,6 +64,12 @@ async fn run_push(args: crate::cli::DbPushArgs) -> CliResult<()> {
 
 /// Run `prax db pull` - Introspect database and generate schema
 async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
+    // Printing the schema (`--print`, `--output -`): stdout is the schema
+    // (or JSON, or SQL) alone, every message goes to stderr.
+    let print = args.print || args.output.as_deref() == Some(Path::new("-"));
+    if print {
+        output::chrome_to_stderr();
+    }
     output::header("Database Pull (Introspection)");
 
     let cwd = std::env::current_dir()?;
@@ -86,7 +92,6 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     // or `schema.sql` for the other formats). An existing file is
     // overwritten only with `--force`, checked before the database is
     // read.
-    let print = args.print || args.output.as_deref() == Some(Path::new("-"));
     let output_path = (!print).then(|| {
         args.output.clone().map_or_else(
             || match args.format {
@@ -97,9 +102,16 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
             |path| cwd.join(path),
         )
     });
+    // The schema `prax init` wrote, unchanged, holds nothing of the user's:
+    // it is replaced without `--force`.
+    let untouched_template = |path: &Path| {
+        std::fs::read_to_string(path)
+            .is_ok_and(|content| crate::commands::init::is_untouched_init_schema(&content))
+    };
     if let Some(path) = &output_path
         && path.exists()
         && !args.force
+        && !untouched_template(path)
     {
         let shown = path.strip_prefix(&cwd).unwrap_or(path);
         return Err(CliError::Command(format!(
@@ -127,13 +139,21 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     // provider string that used to match loosely now errors as unsupported.
     output::step(1, 3, "Introspecting database...");
 
-    let (db_schema, catalog) = introspect_for_pull(
+    let (mut db_schema, catalog) = introspect_for_pull(
         &config,
         &database_url,
         &options,
         matches!(args.format, OutputFormat::Prax),
     )
     .await?;
+
+    // Migration tracking tables (`_prax_migrations`, the legacy and backup
+    // ones) are prax's bookkeeping, not the project's: never pulled, nor
+    // listed.
+    let tracking = crate::commands::migrate::dev_introspection_config(&config);
+    db_schema
+        .tables
+        .retain(|t| tracking.should_include_table(&t.name));
 
     // Generate output
     output::step(2, 3, "Generating schema...");
@@ -175,9 +195,11 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
         output::newline();
         success(&format!("Schema written to {}", output_path.display()));
     } else {
-        output::newline();
-        output::section("Generated Schema");
-        println!("{}", schema_content);
+        // The schema alone on stdout, ending in one newline.
+        print!("{schema_content}");
+        if !schema_content.ends_with('\n') {
+            println!();
+        }
     }
 
     output::newline();

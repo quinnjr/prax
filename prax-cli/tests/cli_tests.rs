@@ -212,14 +212,16 @@ fn init_url_goes_in_a_gitignored_env_file() {
     assert!(gitignore.lines().any(|l| l.trim() == ".env"), "{gitignore}");
 
     // The CLI resolves ${DATABASE_URL} from .env: `db pull` shows the URL
-    // it uses (password masked) before failing to connect to port 1.
+    // it uses (password masked, on stderr: with `--output -` stdout is for
+    // the schema) before failing to connect to port 1.
     prax_cmd()
         .current_dir(&project)
         .env_remove("DATABASE_URL")
         .args(["db", "pull", "--output", "-"])
         .assert()
         .failure()
-        .stdout(predicate::str::contains("someone:****@127.0.0.1:1/nodb"));
+        .stdout(predicate::str::is_empty())
+        .stderr(predicate::str::contains("someone:****@127.0.0.1:1/nodb"));
     // The environment beats .env.
     prax_cmd()
         .current_dir(&project)
@@ -227,7 +229,7 @@ fn init_url_goes_in_a_gitignored_env_file() {
         .args(["db", "pull", "--output", "-"])
         .assert()
         .failure()
-        .stdout(predicate::str::contains("fromenv@127.0.0.1:1/envdb"));
+        .stderr(predicate::str::contains("fromenv@127.0.0.1:1/envdb"));
     // Neither: the error names the unset variable.
     fs::remove_file(project.join(".env")).unwrap();
     prax_cmd()
@@ -262,6 +264,40 @@ fn db_pull_refuses_to_overwrite_the_schema_without_force() {
     assert!(!dir.path().join("schema.prax").exists());
 }
 
+/// The schema `prax init` wrote, untouched, holds nothing of the user's:
+/// `db pull` goes ahead without `--force` (here to fail connecting to port
+/// 1, which writes nothing). Edited, it is the user's and needs `--force`.
+#[test]
+fn db_pull_replaces_an_untouched_init_schema_without_force() {
+    let temp = TempDir::new().unwrap();
+    prax_cmd()
+        .current_dir(temp.path())
+        .args(["init", "p", "--yes", "--provider", "postgresql"])
+        .assert()
+        .success();
+    let project = temp.path().join("p");
+    let schema = project.join("prax/schema.prax");
+    let template = fs::read_to_string(&schema).unwrap();
+    let pull = || {
+        let mut cmd = prax_cmd();
+        cmd.current_dir(&project)
+            .env("DATABASE_URL", "postgres://u:p@127.0.0.1:1/db")
+            .args(["db", "pull"]);
+        cmd
+    };
+    pull()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already exists").not());
+    assert_eq!(fs::read_to_string(&schema).unwrap(), template);
+
+    fs::write(&schema, format!("{template}\n// mine\n")).unwrap();
+    pull()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("prax/schema.prax already exists"));
+}
+
 /// `prax init -u` writes the URL so it reads back exactly: a password
 /// with `$`, `\` or quotes is not expanded, escaped or dropped. `db pull`
 /// shows the URL it uses (password masked) before failing to connect to
@@ -286,8 +322,8 @@ fn init_url_with_special_characters_reads_back() {
             .args(["db", "pull", "--output", "-"])
             .assert()
             .failure()
-            .stdout(predicate::str::contains("someone:****@127.0.0.1:1/nodb"))
-            .stdout(predicate::str::contains("cannot be parsed").not())
+            .stderr(predicate::str::contains("someone:****@127.0.0.1:1/nodb"))
+            .stderr(predicate::str::contains("cannot be parsed").not())
             .stderr(predicate::str::contains("DATABASE_URL is not set").not());
     }
 }
@@ -6781,6 +6817,58 @@ model Thing {
             .assert()
             .success();
         assert_eq!(fs::read_to_string(&schema).unwrap(), pulled);
+        p.teardown().await;
+    }
+
+    /// `db pull --output -` and `--print` put only the schema (or JSON) on
+    /// stdout, every message on stderr: `prax db pull --output - >
+    /// schema.prax` validates and `--format json --print | jq` parses. The
+    /// migration tracking table is neither pulled nor listed under "Tables
+    /// Introspected".
+    #[tokio::test]
+    async fn db_pull_prints_only_the_schema_on_stdout() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file("model Widget {\n  id   Int    @id @auto\n  name String\n}\n");
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        assert!(p.table_exists("_prax_migrations").await);
+
+        let out = p
+            .prax(&["db", "pull", "--schema", &p.schema, "--output", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let schema = prax_schema::validate_schema(&stdout)
+            .unwrap_or_else(|e| panic!("{e}\n--- stdout:\n{stdout}"));
+        assert_eq!(schema.models.len(), 1, "{stdout}");
+        for chrome in ["Database Pull", "Summary", "Tables Introspected", "[1/3]"] {
+            assert!(!stdout.contains(chrome), "{chrome}: {stdout}");
+        }
+        assert!(stderr.contains("Tables Introspected"), "{stderr}");
+        assert!(stderr.contains("Widget"), "{stderr}");
+        assert!(!stderr.contains("_prax_migrations"), "{stderr}");
+
+        let out = p
+            .prax(&[
+                "db", "pull", "--schema", &p.schema, "--format", "json", "--print",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!("{e}\n--- stdout:\n{}", String::from_utf8_lossy(&out.stdout))
+        });
+        let tables: Vec<&str> = json["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(tables, ["Widget"], "{json}");
         p.teardown().await;
     }
 

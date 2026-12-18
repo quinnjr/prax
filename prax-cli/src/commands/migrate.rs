@@ -1716,7 +1716,7 @@ fn dev_introspection_options(
 /// a legacy tracking table to (`rename_to`) and the backup the V1 upgrade
 /// renames a V1 table to (`<table>_v1_backup`, for the event log's table and
 /// a configured `legacy_table`), so `dev` never proposes to drop them.
-fn dev_introspection_config(config: &Config) -> prax_migrate::IntrospectionConfig {
+pub(crate) fn dev_introspection_config(config: &Config) -> prax_migrate::IntrospectionConfig {
     let mut introspection =
         prax_migrate::IntrospectionConfig::default().database_schema(migrate_schema(config));
     if let Some(adopt) = config.migrate.adopt.as_ref() {

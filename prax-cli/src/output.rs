@@ -2,6 +2,7 @@
 
 use std::io::IsTerminal;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use owo_colors::OwoColorize;
 
@@ -58,20 +59,51 @@ fn paint<T: std::fmt::Display + ?Sized>(
     }
 }
 
-/// [`paint`] for stdout.
+/// Whether the messages below (headers, steps, notes, summaries) go to
+/// stderr, set by [`chrome_to_stderr`].
+static CHROME_TO_STDERR: AtomicBool = AtomicBool::new(false);
+
+/// Send every message of this module (except prompts) to stderr from now
+/// on, so stdout holds only what a command prints as its result (e.g. `db
+/// pull --output -`, whose stdout is the schema).
+pub fn chrome_to_stderr() {
+    CHROME_TO_STDERR.store(true, Ordering::Relaxed);
+}
+
+/// The stream messages go to.
+fn chrome() -> Stream {
+    if CHROME_TO_STDERR.load(Ordering::Relaxed) {
+        Stream::Stderr
+    } else {
+        Stream::Stdout
+    }
+}
+
+/// Write a message line to [`chrome`]'s stream.
+fn emit(line: std::fmt::Arguments<'_>) {
+    match chrome() {
+        Stream::Stdout => println!("{line}"),
+        Stream::Stderr => eprintln!("{line}"),
+    }
+}
+
+/// [`paint`] for the messages' stream.
 fn out<T: std::fmt::Display + ?Sized>(text: &T, style: impl FnOnce(&T) -> String) -> String {
-    paint(Stream::Stdout, text, style)
+    paint(chrome(), text, style)
 }
 
 /// Print a header/title
 pub fn header(text: &str) {
-    println!();
-    println!("{}", out(text, |t| t.bold().cyan().to_string()));
-    println!(
+    emit(format_args!(""));
+    emit(format_args!(
+        "{}",
+        out(text, |t| t.bold().cyan().to_string())
+    ));
+    emit(format_args!(
         "{}",
         out(&"─".repeat(text.len()), |t| t.dimmed().to_string())
-    );
-    println!();
+    ));
+    emit(format_args!(""));
 }
 
 /// Print the Prax logo
@@ -84,31 +116,45 @@ pub fn logo() {
     ██║     ██║  ██║██║  ██║██╔╝ ██╗
     ╚═╝     ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝
     "#;
-    println!("{}", out(logo, |t| t.bright_cyan().bold().to_string()));
+    emit(format_args!(
+        "{}",
+        out(logo, |t| t.bright_cyan().bold().to_string())
+    ));
 }
 
 /// Print a section header
 pub fn section(text: &str) {
-    println!("{}", out(text, |t| t.bold().white().to_string()));
+    emit(format_args!(
+        "{}",
+        out(text, |t| t.bold().white().to_string())
+    ));
 }
 
 /// Print a key-value pair
 pub fn kv(key: &str, value: &str) {
-    println!("  {}: {}", out(key, |t| t.dimmed().to_string()), value);
+    emit(format_args!(
+        "  {}: {}",
+        out(key, |t| t.dimmed().to_string()),
+        value
+    ));
 }
 
 /// Print a success message
 pub fn success(text: &str) {
-    println!(
+    emit(format_args!(
         "{} {}",
         out("✔", |t| t.green().bold().to_string()),
         out(text, |t| t.green().to_string())
-    );
+    ));
 }
 
 /// Print an info message
 pub fn info(text: &str) {
-    println!("{} {}", out("ℹ", |t| t.blue().bold().to_string()), text);
+    emit(format_args!(
+        "{} {}",
+        out("ℹ", |t| t.blue().bold().to_string()),
+        text
+    ));
 }
 
 /// `n` and the noun, singular for 1 and plural otherwise: `count(1,
@@ -119,11 +165,11 @@ pub fn count(n: usize, singular: &str, plural: &str) -> String {
 
 /// Print a warning message
 pub fn warn(text: &str) {
-    println!(
+    emit(format_args!(
         "{} {}",
         out("⚠", |t| t.yellow().bold().to_string()),
         out(text, |t| t.yellow().to_string())
-    );
+    ));
 }
 
 /// Print an error message
@@ -137,47 +183,58 @@ pub fn error(text: &str) {
 
 /// Print a step indicator
 pub fn step(current: usize, total: usize, text: &str) {
-    println!(
+    emit(format_args!(
         "{} {}",
         out(&format!("[{}/{}]", current, total), |t| t
             .dimmed()
             .to_string()),
         text
-    );
+    ));
 }
 
 /// Print a list header
 pub fn list(text: &str) {
-    println!("{}", text);
+    emit(format_args!("{}", text));
 }
 
 /// Print a list item
 pub fn list_item(text: &str) {
-    println!("  {} {}", out("•", |t| t.dimmed().to_string()), text);
+    emit(format_args!(
+        "  {} {}",
+        out("•", |t| t.dimmed().to_string()),
+        text
+    ));
 }
 
 /// Print a numbered list item
 pub fn numbered_item(number: usize, text: &str) {
-    println!("  {}. {}", out(&number, |t| t.dimmed().to_string()), text);
+    emit(format_args!(
+        "  {}. {}",
+        out(&number, |t| t.dimmed().to_string()),
+        text
+    ));
 }
 
 /// Print a newline
 pub fn newline() {
-    println!();
+    emit(format_args!(""));
 }
 
 /// Print dimmed text
 pub fn dim(text: &str) {
-    println!("{}", out(text, |t| t.dimmed().to_string()));
+    emit(format_args!("{}", out(text, |t| t.dimmed().to_string())));
 }
 
 /// Print code block with syntax highlighting hint
 pub fn code(code: &str, _language: &str) {
-    println!();
+    emit(format_args!(""));
     for line in code.lines() {
-        println!("  {}", out(line, |t| t.bright_white().to_string()));
+        emit(format_args!(
+            "  {}",
+            out(line, |t| t.bright_white().to_string())
+        ));
     }
-    println!();
+    emit(format_args!(""));
 }
 
 /// Style text as success (green)
