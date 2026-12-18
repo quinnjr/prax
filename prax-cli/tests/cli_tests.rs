@@ -5904,6 +5904,111 @@ model Thing {
             .collect()
     }
 
+    /// Whether enum type `name` exists in the project schema.
+    async fn enum_exists(p: &Project, name: &str) -> bool {
+        p.client()
+            .await
+            .query_one(
+                "SELECT count(*) FROM pg_type WHERE typnamespace = $1::text::regnamespace \
+                 AND typname = $2",
+                &[&p.schema, &name],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+            == 1
+    }
+
+    /// An enum removed with the last thing using it: its model, its
+    /// column, or its column's type (changed to `String`). Each `dev`
+    /// drops the enum after what depends on it, and applies. The reverse
+    /// (an enum added with its model and with a new column) is rolled back
+    /// by `migrate rollback`, which drops the enum after its users.
+    #[tokio::test]
+    async fn an_enum_removed_with_what_uses_it_applies() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let keep = "model Keep {\n  id Int @id @auto\n}\n";
+        let k1 = "enum K1 {\n  A\n  B\n}\n\nmodel M {\n  id Int @id @auto\n  k K1\n}\n";
+        let k2 = "enum K2 {\n  C\n  D\n}\n";
+        let k3 = "enum K3 {\n  E\n  F\n}\n";
+        let n = |col: &str| format!("model N {{\n  id Int @id @auto\n{col}}}\n");
+        let o = |ty: &str| format!("model O {{\n  id Int @id @auto\n  k {ty}\n}}\n");
+        p.schema_file(&format!(
+            "{keep}\n{k1}\n{k2}\n{}\n{k3}\n{}",
+            n("  k K2\n"),
+            o("K3")
+        ));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let s = p.schema.clone();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO \"{s}\".\"M\" (k) VALUES ('A'); \
+                 INSERT INTO \"{s}\".\"N\" (k) VALUES ('C'); \
+                 INSERT INTO \"{s}\".\"O\" (k) VALUES ('E');"
+            ))
+            .await
+            .unwrap();
+        let destructive = |name: &str| {
+            p.prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                name,
+                "--skip-seed",
+                "--allow-destructive",
+            ])
+            .assert()
+            .success();
+        };
+
+        // The model and its enum.
+        p.schema_file(&format!(
+            "{keep}\n{k2}\n{}\n{k3}\n{}",
+            n("  k K2\n"),
+            o("K3")
+        ));
+        destructive("drop_m");
+        assert!(!p.table_exists("M").await);
+        assert!(!enum_exists(&p, "K1").await);
+        // The column and its enum.
+        p.schema_file(&format!("{keep}\n{}\n{k3}\n{}", n(""), o("K3")));
+        destructive("drop_n_k");
+        assert!(!enum_exists(&p, "K2").await);
+        // The column's type changed away from the enum, which goes.
+        p.schema_file(&format!("{keep}\n{}\n{}", n(""), o("String")));
+        destructive("o_k_text");
+        assert!(!enum_exists(&p, "K3").await);
+        let k: String = p
+            .client()
+            .await
+            .query_one(&format!("SELECT k FROM \"{s}\".\"O\""), &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(k, "E");
+        dev_no_op(&p);
+
+        // The reverse: a model with a new enum, and a column with one.
+        p.schema_file(&format!(
+            "{keep}\n{k1}\n{k2}\n{}\n{}",
+            n("  k K2?\n"),
+            o("String")
+        ));
+        p.prax(&["migrate", "dev", "--name", "add_back", "--skip-seed"])
+            .assert()
+            .success();
+        assert!(p.table_exists("M").await);
+        assert!(enum_exists(&p, "K1").await && enum_exists(&p, "K2").await);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert!(!p.table_exists("M").await);
+        assert!(!enum_exists(&p, "K1").await && !enum_exists(&p, "K2").await);
+        p.teardown().await;
+    }
+
     /// The documented enum with mapped values and a default naming one:
     /// `dev` on an empty database creates the type with the mapped values
     /// (the default is one of them), and the next `dev` is a no-op.

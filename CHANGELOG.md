@@ -638,6 +638,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: a PostgreSQL migration drops what something depends on
+  after that something: an enum after the table, column or column type
+  using it (removing a model, a column or a column's type with its enum
+  failed with `2BP01 cannot drop type ... because other objects depend on
+  it`), and after the views and functions it changes; dropped and altered
+  views before the tables and columns they read; tables before the new
+  ones are created and dropped indexes before new ones (a name either
+  frees can be taken); extensions last.
 - **cli**: `prax db pull` writes a table without a primary key commented
   out, with a warning, and lists it under the tables commented out (a
   model needs an `@id`; the pulled model had none, so `validate` and `dev`

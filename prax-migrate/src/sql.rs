@@ -285,24 +285,10 @@ impl PostgresSqlGenerator {
             up.push(self.create_extension(ext));
         }
 
-        // Drop extensions: their schema and version are not known here.
-        for name in &diff.drop_extensions {
-            let stmt = self.drop_extension(name);
-            down.irreversible(&stmt);
-            up.push(stmt);
-        }
-
         // Create enums (they might be used in tables)
         for enum_diff in &diff.create_enums {
             up.push(self.create_enum(enum_diff));
             down.undo(self.drop_enum(&enum_diff.name));
-        }
-
-        // Drop enums: their values are gone.
-        for name in &diff.drop_enums {
-            let stmt = self.drop_enum(name);
-            down.irreversible(&stmt);
-            up.push(stmt);
         }
 
         // Alter enums: a renamed label is renamed back; PostgreSQL cannot
@@ -347,6 +333,34 @@ impl PostgresSqlGenerator {
             }
         }
 
+        // Views dropped, and the old form of altered views, before any
+        // table changes: a view over a column holds the column (and its
+        // type) in place. Their definitions are gone.
+        for name in &diff.drop_views {
+            // We don't know if it was materialized, so try both
+            let stmt = self.drop_view(name, false);
+            down.irreversible(&stmt);
+            up.push(stmt);
+        }
+        for view in &diff.alter_views {
+            let drop = self.drop_view(&view.view_name, view.is_materialized);
+            down.irreversible(&drop);
+            up.push(drop);
+        }
+
+        // Drop models: their rows are gone. Before the new tables are
+        // created, so a name a dropped table's index or constraint frees
+        // can be taken by a new one.
+        for name in &diff.drop_models {
+            let stmt = self.drop_table(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
+            warnings.push(format!(
+                "Dropping table '{}' - all data will be lost and cannot be recovered",
+                name
+            ));
+        }
+
         // Create models in FK-dependency order (referenced tables first),
         // without their foreign keys: those are added last, with the
         // altered tables' (a new table may reference a column or unique
@@ -359,17 +373,6 @@ impl PostgresSqlGenerator {
         for model in &created {
             up.push(self.create_table(model));
             down.undo(format!("DROP TABLE IF EXISTS \"{}\";", model.table_name));
-        }
-
-        // Drop models: their rows are gone.
-        for name in &diff.drop_models {
-            let stmt = self.drop_table(name);
-            down.irreversible(&stmt);
-            up.push(stmt);
-            warnings.push(format!(
-                "Dropping table '{}' - all data will be lost and cannot be recovered",
-                name
-            ));
         }
 
         // Alter models
@@ -431,19 +434,21 @@ impl PostgresSqlGenerator {
             }
         }
 
+        // Drop indexes: recreated by the down from their definition.
+        // Before the new tables' indexes, so a new one can take a name a
+        // dropped one frees.
+        for index in &diff.drop_indexes {
+            steps.push(Paired::reversible(
+                self.drop_index_of(index),
+                self.create_index_of(index),
+            ));
+        }
+
         // The new tables' indexes.
         for index in &diff.create_indexes {
             steps.push(Paired::reversible(
                 self.create_index(index),
                 self.drop_index(&index.name, &index.table_name),
-            ));
-        }
-
-        // Drop indexes: recreated by the down from their definition.
-        for index in &diff.drop_indexes {
-            steps.push(Paired::reversible(
-                self.drop_index_of(index),
-                self.create_index_of(index),
             ));
         }
 
@@ -484,25 +489,14 @@ impl PostgresSqlGenerator {
             up.push(self.remove_enum_values(alter));
         }
 
-        // Create views (after tables they depend on)
+        // Create views (after tables they depend on), and the new form of
+        // altered views (their old one was dropped before the tables
+        // changed).
         for view in &diff.create_views {
             up.push(self.create_view(view));
             down.undo(self.drop_view_restrict(&view.view_name, view.is_materialized));
         }
-
-        // Drop views: their definitions are gone.
-        for name in &diff.drop_views {
-            // We don't know if it was materialized, so try both
-            let stmt = self.drop_view(name, false);
-            down.irreversible(&stmt);
-            up.push(stmt);
-        }
-
-        // Alter views (drop and recreate): the old definition is gone.
         for view in &diff.alter_views {
-            let drop = self.drop_view(&view.view_name, view.is_materialized);
-            down.irreversible(&drop);
-            up.push(drop);
             up.push(self.create_view(view));
         }
 
@@ -514,6 +508,23 @@ impl PostgresSqlGenerator {
             if !proc_sql.up.is_empty() {
                 up.push(proc_sql.up);
             }
+        }
+
+        // Drop enums: their values are gone. After every table, column,
+        // column type, view and function using them is gone.
+        for name in &diff.drop_enums {
+            let stmt = self.drop_enum(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
+        }
+
+        // Drop extensions, last: their schema and version are not known
+        // here, and the tables, columns and enums using their types are
+        // gone by now (`CASCADE` would drop what still uses one).
+        for name in &diff.drop_extensions {
+            let stmt = self.drop_extension(name);
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // TimescaleDB: pre-phase statements lead `up`, post-phase statements
@@ -6171,6 +6182,80 @@ mod tests {
         };
 
         assert!(sql.warnings.is_empty());
+    }
+
+    /// What a drop depends on goes first: views before the tables and
+    /// columns they read, tables, columns and column type changes before
+    /// the enums they use, and extensions after everything.
+    #[test]
+    fn test_postgres_drops_run_after_what_depends_on_them() {
+        let generator = PostgresSqlGenerator;
+        let mut diff = SchemaDiff::default();
+        diff.drop_extensions.push("vector".to_string());
+        diff.drop_enums.push("Kind".to_string());
+        diff.drop_models.push("gone".to_string());
+        diff.drop_views.push("gone_view".to_string());
+        diff.alter_views.push(ViewDiff {
+            name: "Changed".to_string(),
+            view_name: "changed".to_string(),
+            sql_query: "SELECT 1".to_string(),
+            is_materialized: false,
+            refresh_interval: None,
+            fields: Vec::new(),
+        });
+        diff.alter_models.push(ModelAlterDiff {
+            name: "User".to_string(),
+            table_name: "users".to_string(),
+            add_fields: Vec::new(),
+            drop_fields: vec!["kind".to_string()],
+            alter_fields: vec![FieldAlterDiff {
+                name: "other".to_string(),
+                column_name: "other".to_string(),
+                old_type: Some("\"Kind\"".to_string()),
+                new_type: Some("TEXT".to_string()),
+                old_nullable: None,
+                new_nullable: None,
+                old_default: None,
+                new_default: None,
+            }],
+            add_indexes: Vec::new(),
+            drop_indexes: Vec::new(),
+            change_indexes: Vec::new(),
+            rename_indexes: Vec::new(),
+            add_foreign_keys: Vec::new(),
+            drop_foreign_keys: Vec::new(),
+            rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
+            primary_key: None,
+        });
+
+        let up = generator.generate(&diff).up;
+        let at = |needle: &str| {
+            up.find(needle)
+                .unwrap_or_else(|| panic!("{needle} not in:\n{up}"))
+        };
+        let drop_view = at("DROP VIEW IF EXISTS \"gone_view\"");
+        let drop_altered_view = at("DROP VIEW IF EXISTS \"changed\"");
+        let drop_table = at("DROP TABLE IF EXISTS \"gone\"");
+        let drop_column = at("DROP COLUMN IF EXISTS \"kind\"");
+        let retype = at("ALTER COLUMN \"other\" TYPE TEXT");
+        let recreate_view = at("CREATE OR REPLACE VIEW \"changed\"");
+        let drop_enum = at("DROP TYPE IF EXISTS \"Kind\"");
+        let drop_extension = at("DROP EXTENSION IF EXISTS \"vector\"");
+        for view in [drop_view, drop_altered_view] {
+            assert!(
+                view < drop_table && view < drop_column && view < retype,
+                "{up}"
+            );
+        }
+        for user in [drop_table, drop_column, retype, recreate_view] {
+            assert!(user < drop_enum, "{up}");
+        }
+        assert!(drop_enum < drop_extension && up.ends_with(";"), "{up}");
+        assert!(
+            up.trim_end()
+                .ends_with("DROP EXTENSION IF EXISTS \"vector\" CASCADE;")
+        );
     }
 
     #[test]
