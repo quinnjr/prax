@@ -1278,6 +1278,13 @@ fn cli_migrate_error(err: prax_migrate::MigrationError) -> CliError {
                 )
             ))
         }
+        // `Other`'s own text is "Migration error: ..." too: shown once.
+        #[cfg(feature = "postgres")]
+        MigrationError::Other(msg) => {
+            CliError::Migration(msg.replace(prax_migrate::postgres::RESOLVE_API_REFERENCE, ""))
+        }
+        #[cfg(not(feature = "postgres"))]
+        MigrationError::Other(msg) => CliError::Migration(msg),
         MigrationError::ConnectionFailed(msg) => CliError::Unreachable(msg),
         MigrationError::ConnectionRefused { message, .. } => CliError::ConnectionRefused(message),
         MigrationError::InvalidDatabaseUrl(message) => {
@@ -2706,6 +2713,27 @@ async fn apply_migration(migration_path: &Path, _config: &Config) -> CliResult<(
 
 #[cfg(test)]
 mod tests {
+    /// A library `Other` error is not prefixed twice ("Migration error:
+    /// Migration error: ..."), and the library's `PgMigrator::resolve`
+    /// reference is dropped: the CLI's remedy is `prax migrate resolve`.
+    #[test]
+    fn other_errors_are_prefixed_once_without_the_library_api() {
+        let err = super::cli_migrate_error(prax_migrate::MigrationError::Other("x".into()));
+        assert_eq!(err.to_string(), "Migration error: x");
+        #[cfg(feature = "postgres")]
+        {
+            let err = super::cli_migrate_error(prax_migrate::MigrationError::Other(format!(
+                "mark it rolled back with `prax migrate resolve a --rolled-back`{}; then roll back",
+                prax_migrate::postgres::RESOLVE_API_REFERENCE
+            )));
+            assert_eq!(
+                err.to_string(),
+                "Migration error: mark it rolled back with `prax migrate resolve a \
+                 --rolled-back`; then roll back"
+            );
+        }
+    }
+
     use super::*;
 
     // -- relations with no table behind them -------------------------------

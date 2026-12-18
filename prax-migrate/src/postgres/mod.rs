@@ -44,6 +44,8 @@ mod store;
 pub use adopt::{AdoptionVerifier, CONFIGURE_ADOPTION_HINT, EntrySetVerifier};
 pub use executor::DataStepFn;
 pub use lock::pg_advisory_lock;
-pub use migrator::{PgMigrator, PgMigratorBuilder, RollbackOptions, RollbackToError};
+pub use migrator::{
+    PgMigrator, PgMigratorBuilder, RESOLVE_API_REFERENCE, RollbackOptions, RollbackToError,
+};
 pub use prax_query::traits::BoxFuture;
 pub use store::{PgMigrationStore, with_lock_timeout_option};

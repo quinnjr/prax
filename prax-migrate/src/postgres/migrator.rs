@@ -1173,6 +1173,12 @@ impl PgMigrator {
     }
 }
 
+/// The library's API for marking a migration rolled back, as the rollback
+/// refusal names it after the CLI command. A front end with its own way to
+/// resolve a migration (the CLI's `prax migrate resolve`) removes this text
+/// from the error's message.
+pub const RESOLVE_API_REFERENCE: &str = " (or `PgMigrator::resolve`)";
+
 /// The error refusing a rollback while `partly` (not empty) are partly
 /// applied, each named by its directory when it has one in `files`.
 fn partly_applied_rollback_error(
@@ -1198,11 +1204,11 @@ fn partly_applied_rollback_error(
     };
     MigrationError::Other(format!(
         "nothing was rolled back: {what} {} {} partly applied (a failed deploy committed \
-         some of {}'s steps), and rolling back now would undo an earlier migration \
+         some of {} steps), and rolling back now would undo an earlier migration \
          underneath {it}. Recover {it} first: fix the failing step and run `prax migrate \
          deploy` to finish {it}, or revert the steps {it} applied by hand and mark {it} \
-         rolled back with `prax migrate resolve {first} --rolled-back` \
-         (`PgMigrator::resolve`); then roll back",
+         rolled back with `prax migrate resolve {first} --rolled-back`\
+         {RESOLVE_API_REFERENCE}; then roll back",
         named.join(", "),
         if partly.len() == 1 { "is" } else { "are" },
         if partly.len() == 1 { "its" } else { "their" },
@@ -1232,6 +1238,20 @@ mod tests {
             "{msg}"
         );
         assert!(msg.contains("nothing was rolled back"), "{msg}");
+        assert!(msg.contains("committed some of its steps"), "{msg}");
+        assert!(!msg.contains("'s steps"), "{msg}");
+        // The library names its own API; the CLI drops it.
+        assert!(msg.contains(RESOLVE_API_REFERENCE), "{msg}");
+
+        let two = vec![partly[0].clone(), {
+            let mut p = partly[0].clone();
+            p.id = "20260102000000".to_string();
+            p
+        }];
+        let msg =
+            partly_applied_rollback_error(&two, &[], &ResolutionConfig::default()).to_string();
+        assert!(msg.contains("committed some of their steps"), "{msg}");
+        assert!(msg.contains("are partly applied"), "{msg}");
     }
 
     /// Once an operation holds the lock, an unreachable database was lost

@@ -4200,7 +4200,10 @@ model Doc {{
                 ))
                 .stderr(predicate::str::contains(
                     "prax migrate resolve 20260102000000_two --rolled-back",
-                ));
+                ))
+                .stderr(predicate::str::contains("committed some of its steps"))
+                .stderr(predicate::str::contains("Migration error: Migration error:").not())
+                .stderr(predicate::str::contains("PgMigrator").not());
         }
         assert!(
             p.table_exists("keep").await,
