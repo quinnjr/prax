@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **migrate/query**: `ForeignKeyDiff` gains `deferrability`, the
+  introspected `ConstraintInfo` gains `deferrability`, and
+  `prax_query::introspection::ForeignKeyInfo` gains `deferrable` and
+  `initially_deferred` (both `#[serde(default)]`); struct literals need the
+  new fields (`Default::default()` keeps the old behaviour).
+- **migrate**: an introspected composite primary key is the model's
+  `@@id([...])`, and its columns are not `@id`; a unique on one of them is
+  its own `@unique`/`@@unique`, compared alike on both sides.
+- **cli**: `prax db pull` for PostgreSQL names fields in camelCase with
+  `@map` to their columns (as before) but now writes the schema `migrate
+  dev` diffs against, so its output differs in places: enum columns are
+  their enum, `uuid` is `String @db.Uuid`, `vector(n)` is `Vector @dim(n)`,
+  other unmapped types are `Unsupported("type")`, and a relation to a model
+  another relation (or the model itself) also targets is named after its
+  foreign key.
+- **cli**: `prax validate` reports its errors in the failure message
+  (stderr), `Found N validation error(s):` followed by each error, instead
+  of a separate stdout section.
+
 - **migrate**: migration checksums are now lowercase hex SHA-256
   (`compute_checksum` is public). The old `DefaultHasher` value is kept as
   `legacy_checksum`; migrations recorded with a legacy checksum still match,
@@ -429,6 +448,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **schema**: `Unsupported("type")` parses as a field type (a column of a
+  type prax cannot map, which migrations leave alone).
+- **migrate**: `Deferrability` (`NotDeferrable`, `Immediate`, `Deferred`).
+  A foreign key the database declares `DEFERRABLE` (or `DEFERRABLE
+  INITIALLY DEFERRED`) keeps it when a migration rebuilds it, and the down
+  restores it; introspection carries it as `@relation(deferrable:
+  Immediate|Deferred)`. A schema cannot declare it on a new foreign key.
+
 - **migrate**: `relation_reference_problems` and `foreign_keys_of` are
   public.
 
@@ -572,6 +599,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   event log's schema it drops.
 
 ### Fixed
+
+- **migrate**: a unique on a column of a composite primary key (or a
+  `@@unique` repeating the primary key's columns) converges: PostgreSQL
+  folds such a UNIQUE into the key in `CREATE TABLE`, so it is added after
+  the table; moving a primary key to a composite one applies in one
+  `migrate dev` and rolls back.
+- **migrate**: name clashes are checked schema-wide by PostgreSQL's rules:
+  tables, indexes and index-backed constraints (primary keys, uniques)
+  share one namespace per schema; foreign key names are per table.
+- **cli**: a primary key change held back (`--allow-destructive` not given)
+  also holds back the new key's added columns, and the indexes and foreign
+  keys on them.
+- **cli**: `prax validate` says `1 validation error`, not `1 validation
+  errors`.
+- **cli**: `prax db pull` output for PostgreSQL passes `prax validate`, and
+  `migrate dev` against the same database finds no changes: index `map:`
+  and partial `where:` are kept, two foreign keys to one table get distinct
+  relation names, a nullable self-relation is optional, an enum default is
+  its value's name, a serial column is `@id @auto` without its sequence
+  default, and the formatter escapes quotes and backslashes in strings.
+- **migrate**: an enum default is compared and written as the value the
+  database stores (`@default(read_only)` on `read_only @map("read only")`
+  is `'read only'`).
+- **docs**: `prax migrate deploy` exits 0, with a warning, when an applied
+  migration's directory is missing; `prax migrate status` exits 5 for it.
 
 - **migrate**: removing a relation and the `@unique` it referenced in one
   change writes a migration that applies without `--allow-destructive`
