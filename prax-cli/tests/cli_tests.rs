@@ -6264,6 +6264,58 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A view made materialized is dropped as the plain view it was, and a
+    /// materialized view the schema no longer declares is dropped as a
+    /// materialized view (`DROP VIEW` refuses one).
+    #[tokio::test]
+    async fn a_removed_materialized_view_is_dropped() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let item = "model Item {\n  id Int @id @auto\n}\n";
+        let totals = |materialized: &str| {
+            format!(
+                "{item}\nview Totals {{\n  n Int @unique\n\n  @@map(\"totals\")\n  \
+                 {materialized}@@sql(\"SELECT count(*)::int AS n FROM \\\"Item\\\"\")\n}}\n"
+            )
+        };
+        p.schema_file(&totals(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file(&totals("@@materialized\n  "));
+        p.prax(&["migrate", "dev", "--name", "materialize", "--skip-seed"])
+            .assert()
+            .success();
+        let s = p.schema.clone();
+        let matviews = || async {
+            p.client()
+                .await
+                .query_one(
+                    "SELECT count(*) FROM pg_matviews WHERE schemaname = $1",
+                    &[&s],
+                )
+                .await
+                .unwrap()
+                .get::<_, i64>(0)
+        };
+        assert_eq!(matviews().await, 1);
+        dev_no_op(&p);
+        p.schema_file(item);
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "drop_totals",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        assert_eq!(matviews().await, 0);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// The documented enum with mapped values and a default naming one:
     /// `dev` on an empty database creates the type with the mapped values
     /// (the default is one of them), and the next `dev` is a no-op.

@@ -657,6 +657,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`@@map`), their SQL compared whitespace aside. A PostgreSQL view prax
   creates records its SQL as written in its `COMMENT` (`prax:view:v1`),
   which `dev` and `db pull` read as its definition.
+- **migrate**: a dropped or recreated PostgreSQL view is dropped as a
+  materialized view when the database has one, else as a view (`DROP VIEW`
+  refused a removed materialized view, and a view made materialized was
+  dropped with `DROP MATERIALIZED VIEW`).
 - **migrate**: a migration directory that cannot be read (a manifest that
   does not parse, ...) says "Invalid migration:" once (it was repeated
   inside the message).

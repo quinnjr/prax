@@ -477,8 +477,8 @@ impl PostgresSqlGenerator {
         // table changes: a view over a column holds the column (and its
         // type) in place. Their definitions are gone.
         for name in &diff.drop_views {
-            // We don't know if it was materialized, so try both
-            let stmt = self.drop_view(name, false);
+            // Only the name is known: dropped as what the database has.
+            let stmt = self.drop_view_of_either_kind(name);
             down.irreversible(&stmt);
             up.push(stmt);
         }
@@ -495,7 +495,8 @@ impl PostgresSqlGenerator {
             if i < diff.create_views.len() {
                 continue;
             }
-            let drop = self.drop_view(&view.view_name, view.is_materialized);
+            // Its old kind is not known (it may be changing).
+            let drop = self.drop_view_of_either_kind(&view.view_name);
             down.irreversible(&drop);
             up.push(drop);
         }
@@ -1816,13 +1817,16 @@ END
         )
     }
 
-    /// Generate DROP VIEW statement.
-    fn drop_view(&self, name: &str, is_materialized: bool) -> String {
-        if is_materialized {
-            format!("DROP MATERIALIZED VIEW IF EXISTS \"{}\" CASCADE;", name)
-        } else {
-            format!("DROP VIEW IF EXISTS \"{}\" CASCADE;", name)
-        }
+    /// Drop view `name`, a materialized one or not (`DROP VIEW` refuses a
+    /// materialized view): whichever the database has, with `CASCADE`.
+    fn drop_view_of_either_kind(&self, name: &str) -> String {
+        let quoted = crate::timescale::quote_ident(name);
+        format!(
+            "DO $prax$ BEGIN IF (SELECT relkind FROM pg_class WHERE oid = to_regclass({})) = 'm' \
+             THEN DROP MATERIALIZED VIEW {quoted} CASCADE; ELSE DROP VIEW IF EXISTS {quoted} \
+             CASCADE; END IF; END $prax$;",
+            crate::timescale::regclass_literal(name)
+        )
     }
 
     /// DROP VIEW without CASCADE, for `down`: a dependant left behind fails
@@ -5202,14 +5206,9 @@ mod tests {
     fn test_drop_view() {
         let generator = PostgresSqlGenerator;
 
-        let sql = generator.drop_view("user_stats", false);
-        assert!(sql.contains("DROP VIEW"));
-        assert!(sql.contains("user_stats"));
-        assert!(sql.contains("CASCADE"));
-
-        let sql_mat = generator.drop_view("user_stats", true);
-        assert!(sql_mat.contains("DROP MATERIALIZED VIEW"));
-        assert!(sql_mat.contains("user_stats"));
+        let sql = generator.drop_view_of_either_kind("user_stats");
+        assert!(sql.contains("DROP VIEW IF EXISTS \"user_stats\" CASCADE"));
+        assert!(sql.contains("DROP MATERIALIZED VIEW \"user_stats\" CASCADE"));
     }
 
     #[test]
@@ -6351,6 +6350,21 @@ mod tests {
         ));
         assert!(!sql_references("SELECT $x$ a_view $x$, $1", "a_view"));
         assert!(!sql_references("SELECT id FROM a_view2", "a_view"));
+    }
+
+    /// A dropped view's kind is not known: it is dropped as a materialized
+    /// view when the database has one, else as a view.
+    #[test]
+    fn test_postgres_dropped_view_is_dropped_as_either_kind() {
+        let mut diff = SchemaDiff::default();
+        diff.drop_views.push("to\"tals".to_string());
+        let up = PostgresSqlGenerator.generate(&diff).up;
+        assert_eq!(
+            up,
+            "DO $prax$ BEGIN IF (SELECT relkind FROM pg_class WHERE oid = \
+             to_regclass('\"to\"\"tals\"')) = 'm' THEN DROP MATERIALIZED VIEW \"to\"\"tals\" \
+             CASCADE; ELSE DROP VIEW IF EXISTS \"to\"\"tals\" CASCADE; END IF; END $prax$;"
+        );
     }
 
     #[test]
