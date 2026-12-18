@@ -6087,6 +6087,124 @@ model Thing {
         p.teardown().await;
     }
 
+    /// `db pull` round-trips a PostgreSQL database: an enum column (its
+    /// values' case kept), `uuid`, pgvector's `vector(n)`, a `tsvector`,
+    /// a partial unique index and a named index, two foreign keys to one
+    /// table and a nullable self-relation. The pulled schema validates
+    /// (`prax validate` exits 0) and `migrate dev` against the same
+    /// database finds no changes.
+    #[tokio::test]
+    async fn db_pull_round_trips_a_postgres_database() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path_and_public(&url);
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE SCHEMA \"{s}\";
+                 SET search_path TO \"{s}\", public;
+                 CREATE TYPE board_role AS ENUM ('owner', 'Member', 'read only');
+                 CREATE TABLE users (
+                     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+                     email text NOT NULL,
+                     title varchar(80) DEFAULT 'x',
+                     created_at timestamptz NOT NULL DEFAULT now(),
+                     meta jsonb,
+                     manager_id uuid REFERENCES users (id),
+                     role board_role NOT NULL DEFAULT 'read only',
+                     roles board_role[] NOT NULL DEFAULT '{{owner,\"read only\"}}',
+                     embedding vector(3),
+                     search tsvector,
+                     during tstzrange
+                 );
+                 CREATE UNIQUE INDEX users_email_live ON users (email) WHERE email <> '';
+                 CREATE INDEX users_by_role ON users (role);
+                 CREATE INDEX users_lower_email ON users (lower(email));
+                 CREATE INDEX users_embedding_hnsw ON users
+                     USING hnsw (embedding vector_cosine_ops);
+                 CREATE TABLE transfers (
+                     id bigserial PRIMARY KEY,
+                     from_user uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+                     to_user uuid NOT NULL REFERENCES users (id),
+                     amount numeric(10, 2) NOT NULL
+                 );
+                 CREATE TABLE memberships (
+                     user_id uuid NOT NULL REFERENCES users (id),
+                     board int NOT NULL,
+                     PRIMARY KEY (user_id, board),
+                     UNIQUE (user_id)
+                 );",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        fs::create_dir_all(p.dir.path().join("prax")).unwrap();
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "prax/schema.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("prax/schema.prax")).unwrap();
+        let validated = p.prax(&["validate"]).output().unwrap();
+        assert!(
+            validated.status.success(),
+            "{pulled}\n{}{}",
+            String::from_utf8_lossy(&validated.stdout),
+            String::from_utf8_lossy(&validated.stderr)
+        );
+        let dev = p
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "pulled",
+                "--skip-seed",
+                "--create-only",
+            ])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&dev.stdout);
+        assert!(
+            dev.status.success()
+                && stdout.contains("No changes: the database already matches the schema"),
+            "{pulled}\n{stdout}{}",
+            String::from_utf8_lossy(&dev.stderr)
+        );
+        // Compared with runs of whitespace (the field alignment) as one
+        // space.
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "enum BoardRole",
+            "@@map(\"board_role\")",
+            "read_only @map(\"read only\")",
+            "role BoardRole @default(read_only)",
+            "roles BoardRole[] @default([owner, read_only])",
+            "id String @id @default(gen_random_uuid()) @db.Uuid",
+            "embedding Vector? @dim(3)",
+            "search String? @db.TsVector",
+            "during Unsupported(\"tstzrange\")?",
+            "@@unique([email], map: \"users_email_live\"",
+            "where: \"(email <> ''::text)\"",
+            "@@index([role], map: \"users_by_role\"",
+            "// index \"users_lower_email\"",
+            "@relation(\"transfers_from_user_fkey\", fields: [fromUser]",
+            "@relation(\"transfers_to_user_fkey\", fields: [toUser]",
+            "manager Users? @relation(\"users_manager_id_fkey\"",
+            "userId String @unique @map(\"user_id\") @db.Uuid",
+            "@@id([userId, board])",
+            "id BigInt @id @auto fromUser String @map(\"from_user\") @db.Uuid",
+        ] {
+            assert!(flat.contains(expected), "{expected}:\n{pulled}");
+        }
+        assert!(!pulled.contains("Unsupported<"), "{pulled}");
+        p.teardown().await;
+    }
+
     /// `db pull` reads the database over the same session as `migrate dev`:
     /// behind a table another session holds `ACCESS EXCLUSIVE`, each read
     /// (the catalog read for the Prax format, its fallback, and the plain

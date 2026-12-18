@@ -1514,6 +1514,66 @@ pub fn identifier_length_problems(schema: &Schema) -> Vec<String> {
 /// (`@map`), an enum's type (`@@map`), and a relation's foreign key
 /// (`fk_<table>_<columns>`, `map:`). `None` when no name needs it. Index
 /// names are cut where they are derived (see [`names_as_kept`]).
+/// `schema` with each enum field's default written as the value the
+/// database stores: `@default(read_only)` on a value declared `read_only
+/// @map("read only")` is `'read only'`, not `'read_only'` (which the enum
+/// does not have). `None` when no default names a mapped value.
+fn enum_defaults_as_stored(schema: &Schema) -> Option<Schema> {
+    use prax_schema::ast::AttributeValue;
+    let stored = |enum_def: &prax_schema::ast::Enum, value: &AttributeValue| match value {
+        AttributeValue::Ident(name) => enum_def
+            .variants
+            .iter()
+            .find(|v| v.name() == name.as_str() && v.db_value() != v.name())
+            .map(|v| AttributeValue::String(v.db_value().to_string())),
+        _ => None,
+    };
+    let mut kept = schema.clone();
+    let mut changed = false;
+    for model in kept.models.values_mut() {
+        for field in model.fields.values_mut() {
+            let (FieldType::Enum(name) | FieldType::Model(name)) = &field.field_type else {
+                continue;
+            };
+            let Some(enum_def) = schema.enums.get(name.as_str()) else {
+                continue;
+            };
+            let Some(default) = field.attributes.iter_mut().find(|a| a.is("default")) else {
+                continue;
+            };
+            let Some(arg) = default.args.first_mut() else {
+                continue;
+            };
+            // `[a, b]` reads as a list of field references.
+            if let AttributeValue::FieldRefList(names) = &arg.value {
+                arg.value = AttributeValue::Array(
+                    names
+                        .iter()
+                        .map(|n| AttributeValue::Ident(n.as_str().into()))
+                        .collect(),
+                );
+            }
+            match &mut arg.value {
+                AttributeValue::Array(items) => {
+                    for item in items.iter_mut() {
+                        if let Some(value) = stored(enum_def, item) {
+                            *item = value;
+                            changed = true;
+                        }
+                    }
+                }
+                value => {
+                    if let Some(new) = stored(enum_def, value) {
+                        *value = new;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed.then_some(kept)
+}
+
 fn names_as_postgres_keeps_them(schema: &Schema) -> Option<Schema> {
     use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Ident, Span};
     let long = |name: &str| name.len() > PG_MAX_IDENTIFIER_BYTES;
@@ -1889,13 +1949,15 @@ impl SchemaDiffer {
         if !problems.is_empty() {
             return Err(MigrationError::InvalidMigration(problems.join("; ")));
         }
-        if names_are_truncated(&self.target)
+        let stored = enum_defaults_as_stored(&self.target);
+        let target = stored.as_ref().unwrap_or(&self.target);
+        if names_are_truncated(target)
             && self.backend.is_none_or(|b| b == SqlBackend::Postgres)
-            && let Some(target) = names_as_postgres_keeps_them(&self.target)
+            && let Some(target) = names_as_postgres_keeps_them(target)
         {
             return self.diff_against(&target);
         }
-        self.diff_against(&self.target)
+        self.diff_against(target)
     }
 
     /// [`Self::diff`] against `target` (the target schema, its derived
@@ -5098,6 +5160,48 @@ mod tests {
     /// schema declares in its place, so one dropped and added again keeps
     /// it (and the down restores the database's); a new table's foreign
     /// keys are `NOT DEFERRABLE`, as a schema cannot declare otherwise.
+    /// An enum field's default names a value; the database stores the
+    /// value's mapped name, so `@default(read_only)` on `read_only
+    /// @map("read only")` matches a stored `'read only'` (lists too).
+    #[test]
+    fn an_enum_default_is_compared_as_the_value_it_stores() {
+        use prax_schema::ast::AttributeValue;
+        let schema = |default: &str, list: &str| {
+            format!(
+                "enum Role {{\n  owner\n  read_only @map(\"read only\")\n}}\n\
+                 model U {{\n  id Int @id\n  role Role @default({default})\n  \
+                 roles Role[] @default({list})\n}}\n"
+            )
+        };
+        // The database's side, as introspection reads it: the stored
+        // strings.
+        let mut source = prax_schema::validate_schema(&schema("owner", "[owner]")).unwrap();
+        let model = source.models.get_mut("U").unwrap();
+        let stored = |field: &mut Field, value: AttributeValue| {
+            let default = field
+                .attributes
+                .iter_mut()
+                .find(|a| a.is("default"))
+                .unwrap();
+            default.args[0].value = value;
+        };
+        stored(
+            model.fields.get_mut("role").unwrap(),
+            AttributeValue::String("read only".into()),
+        );
+        stored(
+            model.fields.get_mut("roles").unwrap(),
+            AttributeValue::String("{owner,\"read only\"}".into()),
+        );
+        let target =
+            prax_schema::validate_schema(&schema("read_only", "[owner, read_only]")).unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.is_empty(), "{:#?}", diff.alter_models);
+    }
+
     #[test]
     fn deferrability_is_carried_from_the_database() {
         let schema = |action: &str, extra: &str| {

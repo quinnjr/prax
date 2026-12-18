@@ -295,6 +295,30 @@ const typeMapping = `// Type mapping from database to Prax types
         <CodeBlock code={generatedSchema} lang="prax" filename="prax/schema.prax" />
       </section>
 
+      <!-- Round trip -->
+      <section id="round-trip">
+        <h2 class="text-2xl font-semibold mb-4">Pulling a PostgreSQL Database to Migrate</h2>
+        <p class="text-muted mb-4">
+          For PostgreSQL, <code>prax db pull</code> writes the schema <code>prax migrate dev</code>
+          compares the database with, so the pulled file passes <code>prax validate</code> and
+          <code>migrate dev</code> against the same database reports no changes. It keeps native
+          types (<code>@db.VarChar(n)</code>, <code>@db.Decimal(p, s)</code>,
+          <code>@db.TsVector</code>), defaults, enum columns (an <code>enum</code> block with
+          <code>@@map</code>, and <code>@map</code> on values renamed to valid identifiers), index
+          and constraint names (<code>map:</code>), partial indexes (<code>where:</code>), index
+          methods and operator classes, foreign key names and actions, and primary key names.
+          Fields are named in camelCase with <code>@map</code> to their columns. Some types are
+          written in the schema's own form:
+        </p>
+        <ul class="list-disc pl-6 text-muted mb-4 space-y-1">
+          <li><code>uuid</code> is <code>String @db.Uuid</code>.</li>
+          <li>pgvector's <code>vector(n)</code> is <code>Vector @dim(n)</code> (<code>halfvec</code> and <code>sparsevec</code> likewise).</li>
+          <li>A type prax cannot map is <code>Unsupported("type")</code>: the column is kept and migrations leave it alone.</li>
+          <li>Two relations to the same model (or a relation of a model to itself) are named after their foreign keys: <code>@relation("transfers_to_user_fkey", ...)</code>.</li>
+          <li>An index a schema cannot declare (an expression key, <code>INCLUDE</code> columns) is a comment; migrations leave it alone.</li>
+        </ul>
+      </section>
+
       <!-- Programmatic API -->
       <section>
         <h2 class="text-2xl font-semibold mb-4">Programmatic API</h2>

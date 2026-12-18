@@ -86,6 +86,491 @@ pub fn postgres_schema_from_database(
     )
 }
 
+/// The models and enums `prax db pull` writes for a PostgreSQL database
+/// (`--format prax`): the schema `migrate dev` diffs against
+/// ([`postgres_schema_from_database`]), written out so that it parses,
+/// validates, and diffs empty against the database it came from. Views and
+/// `extras` (TimescaleDB's attributes and blocks) are rendered as
+/// `prax_query` renders them. Returns the text and the warnings about what
+/// could not be read.
+///
+/// What is written as the differ reads it, so `migrate dev` finds no
+/// changes: native types (`@db.VarChar(n)`, `@db.Decimal(p, s)`,
+/// `@db.TsVector`, ...), defaults, enum columns (an `enum` block with
+/// `@@map` and a `@map` on each value whose name had to change), index and
+/// unique names (`map:`), partial indexes (`where:`), index methods and
+/// options, foreign key names and actions, and primary key names. Fields
+/// are named after their columns (`@map` when a column's name is no valid
+/// field name). A few things are written in the schema's own form:
+///
+/// - `uuid` is `String @db.Uuid`;
+/// - pgvector's `vector(n)` is `Vector @dim(n)` (`halfvec`, `sparsevec`
+///   likewise);
+/// - a type prax cannot map is `Unsupported("type")`, a column migrations
+///   leave alone;
+/// - a relation to a model that another relation (or the model itself)
+///   also targets is named after its foreign key (`@relation("fk_name",
+///   ...)`);
+/// - an index a schema cannot declare (an expression key, `INCLUDE`
+///   columns, ...) is a comment, or, when a foreign key references it, an
+///   `@@unique` by its columns under its name (migrations leave it alone).
+pub fn render_postgres_pull(
+    db: &DatabaseSchema,
+    extras: &prax_query::introspection::RenderExtras,
+) -> CliResult<(String, Vec<String>)> {
+    use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, FieldType, Ident, Span};
+
+    let result = postgres_schema_from_database(db, IntrospectionConfig::default())?;
+    let mut schema = result.schema;
+    let span = Span::new(0, 0);
+    camel_case_fields(&mut schema);
+    let enums: Vec<prax_schema::ast::Enum> = schema.enums.values().cloned().collect();
+
+    let mut comments: std::collections::HashMap<String, Vec<String>> =
+        std::collections::HashMap::new();
+    let table_names: Vec<(String, String)> = schema
+        .models
+        .values()
+        .map(|m| (m.name().to_string(), m.table_name().to_string()))
+        .collect();
+    for (model_name, table_name) in &table_names {
+        let Some(model) = schema.models.get_mut(model_name.as_str()) else {
+            continue;
+        };
+        let table = db.tables.iter().find(|t| t.name == *table_name);
+        let field_of_column = |model: &prax_schema::ast::Model, column: &str| {
+            model
+                .fields
+                .values()
+                .find(|f| {
+                    !f.is_relation()
+                        && f.get_attribute("map")
+                            .and_then(|a| a.first_arg())
+                            .and_then(|v| v.as_string())
+                            .unwrap_or(f.name())
+                            == column
+                })
+                .map(|f| f.name().to_string())
+        };
+
+        // The primary key: a single column's is its field's `@id`
+        // (`@id(map: ...)` when not `<table>_pkey`); a composite one is
+        // `@@id([...])`, with `map:` when not `<table>_pkey`.
+        let default_key = format!("{table_name}_pkey");
+        if let Some(position) = model.attributes.iter().position(|a| a.is("id")) {
+            let mut key = model.attributes.remove(position);
+            let mapped = key
+                .get_arg("map")
+                .and_then(|v| v.as_string())
+                .filter(|name| *name != default_key)
+                .map(str::to_string);
+            let single = model
+                .fields
+                .values()
+                .filter(|f| f.has_attribute("id"))
+                .count()
+                == 1;
+            if single {
+                if let Some(name) = mapped {
+                    for field in model.fields.values_mut() {
+                        if let Some(id) = field.attributes.iter_mut().find(|a| a.is("id")) {
+                            id.args.push(AttributeArg::named(
+                                Ident::new("map", span),
+                                AttributeValue::String(name.clone()),
+                                span,
+                            ));
+                        }
+                    }
+                }
+            } else {
+                if mapped.is_none() {
+                    key.args
+                        .retain(|a| a.name.as_ref().is_none_or(|n| n.as_str() != "map"));
+                }
+                model.attributes.insert(position, key);
+            }
+        }
+
+        // An enum column's default is the value's name (`@default(owner)`,
+        // `@default([owner, admin])`), not the string the database stores.
+        for field in model.fields.values_mut() {
+            let FieldType::Enum(enum_name) = &field.field_type else {
+                continue;
+            };
+            let Some(enum_def) = enums.iter().find(|e| e.name() == enum_name.as_str()) else {
+                continue;
+            };
+            let variant = |value: &str| {
+                enum_def
+                    .variants
+                    .iter()
+                    .find(|v| v.db_value() == value)
+                    .map(|v| AttributeValue::Ident(v.name().into()))
+            };
+            let list = field.is_list();
+            let Some(default) = field.attributes.iter_mut().find(|a| a.is("default")) else {
+                continue;
+            };
+            let Some(AttributeValue::String(stored)) = default.first_arg().cloned() else {
+                continue;
+            };
+            let value = if list {
+                postgres_array_elements(&stored)
+                    .and_then(|items| items.iter().map(|i| variant(i)).collect::<Option<Vec<_>>>())
+                    .map(AttributeValue::Array)
+            } else {
+                variant(&stored)
+            };
+            if let Some(value) = value {
+                default.args = vec![AttributeArg::positional(value, span)];
+            }
+        }
+
+        // A serial column is `@auto`: its sequence default is what `@auto`
+        // makes, not a default of its own.
+        for field in model.fields.values_mut() {
+            if field.has_attribute("auto") {
+                field.attributes.retain(|a| {
+                    !(a.is("default")
+                        && matches!(
+                            a.first_arg(),
+                            Some(AttributeValue::Function(name, args))
+                                if name.as_str() == "dbgenerated"
+                                    && args.first().and_then(|v| v.as_string())
+                                        .is_some_and(|e| e.starts_with("nextval("))
+                        ))
+                });
+            }
+        }
+
+        // Types written in the schema's own form.
+        for field in model.fields.values_mut() {
+            let FieldType::Scalar(scalar) = &field.field_type else {
+                continue;
+            };
+            if matches!(scalar, prax_schema::ast::ScalarType::Uuid) {
+                field.field_type = FieldType::Scalar(prax_schema::ast::ScalarType::String);
+                field
+                    .attributes
+                    .push(Attribute::simple(Ident::new("db.Uuid", span), span));
+            } else if let Some(dim) = scalar.dimension() {
+                let plain = prax_schema::ast::ScalarType::from_str(scalar.as_str())
+                    .unwrap_or_else(|| scalar.clone());
+                field.field_type = FieldType::Scalar(plain);
+                field.attributes.push(Attribute::new(
+                    Ident::new("dim", span),
+                    vec![AttributeArg::positional(
+                        AttributeValue::Int(i64::from(dim)),
+                        span,
+                    )],
+                    span,
+                ));
+            }
+        }
+
+        // Indexes a schema cannot declare: a comment, or an `@@unique` by
+        // its columns when a foreign key references it.
+        let mut notes = Vec::new();
+        let mut declared = Vec::new();
+        let attributes = std::mem::take(&mut model.attributes);
+        for attr in attributes {
+            let unmanaged = attr.is("index")
+                && matches!(
+                    attr.get_arg("unmanaged"),
+                    Some(AttributeValue::Boolean(true))
+                );
+            if !unmanaged {
+                model.attributes.push(attr);
+                continue;
+            }
+            let name = attr
+                .get_arg("map")
+                .and_then(|v| v.as_string())
+                .unwrap_or_default()
+                .to_string();
+            let index = table.and_then(|t| t.indexes.iter().find(|i| i.name == name));
+            let reason = index
+                .and_then(|i| i.unsupported_reason())
+                .unwrap_or("a definition");
+            let referenced = index.is_some_and(|index| {
+                let mut key: Vec<&str> = index.columns.iter().map(|c| c.name.as_str()).collect();
+                key.sort_unstable();
+                index.is_unique
+                    && !index.has_expressions
+                    && index.filter.is_none()
+                    && !key.is_empty()
+                    && db.tables.iter().any(|t| {
+                        t.foreign_keys.iter().any(|fk| {
+                            let mut referenced: Vec<&str> =
+                                fk.referenced_columns.iter().map(String::as_str).collect();
+                            referenced.sort_unstable();
+                            fk.referenced_table == *table_name && referenced == key
+                        })
+                    })
+            });
+            let one_line = name.replace(['\n', '\r'], " ");
+            let fields: Option<Vec<String>> = index.and_then(|index| {
+                index
+                    .columns
+                    .iter()
+                    .map(|c| field_of_column(model, &c.name))
+                    .collect()
+            });
+            match fields.filter(|_| referenced) {
+                Some(fields) => {
+                    notes.push(format!(
+                        "    // index \"{one_line}\" has {reason}, which a schema cannot \
+                         declare: declared by its columns, as a foreign key references it; \
+                         migrations leave it as it is"
+                    ));
+                    declared.push(Attribute::new(
+                        Ident::new("unique", span),
+                        vec![
+                            AttributeArg::positional(
+                                AttributeValue::FieldRefList(
+                                    fields.iter().map(|f| f.as_str().into()).collect(),
+                                ),
+                                span,
+                            ),
+                            AttributeArg::named(
+                                Ident::new("map", span),
+                                AttributeValue::String(name.clone()),
+                                span,
+                            ),
+                        ],
+                        span,
+                    ));
+                }
+                None => notes.push(format!(
+                    "    // index \"{one_line}\" has {reason}, which a schema cannot declare: \
+                     left out (migrations leave it as it is)"
+                )),
+            }
+        }
+        model.attributes.extend(declared);
+        comments.insert(model_name.clone(), notes);
+    }
+
+    // Relations to a model another relation of the model also targets (or
+    // to the model itself) are named after their foreign keys.
+    for model in schema.models.values_mut() {
+        let own = model.name().to_string();
+        let targets: Vec<String> = model
+            .fields
+            .values()
+            .filter(|f| f.is_relation())
+            .map(|f| f.field_type.type_name().to_string())
+            .collect();
+        for field in model.fields.values_mut().filter(|f| f.is_relation()) {
+            let target = field.field_type.type_name().to_string();
+            if target != own && targets.iter().filter(|t| **t == target).count() < 2 {
+                continue;
+            }
+            let Some(relation) = field.attributes.iter_mut().find(|a| a.is("relation")) else {
+                continue;
+            };
+            let Some(name) = relation
+                .get_arg("map")
+                .and_then(|v| v.as_string())
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            relation.args.insert(
+                0,
+                AttributeArg::positional(AttributeValue::String(name), span),
+            );
+        }
+    }
+
+    let mut output = String::new();
+    // The header, then the views and blocks, as `prax_query` writes them.
+    let rest = prax_query::introspection::generate_prax_schema_with(
+        &DatabaseSchema {
+            name: db.name.clone(),
+            views: db.views.clone(),
+            ..Default::default()
+        },
+        &prax_query::introspection::RenderExtras {
+            model_attributes: std::collections::HashMap::new(),
+            extra_blocks: extras.extra_blocks.clone(),
+            skip_views: extras.skip_views.clone(),
+        },
+    );
+    let (header, rest) = rest.split_once("\n\n").unwrap_or((rest.as_str(), ""));
+    output.push_str(header);
+    output.push_str("\n\n");
+    for enum_def in schema.enums.values() {
+        crate::commands::format::format_enum(&mut output, enum_def);
+        output.push('\n');
+    }
+    for model in schema.models.values() {
+        let mut text = String::new();
+        crate::commands::format::format_model(&mut text, model);
+        let mut lines: Vec<String> = comments.remove(model.name()).unwrap_or_default();
+        if let Some(extra) = extras.model_attributes.get(model.table_name()) {
+            lines.extend(extra.iter().cloned());
+        }
+        if !lines.is_empty()
+            && let Some(body) = text.strip_suffix("}\n")
+        {
+            let mut body = body.to_string();
+            if !body.ends_with("\n\n") && !model.attributes.iter().any(|_| true) {
+                body.push('\n');
+            }
+            for line in lines {
+                body.push_str(&line);
+                body.push('\n');
+            }
+            body.push_str("}\n");
+            text = body;
+        }
+        output.push_str(&text);
+        output.push('\n');
+    }
+    output.push_str(rest);
+    Ok((output, result.warnings))
+}
+
+/// Name each field of `schema` in camelCase (`created_at` is `createdAt
+/// @map("created_at")`), as `prax db pull` always has and as its
+/// TimescaleDB attributes refer to them, and every reference to it with
+/// it: `@@id`, `@@index`, `@@unique`, and relations' `fields:` and
+/// `references:`. A field keeps its name when the camelCase one is no
+/// valid field name or is taken. The columns (and so the diff) do not
+/// change.
+fn camel_case_fields(schema: &mut prax_schema::ast::Schema) {
+    use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Ident, Span};
+    use std::collections::{HashMap, HashSet};
+
+    let span = Span::new(0, 0);
+    let valid = |name: &str| {
+        let mut chars = name.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let mut renames: HashMap<String, HashMap<String, String>> = HashMap::new();
+    for model in schema.models.values_mut() {
+        let mut taken: HashSet<String> = model.fields.keys().map(|k| k.to_string()).collect();
+        let mut renamed = HashMap::new();
+        let fields = std::mem::take(&mut model.fields);
+        for (_, mut field) in fields {
+            let mapped = field
+                .get_attribute("map")
+                .and_then(|a| a.first_arg())
+                .and_then(|v| v.as_string())
+                .map(str::to_string);
+            let source = if field.is_relation() {
+                field.name().to_string()
+            } else {
+                mapped.clone().unwrap_or_else(|| field.name().to_string())
+            };
+            let camel = prax_query::introspection::camel_case(&source);
+            if camel != field.name() && valid(&camel) && !taken.contains(&camel) {
+                taken.remove(field.name());
+                taken.insert(camel.clone());
+                renamed.insert(field.name().to_string(), camel.clone());
+                if !field.is_relation() && mapped.is_none() {
+                    field.attributes.push(Attribute::new(
+                        Ident::new("map", span),
+                        vec![AttributeArg::positional(
+                            AttributeValue::String(field.name().to_string()),
+                            span,
+                        )],
+                        span,
+                    ));
+                }
+                field.name = Ident::new(camel, span);
+            }
+            model.fields.insert(field.name.name.clone(), field);
+        }
+        renames.insert(model.name().to_string(), renamed);
+    }
+
+    let rename_list = |value: &mut AttributeValue, names: Option<&HashMap<String, String>>| {
+        let Some(names) = names else {
+            return;
+        };
+        match value {
+            AttributeValue::FieldRefList(refs) => {
+                for r in refs.iter_mut() {
+                    if let Some(new) = names.get(r.as_str()) {
+                        *r = new.as_str().into();
+                    }
+                }
+            }
+            AttributeValue::FieldRef(r) => {
+                if let Some(new) = names.get(r.as_str()) {
+                    *r = new.as_str().into();
+                }
+            }
+            _ => {}
+        }
+    };
+    for model in schema.models.values_mut() {
+        let own = renames.get(model.name());
+        for attr in &mut model.attributes {
+            if let Some(first) = attr.args.first_mut().filter(|a| a.name.is_none()) {
+                rename_list(&mut first.value, own);
+            }
+        }
+        for field in model.fields.values_mut().filter(|f| f.is_relation()) {
+            let target = renames.get(field.field_type.type_name());
+            for attr in field.attributes.iter_mut().filter(|a| a.is("relation")) {
+                for arg in &mut attr.args {
+                    match arg.name.as_ref().map(|n| n.as_str()) {
+                        Some("fields") => rename_list(&mut arg.value, own),
+                        Some("references") => rename_list(&mut arg.value, target),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The elements of a PostgreSQL array literal (`{a,"b c"}`), unquoted;
+/// `None` when `text` is not one, or nests.
+fn postgres_array_elements(text: &str) -> Option<Vec<String>> {
+    let inner = text.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let mut items = Vec::new();
+    if inner.trim().is_empty() {
+        return Some(items);
+    }
+    let mut chars = inner.chars().peekable();
+    loop {
+        let mut item = String::new();
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            loop {
+                match chars.next()? {
+                    '\\' => item.push(chars.next()?),
+                    '"' => break,
+                    c => item.push(c),
+                }
+            }
+        } else {
+            while let Some(&c) = chars.peek() {
+                if c == ',' {
+                    break;
+                }
+                if c == '{' || c == '"' {
+                    return None;
+                }
+                item.push(c);
+                chars.next();
+            }
+            item = item.trim().to_string();
+        }
+        items.push(item);
+        match chars.next() {
+            None => return Some(items),
+            Some(',') => {}
+            Some(_) => return None,
+        }
+    }
+}
+
 fn build_schema(
     db: &DatabaseSchema,
     builder: SchemaBuilder,
@@ -386,6 +871,51 @@ mod tests {
     use super::*;
     use prax_query::introspection::{EnumInfo, IndexColumn, UniqueConstraint};
     use prax_schema::ast::{FieldType, ScalarType, TypeModifier};
+
+    #[test]
+    fn postgres_array_literals_split_into_elements() {
+        assert_eq!(postgres_array_elements("{}"), Some(vec![]));
+        assert_eq!(
+            postgres_array_elements(r#"{owner,"read only","a\"b"}"#),
+            Some(vec![
+                "owner".to_string(),
+                "read only".to_string(),
+                "a\"b".to_string()
+            ])
+        );
+        assert_eq!(postgres_array_elements("{{a},{b}}"), None);
+        assert_eq!(postgres_array_elements("owner"), None);
+    }
+
+    /// A string attribute value with a quote or a backslash, and a whole
+    /// float, are written so the schema reads them back as they were.
+    #[test]
+    fn written_attribute_values_read_back() {
+        let schema = prax_schema::parse_schema(
+            "model T {\n  id Int @id\n  s String @default(\"a\\\"b\\\\c\")\n  \
+             f Float @default(1.0)\n}\n",
+        )
+        .unwrap();
+        let mut text = String::new();
+        crate::commands::format::format_model(&mut text, &schema.models["T"]);
+        let again = prax_schema::parse_schema(&text).unwrap();
+        let default = |field: &str| {
+            again.models["T"].fields[field]
+                .get_attribute("default")
+                .and_then(|a| a.first_arg())
+                .cloned()
+        };
+        assert_eq!(
+            default("s"),
+            Some(prax_schema::ast::AttributeValue::String("a\"b\\c".into())),
+            "{text}"
+        );
+        assert_eq!(
+            default("f"),
+            Some(prax_schema::ast::AttributeValue::Float(1.0)),
+            "{text}"
+        );
+    }
 
     fn column(name: &str, normalized: NormalizedType, nullable: bool) -> ColumnInfo {
         ColumnInfo {

@@ -4,8 +4,9 @@ use std::path::Path;
 
 use crate::cli::{DbArgs, OutputFormat};
 use crate::commands::introspect::{
-    IntrospectionOptions, format_as_json, format_as_prax_with, format_as_sql, get_database_type,
-    introspect_database, introspect_database_with_catalog,
+    IntrospectionOptions, format_as_json, format_as_prax_with, format_as_sql,
+    format_postgres_as_prax_with, get_database_type, introspect_database,
+    introspect_database_with_catalog,
 };
 use crate::commands::seed::{SeedRunner, find_seed_file, get_database_url};
 use crate::config::{CONFIG_FILE_NAME, Config, SCHEMA_FILE_PATH};
@@ -108,15 +109,27 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     // Generate output
     output::step(2, 3, "Generating schema...");
     let schema_content = match args.format {
-        OutputFormat::Prax => match supported_timescale(catalog) {
-            Some(timescale) => format_as_prax_with(
-                &db_schema,
-                &config,
-                &["timescaledb"],
-                &crate::commands::timescale_pull::render_extras(&timescale),
-            ),
-            None => format_as_prax_with(&db_schema, &config, &[], &RenderExtras::default()),
-        },
+        OutputFormat::Prax => {
+            let (extensions, extras) = match supported_timescale(catalog) {
+                Some(timescale) => (
+                    vec!["timescaledb"],
+                    crate::commands::timescale_pull::render_extras(&timescale),
+                ),
+                None => (Vec::new(), RenderExtras::default()),
+            };
+            // PostgreSQL's is the schema `migrate dev` diffs against, so it
+            // round-trips; the other providers' is `prax_query`'s.
+            if db_type == prax_query::sql::DatabaseType::PostgreSQL {
+                let (content, warnings) =
+                    format_postgres_as_prax_with(&db_schema, &config, &extensions, &extras)?;
+                for warning in &warnings {
+                    warn(warning);
+                }
+                content
+            } else {
+                format_as_prax_with(&db_schema, &config, &extensions, &extras)
+            }
+        }
         OutputFormat::Json => format_as_json(&db_schema)?,
         OutputFormat::Sql => format_as_sql(&db_schema, db_type),
     };

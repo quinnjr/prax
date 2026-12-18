@@ -113,9 +113,14 @@ type_name = @{ ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "_")* }
 
 // Field type with optional modifiers
 field_type = {
-    type_name ~ list_marker? ~ optional_marker? |
-    type_name ~ optional_marker? ~ list_marker?
+    (unsupported_type | type_name) ~ list_marker? ~ optional_marker? |
+    (unsupported_type | type_name) ~ optional_marker? ~ list_marker?
 }
+
+// A database type prax cannot map, kept as the database names it:
+// `Unsupported("int4range")`. Migrations neither create, change nor drop
+// such a column.
+unsupported_type = { "Unsupported" ~ "(" ~ string_literal ~ ")" }
 
 optional_marker = { "?" }
 list_marker = { "[]" }

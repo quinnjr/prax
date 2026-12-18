@@ -387,12 +387,19 @@ fn parse_field_type(
     pair: pest::iterators::Pair<'_, Rule>,
 ) -> SchemaResult<(FieldType, TypeModifier)> {
     let mut type_name = String::new();
+    let mut unsupported = None;
     let mut modifier = TypeModifier::Required;
 
     for item in pair.into_inner() {
         match item.as_rule() {
             Rule::type_name => {
                 type_name = item.as_str().to_string();
+            }
+            Rule::unsupported_type => {
+                unsupported = item
+                    .into_inner()
+                    .find(|p| p.as_rule() == Rule::string_literal)
+                    .map(|p| unquote_string_literal(p.as_str()));
             }
             Rule::optional_marker => {
                 modifier = if modifier == TypeModifier::List {
@@ -412,7 +419,9 @@ fn parse_field_type(
         }
     }
 
-    let field_type = if let Some(scalar) = ScalarType::from_str(&type_name) {
+    let field_type = if let Some(name) = unsupported {
+        FieldType::Unsupported(SmolStr::new(name))
+    } else if let Some(scalar) = ScalarType::from_str(&type_name) {
         FieldType::Scalar(scalar)
     } else {
         // Assume it's a reference to a model, enum, or composite type.
@@ -1741,6 +1750,48 @@ mod tests {
 
         assert!(user.get_field("posts").unwrap().is_list());
         assert!(post.get_field("author").unwrap().is_relation());
+    }
+
+    /// A type prax cannot map is written `Unsupported("...")`, with the
+    /// database's name for it (escapes allowed), optional or a list; a
+    /// model named `Unsupported` is still a model reference.
+    #[test]
+    fn test_parse_unsupported_type() {
+        let schema = parse_schema(
+            r#"
+            model Event {
+                id      Int @id
+                during  Unsupported("tstzrange")?
+                spans   Unsupported("int4range")[]
+                odd     Unsupported("a \"q\" type")
+                other   Unsupported
+            }
+            model Unsupported {
+                id Int @id
+            }
+        "#,
+        )
+        .unwrap();
+        let event = schema.get_model("Event").unwrap();
+        let field = |name: &str| event.get_field(name).unwrap();
+        assert_eq!(
+            field("during").field_type,
+            FieldType::Unsupported("tstzrange".into())
+        );
+        assert!(field("during").is_optional());
+        assert_eq!(
+            field("spans").field_type,
+            FieldType::Unsupported("int4range".into())
+        );
+        assert!(field("spans").is_list());
+        assert_eq!(
+            field("odd").field_type,
+            FieldType::Unsupported("a \"q\" type".into())
+        );
+        assert_eq!(
+            field("other").field_type,
+            FieldType::Model("Unsupported".into())
+        );
     }
 
     #[test]
