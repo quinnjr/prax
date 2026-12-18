@@ -7396,9 +7396,30 @@ model Thing {
         dev_no_op(&p);
         let old = vec!["id".to_string(), "age".to_string()];
         assert_eq!(view_columns(&p, "adults").await, old);
+        let roles = Roles::create(&url, 1).await;
+        let s = &p.schema;
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "REVOKE ALL ON \"{s}\".adults, \"{s}\".everyone FROM PUBLIC;
+             GRANT SELECT ON \"{s}\".adults, \"{s}\".everyone TO \"{}\";",
+            roles.names[0]
+        ))
+        .await
+        .unwrap();
+        let state = (
+            view_state(&c, s, "adults").await,
+            view_state(&c, s, "everyone").await,
+        );
 
         p.schema_file(&schema("  nick String?"));
         dev_ok(&p, "nick", false);
+        assert_eq!(
+            (
+                view_state(&c, s, "adults").await,
+                view_state(&c, s, "everyone").await,
+            ),
+            state
+        );
         let up = latest_up(&p);
         let at = |needle: &str| up.find(needle).unwrap_or_else(|| panic!("{needle}: {up}"));
         assert!(at("ADD COLUMN \"nick\"") < at("VIEW \"adults\" AS"), "{up}");
@@ -7411,10 +7432,13 @@ model Thing {
         p.prax(&["migrate", "rollback"]).assert().success();
         assert_eq!(view_columns(&p, "adults").await, old);
         assert_eq!(view_columns(&p, "everyone").await, old);
+        assert_eq!(view_state(&c, s, "adults").await, state.0);
         p.prax(&["migrate", "deploy"]).assert().success();
         assert_eq!(view_columns(&p, "adults").await, new);
         dev_no_op(&p);
+        drop(c);
         p.teardown().await;
+        drop(roles);
     }
 
     /// A column added to a table later (by another migration) is picked
