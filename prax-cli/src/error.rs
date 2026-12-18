@@ -39,14 +39,23 @@ pub enum CliError {
     #[diagnostic(code(prax::database))]
     Database(String),
 
-    /// Database unreachable — the connection could not be established
-    /// (host down, refused, timeout, DNS). Distinct from [`CliError::Database`]
-    /// (connected, but a query failed) so callers such as `migrate dev` can
-    /// treat "no database reachable" as a greenfield source while still
-    /// surfacing genuine query/auth errors against a reachable server.
-    #[error("Database unreachable: {0}")]
+    /// No connection could be established and no server answered (host
+    /// down, refused, timeout, DNS, TLS handshake). Distinct from
+    /// [`CliError::Database`] (a server answered: it refused the connection
+    /// with a SQLSTATE, such as a wrong password or a missing database, or a
+    /// query failed) so callers such as `migrate dev` can treat "no database
+    /// reachable" as a greenfield source while still surfacing the server's
+    /// refusals. Worded like `MigrationError::ConnectionFailed`.
+    #[error("Could not connect to the database: {0}")]
     #[diagnostic(code(prax::database_unreachable))]
     Unreachable(String),
+
+    /// The server answered a new connection and refused it (a wrong
+    /// password, a missing database, too many connections, ...). Worded
+    /// like `MigrationError::ConnectionRefused`.
+    #[error("The database refused the connection: {0}")]
+    #[diagnostic(code(prax::database_refused))]
+    ConnectionRefused(String),
 
     /// The requested backend's introspection support was not compiled in
     /// (its cargo feature is off). Callers such as `migrate dev` treat this
@@ -56,6 +65,16 @@ pub enum CliError {
     #[error("{0}")]
     #[diagnostic(code(prax::feature_unavailable))]
     FeatureUnavailable(String),
+
+    /// Reading the database gave up behind another session's lock on a
+    /// table (the introspection session's `lock_timeout`, SQLSTATE 55P03);
+    /// the message names the tables. Distinct from [`CliError::Database`]
+    /// so a caller with a fallback read (`db pull`) does not wait on the
+    /// lock again. Exits with 1 (the general code), as the README
+    /// documents: the server answered, so it is no connection error (4).
+    #[error("Database error: {0}")]
+    #[diagnostic(code(prax::database_locked))]
+    Locked(String),
 
     /// Command error
     #[error("Command error: {0}")]
@@ -71,6 +90,41 @@ pub enum CliError {
     #[error("Codegen error: {0}")]
     #[diagnostic(code(prax::codegen))]
     Codegen(String),
+}
+
+/// The process exit codes the CLI documents (see the README's "Exit
+/// Codes").
+pub mod exit_code {
+    /// Any error without a more specific code.
+    pub const GENERAL: i32 = 1;
+    /// A configuration error (prax.toml, `.env`, an unset variable).
+    pub const CONFIG: i32 = 2;
+    /// The schema does not parse or validate.
+    pub const SCHEMA: i32 = 3;
+    /// The database could not be reached or refused the connection.
+    pub const CONNECTION: i32 = 4;
+    /// A migration error (a failed or refused migration, a changed or
+    /// missing migration, a database that does not match the schema).
+    pub const MIGRATION: i32 = 5;
+}
+
+impl CliError {
+    /// The exit code the CLI ends with for this error (see [`exit_code`]).
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            CliError::Config(_) => exit_code::CONFIG,
+            CliError::Schema(_) | CliError::Validation(_) => exit_code::SCHEMA,
+            CliError::Unreachable(_) | CliError::ConnectionRefused(_) => exit_code::CONNECTION,
+            CliError::Migration(_) => exit_code::MIGRATION,
+            CliError::Io(_)
+            | CliError::Database(_)
+            | CliError::Locked(_)
+            | CliError::FeatureUnavailable(_)
+            | CliError::Command(_)
+            | CliError::Format(_)
+            | CliError::Codegen(_) => exit_code::GENERAL,
+        }
+    }
 }
 
 impl From<toml::de::Error> for CliError {
@@ -145,4 +199,38 @@ fn render_schema_error(err: &prax_schema::SchemaError, sources: &prax_schema::So
         _ => {}
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each error maps to the exit code the README documents.
+    #[test]
+    fn exit_codes_follow_the_readme_table() {
+        let cases = [
+            (CliError::Config("x".into()), 2),
+            (CliError::Schema("x".into()), 3),
+            (CliError::Validation("x".into()), 3),
+            (CliError::Unreachable("x".into()), 4),
+            (CliError::ConnectionRefused("x".into()), 4),
+            (CliError::Migration("x".into()), 5),
+            (CliError::Command("x".into()), 1),
+            (CliError::Database("x".into()), 1),
+            (CliError::Locked("x".into()), 1),
+            (CliError::Io(std::io::Error::other("x")), 1),
+        ];
+        for (err, code) in cases {
+            assert_eq!(err.exit_code(), code, "{err:?}");
+        }
+        // A read that gave up behind another session's lock is no
+        // connection error (the server answered): the README says it ends
+        // with 1.
+        let readme = include_str!("../README.md");
+        let general = readme
+            .lines()
+            .find(|l| l.starts_with("| 1 "))
+            .expect("exit code 1 row");
+        assert!(general.contains("lock"), "{general}");
+    }
 }

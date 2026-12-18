@@ -733,3 +733,119 @@ async fn refused_checkout_carries_the_sqlstate() {
         );
     }
 }
+
+/// `batch_execute` runs multi-statement SQL on the transaction's pinned
+/// connection, so an error afterwards rolls all of it back.
+#[tokio::test]
+#[ignore = "requires PRAX_E2E=1 and a live POSTGRES_URL"]
+async fn batch_execute_multi_statement_in_tx() {
+    use prax_postgres::PgEngine;
+    use prax_query::traits::QueryEngine;
+
+    if skip_unless_e2e().is_none() {
+        return;
+    }
+    let pool = pool().await;
+    let t1 = unique_table("batch_t1");
+    let t2 = unique_table("batch_t2");
+    let engine = PgEngine::new(pool.clone());
+
+    let (a, b) = (t1.clone(), t2.clone());
+    let result: Result<(), _> = engine
+        .transaction(|tx| async move {
+            tx.batch_execute(&format!(
+                "CREATE TABLE {a}(x int); CREATE TABLE {b}(x int);"
+            ))
+            .await?;
+            Err(prax_query::QueryError::internal("force rollback"))
+        })
+        .await;
+    assert!(result.is_err());
+
+    let conn = pool.get().await.expect("acquire conn");
+    for table in [&t1, &t2] {
+        let row = conn
+            .query_one("SELECT to_regclass($1)::text", &[table])
+            .await
+            .expect("to_regclass");
+        assert_eq!(row.get::<_, Option<String>>(0), None, "{table} leaked");
+    }
+    drop(conn);
+
+    // Outside a transaction it runs on a pooled connection and persists.
+    engine
+        .batch_execute(&format!(
+            "CREATE TABLE {t1}(x int); CREATE TABLE {t2}(x int);"
+        ))
+        .await
+        .expect("pooled batch_execute");
+    drop_table(&pool, &t1).await;
+    drop_table(&pool, &t2).await;
+}
+
+/// A unique violation, from `batch_execute` and from a normal query,
+/// carries SQLSTATE 23505.
+#[tokio::test]
+#[ignore = "requires PRAX_E2E=1 and a live POSTGRES_URL"]
+async fn sql_state_exposed() {
+    use prax_postgres::PgEngine;
+    use prax_query::traits::QueryEngine;
+
+    if skip_unless_e2e().is_none() {
+        return;
+    }
+    let pool = pool().await;
+    let table = unique_table("sqlstate");
+    let engine = PgEngine::new(pool.clone());
+    engine
+        .batch_execute(&format!(
+            "CREATE TABLE {table}(x int); CREATE UNIQUE INDEX ON {table}(x); INSERT INTO {table} VALUES (1);"
+        ))
+        .await
+        .expect("setup");
+
+    let err = engine
+        .execute_raw(&format!("INSERT INTO {table} VALUES (1)"), Vec::new())
+        .await
+        .expect_err("unique violation");
+    assert_eq!(err.sqlstate(), Some("23505"), "{err:?}");
+
+    let err = engine
+        .batch_execute(&format!("INSERT INTO {table} VALUES (1)"))
+        .await
+        .expect_err("unique violation");
+    assert_eq!(err.sqlstate(), Some("23505"), "{err:?}");
+
+    // From inside a transaction closure, and propagated out of it.
+    let t = table.clone();
+    let err = engine
+        .transaction(|tx| async move {
+            tx.batch_execute(&format!("INSERT INTO {t} VALUES (1)"))
+                .await
+        })
+        .await
+        .expect_err("unique violation in tx");
+    assert_eq!(err.sqlstate(), Some("23505"), "{err:?}");
+
+    // From COMMIT: a deferred constraint fails only at commit.
+    engine
+        .batch_execute(&format!(
+            "CREATE TABLE {table}_d(x int, UNIQUE (x) DEFERRABLE INITIALLY DEFERRED);"
+        ))
+        .await
+        .expect("deferred setup");
+    let t = format!("{table}_d");
+    let err = engine
+        .transaction(|tx| async move {
+            tx.batch_execute(&format!(
+                "INSERT INTO {t} VALUES (1); INSERT INTO {t} VALUES (1);"
+            ))
+            .await
+        })
+        .await
+        .expect_err("deferred unique fails at COMMIT");
+    assert_eq!(err.sqlstate(), Some("23505"), "{err:?}");
+
+    drop_table(&pool, &table).await;
+    drop_table(&pool, &format!("{table}_d")).await;
+}

@@ -82,6 +82,7 @@ fn example_basic_table(generator: &DuckDbSqlGenerator) {
             },
         ],
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -154,6 +155,7 @@ fn example_analytical_types(generator: &DuckDbSqlGenerator) {
             },
         ],
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -245,6 +247,7 @@ fn example_enums_and_views(generator: &DuckDbSqlGenerator) {
             },
         ],
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -258,6 +261,7 @@ fn example_enums_and_views(generator: &DuckDbSqlGenerator) {
         is_materialized: false,
         refresh_interval: None,
         fields: vec![],
+        ..Default::default()
     });
 
     // Materialized view — DuckDB does not support these; will be created as a
@@ -269,6 +273,7 @@ fn example_enums_and_views(generator: &DuckDbSqlGenerator) {
         is_materialized: true,
         refresh_interval: None,
         fields: vec![],
+        ..Default::default()
     });
 
     let migration = generator.generate(&diff);
@@ -316,7 +321,9 @@ fn example_warnings(generator: &DuckDbSqlGenerator) {
         }],
         add_indexes: vec![],
         drop_indexes: vec![],
+        change_indexes: vec![],
         // Adding a foreign key triggers the "not enforced by default" warning
+        rename_indexes: Vec::new(),
         add_foreign_keys: vec![ForeignKeyDiff {
             constraint_name: "fk_products_category".to_string(),
             columns: vec!["category_id".to_string()],
@@ -324,8 +331,12 @@ fn example_warnings(generator: &DuckDbSqlGenerator) {
             referenced_columns: vec!["id".to_string()],
             on_delete: Some("SET NULL".to_string()),
             on_update: None,
+            deferrability: Default::default(),
         }],
         drop_foreign_keys: vec![],
+        rename_foreign_keys: Vec::new(),
+        alter_foreign_keys: Vec::new(),
+        primary_key: None,
     });
 
     let migration = generator.generate(&diff);

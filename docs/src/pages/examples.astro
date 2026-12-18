@@ -20,7 +20,7 @@ model Post {
     author    User      @relation(fields: [authorId], references: [id])
     authorId  Int
     comments  Comment[]
-    tags      Tag[]
+    tags      PostTag[]
     createdAt DateTime  @default(now())
     updatedAt DateTime  @updatedAt
 }
@@ -36,9 +36,20 @@ model Comment {
 }
 
 model Tag {
-    id    Int    @id @auto
-    name  String @unique
-    posts Post[]
+    id    Int       @id @auto
+    name  String    @unique
+    posts PostTag[]
+}
+
+// Many-to-many between Post and Tag, through an explicit join model
+model PostTag {
+    post   Post @relation(fields: [postId], references: [id], onDelete: Cascade)
+    postId Int
+    tag    Tag  @relation(fields: [tagId], references: [id], onDelete: Cascade)
+    tagId  Int
+
+    @@id([postId, tagId])
+    @@index([tagId])
 }`;
 
 const blogUsage = `use prax_query::{data, connect};
@@ -51,13 +62,21 @@ let post = client
         slug: "getting-started-prax",
         content: "...",
         author: connect!(id: author_id),
-        tags: connect_or_create![
-            { where: { name: "rust" }, create: { name: "rust" } },
-            { where: { name: "orm" }, create: { name: "orm" } },
-        ],
     })
     .exec()
     .await?;
+
+// Tag it: one PostTag row per tag
+for tag_id in [rust_tag_id, orm_tag_id] {
+    client
+        .post_tag()
+        .create(data! {
+            post: connect!(id: post.id),
+            tag: connect!(id: tag_id),
+        })
+        .exec()
+        .await?;
+}
 
 // Get post with author and comments
 let post = client

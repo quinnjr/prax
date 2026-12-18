@@ -51,6 +51,7 @@ fn make_model(name: &str, table_name: &str, fields: Vec<FieldDiff>) -> ModelDiff
         table_name: table_name.to_string(),
         fields,
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -119,8 +120,13 @@ fn test_duckdb_generate_drop_operations_with_warnings() {
         }],
         add_indexes: vec![],
         drop_indexes: vec![],
+        change_indexes: vec![],
+        rename_indexes: Vec::new(),
         add_foreign_keys: vec![],
         drop_foreign_keys: vec![],
+        rename_foreign_keys: Vec::new(),
+        alter_foreign_keys: Vec::new(),
+        primary_key: None,
     });
 
     let migration = generator.generate(&diff);
@@ -189,6 +195,7 @@ fn test_duckdb_generate_list_type() {
             },
         ],
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -246,6 +253,7 @@ fn test_duckdb_generate_enum_with_table() {
             },
         ],
         primary_key: vec!["id".to_string()],
+        primary_key_name: None,
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
@@ -334,6 +342,7 @@ fn test_duckdb_generate_view_with_materialized_warning() {
         is_materialized: false,
         refresh_interval: None,
         fields: vec![],
+        ..Default::default()
     });
 
     // Materialized view — should trigger a warning and fall back to regular VIEW
@@ -344,6 +353,7 @@ fn test_duckdb_generate_view_with_materialized_warning() {
         is_materialized: true,
         refresh_interval: None,
         fields: vec![],
+        ..Default::default()
     });
 
     let migration = generator.generate(&diff);
@@ -387,6 +397,8 @@ fn test_duckdb_foreign_key_unenforced_warning() {
         alter_fields: vec![],
         add_indexes: vec![],
         drop_indexes: vec![],
+        change_indexes: vec![],
+        rename_indexes: Vec::new(),
         add_foreign_keys: vec![ForeignKeyDiff {
             constraint_name: "fk_posts_user".to_string(),
             columns: vec!["user_id".to_string()],
@@ -394,8 +406,12 @@ fn test_duckdb_foreign_key_unenforced_warning() {
             referenced_columns: vec!["id".to_string()],
             on_delete: Some("CASCADE".to_string()),
             on_update: None,
+            deferrability: Default::default(),
         }],
         drop_foreign_keys: vec![],
+        rename_foreign_keys: Vec::new(),
+        alter_foreign_keys: Vec::new(),
+        primary_key: None,
     });
 
     let migration = generator.generate(&diff);

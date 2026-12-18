@@ -61,6 +61,47 @@ pub(crate) fn select_connector(config: &PgConfig) -> PgResult<Connector> {
     }
 }
 
+/// A standalone connection ended with an error (the server closed it, the
+/// network broke, ...). The client sees only that it is closed, so record
+/// why.
+fn log_connection_error(e: &tokio_postgres::Error) {
+    tracing::warn!(error = %e, "standalone PostgreSQL connection closed with an error");
+}
+
+/// Open one standalone `tokio_postgres::Client` from `config`, using the same
+/// TLS selection as the pool (`ssl_mode`, `ssl_root_cert`).
+///
+/// The connection driver is spawned on the current tokio runtime. Dropping the
+/// returned client closes the session once the driver observes it, which is
+/// how session-scoped state such as advisory locks gets released. If the
+/// connection ends with an error (server shutdown, terminated backend,
+/// broken network), the error is logged with `tracing` at `warn` level;
+/// the client then reports [`is_closed`](tokio_postgres::Client::is_closed).
+pub async fn connect_standalone(config: &PgConfig) -> PgResult<tokio_postgres::Client> {
+    let pg_config = config.to_pg_config();
+    match select_connector(config)? {
+        Connector::NoTls => {
+            let (client, connection) = pg_config.connect(tokio_postgres::NoTls).await?;
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    log_connection_error(&e);
+                }
+            });
+            Ok(client)
+        }
+        #[cfg(feature = "tls")]
+        Connector::Rustls(tls) => {
+            let (client, connection) = pg_config.connect(tls).await?;
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    log_connection_error(&e);
+                }
+            });
+            Ok(client)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

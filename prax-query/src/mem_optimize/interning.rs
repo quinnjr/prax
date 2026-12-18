@@ -82,7 +82,7 @@ impl InternedStr {
 
     /// Convert to Cow<'static, str>.
     ///
-    /// Returns Cow::Owned because Arc<str> cannot be borrowed with 'static lifetime.
+    /// Returns `Cow::Owned` because `Arc<str>` cannot be borrowed with 'static lifetime.
     #[inline]
     pub fn to_cow(&self) -> Cow<'static, str> {
         Cow::Owned(self.0.to_string())

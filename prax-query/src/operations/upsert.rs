@@ -86,7 +86,7 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpsertOperation<E, M> {
     /// Set the columns to check for conflict.
     ///
     /// Takes precedence over the conflict target derived from the
-    /// [`Self::r#where`] filter when both are set.
+    /// [`where`](UpsertOperation::where) filter when both are set.
     pub fn on_conflict(mut self, columns: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.conflict_columns = columns.into_iter().map(Into::into).collect();
         self

@@ -144,7 +144,7 @@ model Document {
     id        Int          @id @auto
     title     String
     content   String
-    embedding Vector(1536) // OpenAI text-embedding-ada-002 dimension
+    embedding Vector @dim(1536) // OpenAI text-embedding-ada-002 dimension
 
     // HNSW index - better recall, faster queries, slower builds
     @@index([embedding], type: Hnsw, ops: Cosine)
@@ -153,7 +153,7 @@ model Document {
 model Image {
     id         Int           @id @auto
     filename   String
-    embedding  Vector(512)   // CLIP embedding dimension
+    embedding  Vector @dim(512)   // CLIP embedding dimension
 
     // IVFFlat index - faster builds, good for large datasets
     @@index([embedding], type: IvfFlat, ops: L2, lists: 100)
@@ -169,8 +169,8 @@ model Image {
 model SemanticSearch {
     id         Int              @id @auto
     content    String
-    dense      Vector(768)      // Dense embedding (BERT)
-    sparse     SparseVector(30000) // Sparse embedding (SPLADE)
+    dense      Vector @dim(768)      // Dense embedding (BERT)
+    sparse     SparseVector @dim(30000) // Sparse embedding (SPLADE)
     binary     Bit(256)         // Binary quantized vector
 
     // HNSW with custom parameters

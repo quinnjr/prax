@@ -27,11 +27,25 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
 
     // Validate schema
     output::step(2, 3, "Running validation checks...");
-    let validation_result = validate_schema(schema);
+    // The project's database (prax.toml's provider) decides whose naming
+    // rules apply, as it does for `migrate dev`; without a prax.toml, the
+    // schema's provider does.
+    let backend = std::env::current_dir()
+        .ok()
+        .map(|cwd| cwd.join(crate::config::CONFIG_FILE_NAME))
+        .filter(|path| path.exists())
+        .and_then(|path| crate::config::Config::load(&path).ok())
+        .and_then(|config| {
+            crate::commands::migrate::sql_backend_for_provider(&config.database.provider).ok()
+        });
+    let validation_result = validate_schema(schema, backend);
 
     // Check config
     output::step(3, 3, "Checking configuration...");
-    let config_warnings = check_config(schema);
+    let mut config_warnings = check_config(schema);
+    // A serial column's sequence sharing a relation's name: PostgreSQL
+    // works around it in one order only.
+    config_warnings.extend(prax_migrate::sequence_name_warnings(schema, backend));
 
     output::newline();
 
@@ -50,11 +64,6 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
         }
         Err(errors) => {
             output::error("Schema validation failed!");
-            output::newline();
-            output::section("Errors");
-            for error in &errors {
-                output::list_item(&format!("❌ {}", error));
-            }
             if !config_warnings.is_empty() {
                 output::newline();
                 output::section("Warnings");
@@ -62,10 +71,9 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
                     warn(warning);
                 }
             }
-            return Err(CliError::Validation(format!(
-                "Found {} validation errors",
-                errors.len()
-            )));
+            // The error itself (on stderr) lists every problem, so a
+            // script or CI log sees them with the exit code.
+            return Err(CliError::Validation(validation_message(&errors)));
         }
     }
 
@@ -104,7 +112,21 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
     Ok(())
 }
 
-fn validate_schema(schema: &prax_schema::ast::Schema) -> Result<(), Vec<String>> {
+/// "Found N validation error(s):" and each error on a line of its own.
+fn validation_message(errors: &[String]) -> String {
+    let noun = if errors.len() == 1 { "error" } else { "errors" };
+    let mut message = format!("Found {} validation {noun}:", errors.len());
+    for error in errors {
+        message.push_str("\n  - ");
+        message.push_str(error);
+    }
+    message
+}
+
+fn validate_schema(
+    schema: &prax_schema::ast::Schema,
+    backend: Option<prax_migrate::SqlBackend>,
+) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
 
     // Check for models
@@ -114,11 +136,15 @@ fn validate_schema(schema: &prax_schema::ast::Schema) -> Result<(), Vec<String>>
 
     // Validate each model
     for model in schema.models.values() {
-        // Check for @id field
-        let has_id = model.fields.values().any(|f| f.is_id());
+        // Check for a primary key: a field's @id or a model-level @@id
+        // (a composite key, as on a join model).
+        let has_id = model
+            .unique_key_sets()
+            .iter()
+            .any(|k| k.kind == prax_schema::ast::KeyKind::Id);
         if !has_id {
             errors.push(format!(
-                "Model '{}' must have a field with @id attribute",
+                "Model '{}' must have a primary key: a field with @id, or @@id([...])",
                 model.name()
             ));
         }
@@ -164,6 +190,15 @@ fn validate_schema(schema: &prax_schema::ast::Schema) -> Result<(), Vec<String>>
             }
         }
     }
+
+    // Two objects cannot share a name in one namespace: tables, views,
+    // sequences and types, a table's columns, its indexes and constraints
+    // (derived names included).
+    errors.extend(prax_migrate::name_conflicts(schema, backend));
+    // A relation must reference a primary or unique key.
+    errors.extend(prax_migrate::relation_reference_problems(schema));
+    // An explicit name PostgreSQL would cut (over 63 bytes).
+    errors.extend(prax_migrate::identifier_length_problems(schema));
 
     // Check for duplicate model/enum names
     let mut type_names = std::collections::HashSet::new();
@@ -291,4 +326,47 @@ fn check_config(schema: &prax_schema::ast::Schema) -> Vec<String> {
     }
 
     warnings
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    /// A composite primary key (`@@id([a, b])`, as on a join model) is a
+    /// primary key; a model with neither `@id` nor `@@id` is still refused.
+    #[test]
+    fn a_model_level_composite_id_is_a_primary_key() {
+        let schema = prax_schema::validate_schema(
+            "model A {\n  id Int @id\n}\nmodel B {\n  id Int @id\n}\n\
+             model AB {\n  aId Int\n  bId Int\n  @@id([aId, bId])\n}\n",
+        )
+        .unwrap();
+        assert_eq!(validate_schema(&schema, None), Ok(()));
+
+        let schema = prax_schema::parse_schema("model C {\n  x Int\n}\n").unwrap();
+        let errors = validate_schema(&schema, None).unwrap_err();
+        assert!(!errors.is_empty());
+
+        // Two indexes deriving one name.
+        let schema = prax_schema::parse_schema(
+            "model D {\n  id Int @id\n  name String\n  @@index([name])\n  \
+             @@index([name], type: Hash)\n}\n",
+        )
+        .unwrap();
+        let errors = validate_schema(&schema, None).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("\"idx_D_name\"") && e.contains("map:")),
+            "{errors:?}"
+        );
+        let schema = prax_schema::parse_schema("model C {\n  x Int\n}\n").unwrap();
+        let errors = validate_schema(&schema, None).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("Model 'C'") && e.contains("@@id")),
+            "{errors:?}"
+        );
+    }
 }

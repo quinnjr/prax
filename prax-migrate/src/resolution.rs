@@ -4,8 +4,11 @@
 //! - Checksum mismatches (when migrations are modified after being applied)
 //! - Conflict resolution (when multiple migrations conflict)
 //! - Baseline migrations (mark existing schema as a baseline)
-//! - Renamed migrations (map old IDs to new ones)
+//! - Renamed migrations (a migration directory whose id differs from the id
+//!   the history recorded it under)
 //! - Skipped migrations (intentionally skip certain migrations)
+//! - Removed migrations (applied migrations whose directories were deleted
+//!   on purpose, e.g. squashed into a baseline)
 //!
 //! # Example
 //!
@@ -20,19 +23,19 @@
 //!     "old_checksum",
 //!     "new_checksum",
 //!     "Fixed typo in column name"
-//! ));
+//! ))?;
 //!
 //! // Skip a migration entirely
 //! resolutions.add(Resolution::skip(
 //!     "20240102_add_legacy_table",
 //!     "Table already exists from legacy system"
-//! ));
+//! ))?;
 //!
 //! // Mark a migration as baseline (applied without running)
 //! resolutions.add(Resolution::baseline(
 //!     "20240103_initial_schema",
 //!     "Schema was imported from existing database"
-//! ));
+//! ))?;
 //!
 //! // Save resolutions to file
 //! resolutions.save("migrations/resolutions.toml").await?;
@@ -45,6 +48,16 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::error::{MigrateResult, MigrationError};
+
+/// The conflict when the `Rename` resolution keyed `rename_key` maps
+/// directory `file_id` and another resolution is keyed by `file_id`.
+fn rename_overlap(rename_key: &str, file_id: &str) -> String {
+    format!(
+        "the Rename resolution for '{rename_key}' maps migration directory '{file_id}' to it, \
+         and another resolution is keyed by '{file_id}': both name the same migration. A \
+         migration has one resolution: keep one of them"
+    )
+}
 
 /// Configuration for managing migration resolutions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -89,12 +102,37 @@ impl ResolutionConfig {
             MigrationError::ResolutionFile(format!("Failed to parse resolution file: {}", e))
         })?;
 
+        // Entries are keyed by migration id: an entry whose `migration_id`
+        // differs from its key would give one migration two resolutions.
+        for (key, resolution) in &config.resolutions {
+            if *key != resolution.migration_id {
+                return Err(MigrationError::ResolutionFile(format!(
+                    "entry '{key}' in {} resolves migration '{}'; each entry must be keyed \
+                     by its migration_id, and a migration has one resolution",
+                    path.display(),
+                    resolution.migration_id
+                )));
+            }
+        }
+        // The cross-entry conflicts `add` refuses (a resolution keyed by a
+        // Rename's source, two Renames from one directory) are refused
+        // here too, so a loaded config never holds them.
+        config.check_consistency().map_err(|e| match e {
+            MigrationError::ResolutionConflict(message) => {
+                MigrationError::ResolutionConflict(format!("{}: {message}", path.display()))
+            }
+            other => other,
+        })?;
         config.file_path = Some(path.to_path_buf());
         Ok(config)
     }
 
     /// Save resolutions to file.
+    ///
+    /// Refuses, writing nothing, a config that fails
+    /// [`check_consistency`](Self::check_consistency).
     pub async fn save(&self, path: impl AsRef<Path>) -> MigrateResult<()> {
+        self.check_consistency()?;
         let path = path.as_ref();
 
         // Ensure parent directory exists
@@ -127,10 +165,102 @@ impl ResolutionConfig {
         Ok(())
     }
 
-    /// Add a resolution.
-    pub fn add(&mut self, resolution: Resolution) {
+    /// Add a resolution, keyed by its `migration_id`.
+    ///
+    /// A migration has at most one resolution, and nothing is replaced
+    /// silently:
+    ///
+    /// - adding an identical resolution (the same action and the same
+    ///   `expires_at` for the same migration; `reason`, `created_by`,
+    ///   `created_at` and metadata are not compared) is a no-op that leaves
+    ///   the existing entry unchanged;
+    /// - any other resolution for a migration that already has one, of the
+    ///   same kind or not (a `Rename` with another `from_id`, an
+    ///   `AcceptChecksum` with another checksum pair, another expiry), is
+    ///   refused with
+    ///   [`MigrationError::ResolutionConflict`];
+    /// - so is a resolution that names, by its directory id, a migration a
+    ///   `Rename` already covers: a `Rename` whose `from_id` is another
+    ///   entry's key, or an entry keyed by an existing `Rename`'s `from_id`
+    ///   (unless both are `Rename`s: a rename chain, `b` recorded as `a`
+    ///   and `a` recorded as `z`, renames two directories);
+    /// - and so is a second `Rename` from a directory id another `Rename`
+    ///   already maps.
+    ///
+    /// [`load`](Self::load) refuses the same conflicts in a file.
+    ///
+    /// [`remove`](Self::remove) the existing entry first to change it.
+    pub fn add(&mut self, resolution: Resolution) -> MigrateResult<()> {
+        if let Some(existing) = self.resolutions.get(&resolution.migration_id) {
+            if existing.action == resolution.action && existing.expires_at == resolution.expires_at
+            {
+                return Ok(());
+            }
+            return Err(MigrationError::ResolutionConflict(format!(
+                "migration '{}' already has a resolution ({:?}, expires {:?}); refusing to \
+                 replace it with {:?} (expires {:?}). A migration has one resolution: remove \
+                 the existing one first",
+                resolution.migration_id,
+                existing.action,
+                existing.expires_at,
+                resolution.action,
+                resolution.expires_at
+            )));
+        }
+        if let Some(message) = self.overlap_with(&resolution) {
+            return Err(MigrationError::ResolutionConflict(message));
+        }
         self.resolutions
             .insert(resolution.migration_id.clone(), resolution);
+        Ok(())
+    }
+
+    /// Why `resolution` and an entry under another key conflict, if they
+    /// do. A `Rename` is keyed by the recorded id, so another entry keyed by
+    /// its `from_id` (the directory's id) resolves the same migration; and
+    /// two `Rename`s from one directory id would leave
+    /// [`get_renamed`](Self::get_renamed) to pick one arbitrarily.
+    fn overlap_with(&self, resolution: &Resolution) -> Option<String> {
+        if let ResolutionAction::Rename { from_id } = &resolution.action
+            && let Some(other) = self.resolutions.values().find(|r| {
+                r.migration_id != resolution.migration_id
+                    && matches!(&r.action, ResolutionAction::Rename { from_id: f } if f == from_id)
+            })
+        {
+            return Some(format!(
+                "the Rename resolutions for '{}' and '{}' both map migration directory \
+                 '{from_id}': a directory is recorded under one id, so keep one of them",
+                other.migration_id, resolution.migration_id
+            ));
+        }
+        // A `Rename` keyed by X names the directory it renames (recorded as
+        // X), not directory X; so a `Rename` keyed by another `Rename`'s
+        // `from_id` is a rename chain (`b` recorded as `a`, `a` recorded as
+        // `z`) over two directories, not an overlap.
+        let is_rename = |r: &Resolution| matches!(r.action, ResolutionAction::Rename { .. });
+        if let ResolutionAction::Rename { from_id } = &resolution.action
+            && *from_id != resolution.migration_id
+            && self
+                .resolutions
+                .get(from_id)
+                .is_some_and(|keyed| !is_rename(keyed))
+        {
+            return Some(rename_overlap(&resolution.migration_id, from_id));
+        }
+        if is_rename(resolution) {
+            return None;
+        }
+        self.resolutions
+            .values()
+            .find_map(|existing| match &existing.action {
+                ResolutionAction::Rename { from_id }
+                    if *from_id == resolution.migration_id
+                        && existing.migration_id != resolution.migration_id =>
+                {
+                    Some(rename_overlap(&existing.migration_id, from_id))
+                }
+                _ => None,
+            })
     }
 
     /// Remove a resolution.
@@ -202,6 +332,17 @@ impl ResolutionConfig {
             .unwrap_or(false)
     }
 
+    /// Check if an applied migration's directory was removed on purpose
+    /// (a [`ResolutionAction::Removed`] entry), so its absence on disk is
+    /// not reported.
+    ///
+    /// Expired resolutions are not honored.
+    pub fn is_removed(&self, migration_id: &str) -> bool {
+        self.get(migration_id)
+            .map(|r| !r.is_expired() && matches!(r.action, ResolutionAction::Removed))
+            .unwrap_or(false)
+    }
+
     /// Check if a migration is force-applied.
     ///
     /// Expired resolutions are not honored and do not force apply.
@@ -238,11 +379,13 @@ impl ResolutionConfig {
             .unwrap_or(false)
     }
 
-    /// Get the renamed migration ID if this migration was renamed.
-    pub fn get_renamed(&self, old_id: &str) -> Option<&str> {
+    /// The id the history records the migration whose directory has id
+    /// `file_id` under, if a `Rename` resolution maps it (the resolution's
+    /// `migration_id`; see [`Resolution::rename`]).
+    pub fn get_renamed(&self, file_id: &str) -> Option<&str> {
         self.resolutions.values().find_map(|r| {
             if let ResolutionAction::Rename { from_id } = &r.action
-                && from_id == old_id
+                && from_id == file_id
             {
                 return Some(r.migration_id.as_str());
             }
@@ -251,6 +394,12 @@ impl ResolutionConfig {
     }
 
     /// Validate all resolutions.
+    ///
+    /// [`add`](Self::add) and [`load`](Self::load) already refuse two
+    /// `Rename`s from one directory id, so `DuplicateRename` only shows up
+    /// when the public `resolutions` map was edited directly. `Expired`
+    /// depends on the time it is checked, so it stays a warning: expired
+    /// resolutions are loaded and then ignored.
     pub fn validate(&self) -> MigrateResult<Vec<ResolutionWarning>> {
         let mut warnings = Vec::new();
 
@@ -291,11 +440,48 @@ impl ResolutionConfig {
         Ok(warnings)
     }
 
-    /// Merge another config into this one.
-    pub fn merge(&mut self, other: ResolutionConfig) {
-        for (id, resolution) in other.resolutions {
-            self.resolutions.entry(id).or_insert(resolution);
+    /// Merge another config into this one: each of its resolutions is
+    /// [`add`](Self::add)ed, with the same checks. All or nothing: on a
+    /// conflict this config is left unchanged.
+    ///
+    /// Entries are re-keyed by their `migration_id` (the keys of `other`'s
+    /// map are ignored), so an entry `other` holds under a mis-matched key
+    /// is normalised rather than copied under that key.
+    pub fn merge(&mut self, other: ResolutionConfig) -> MigrateResult<()> {
+        let mut merged = self.clone();
+        let mut incoming: Vec<Resolution> = other.resolutions.into_values().collect();
+        incoming.sort_by(|a, b| a.migration_id.cmp(&b.migration_id));
+        for resolution in incoming {
+            merged.add(resolution)?;
         }
+        self.resolutions = merged.resolutions;
+        Ok(())
+    }
+
+    /// Check the rules [`add`](Self::add) enforces across the whole config:
+    /// every entry is keyed by its `migration_id`, no resolution is keyed
+    /// by a directory id a `Rename` maps, and no two `Rename`s map the same
+    /// directory. For a config built without `add` (the public
+    /// `resolutions` map edited directly); [`load`](Self::load) and the
+    /// migration engine run it. Fails with
+    /// [`MigrationError::ResolutionConflict`].
+    pub fn check_consistency(&self) -> MigrateResult<()> {
+        let mut keys: Vec<&String> = self.resolutions.keys().collect();
+        keys.sort();
+        for key in keys {
+            let resolution = &self.resolutions[key];
+            if *key != resolution.migration_id {
+                return Err(MigrationError::ResolutionConflict(format!(
+                    "the resolution keyed '{key}' resolves migration '{}'; each entry must be \
+                     keyed by its migration_id, and a migration has one resolution",
+                    resolution.migration_id
+                )));
+            }
+            if let Some(message) = self.overlap_with(resolution) {
+                return Err(MigrationError::ResolutionConflict(message));
+            }
+        }
+        Ok(())
     }
 
     /// Count resolutions by type.
@@ -310,6 +496,7 @@ impl ResolutionConfig {
                 ResolutionAction::Rename { .. } => counts.renamed += 1,
                 ResolutionAction::ResolveConflict { .. } => counts.conflicts_resolved += 1,
                 ResolutionAction::ForceApply => counts.force_applied += 1,
+                ResolutionAction::Removed => counts.removed += 1,
             }
         }
 
@@ -392,16 +579,24 @@ impl Resolution {
         }
     }
 
-    /// Create a resolution to rename a migration.
+    /// Create a `Rename` resolution: the migration whose directory has id
+    /// `file_id` is recorded in the history as `recorded_id`.
+    ///
+    /// The resolution's `migration_id` is `recorded_id` (the id the event
+    /// log uses: deploy records it under that id and looks it up there) and
+    /// its `from_id` is `file_id` (the id in the directory name on disk).
+    /// Use it when a migration directory was renumbered after it was
+    /// applied: `recorded_id` is the id it was applied under, `file_id` the
+    /// directory's new id.
     pub fn rename(
-        new_id: impl Into<String>,
-        old_id: impl Into<String>,
+        recorded_id: impl Into<String>,
+        file_id: impl Into<String>,
         reason: impl Into<String>,
     ) -> Self {
         Self {
-            migration_id: new_id.into(),
+            migration_id: recorded_id.into(),
             action: ResolutionAction::Rename {
-                from_id: old_id.into(),
+                from_id: file_id.into(),
             },
             reason: reason.into(),
             created_at: OffsetDateTime::now_utc(),
@@ -433,10 +628,36 @@ impl Resolution {
     }
 
     /// Create a resolution to force apply a migration.
+    ///
+    /// While unexpired, an applied migration whose file changed is run
+    /// again (every step, from step 0) instead of failing with a checksum
+    /// mismatch. If that re-run fails part-way, the next deploy resumes it
+    /// after the steps the re-run completed (its `StepApplied` events since
+    /// the migration's last `Applied` event); like any resume, it is
+    /// refused if one of those steps changed since. Once the re-run
+    /// succeeds, the new checksum is recorded and the migration is not
+    /// re-run again.
     pub fn force_apply(migration_id: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             migration_id: migration_id.into(),
             action: ResolutionAction::ForceApply,
+            reason: reason.into(),
+            created_at: OffsetDateTime::now_utc(),
+            created_by: None,
+            expires_at: None,
+            metadata: HashMap::new(),
+        }
+    }
+
+    /// Create a resolution acknowledging that applied migration
+    /// `migration_id` has no directory any more on purpose: it was squashed
+    /// into another migration (a baseline), or deleted once every database
+    /// had applied it. Status no longer reports it as missing, and deploy no
+    /// longer warns about it; it cannot be rolled back.
+    pub fn removed(migration_id: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            migration_id: migration_id.into(),
+            action: ResolutionAction::Removed,
             reason: reason.into(),
             created_at: OffsetDateTime::now_utc(),
             created_by: None,
@@ -486,9 +707,11 @@ pub enum ResolutionAction {
     Skip,
     /// Mark this migration as a baseline (applied without running).
     Baseline,
-    /// Rename a migration (map old ID to new ID).
+    /// The migration whose directory has id `from_id` is recorded in the
+    /// history under the resolution's `migration_id` (see
+    /// [`Resolution::rename`]).
     Rename {
-        /// The old migration ID.
+        /// The id of the migration's directory on disk.
         from_id: String,
     },
     /// Resolve a conflict between migrations.
@@ -499,7 +722,21 @@ pub enum ResolutionAction {
         strategy: ConflictStrategy,
     },
     /// Force apply this migration even if it would normally be blocked.
+    ///
+    /// While unexpired, an applied migration whose file changed is run
+    /// again (every step, from step 0) instead of failing with a checksum
+    /// mismatch. If that re-run fails part-way, the next deploy resumes it
+    /// after the steps the re-run completed (its `StepApplied` events since
+    /// the migration's last `Applied` event); like any resume, it is
+    /// refused if one of those steps changed since. Once the re-run
+    /// succeeds, the new checksum is recorded and the migration is not
+    /// re-run again.
     ForceApply,
+    /// The applied migration's directory was removed on purpose (squashed
+    /// into a baseline, or deleted once every database applied it): its
+    /// absence is not reported by status or deploy. Written as
+    /// `action = { type = "removed" }` in `resolutions.toml`.
+    Removed,
 }
 
 /// Strategy for resolving migration conflicts.
@@ -519,7 +756,7 @@ pub enum ConflictStrategy {
 /// Warning from resolution validation.
 #[derive(Debug, Clone)]
 pub enum ResolutionWarning {
-    /// Multiple resolutions try to rename from the same ID.
+    /// Several `Rename` resolutions map the same directory id (`from_id`).
     DuplicateRename {
         migration_id: String,
         from_id: String,
@@ -528,13 +765,6 @@ pub enum ResolutionWarning {
     Expired {
         migration_id: String,
         expired_at: OffsetDateTime,
-    },
-    /// A baseline resolution references a migration that doesn't exist.
-    BaselineNotFound { migration_id: String },
-    /// A rename resolution's source migration doesn't exist in history.
-    RenameSourceNotFound {
-        migration_id: String,
-        from_id: String,
     },
 }
 
@@ -547,7 +777,7 @@ impl std::fmt::Display for ResolutionWarning {
             } => {
                 write!(
                     f,
-                    "Multiple resolutions rename from '{}' (found in '{}')",
+                    "Multiple Rename resolutions map directory id '{}' (found in '{}')",
                     from_id, migration_id
                 )
             }
@@ -559,23 +789,6 @@ impl std::fmt::Display for ResolutionWarning {
                     f,
                     "Resolution for '{}' expired at {}",
                     migration_id, expired_at
-                )
-            }
-            Self::BaselineNotFound { migration_id } => {
-                write!(
-                    f,
-                    "Baseline migration '{}' not found in migration files",
-                    migration_id
-                )
-            }
-            Self::RenameSourceNotFound {
-                migration_id,
-                from_id,
-            } => {
-                write!(
-                    f,
-                    "Rename source '{}' not found in history (target: '{}')",
-                    from_id, migration_id
                 )
             }
         }
@@ -597,6 +810,8 @@ pub struct ResolutionCounts {
     pub conflicts_resolved: usize,
     /// Number of force-applied migrations.
     pub force_applied: usize,
+    /// Number of migrations acknowledged as removed.
+    pub removed: usize,
 }
 
 impl ResolutionCounts {
@@ -608,6 +823,7 @@ impl ResolutionCounts {
             + self.renamed
             + self.conflicts_resolved
             + self.force_applied
+            + self.removed
     }
 }
 
@@ -655,10 +871,12 @@ impl ResolutionBuilder {
         self
     }
 
-    /// Set the action to rename.
-    pub fn rename_from(mut self, old_id: impl Into<String>) -> Self {
+    /// Set the action to `Rename`: the migration whose directory has id
+    /// `file_id` is recorded under this builder's migration id (see
+    /// [`Resolution::rename`]).
+    pub fn rename_from(mut self, file_id: impl Into<String>) -> Self {
         self.action = Some(ResolutionAction::Rename {
-            from_id: old_id.into(),
+            from_id: file_id.into(),
         });
         self
     }
@@ -679,6 +897,12 @@ impl ResolutionBuilder {
     /// Set the action to force apply.
     pub fn force_apply(mut self) -> Self {
         self.action = Some(ResolutionAction::ForceApply);
+        self
+    }
+
+    /// Set the action to `Removed` (see [`Resolution::removed`]).
+    pub fn removed(mut self) -> Self {
+        self.action = Some(ResolutionAction::Removed);
         self
     }
 
@@ -770,13 +994,14 @@ mod tests {
     #[test]
     fn test_resolution_rename() {
         let resolution = Resolution::rename(
-            "20240104_new_name",
-            "20240104_old_name",
-            "Renamed for clarity",
+            "20240104_recorded",
+            "20240105_on_disk",
+            "Renumbered the directory",
         );
 
+        assert_eq!(resolution.migration_id, "20240104_recorded");
         if let ResolutionAction::Rename { from_id } = &resolution.action {
-            assert_eq!(from_id, "20240104_old_name");
+            assert_eq!(from_id, "20240105_on_disk");
         } else {
             panic!("Expected Rename action");
         }
@@ -786,8 +1011,12 @@ mod tests {
     fn test_resolution_config() {
         let mut config = ResolutionConfig::new();
 
-        config.add(Resolution::skip("migration_1", "Skip reason"));
-        config.add(Resolution::baseline("migration_2", "Baseline reason"));
+        config
+            .add(Resolution::skip("migration_1", "Skip reason"))
+            .unwrap();
+        config
+            .add(Resolution::baseline("migration_2", "Baseline reason"))
+            .unwrap();
 
         assert!(config.has_resolution("migration_1"));
         assert!(config.should_skip("migration_1"));
@@ -799,12 +1028,14 @@ mod tests {
     fn test_resolution_accepts_checksum() {
         let mut config = ResolutionConfig::new();
 
-        config.add(Resolution::accept_checksum(
-            "migration_1",
-            "old_hash",
-            "new_hash",
-            "Fixed typo",
-        ));
+        config
+            .add(Resolution::accept_checksum(
+                "migration_1",
+                "old_hash",
+                "new_hash",
+                "Fixed typo",
+            ))
+            .unwrap();
 
         assert!(config.accepts_checksum("migration_1", "old_hash", "new_hash"));
         assert!(!config.accepts_checksum("migration_1", "wrong", "new_hash"));
@@ -815,9 +1046,11 @@ mod tests {
     fn test_resolution_skipped_list() {
         let mut config = ResolutionConfig::new();
 
-        config.add(Resolution::skip("skip_1", "Reason 1"));
-        config.add(Resolution::skip("skip_2", "Reason 2"));
-        config.add(Resolution::baseline("baseline_1", "Reason 3"));
+        config.add(Resolution::skip("skip_1", "Reason 1")).unwrap();
+        config.add(Resolution::skip("skip_2", "Reason 2")).unwrap();
+        config
+            .add(Resolution::baseline("baseline_1", "Reason 3"))
+            .unwrap();
 
         let skipped = config.skipped();
         assert_eq!(skipped.len(), 2);
@@ -849,10 +1082,12 @@ mod tests {
     fn test_resolution_counts() {
         let mut config = ResolutionConfig::new();
 
-        config.add(Resolution::skip("m1", "r"));
-        config.add(Resolution::skip("m2", "r"));
-        config.add(Resolution::baseline("m3", "r"));
-        config.add(Resolution::accept_checksum("m4", "a", "b", "r"));
+        config.add(Resolution::skip("m1", "r")).unwrap();
+        config.add(Resolution::skip("m2", "r")).unwrap();
+        config.add(Resolution::baseline("m3", "r")).unwrap();
+        config
+            .add(Resolution::accept_checksum("m4", "a", "b", "r"))
+            .unwrap();
 
         let counts = config.count_by_type();
         assert_eq!(counts.skipped, 2);
@@ -878,10 +1113,12 @@ mod tests {
     fn test_expired_skip_resolution_does_not_skip() {
         let mut config = ResolutionConfig::new();
 
-        config.add(
-            Resolution::skip("migration_1", "Skip reason")
-                .with_expiration(OffsetDateTime::now_utc() - time::Duration::hours(1)),
-        );
+        config
+            .add(
+                Resolution::skip("migration_1", "Skip reason")
+                    .with_expiration(OffsetDateTime::now_utc() - time::Duration::hours(1)),
+            )
+            .unwrap();
 
         assert!(!config.should_skip("migration_1"));
     }
@@ -890,10 +1127,12 @@ mod tests {
     fn test_expired_baseline_resolution_does_not_baseline() {
         let mut config = ResolutionConfig::new();
 
-        config.add(
-            Resolution::baseline("migration_1", "Baseline reason")
-                .with_expiration(OffsetDateTime::now_utc() - time::Duration::hours(1)),
-        );
+        config
+            .add(
+                Resolution::baseline("migration_1", "Baseline reason")
+                    .with_expiration(OffsetDateTime::now_utc() - time::Duration::hours(1)),
+            )
+            .unwrap();
 
         assert!(!config.is_baseline("migration_1"));
     }
@@ -902,22 +1141,30 @@ mod tests {
     fn test_non_expired_resolutions_unchanged() {
         let mut config = ResolutionConfig::new();
 
-        config.add(
-            Resolution::skip("migration_1", "Skip reason")
-                .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
-        );
-        config.add(
-            Resolution::baseline("migration_2", "Baseline reason")
-                .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
-        );
-        config.add(
-            Resolution::accept_checksum("migration_3", "old_hash", "new_hash", "Fixed typo")
-                .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
-        );
-        config.add(
-            Resolution::force_apply("migration_4", "Force apply reason")
-                .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
-        );
+        config
+            .add(
+                Resolution::skip("migration_1", "Skip reason")
+                    .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            )
+            .unwrap();
+        config
+            .add(
+                Resolution::baseline("migration_2", "Baseline reason")
+                    .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            )
+            .unwrap();
+        config
+            .add(
+                Resolution::accept_checksum("migration_3", "old_hash", "new_hash", "Fixed typo")
+                    .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            )
+            .unwrap();
+        config
+            .add(
+                Resolution::force_apply("migration_4", "Force apply reason")
+                    .with_expiration(OffsetDateTime::now_utc() + time::Duration::hours(1)),
+            )
+            .unwrap();
 
         assert!(config.should_skip("migration_1"));
         assert!(config.is_baseline("migration_2"));
@@ -928,9 +1175,415 @@ mod tests {
     #[test]
     fn test_get_renamed() {
         let mut config = ResolutionConfig::new();
-        config.add(Resolution::rename("new_id", "old_id", "Renamed"));
+        config
+            .add(Resolution::rename("recorded_id", "file_id", "Renamed"))
+            .unwrap();
 
-        assert_eq!(config.get_renamed("old_id"), Some("new_id"));
+        assert_eq!(config.get_renamed("file_id"), Some("recorded_id"));
         assert_eq!(config.get_renamed("unknown"), None);
+    }
+
+    /// Adding an identical resolution is a no-op; any other resolution for
+    /// a migration that already has one is refused, whatever its kind:
+    /// nothing is replaced silently.
+    #[test]
+    fn add_is_idempotent_and_refuses_any_differing_resolution() {
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        // Identical (same action; reason and timestamps are not compared).
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "again",
+            ))
+            .unwrap();
+        assert_eq!(config.get("20240101000000").unwrap().reason, "renumbered");
+
+        for differing in [
+            Resolution::accept_checksum("20240101000000", "a", "b", "edited"),
+            Resolution::rename("20240101000000", "20220101000000", "renumbered again"),
+        ] {
+            let err = config.add(differing).unwrap_err();
+            assert!(
+                matches!(err, MigrationError::ResolutionConflict(_)),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("20240101000000"), "{err}");
+        }
+        assert_eq!(config.get_renamed("20230101000000"), Some("20240101000000"));
+        assert_eq!(config.get_renamed("20220101000000"), None);
+
+        let mut checksums = ResolutionConfig::new();
+        checksums
+            .add(Resolution::accept_checksum("m", "a", "b", "r"))
+            .unwrap();
+        checksums
+            .add(Resolution::accept_checksum("m", "a", "b", "r"))
+            .unwrap();
+        let err = checksums
+            .add(Resolution::accept_checksum("m", "a", "c", "r"))
+            .unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+    }
+
+    /// A different `expires_at` makes a resolution differ: refused.
+    #[test]
+    fn add_treats_a_different_expiry_as_a_conflict() {
+        let later = OffsetDateTime::now_utc() + time::Duration::days(1);
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::force_apply("m", "r").with_expiration(later))
+            .unwrap();
+        config
+            .add(Resolution::force_apply("m", "other reason").with_expiration(later))
+            .unwrap();
+        for differing in [
+            Resolution::force_apply("m", "r"),
+            Resolution::force_apply("m", "r").with_expiration(later + time::Duration::days(1)),
+        ] {
+            let err = config.add(differing).unwrap_err();
+            assert!(
+                matches!(err, MigrationError::ResolutionConflict(_)),
+                "{err:?}"
+            );
+        }
+        assert_eq!(config.get("m").unwrap().expires_at, Some(later));
+    }
+
+    /// merge goes through the same checks as add, all or nothing.
+    #[test]
+    fn merge_refuses_conflicts_and_changes_nothing() {
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+
+        let mut fine = ResolutionConfig::new();
+        fine.add(Resolution::skip("a", "r")).unwrap();
+        fine.add(Resolution::rename(
+            "20240101000000",
+            "20230101000000",
+            "same",
+        ))
+        .unwrap();
+        config.merge(fine).unwrap();
+        assert!(config.should_skip("a"));
+
+        let mut overlapping = ResolutionConfig::new();
+        overlapping.add(Resolution::skip("b", "r")).unwrap();
+        overlapping
+            .add(Resolution::skip(
+                "20230101000000",
+                "keyed by the Rename's directory",
+            ))
+            .unwrap();
+        let err = config.merge(overlapping).unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        assert!(!config.has_resolution("b"), "merge must be all or nothing");
+
+        let mut duplicate = ResolutionConfig::new();
+        duplicate
+            .add(Resolution::rename(
+                "20240303000000",
+                "20230101000000",
+                "again",
+            ))
+            .unwrap();
+        let err = config.merge(duplicate).unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+    }
+
+    /// save refuses to write an inconsistent config (and writes nothing).
+    #[tokio::test]
+    async fn save_refuses_an_inconsistent_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolutions.toml");
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        config.resolutions.insert(
+            "20230101000000".to_string(),
+            Resolution::skip("20230101000000", "bypassing add"),
+        );
+        let err = config.save(&path).await.unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        assert!(!path.exists());
+    }
+
+    /// check_consistency finds the conflicts add refuses in a config built
+    /// by editing the public map directly.
+    #[test]
+    fn check_consistency_finds_conflicts_in_an_edited_map() {
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        config.check_consistency().unwrap();
+        config.resolutions.insert(
+            "20230101000000".to_string(),
+            Resolution::skip("20230101000000", "bypassing add"),
+        );
+        let err = config.check_consistency().unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+
+        let mut config = ResolutionConfig::new();
+        config
+            .resolutions
+            .insert("x".to_string(), Resolution::skip("y", "wrong key"));
+        let err = config.check_consistency().unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+    }
+
+    /// A Rename (keyed by the recorded id) and another resolution keyed by
+    /// its directory id name the same migration: refused in either order.
+    #[test]
+    fn add_refuses_a_resolution_overlapping_a_rename() {
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        let err = config
+            .add(Resolution::skip("20230101000000", "not here"))
+            .unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("20230101000000"), "{err}");
+        assert!(err.to_string().contains("20240101000000"), "{err}");
+
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::accept_checksum(
+                "20230101000000",
+                "a",
+                "b",
+                "edited",
+            ))
+            .unwrap();
+        let err = config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("20230101000000"), "{err}");
+    }
+
+    /// The loader refuses the same overlap in a hand-edited file.
+    #[tokio::test]
+    async fn load_refuses_a_resolution_overlapping_a_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolutions.toml");
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        config.add(Resolution::skip("PLACEHOLDER", "r")).unwrap();
+        config.save(&path).await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("PLACEHOLDER", "20230101000000")).unwrap();
+
+        let err = ResolutionConfig::load(&path).await.unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("20230101000000"), "{err}");
+    }
+
+    /// A rename chain (`b` recorded as `a`, `a` recorded as `z`) renames
+    /// two directories: accepted in either order, and by the loader.
+    #[tokio::test]
+    async fn rename_chain_is_accepted() {
+        for reversed in [false, true] {
+            let mut renames = vec![
+                Resolution::rename("20230101000000", "20240101000000", "b as a"),
+                Resolution::rename("20220101000000", "20230101000000", "a as z"),
+            ];
+            if reversed {
+                renames.reverse();
+            }
+            let mut config = ResolutionConfig::new();
+            for r in renames {
+                config.add(r).unwrap();
+            }
+            assert_eq!(config.get_renamed("20240101000000"), Some("20230101000000"));
+            assert_eq!(config.get_renamed("20230101000000"), Some("20220101000000"));
+            config.check_consistency().unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("resolutions.toml");
+            config.save(&path).await.unwrap();
+            ResolutionConfig::load(&path).await.unwrap();
+        }
+        // A non-Rename keyed by a renamed directory's id still overlaps.
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20220101000000",
+                "20230101000000",
+                "a as z",
+            ))
+            .unwrap();
+        assert!(matches!(
+            config.add(Resolution::skip("20230101000000", "r")),
+            Err(MigrationError::ResolutionConflict(_))
+        ));
+    }
+
+    /// Two Renames from the same directory id (under different recorded
+    /// ids) would make `get_renamed` pick one arbitrarily: refused.
+    #[test]
+    fn add_refuses_a_second_rename_from_the_same_directory() {
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        let err = config
+            .add(Resolution::rename(
+                "20240202000000",
+                "20230101000000",
+                "again",
+            ))
+            .unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("20230101000000"), "{msg}");
+        assert!(msg.contains("20240101000000"), "{msg}");
+        assert!(msg.contains("20240202000000"), "{msg}");
+        assert_eq!(config.get_renamed("20230101000000"), Some("20240101000000"));
+        assert!(config.validate().unwrap().is_empty());
+    }
+
+    /// The loader refuses two Renames from the same directory id in a
+    /// hand-edited file.
+    #[tokio::test]
+    async fn load_refuses_a_second_rename_from_the_same_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolutions.toml");
+        let mut config = ResolutionConfig::new();
+        config
+            .add(Resolution::rename(
+                "20240101000000",
+                "20230101000000",
+                "renumbered",
+            ))
+            .unwrap();
+        config
+            .add(Resolution::rename("20240202000000", "PLACEHOLDER", "again"))
+            .unwrap();
+        config.save(&path).await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("PLACEHOLDER", "20230101000000")).unwrap();
+
+        let err = ResolutionConfig::load(&path).await.unwrap_err();
+        assert!(
+            matches!(err, MigrationError::ResolutionConflict(_)),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("20230101000000"), "{err}");
+    }
+
+    /// The loader refuses an entry whose `migration_id` differs from its
+    /// key: two entries could then resolve one migration.
+    #[tokio::test]
+    async fn load_refuses_an_entry_keyed_by_another_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resolutions.toml");
+        let mut config = ResolutionConfig::new();
+        config.add(Resolution::skip("m1", "r")).unwrap();
+        config.add(Resolution::baseline("m2", "r")).unwrap();
+        config.save(&path).await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Point the m2 entry at m1 as well.
+        let edited = text.replace("migration_id = \"m2\"", "migration_id = \"m1\"");
+        assert_ne!(text, edited, "{text}");
+        std::fs::write(&path, edited).unwrap();
+
+        let err = ResolutionConfig::load(&path).await.unwrap_err();
+        assert!(matches!(err, MigrationError::ResolutionFile(_)), "{err:?}");
+        assert!(err.to_string().contains("m1"), "{err}");
+    }
+
+    /// A `removed` entry reads from TOML as written by hand, and marks the
+    /// migration as removed.
+    #[test]
+    fn a_removed_entry_reads_from_toml() {
+        let config: ResolutionConfig = toml::from_str(
+            "[resolutions.20240101000000]\n\
+             migration_id = \"20240101000000\"\n\
+             action = { type = \"removed\" }\n\
+             reason = \"squashed into 20240301000000_baseline\"\n\
+             created_at = \"2026-12-17T00:00:00Z\"\n",
+        )
+        .unwrap();
+        assert!(config.is_removed("20240101000000"));
+        assert!(!config.is_removed("20240102000000"));
+        assert_eq!(config.count_by_type().removed, 1);
+        let mut written = ResolutionConfig::new();
+        written
+            .add(Resolution::removed("20240101000000", "squashed"))
+            .unwrap();
+        let text = toml::to_string(&written).unwrap();
+        assert!(text.contains("type = \"removed\""), "{text}");
     }
 }

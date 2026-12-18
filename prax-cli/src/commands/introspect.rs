@@ -3,9 +3,18 @@
 //! This module provides the actual database introspection functionality
 //! using the `prax-query` introspection types.
 
+use prax_query::introspection::{DatabaseSchema, RenderExtras, generate_prax_schema_with};
+// Used only by the database introspectors; a build with no database
+// feature compiles none of them.
+#[cfg(any(
+    feature = "postgres",
+    feature = "mysql",
+    feature = "sqlite",
+    feature = "mssql"
+))]
 use prax_query::introspection::{
-    ColumnInfo, DatabaseSchema, ForeignKeyInfo, IndexColumn, IndexInfo, ReferentialAction,
-    RenderExtras, SortOrder, TableInfo, generate_prax_schema_with, normalize_type, queries,
+    ColumnInfo, ForeignKeyInfo, IndexColumn, IndexInfo, ReferentialAction, SortOrder, TableInfo,
+    normalize_type, postgres_column_type, queries,
 };
 // `ViewInfo` is only constructed by the PostgreSQL introspector (the other
 // backends build views differently or not at all); `EnumInfo`/`NormalizedType`
@@ -17,7 +26,7 @@ use prax_query::introspection::EnumInfo;
 #[cfg(feature = "mysql")]
 use prax_query::introspection::NormalizedType;
 #[cfg(feature = "postgres")]
-use prax_query::introspection::ViewInfo;
+use prax_query::introspection::{NullsOrder, ViewDependencyInfo, ViewInfo};
 use prax_query::sql::DatabaseType;
 
 use crate::config::Config;
@@ -40,6 +49,9 @@ pub struct IntrospectionOptions {
     pub include_comments: bool,
     /// Sample size for MongoDB.
     pub sample_size: usize,
+    /// The tables the schema declares a model for (`migrate dev`): a
+    /// PostgreSQL partition among them is refused.
+    pub declared_tables: std::collections::HashSet<String>,
 }
 
 impl Default for IntrospectionOptions {
@@ -52,6 +64,7 @@ impl Default for IntrospectionOptions {
             exclude_pattern: None,
             include_comments: true,
             sample_size: 100,
+            declared_tables: std::collections::HashSet::new(),
         }
     }
 }
@@ -93,6 +106,11 @@ pub fn default_schema(db_type: DatabaseType) -> &'static str {
 pub struct PostgresCatalog {
     /// Names of the installed extensions.
     pub extensions: Vec<String>,
+    /// The installed extensions (but `plpgsql`) the introspected schema
+    /// holds or its objects use: a column's type, an index's operator
+    /// class or method, a function a column default calls. `db pull`
+    /// declares them, so the pulled schema builds a fresh database.
+    pub used_extensions: Vec<String>,
     /// TimescaleDB state; `None` when the extension is not installed or the
     /// state was not requested. When the installed version is older than 2.18
     /// only the version is populated.
@@ -127,6 +145,35 @@ pub async fn introspect_postgres_catalog(
     #[cfg(not(feature = "postgres"))]
     {
         let _ = (database_url, schema, with_timescale);
+        Ok(None)
+    }
+}
+
+/// PostgreSQL's form of the schema expressions `requests` (see
+/// [`prax_migrate::canonical`]), read over a new connection to
+/// `database_url`; `schema` is the schema the introspected tables live in.
+///
+/// Returns `Ok(None)` for non-Postgres providers (and when the `postgres`
+/// feature is not compiled in).
+pub async fn canonicalize_postgres(
+    provider: &str,
+    database_url: &str,
+    schema: &str,
+    requests: &[prax_migrate::CanonicalRequest],
+) -> CliResult<Option<prax_migrate::CanonicalForms>> {
+    if !matches!(get_database_type(provider)?, DatabaseType::PostgreSQL) {
+        return Ok(None);
+    }
+    #[cfg(feature = "postgres")]
+    {
+        postgres::PostgresIntrospector::new(database_url.to_string())
+            .canonicalize(schema, requests)
+            .await
+            .map(Some)
+    }
+    #[cfg(not(feature = "postgres"))]
+    {
+        let _ = (database_url, schema, requests);
         Ok(None)
     }
 }
@@ -250,6 +297,62 @@ pub async fn introspect_database_with_catalog(
     }
 }
 
+/// The length, precision, scale and datetime precision of a PostgreSQL
+/// column, as `(max_length, precision, scale, datetime_precision)`:
+/// `information_schema`'s values, except for an array (`data_type` `ARRAY`)
+/// and a pgvector column (`vector`, `halfvec`, `sparsevec`), which it reports
+/// none for. Those are read from `full_type`, PostgreSQL's
+/// `format_type(atttypid, atttypmod)` (`character varying(10)[]`,
+/// `numeric(10,2)[]`, `timestamp(3) without time zone[]`, `vector(1536)`);
+/// a vector's dimensions are carried as its length.
+#[cfg_attr(not(feature = "postgres"), allow(dead_code))]
+fn postgres_type_modifiers(
+    data_type: &str,
+    udt_name: &str,
+    full_type: Option<&str>,
+    reported: (Option<i32>, Option<i32>, Option<i32>, Option<i32>),
+) -> (Option<i32>, Option<i32>, Option<i32>, Option<i32>) {
+    let is_array = data_type.eq_ignore_ascii_case("ARRAY");
+    let element = if is_array {
+        udt_name.strip_prefix('_').unwrap_or(udt_name)
+    } else {
+        udt_name
+    };
+    let is_vector = matches!(element, "vector" | "halfvec" | "sparsevec");
+    if !is_array && !is_vector {
+        return reported;
+    }
+    let Some(full_type) = full_type else {
+        return reported;
+    };
+    // The first `(args)` of the formatted type.
+    let args: Vec<i32> = full_type
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .map(|(args, _)| {
+            args.split(',')
+                .filter_map(|a| a.trim().parse().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let first = args.first().copied();
+    match element {
+        "vector" | "halfvec" | "sparsevec" | "varchar" | "bpchar" | "bit" | "varbit" => {
+            // `character(n)[]` without `(n)` is `character(1)`.
+            let len = first.or((element == "bpchar").then_some(1));
+            (len, None, None, None)
+        }
+        "numeric" => (
+            None,
+            first,
+            first.map(|_| args.get(1).copied().unwrap_or(0)),
+            None,
+        ),
+        "time" | "timetz" | "timestamp" | "timestamptz" => (None, None, None, first),
+        _ => (None, None, None, None),
+    }
+}
+
 // ============================================================================
 // PostgreSQL Introspector
 // ============================================================================
@@ -265,6 +368,20 @@ pub mod postgres {
     /// Upper bound on reading the extension list and the TimescaleDB
     /// catalog (after connecting), so a stuck catalog query cannot hang the CLI.
     const CATALOG_READ_TIMEOUT_SECS: u64 = 60;
+
+    /// The driver config for `connection_string`, as tokio-postgres parses
+    /// it (libpq URLs and key=value strings). A URL tokio-postgres refuses
+    /// but `prax_postgres::PgConfig` accepts (prax's own parameters, such as
+    /// `?search_path=app`) is read the way the migration runtime and the
+    /// pool read it, so the CLI connects with every URL they connect with.
+    pub(super) fn connection_config(connection_string: &str) -> CliResult<tokio_postgres::Config> {
+        match connection_string.parse::<tokio_postgres::Config>() {
+            Ok(config) => Ok(config),
+            Err(e) => prax_postgres::PgConfig::from_url(connection_string)
+                .map(|c| c.to_pg_config())
+                .map_err(|_| CliError::Config(format!("Invalid connection string: {}", e))),
+        }
+    }
 
     /// PostgreSQL introspector.
     pub struct PostgresIntrospector {
@@ -284,10 +401,7 @@ pub mod postgres {
             // workspace's shared rustls connector (chain + hostname verified
             // against the Mozilla root store). `prefer` still falls back to
             // plaintext when the server declines TLS.
-            let config = self
-                .connection_string
-                .parse::<tokio_postgres::Config>()
-                .map_err(|e| CliError::Config(format!("Invalid connection string: {}", e)))?;
+            let config = connection_config(&self.connection_string)?;
 
             let tls_disabled = matches!(
                 config.get_ssl_mode(),
@@ -310,15 +424,15 @@ pub mod postgres {
             let connect_timeout =
                 std::time::Duration::from_secs(super::INTROSPECT_CONNECT_TIMEOUT_SECS);
             let client = if tls_disabled {
-                let (client, connection) = tokio::time::timeout(
-                    connect_timeout,
-                    tokio_postgres::connect(&self.connection_string, NoTls),
-                )
-                .await
-                .map_err(|_| {
-                    CliError::Unreachable("Failed to connect: connection timed out".to_string())
-                })?
-                .map_err(|e| CliError::Unreachable(format!("Failed to connect: {}", e)))?;
+                let (client, connection) =
+                    tokio::time::timeout(connect_timeout, config.connect(NoTls))
+                        .await
+                        .map_err(|_| {
+                            CliError::Unreachable(
+                                "Failed to connect: connection timed out".to_string(),
+                            )
+                        })?
+                        .map_err(connect_err)?;
                 tokio::spawn(async move {
                     if let Err(e) = connection.await {
                         eprintln!("Connection error: {}", e);
@@ -328,16 +442,13 @@ pub mod postgres {
             } else {
                 let (client, connection) = tokio::time::timeout(
                     connect_timeout,
-                    tokio_postgres::connect(
-                        &self.connection_string,
-                        prax_postgres::tls::make_tls_connector(),
-                    ),
+                    config.connect(prax_postgres::tls::make_tls_connector()),
                 )
                 .await
                 .map_err(|_| {
                     CliError::Unreachable("Failed to connect: connection timed out".to_string())
                 })?
-                .map_err(|e| CliError::Unreachable(format!("Failed to connect: {}", e)))?;
+                .map_err(connect_err)?;
                 tokio::spawn(async move {
                     if let Err(e) = connection.await {
                         eprintln!("Connection error: {}", e);
@@ -346,12 +457,57 @@ pub mod postgres {
                 client
             };
 
+            // Reading a column default or an index predicate
+            // (`pg_get_expr`) locks its table: every introspection read
+            // waits at most `INTROSPECT_LOCK_TIMEOUT_MS` behind another
+            // session's lock.
+            client
+                .batch_execute(&format!(
+                    "SET lock_timeout = {}",
+                    super::INTROSPECT_LOCK_TIMEOUT_MS
+                ))
+                .await
+                .map_err(|e| CliError::Database(format!("Failed to set lock_timeout: {e}")))?;
             Ok(client)
         }
     }
 
+    /// A failed connect, by the rule the migration runtime uses: a server
+    /// that answered and refused (a SQLSTATE: wrong password, missing
+    /// database, too many connections, starting up) is
+    /// [`CliError::ConnectionRefused`] with its message; no server response
+    /// at all is [`CliError::Unreachable`], which `migrate dev` may treat as
+    /// a new database.
+    pub(super) fn connect_err(e: tokio_postgres::Error) -> CliError {
+        let detail = prax_postgres::describe_pg_error(&e);
+        if e.as_db_error().is_some() {
+            CliError::ConnectionRefused(detail)
+        } else {
+            CliError::Unreachable(format!("Failed to connect: {detail}"))
+        }
+    }
+
     fn db_err(what: &str, e: tokio_postgres::Error) -> CliError {
-        CliError::Database(format!("Failed to query {what}: {e}"))
+        query_error(what, e.code(), &prax_postgres::describe_pg_error(&e))
+    }
+
+    /// The error for a failed query of `what`: [`CliError::Locked`] when it
+    /// gave up waiting for a lock (`lock_timeout`, SQLSTATE 55P03
+    /// `lock_not_available`), which the caller may refine with the tables
+    /// another session holds; [`CliError::Database`] for anything else, so
+    /// another failure (a `statement_timeout`, a permission error) is never
+    /// reported as a lock.
+    pub(super) fn query_error(
+        what: &str,
+        code: Option<&tokio_postgres::error::SqlState>,
+        detail: &dyn std::fmt::Display,
+    ) -> CliError {
+        let message = format!("Failed to query {what}: {detail}");
+        if code == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+            CliError::Locked(message)
+        } else {
+            CliError::Database(message)
+        }
     }
 
     /// Column `idx` of a catalog row; `what` names the query in errors.
@@ -575,6 +731,28 @@ pub mod postgres {
             Self::read_catalog_with(&mut client, schema, with_timescale).await
         }
 
+        /// PostgreSQL's form of `requests` (see
+        /// [`prax_migrate::canonical`]), in one round trip over a new
+        /// connection; nothing is left behind (the batch rolls back).
+        ///
+        /// # Errors
+        ///
+        /// Returns the connection error, or `CliError::Database` when the
+        /// batch fails as a whole.
+        pub async fn canonicalize(
+            &self,
+            schema: &str,
+            requests: &[prax_migrate::CanonicalRequest],
+        ) -> CliResult<prax_migrate::CanonicalForms> {
+            let client = self.connect().await?;
+            prax_migrate::canonical::canonicalize(&client, schema, requests)
+                .await
+                .map_err(|e| match e {
+                    prax_migrate::MigrationError::Database(message) => CliError::Database(message),
+                    other => CliError::Database(other.to_string()),
+                })
+        }
+
         /// Introspect the database structure (as
         /// [`Introspector::introspect`]) and read the catalog of the same
         /// schema (as [`Self::read_catalog`]) over one connection.
@@ -588,13 +766,117 @@ pub mod postgres {
             with_timescale: bool,
         ) -> CliResult<(DatabaseSchema, PostgresCatalog)> {
             let mut client = self.connect().await?;
-            let db_schema = Self::introspect_schema(&client, options).await?;
             let schema = options.schema.as_deref().unwrap_or("public");
-            let catalog = Self::read_catalog_with(&mut client, schema, with_timescale).await?;
-            Ok((db_schema, catalog))
+            let read = async {
+                let db_schema = Self::introspect_schema(&client, options).await?;
+                let catalog = Self::read_catalog_with(&mut client, schema, with_timescale).await?;
+                Ok::<_, CliError>((db_schema, catalog))
+            }
+            .await;
+            match read {
+                Ok(read) => Ok(read),
+                Err(e) => Err(Self::refine_lock_error(&client, schema, e).await),
+            }
+        }
+
+        /// After a failed read: `error`, or for one that gave up waiting
+        /// for a lock ([`CliError::Locked`], SQLSTATE 55P03 only) the
+        /// error naming the tables of `schema` another session holds, when
+        /// any.
+        async fn refine_lock_error(client: &Client, schema: &str, error: CliError) -> CliError {
+            match error {
+                CliError::Locked(_) => Self::locked_tables_error(client, schema)
+                    .await
+                    .unwrap_or(error),
+                other => other,
+            }
+        }
+
+        /// After a failed read: the error naming the tables of `schema`
+        /// another session holds an `ACCESS EXCLUSIVE` lock on, when any
+        /// (the read gave up after `INTROSPECT_LOCK_TIMEOUT_MS`).
+        async fn locked_tables_error(client: &Client, schema: &str) -> Option<CliError> {
+            let rows = client
+                .query(
+                    "SELECT DISTINCT format('%I.%I', n.nspname, c.relname) \
+                     FROM pg_locks l \
+                     JOIN pg_class c ON c.oid = l.relation \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE l.mode = 'AccessExclusiveLock' AND l.granted \
+                       AND l.pid <> pg_backend_pid() AND n.nspname = $1 \
+                     ORDER BY 1",
+                    &[&schema],
+                )
+                .await
+                .ok()?;
+            let tables: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
+            if tables.is_empty() {
+                return None;
+            }
+            let subject = if tables.len() == 1 {
+                format!("table {} is", tables[0])
+            } else {
+                format!("tables {} are", tables.join(", "))
+            };
+            Some(CliError::Locked(format!(
+                "could not read the database: {subject} locked by another session (ACCESS \
+                 EXCLUSIVE), and reading gave up after waiting {} ms for the lock \
+                 (lock_timeout). Nothing was written; run the command again once the lock is \
+                 released.",
+                super::INTROSPECT_LOCK_TIMEOUT_MS
+            )))
         }
 
         /// [`Self::read_catalog`] over an open connection.
+        /// The installed extensions (but `plpgsql`) schema `schema` holds
+        /// (installed in it) or whose objects its relations use: a
+        /// column's type (or array of it), an index's operator class or
+        /// access method, a function a column default calls. Sorted.
+        async fn used_extensions(client: &Client, schema: &str) -> CliResult<Vec<String>> {
+            const USED_EXTENSIONS: &str = "\
+                SELECT e.extname::text FROM pg_extension e \
+                WHERE e.extname <> 'plpgsql' AND ( \
+                  e.extnamespace = (SELECT oid FROM pg_namespace WHERE nspname = $1) \
+                  OR EXISTS ( \
+                    SELECT 1 FROM pg_depend m \
+                    WHERE m.refclassid = 'pg_extension'::regclass AND m.refobjid = e.oid \
+                      AND m.deptype = 'e' AND ( \
+                        (m.classid = 'pg_type'::regclass AND EXISTS ( \
+                          SELECT 1 FROM pg_attribute a \
+                          JOIN pg_class c ON c.oid = a.attrelid \
+                          JOIN pg_namespace n ON n.oid = c.relnamespace \
+                          JOIN pg_type t ON t.oid = a.atttypid \
+                          WHERE n.nspname = $1 AND a.attnum > 0 AND NOT a.attisdropped \
+                            AND (a.atttypid = m.objid OR t.typelem = m.objid))) \
+                        OR (m.classid = 'pg_opclass'::regclass AND EXISTS ( \
+                          SELECT 1 FROM pg_index i \
+                          JOIN pg_class c ON c.oid = i.indrelid \
+                          JOIN pg_namespace n ON n.oid = c.relnamespace \
+                          WHERE n.nspname = $1 AND m.objid = ANY (i.indclass::oid[]))) \
+                        OR (m.classid = 'pg_am'::regclass AND EXISTS ( \
+                          SELECT 1 FROM pg_class ic \
+                          JOIN pg_namespace n ON n.oid = ic.relnamespace \
+                          WHERE n.nspname = $1 AND ic.relkind = 'i' AND ic.relam = m.objid)) \
+                        OR (m.classid = 'pg_proc'::regclass AND EXISTS ( \
+                          SELECT 1 FROM pg_depend d \
+                          JOIN pg_attrdef ad ON ad.oid = d.objid \
+                          JOIN pg_class c ON c.oid = ad.adrelid \
+                          JOIN pg_namespace n ON n.oid = c.relnamespace \
+                          WHERE d.classid = 'pg_attrdef'::regclass \
+                            AND d.refclassid = 'pg_proc'::regclass \
+                            AND d.refobjid = m.objid AND n.nspname = $1))))) \
+                ORDER BY 1";
+            let rows = client
+                .query(USED_EXTENSIONS, &[&schema])
+                .await
+                .map_err(|e| {
+                    CliError::Database(format!(
+                        "Failed to read the extensions schema \"{schema}\" uses: {e}"
+                    ))
+                })?;
+            Ok(rows.iter().map(|r| r.get::<_, String>(0)).collect())
+        }
+
         async fn read_catalog_with(
             client: &mut Client,
             schema: &str,
@@ -613,9 +895,11 @@ pub mod postgres {
             })??;
 
             let extensions: Vec<String> = rows.extensions.iter().map(|e| e.name.clone()).collect();
+            let used_extensions = Self::used_extensions(client, schema).await?;
             if !with_timescale {
                 return Ok(PostgresCatalog {
                     extensions,
+                    used_extensions,
                     timescale: None,
                 });
             }
@@ -625,6 +909,7 @@ pub mod postgres {
             })?;
             Ok(PostgresCatalog {
                 extensions,
+                used_extensions,
                 timescale,
             })
         }
@@ -633,11 +918,113 @@ pub mod postgres {
     impl Introspector for PostgresIntrospector {
         async fn introspect(&self, options: &IntrospectionOptions) -> CliResult<DatabaseSchema> {
             let client = self.connect().await?;
-            Self::introspect_schema(&client, options).await
+            match Self::introspect_schema(&client, options).await {
+                Ok(schema) => Ok(schema),
+                Err(e) => {
+                    let schema = options.schema.as_deref().unwrap_or("public");
+                    Err(Self::refine_lock_error(&client, schema, e).await)
+                }
+            }
         }
     }
 
     impl PostgresIntrospector {
+        /// Run `read` with only `pg_catalog` searched, the connection's
+        /// `search_path` restored after (whether `read` failed or not):
+        /// PostgreSQL's definition of a view then names every relation
+        /// qualified, as the record of a view prax created holds it.
+        async fn with_catalog_search_path<T>(
+            client: &Client,
+            read: impl std::future::Future<Output = CliResult<T>>,
+        ) -> CliResult<T> {
+            let path: String = client
+                .query_one("SELECT current_setting('search_path')", &[])
+                .await
+                .map_err(|e| db_err("the search path", e))?
+                .get(0);
+            client
+                .execute("SELECT set_config('search_path', 'pg_catalog', false)", &[])
+                .await
+                .map_err(|e| db_err("the search path", e))?;
+            let result = read.await;
+            client
+                .execute("SELECT set_config('search_path', $1, false)", &[&path])
+                .await
+                .map_err(|e| db_err("the search path", e))?;
+            result
+        }
+
+        /// The indexes of one relation from its rows of the index query
+        /// (one per key or `INCLUDE` column, in key order), sorted by name.
+        fn index_infos(rows: Vec<Row>) -> Vec<IndexInfo> {
+            let mut idx_map: HashMap<String, IndexInfo> = HashMap::new();
+            for idx_row in rows {
+                let idx_name: String = idx_row.get(0);
+                let col_name: Option<String> = idx_row.get(1);
+                let is_unique: bool = idx_row.get(2);
+                let is_primary: bool = idx_row.get(3);
+                let idx_type: Option<String> = idx_row.try_get(4).ok();
+                let filter: Option<String> = idx_row.try_get(5).ok().flatten();
+                let opclass: Option<String> = idx_row.try_get(7).ok().flatten();
+                let opclass_is_default: bool = idx_row.try_get(8).unwrap_or(true);
+                let options: String = idx_row.try_get(9).unwrap_or_default();
+                let nulls_not_distinct: bool = idx_row.try_get(10).unwrap_or(false);
+                let is_constraint: bool = idx_row.try_get(11).unwrap_or(false);
+                let has_expressions: bool = idx_row.try_get(12).unwrap_or(false);
+                let is_key: bool = idx_row.try_get(13).unwrap_or(true);
+                let sort_option: i32 = idx_row.try_get(14).unwrap_or(0);
+                let collation: Option<String> = idx_row.try_get(15).ok().flatten();
+
+                let idx = idx_map
+                    .entry(idx_name.clone())
+                    .or_insert_with(|| IndexInfo {
+                        name: idx_name,
+                        columns: Vec::new(),
+                        is_unique,
+                        is_primary,
+                        index_type: idx_type,
+                        filter,
+                        nulls_not_distinct,
+                        is_constraint,
+                        options: options
+                            .split(',')
+                            .filter(|o| !o.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                        has_expressions,
+                        include: Vec::new(),
+                    });
+
+                let Some(col_name) = col_name else {
+                    continue;
+                };
+                if !is_key {
+                    idx.include.push(col_name);
+                    continue;
+                }
+                idx.columns.push(IndexColumn {
+                    name: col_name,
+                    order: if sort_option & 1 != 0 {
+                        SortOrder::Desc
+                    } else {
+                        SortOrder::Asc
+                    },
+                    nulls: if sort_option & 2 != 0 {
+                        NullsOrder::First
+                    } else {
+                        NullsOrder::Last
+                    },
+                    opclass,
+                    opclass_is_default,
+                    collation,
+                });
+            }
+
+            let mut indexes: Vec<IndexInfo> = idx_map.into_values().collect();
+            indexes.sort_by(|a, b| a.name.cmp(&b.name));
+            indexes
+        }
+
         /// Introspect the tables, enums and views of `options.schema`
         /// (default `public`) over an open connection.
         async fn introspect_schema(
@@ -645,9 +1032,16 @@ pub mod postgres {
             options: &IntrospectionOptions,
         ) -> CliResult<DatabaseSchema> {
             let schema_name = options.schema.as_deref().unwrap_or("public");
+            // The real database name for the pulled schema's header (never
+            // the URL, which may carry credentials).
+            let database_name: String = client
+                .query_one("SELECT current_database()::text", &[])
+                .await
+                .map_err(|e| CliError::Database(format!("Failed to read the database name: {e}")))?
+                .get(0);
 
             let mut db_schema = DatabaseSchema {
-                name: "database".to_string(),
+                name: database_name,
                 schema: Some(schema_name.to_string()),
                 ..Default::default()
             };
@@ -657,10 +1051,44 @@ pub mod postgres {
             let table_rows = client
                 .query(&tables_sql, &[])
                 .await
-                .map_err(|e| CliError::Database(format!("Failed to query tables: {}", e)))?;
+                .map_err(|e| db_err("tables", e))?;
+
+            // A partitioned table is one table: its partitions (and their
+            // indexes, attached to its own) are part of it, never tables of
+            // their own, so neither pulled nor diffed (a migration never
+            // alters or drops one). TimescaleDB's chunks are inheritance
+            // children in their own schema, not partitions.
+            // Partition -> the table it is a partition of.
+            let partitions: std::collections::BTreeMap<String, String> = client
+                .query(
+                    "SELECT c.relname::text, p.relname::text FROM pg_class c \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     JOIN pg_inherits i ON i.inhrelid = c.oid \
+                     JOIN pg_class p ON p.oid = i.inhparent \
+                     WHERE n.nspname = $1 AND c.relispartition AND c.relkind IN ('r', 'p')",
+                    &[&schema_name],
+                )
+                .await
+                .map_err(|e| db_err("partitions", e))?
+                .iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect();
+            // A model the schema declares for a partition cannot be
+            // created, altered or dropped as a table of its own.
+            if let Some((partition, parent)) = partitions
+                .iter()
+                .find(|(partition, _)| options.declared_tables.contains(*partition))
+            {
+                return Err(CliError::Schema(format!(
+                    "table {partition} is a partition of {parent}; declare the parent instead"
+                )));
+            }
 
             for row in table_rows {
                 let table_name: String = row.get(0);
+                if partitions.contains_key(&table_name) {
+                    continue;
+                }
 
                 // Apply filters
                 if let Some(ref pattern) = options.table_filter
@@ -703,20 +1131,24 @@ pub mod postgres {
                     c.character_maximum_length, \
                     c.numeric_precision, \
                     c.numeric_scale, \
+                    c.datetime_precision, \
                     col_description((quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass, c.ordinal_position) as comment, \
                     CASE WHEN c.column_default LIKE 'nextval%' THEN true ELSE false END as auto_increment, \
-                    c.table_name \
+                    c.table_name, \
+                    (SELECT format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_attribute a \
+                      WHERE a.attrelid = (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass \
+                        AND a.attname = c.column_name) as full_type \
                  FROM information_schema.columns c \
                  WHERE c.table_schema = $1 \
                  ORDER BY c.table_name, c.ordinal_position";
             let col_rows = client
                 .query(cols_sql, &[&schema_name])
                 .await
-                .map_err(|e| CliError::Database(format!("Failed to query columns: {}", e)))?;
+                .map_err(|e| db_err("columns", e))?;
 
             let mut columns_by_table: HashMap<String, Vec<Row>> = HashMap::new();
             for col_row in col_rows {
-                let table_name: String = col_row.get(10);
+                let table_name: String = col_row.get(11);
                 columns_by_table
                     .entry(table_name)
                     .or_default()
@@ -733,7 +1165,7 @@ pub mod postgres {
             let pk_rows = client
                 .query(pk_sql, &[&schema_name])
                 .await
-                .map_err(|e| CliError::Database(format!("Failed to query primary keys: {}", e)))?;
+                .map_err(|e| db_err("primary keys", e))?;
 
             let mut pks_by_table: HashMap<String, Vec<Row>> = HashMap::new();
             for pk_row in pk_rows {
@@ -741,25 +1173,43 @@ pub mod postgres {
                 pks_by_table.entry(table_name).or_default().push(pk_row);
             }
 
+            // One row per column pair of each foreign key, in key order,
+            // read from `pg_constraint`: `information_schema`'s
+            // `constraint_column_usage` has no column order, so joining it
+            // to `key_column_usage` paired every column of a composite key
+            // with every referenced one (and matched constraint names across
+            // schemas). A key's clones (`conparentid`: one per partition of
+            // a partitioned table it references or is on) are part of it.
             let fk_sql = "SELECT \
-                    tc.constraint_name, \
-                    kcu.column_name, \
-                    ccu.table_name as referenced_table, \
-                    ccu.table_schema as referenced_schema, \
-                    ccu.column_name as referenced_column, \
-                    rc.delete_rule, \
-                    rc.update_rule, \
-                    tc.table_name \
-                 FROM information_schema.table_constraints tc \
-                 JOIN information_schema.key_column_usage kcu ON tc.constraint_name = kcu.constraint_name \
-                 JOIN information_schema.constraint_column_usage ccu ON ccu.constraint_name = tc.constraint_name \
-                 JOIN information_schema.referential_constraints rc ON rc.constraint_name = tc.constraint_name \
-                 WHERE tc.constraint_type = 'FOREIGN KEY' AND tc.table_schema = $1 \
-                 ORDER BY tc.table_name, tc.constraint_name, kcu.ordinal_position";
+                    c.conname::text AS constraint_name, \
+                    a.attname::text AS column_name, \
+                    rt.relname::text AS referenced_table, \
+                    rn.nspname::text AS referenced_schema, \
+                    ra.attname::text AS referenced_column, \
+                    CASE c.confdeltype WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE' \
+                        WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' \
+                        ELSE 'NO ACTION' END AS delete_rule, \
+                    CASE c.confupdtype WHEN 'r' THEN 'RESTRICT' WHEN 'c' THEN 'CASCADE' \
+                        WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' \
+                        ELSE 'NO ACTION' END AS update_rule, \
+                    t.relname::text AS table_name, \
+                    c.condeferrable AS deferrable, \
+                    c.condeferred AS initially_deferred \
+                 FROM pg_constraint c \
+                 JOIN pg_class t ON t.oid = c.conrelid \
+                 JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 JOIN pg_class rt ON rt.oid = c.confrelid \
+                 JOIN pg_namespace rn ON rn.oid = rt.relnamespace \
+                 CROSS JOIN LATERAL unnest(c.conkey, c.confkey) \
+                    WITH ORDINALITY AS k(attnum, refattnum, ord) \
+                 JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum \
+                 JOIN pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = k.refattnum \
+                 WHERE c.contype = 'f' AND n.nspname = $1 AND c.conparentid = 0 \
+                 ORDER BY t.relname, c.conname, k.ord";
             let fk_rows = client
                 .query(fk_sql, &[&schema_name])
                 .await
-                .map_err(|e| CliError::Database(format!("Failed to query foreign keys: {}", e)))?;
+                .map_err(|e| db_err("foreign keys", e))?;
 
             let mut fks_by_table: HashMap<String, Vec<Row>> = HashMap::new();
             for fk_row in fk_rows {
@@ -767,6 +1217,17 @@ pub mod postgres {
                 fks_by_table.entry(table_name).or_default().push(fk_row);
             }
 
+            // Each key column's operator class (`indclass` is indexed like
+            // `indkey`) and whether it is its type's default; the storage
+            // parameters; whether a UNIQUE constraint owns the index;
+            // `NULLS NOT DISTINCT` (PostgreSQL 15+: read through `to_jsonb`
+            // so older servers report false); whether a key is an
+            // expression (an index of expressions only has one row, with no
+            // column); whether each column is a key or an INCLUDE one;
+            // its sort options (`indoption`: 1 DESC, 2 NULLS FIRST); and
+            // the collation it uses when that is not the column's own. A
+            // partition's index attached to its table's (`relispartition`)
+            // is part of that one.
             let idx_sql = "SELECT \
                     i.relname as index_name, \
                     a.attname as column_name, \
@@ -774,19 +1235,38 @@ pub mod postgres {
                     ix.indisprimary as is_primary, \
                     am.amname as index_type, \
                     pg_get_expr(ix.indpred, ix.indrelid) as filter, \
-                    t.relname as table_name \
+                    t.relname as table_name, \
+                    oc.opcname::text as opclass, \
+                    COALESCE(oc.opcdefault, true) as opclass_is_default, \
+                    COALESCE(array_to_string(i.reloptions, ','), '') as options, \
+                    COALESCE((to_jsonb(ix) ->> 'indnullsnotdistinct')::boolean, false) \
+                        as nulls_not_distinct, \
+                    EXISTS (SELECT 1 FROM pg_constraint co \
+                        WHERE co.conindid = ix.indexrelid AND co.conrelid = ix.indrelid \
+                          AND co.contype = 'u') as is_constraint, \
+                    ix.indexprs IS NOT NULL as has_expressions, \
+                    COALESCE(array_position(ix.indkey, a.attnum) < ix.indnkeyatts, true) \
+                        as is_key, \
+                    COALESCE(ix.indoption[array_position(ix.indkey, a.attnum)], 0)::int4 \
+                        as sort_option, \
+                    (SELECT coll.collname::text FROM pg_collation coll \
+                        WHERE coll.oid = ix.indcollation[array_position(ix.indkey, a.attnum)] \
+                          AND coll.oid <> a.attcollation) as collation \
                  FROM pg_index ix \
                  JOIN pg_class t ON t.oid = ix.indrelid \
                  JOIN pg_class i ON i.oid = ix.indexrelid \
                  JOIN pg_namespace n ON n.oid = t.relnamespace \
                  JOIN pg_am am ON i.relam = am.oid \
-                 JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(ix.indkey) \
-                 WHERE n.nspname = $1 \
+                 LEFT JOIN pg_attribute a \
+                    ON a.attrelid = t.oid AND a.attnum > 0 AND a.attnum = ANY(ix.indkey) \
+                 LEFT JOIN pg_opclass oc \
+                    ON oc.oid = ix.indclass[array_position(ix.indkey, a.attnum)] \
+                 WHERE n.nspname = $1 AND NOT i.relispartition \
                  ORDER BY t.relname, i.relname, array_position(ix.indkey, a.attnum)";
             let idx_rows = client
                 .query(idx_sql, &[&schema_name])
                 .await
-                .map_err(|e| CliError::Database(format!("Failed to query indexes: {}", e)))?;
+                .map_err(|e| db_err("indexes", e))?;
 
             let mut indexes_by_table: HashMap<String, Vec<Row>> = HashMap::new();
             for idx_row in idx_rows {
@@ -808,12 +1288,25 @@ pub mod postgres {
                     let max_length: Option<i32> = col_row.try_get(5).ok();
                     let precision: Option<i32> = col_row.try_get(6).ok();
                     let scale: Option<i32> = col_row.try_get(7).ok();
-                    let comment: Option<String> = col_row.try_get(8).ok();
-                    let auto_increment: bool = col_row.try_get(9).unwrap_or(false);
+                    let datetime_precision: Option<i32> = col_row.try_get(8).ok();
+                    let comment: Option<String> = col_row.try_get(9).ok();
+                    let auto_increment: bool = col_row.try_get(10).unwrap_or(false);
+                    let full_type: Option<String> = col_row.try_get(12).ok().flatten();
+                    // information_schema reports no length, precision or
+                    // vector dimensions for an array's element or a vector
+                    // column: read them from the formatted type.
+                    let (max_length, precision, scale, datetime_precision) =
+                        postgres_type_modifiers(
+                            &data_type,
+                            &udt_name,
+                            full_type.as_deref(),
+                            (max_length, precision, scale, datetime_precision),
+                        );
 
+                    // An array's udt name is `_element`.
                     let normalized = normalize_type(
                         DatabaseType::PostgreSQL,
-                        &udt_name,
+                        &postgres_column_type(&data_type, &udt_name),
                         max_length,
                         precision,
                         scale,
@@ -822,6 +1315,7 @@ pub mod postgres {
                     table.columns.push(ColumnInfo {
                         name: col_name,
                         db_type: data_type,
+                        udt_name: Some(udt_name),
                         normalized_type: normalized,
                         nullable,
                         default,
@@ -829,6 +1323,7 @@ pub mod postgres {
                         max_length,
                         precision,
                         scale,
+                        datetime_precision,
                         comment: if options.include_comments {
                             comment
                         } else {
@@ -849,6 +1344,8 @@ pub mod postgres {
                 }
 
                 let mut fk_map: HashMap<String, ForeignKeyInfo> = HashMap::new();
+                let mut fk_into_partition: std::collections::HashSet<String> =
+                    std::collections::HashSet::new();
                 for fk_row in fks_by_table.remove(&table.name).unwrap_or_default() {
                     let constraint_name: String = fk_row.get(0);
                     let column_name: String = fk_row.get(1);
@@ -857,6 +1354,26 @@ pub mod postgres {
                     let ref_column: String = fk_row.get(4);
                     let delete_rule: String = fk_row.get(5);
                     let update_rule: String = fk_row.get(6);
+                    let deferrable: bool = fk_row.get(8);
+                    let initially_deferred: bool = fk_row.get(9);
+
+                    // A key into one partition, not its partitioned table:
+                    // the partition is no model, so the key is left out
+                    // (as one into an unsupported table), with a warning.
+                    if ref_schema.as_deref() == Some(schema_name)
+                        && let Some(parent) = partitions.get(&ref_table)
+                    {
+                        if fk_into_partition.insert(constraint_name.clone()) {
+                            crate::output::warn(&format!(
+                                "foreign key \"{constraint_name}\" of table \"{}\" references \
+                                 \"{ref_table}\", a partition of \"{parent}\", which is no model \
+                                 of its own; it is not in the pulled schema, and migrations never \
+                                 create, alter or drop it",
+                                table.name
+                            ));
+                        }
+                        continue;
+                    }
 
                     let fk =
                         fk_map
@@ -869,42 +1386,21 @@ pub mod postgres {
                                 referenced_columns: Vec::new(),
                                 on_delete: ReferentialAction::from_str(&delete_rule),
                                 on_update: ReferentialAction::from_str(&update_rule),
+                                deferrable,
+                                initially_deferred,
                             });
 
                     fk.columns.push(column_name);
                     fk.referenced_columns.push(ref_column);
                 }
 
+                // Grouped in a map: sort by name, so the schema (and the
+                // warnings about it) come out the same way every run.
                 table.foreign_keys = fk_map.into_values().collect();
+                table.foreign_keys.sort_by(|a, b| a.name.cmp(&b.name));
 
-                let mut idx_map: HashMap<String, IndexInfo> = HashMap::new();
-                for idx_row in indexes_by_table.remove(&table.name).unwrap_or_default() {
-                    let idx_name: String = idx_row.get(0);
-                    let col_name: String = idx_row.get(1);
-                    let is_unique: bool = idx_row.get(2);
-                    let is_primary: bool = idx_row.get(3);
-                    let idx_type: Option<String> = idx_row.try_get(4).ok();
-                    let filter: Option<String> = idx_row.try_get(5).ok();
-
-                    let idx = idx_map
-                        .entry(idx_name.clone())
-                        .or_insert_with(|| IndexInfo {
-                            name: idx_name,
-                            columns: Vec::new(),
-                            is_unique,
-                            is_primary,
-                            index_type: idx_type,
-                            filter,
-                        });
-
-                    idx.columns.push(IndexColumn {
-                        name: col_name,
-                        order: SortOrder::Asc,
-                        ..Default::default()
-                    });
-                }
-
-                table.indexes = idx_map.into_values().collect();
+                table.indexes =
+                    Self::index_infos(indexes_by_table.remove(&table.name).unwrap_or_default());
             }
 
             // Get enums
@@ -912,7 +1408,7 @@ pub mod postgres {
             let enum_rows = client
                 .query(&enums_sql, &[])
                 .await
-                .map_err(|e| CliError::Database(format!("Failed to query enums: {}", e)))?;
+                .map_err(|e| db_err("enums", e))?;
 
             let mut enum_map: HashMap<String, EnumInfo> = HashMap::new();
             for enum_row in enum_rows {
@@ -931,19 +1427,32 @@ pub mod postgres {
             }
 
             db_schema.enums = enum_map.into_values().collect();
+            db_schema.enums.sort_by(|a, b| a.name.cmp(&b.name));
 
-            // Get views
+            // Get views: every view and materialized view of the schema
+            // but an extension's, with PostgreSQL's definition and comment.
             if options.include_views || options.include_materialized_views {
-                let views_sql = queries::views_query(DatabaseType::PostgreSQL, Some(schema_name));
-                let view_rows = client
-                    .query(&views_sql, &[])
-                    .await
-                    .map_err(|e| CliError::Database(format!("Failed to query views: {}", e)))?;
+                let views_sql = format!(
+                    "SELECT c.relname::text, c.relkind = 'm', pg_get_viewdef(c.oid), \
+                     obj_description(c.oid, 'pg_class') \
+                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND c.relkind IN ('v', 'm') AND {} \
+                     ORDER BY 1",
+                    queries::not_extension_member("'pg_class'", "c.oid")
+                );
+                let view_rows = Self::with_catalog_search_path(client, async {
+                    client
+                        .query(&views_sql, &[&schema_name])
+                        .await
+                        .map_err(|e| db_err("views", e))
+                })
+                .await?;
 
                 for view_row in view_rows {
                     let view_name: String = view_row.get(0);
-                    let definition: Option<String> = view_row.try_get(1).ok();
-                    let is_materialized: bool = view_row.get(2);
+                    let is_materialized: bool = view_row.get(1);
+                    let viewdef: Option<String> = view_row.get(2);
+                    let comment: Option<String> = view_row.get(3);
 
                     if is_materialized && !options.include_materialized_views {
                         continue;
@@ -952,13 +1461,178 @@ pub mod postgres {
                         continue;
                     }
 
+                    // A view prax created records its SQL as written in its
+                    // comment: that is its definition (PostgreSQL's own is
+                    // reformatted, so it would never match the schema's),
+                    // unless PostgreSQL's definition is no longer the one
+                    // recorded with it (it was changed by hand): then
+                    // PostgreSQL's, so the schema's view replaces it.
+                    let read = comment
+                        .as_deref()
+                        .map(prax_migrate::sql::parse_view_comment)
+                        .unwrap_or_default();
+                    let definition = match (read.sql, read.viewdef) {
+                        (Some(sql), Some(recorded)) if Some(&recorded) == viewdef.as_ref() => {
+                            Some(sql)
+                        }
+                        (Some(sql), None) => Some(sql),
+                        _ => viewdef.clone(),
+                    };
+
                     db_schema.views.push(ViewInfo {
                         name: view_name,
                         schema: Some(schema_name.to_string()),
                         definition,
                         is_materialized,
-                        columns: Vec::new(),
+                        comment: read.text,
+                        viewdef,
+                        ..Default::default()
                     });
+                }
+
+                // Their columns, from `pg_attribute` (`information_schema`
+                // has no materialized view's), in `information_schema`'s
+                // terms, as a table's are read.
+                let column_rows = client
+                    .query(
+                        "SELECT c.relname::text, a.attname::text, \
+                            CASE WHEN t.typelem <> 0 AND t.typlen = -1 THEN 'ARRAY' \
+                                WHEN tn.nspname = 'pg_catalog' \
+                                    THEN format_type(a.atttypid, NULL) \
+                                ELSE 'USER-DEFINED' END, \
+                            t.typname::text, NOT a.attnotnull, \
+                            information_schema._pg_char_max_length(a.atttypid, a.atttypmod), \
+                            information_schema._pg_numeric_precision(a.atttypid, a.atttypmod), \
+                            information_schema._pg_numeric_scale(a.atttypid, a.atttypmod), \
+                            information_schema._pg_datetime_precision(a.atttypid, a.atttypmod), \
+                            format_type(a.atttypid, a.atttypmod) \
+                         FROM pg_attribute a \
+                         JOIN pg_class c ON c.oid = a.attrelid \
+                         JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         JOIN pg_type t ON t.oid = a.atttypid \
+                         JOIN pg_namespace tn ON tn.oid = t.typnamespace \
+                         WHERE n.nspname = $1 AND c.relkind IN ('v', 'm') \
+                            AND a.attnum > 0 AND NOT a.attisdropped \
+                         ORDER BY c.relname, a.attnum",
+                        &[&schema_name],
+                    )
+                    .await
+                    .map_err(|e| db_err("view columns", e))?;
+                for row in column_rows {
+                    let view_name: String = row.get(0);
+                    let Some(view) = db_schema.views.iter_mut().find(|v| v.name == view_name)
+                    else {
+                        continue;
+                    };
+                    let data_type: String = row.get(2);
+                    let udt_name: String = row.get(3);
+                    let full_type: Option<String> = row.get(9);
+                    let (max_length, precision, scale, datetime_precision) =
+                        postgres_type_modifiers(
+                            &data_type,
+                            &udt_name,
+                            full_type.as_deref(),
+                            (row.get(5), row.get(6), row.get(7), row.get(8)),
+                        );
+                    view.columns.push(ColumnInfo {
+                        name: row.get(1),
+                        normalized_type: normalize_type(
+                            DatabaseType::PostgreSQL,
+                            &postgres_column_type(&data_type, &udt_name),
+                            max_length,
+                            precision,
+                            scale,
+                        ),
+                        db_type: data_type,
+                        udt_name: Some(udt_name),
+                        nullable: row.get(4),
+                        max_length,
+                        precision,
+                        scale,
+                        datetime_precision,
+                        ..Default::default()
+                    });
+                }
+
+                // A materialized view's indexes, read with the tables'.
+                for view in &mut db_schema.views {
+                    view.indexes =
+                        Self::index_infos(indexes_by_table.remove(&view.name).unwrap_or_default());
+                }
+
+                // What each view reads of the schema, exactly, as its
+                // rewrite rule's dependencies record it: the relation, and
+                // the column when it reads one (a view over another view
+                // reads that one; one reading a partition reads its
+                // partitioned table, the model). A view reading a whole row
+                // (`row_to_json(p)`, `SELECT p FROM people p`: a whole-row
+                // `Var`, attribute 0, in its rule) has no dependency
+                // recorded for it, so it is taken to read each relation it
+                // reads whole (no column): every column of it. An enum type
+                // of the schema it uses (a column's type, or a value in its
+                // SQL; an array of it too) is one more, by the type's name.
+                // An enum never shares its name with a relation of its
+                // schema (each relation has a row type of its name).
+                let dependency_rows = client
+                    .query(
+                        "SELECT DISTINCT v.relname::text, t.relname::text, \
+                            CASE WHEN whole.row THEN NULL ELSE a.attname::text END \
+                         FROM pg_rewrite r \
+                         CROSS JOIN LATERAL (SELECT r.ev_action::text ~ ':varattno 0 ' AS row) whole \
+                         JOIN pg_class v ON v.oid = r.ev_class \
+                         JOIN pg_namespace vn ON vn.oid = v.relnamespace \
+                         JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass \
+                            AND d.objid = r.oid AND d.refclassid = 'pg_class'::regclass \
+                            AND d.refobjid <> v.oid \
+                         JOIN pg_class t ON t.oid = \
+                            coalesce(pg_partition_root(d.refobjid), d.refobjid) \
+                         JOIN pg_namespace tn ON tn.oid = t.relnamespace \
+                         LEFT JOIN pg_attribute a ON a.attrelid = d.refobjid \
+                            AND a.attnum = d.refobjsubid AND d.refobjsubid > 0 \
+                         WHERE vn.nspname = $1 AND tn.nspname = $1 \
+                            AND v.relkind IN ('v', 'm') \
+                         UNION \
+                         SELECT DISTINCT v.relname::text, t.relname::text, a.attname::text \
+                         FROM pg_rewrite r \
+                         JOIN pg_class v ON v.oid = r.ev_class \
+                         JOIN pg_namespace vn ON vn.oid = v.relnamespace \
+                         JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass \
+                            AND d.objid = r.oid AND d.refclassid = 'pg_class'::regclass \
+                            AND d.refobjid <> v.oid \
+                         JOIN pg_class t ON t.oid = \
+                            coalesce(pg_partition_root(d.refobjid), d.refobjid) \
+                         JOIN pg_namespace tn ON tn.oid = t.relnamespace \
+                         JOIN pg_attribute a ON a.attrelid = d.refobjid \
+                            AND a.attnum = d.refobjsubid AND d.refobjsubid > 0 \
+                         WHERE vn.nspname = $1 AND tn.nspname = $1 \
+                            AND v.relkind IN ('v', 'm') \
+                         UNION \
+                         SELECT DISTINCT v.relname::text, t.typname::text, NULL::text \
+                         FROM pg_class v \
+                         JOIN pg_namespace vn ON vn.oid = v.relnamespace \
+                         JOIN pg_depend d ON d.refclassid = 'pg_type'::regclass \
+                            AND ((d.classid = 'pg_class'::regclass AND d.objid = v.oid) \
+                                OR (d.classid = 'pg_rewrite'::regclass AND d.objid IN \
+                                    (SELECT r.oid FROM pg_rewrite r WHERE r.ev_class = v.oid))) \
+                         JOIN pg_type x ON x.oid = d.refobjid \
+                         JOIN pg_type t ON t.oid = \
+                            CASE WHEN x.typtype = 'e' THEN x.oid ELSE x.typelem END \
+                         JOIN pg_namespace tn ON tn.oid = t.typnamespace \
+                         WHERE vn.nspname = $1 AND tn.nspname = $1 \
+                            AND v.relkind IN ('v', 'm') AND t.typtype = 'e' \
+                         ORDER BY 1, 2, 3",
+                        &[&schema_name],
+                    )
+                    .await
+                    .map_err(|e| db_err("view dependencies", e))?;
+                for row in dependency_rows {
+                    let view_name: String = row.get(0);
+                    if let Some(view) = db_schema.views.iter_mut().find(|v| v.name == view_name) {
+                        view.dependencies.push(ViewDependencyInfo {
+                            relation: row.get(1),
+                            column: row.get(2),
+                        });
+                    }
                 }
             }
 
@@ -973,6 +1647,49 @@ pub mod postgres {
                 name == "localhost" || name == "127.0.0.1" || name == "::1"
             }
             tokio_postgres::config::Host::Unix(_) => true,
+        }
+    }
+
+    #[cfg(test)]
+    mod connection_tests {
+        use super::*;
+
+        #[test]
+        fn connection_config_accepts_libpq_and_prax_urls() {
+            let libpq = connection_config(
+                "postgres://u:p@localhost:5433/db?options=-csearch_path%3Dapp&sslmode=disable",
+            )
+            .unwrap();
+            assert_eq!(libpq.get_options(), Some("-csearch_path=app"));
+            assert_eq!(libpq.get_ports(), &[5433]);
+            // `search_path` is no libpq parameter; PgConfig makes it a GUC.
+            let prax =
+                connection_config("postgres://u:p@localhost:5433/db?search_path=app").unwrap();
+            assert_eq!(prax.get_options(), Some("-c search_path=app"));
+            assert_eq!(prax.get_dbname(), Some("db"));
+            assert_eq!(prax.get_ports(), &[5433]);
+            assert!(connection_config("not a url ===").is_err());
+        }
+
+        /// Only `lock_not_available` (55P03) is a lock error; a
+        /// `statement_timeout` (57014) or anything else stays a database
+        /// error.
+        #[test]
+        fn only_lock_not_available_is_a_lock_error() {
+            use tokio_postgres::error::SqlState;
+            let detail = "canceling statement";
+            assert!(matches!(
+                query_error("columns", Some(&SqlState::LOCK_NOT_AVAILABLE), &detail),
+                CliError::Locked(m) if m == "Failed to query columns: canceling statement"
+            ));
+            assert!(matches!(
+                query_error("columns", Some(&SqlState::QUERY_CANCELED), &detail),
+                CliError::Database(_)
+            ));
+            assert!(matches!(
+                query_error("columns", None, &detail),
+                CliError::Database(_)
+            ));
         }
     }
 }
@@ -992,6 +1709,17 @@ pub mod postgres {
     feature = "mssql"
 ))]
 pub(crate) const INTROSPECT_CONNECT_TIMEOUT_SECS: u64 = 5;
+
+/// The `lock_timeout` of every PostgreSQL introspection session (`migrate
+/// dev`, `migrate diff`, `db pull`), in milliseconds. Reading a column default
+/// or an index predicate locks its table, so without it the read would wait
+/// for as long as another session holds an `ACCESS EXCLUSIVE` lock on one
+/// (a long migration, `VACUUM FULL`); past it the command fails, naming the
+/// locked tables, having written nothing. Like the canonicaliser's
+/// (`prax_migrate::canonical::CANONICAL_LOCK_TIMEOUT_MS`), it is a fixed,
+/// documented value.
+#[cfg(feature = "postgres")]
+pub(crate) const INTROSPECT_LOCK_TIMEOUT_MS: u64 = 10_000;
 
 /// A source of introspection rows returned as JSON objects, keyed by column
 /// name. Implemented for the raw engines of the JSON-capable backends so the
@@ -1076,6 +1804,26 @@ fn json_get<'a>(row: &'a serde_json::Value, key: &str) -> Option<&'a serde_json:
         .map(|(_, v)| v)
 }
 
+/// The database a SQLite URL names, for a pulled schema's header: its
+/// file name (`sqlite:./data/app.db?mode=rwc` is `app.db`), `:memory:` for
+/// an in-memory database.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+fn sqlite_database_name(url: &str) -> String {
+    let path = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))
+        .or_else(|| url.strip_prefix("file:"))
+        .unwrap_or(url);
+    let path = path.split('?').next().unwrap_or(path);
+    if path.is_empty() || path.contains(":memory:") {
+        return ":memory:".to_string();
+    }
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string())
+}
+
 /// Read an optional string column from a serde_json object row.
 #[cfg(any(feature = "mysql", feature = "sqlite"))]
 fn json_str(row: &serde_json::Value, key: &str) -> Option<String> {
@@ -1158,8 +1906,13 @@ pub mod mysql {
             let schema = options.schema.clone();
             let schema_ref = schema.as_deref();
 
+            let database_name = Self::rows(&engine, "SELECT DATABASE() AS name")
+                .await?
+                .first()
+                .and_then(|row| json_str(row, "name"))
+                .unwrap_or_else(|| "database".to_string());
             let mut db_schema = DatabaseSchema {
-                name: "database".to_string(),
+                name: database_name,
                 schema: schema.clone(),
                 ..Default::default()
             };
@@ -1377,6 +2130,8 @@ pub mod mysql {
                     on_update: ReferentialAction::from_str(
                         &json_str(row, "update_rule").unwrap_or_default(),
                     ),
+                    deferrable: false,
+                    initially_deferred: false,
                 }
             });
             if let Some(col) = json_str(row, "column_name") {
@@ -1413,6 +2168,7 @@ pub mod mysql {
                     is_primary: json_bool(row, "is_primary"),
                     index_type: json_str(row, "index_type"),
                     filter: json_str(row, "filter"),
+                    ..Default::default()
                 }
             });
             if let Some(col) = json_str(row, "column_name") {
@@ -1693,7 +2449,7 @@ pub mod sqlite {
             let engine = self.engine().await?;
 
             let mut db_schema = DatabaseSchema {
-                name: "database".to_string(),
+                name: sqlite_database_name(&self.connection_string),
                 schema: None,
                 ..Default::default()
             };
@@ -1820,6 +2576,8 @@ pub mod sqlite {
                 on_update: ReferentialAction::from_str(
                     &json_str(row, "on_update").unwrap_or_default(),
                 ),
+                deferrable: false,
+                initially_deferred: false,
             });
             if let Some(from) = json_str(row, "from") {
                 fk.columns.push(from);
@@ -1876,6 +2634,7 @@ pub mod sqlite {
                 is_primary,
                 index_type: None,
                 filter: None,
+                ..Default::default()
             });
         }
 
@@ -1962,8 +2721,14 @@ pub mod mssql {
             let schema_name = options.schema.clone().unwrap_or_else(|| "dbo".to_string());
             let schema_ref = Some(schema_name.as_str());
 
+            let database_name = conn
+                .query("SELECT DB_NAME() AS name", &[])
+                .await
+                .ok()
+                .and_then(|rows| rows.first().and_then(|row| row_str(row, "name")))
+                .unwrap_or_else(|| "database".to_string());
             let mut db_schema = DatabaseSchema {
-                name: "database".to_string(),
+                name: database_name,
                 schema: Some(schema_name.clone()),
                 ..Default::default()
             };
@@ -2103,6 +2868,8 @@ pub mod mssql {
                             on_update: ReferentialAction::from_str(
                                 &row_str(row, "update_rule").unwrap_or_default(),
                             ),
+                            deferrable: false,
+                            initially_deferred: false,
                         }
                     });
                     if let Some(col) = row_str(row, "column_name") {
@@ -2141,6 +2908,7 @@ pub mod mssql {
                             is_primary: row_bool(row, "is_primary"),
                             index_type: row_str(row, "index_type"),
                             filter: row_str(row, "filter"),
+                            ..Default::default()
                         }
                     });
                     if let Some(col) = row_str(row, "column_name") {
@@ -2184,6 +2952,35 @@ pub fn format_as_prax_with(
     extensions: &[&str],
     extras: &RenderExtras,
 ) -> String {
+    let mut output = prax_file_header(config, extensions);
+    output.push_str(&generate_prax_schema_with(schema, extras));
+    output
+}
+
+/// [`format_as_prax_with`] for a PostgreSQL database: the models and enums
+/// are the ones `migrate dev` diffs against, written so the file validates
+/// and `migrate dev` against the same database finds no changes (see
+/// [`crate::commands::schema_from_db::render_postgres_pull`]). Returns the
+/// text and the warnings about what could not be read.
+///
+/// # Errors
+///
+/// Fails when the introspected tables cannot be mapped to a schema.
+pub fn format_postgres_as_prax_with(
+    schema: &DatabaseSchema,
+    config: &Config,
+    extensions: &[&str],
+    extras: &RenderExtras,
+) -> CliResult<(String, Vec<String>)> {
+    let (body, warnings) = crate::commands::schema_from_db::render_postgres_pull(schema, extras)?;
+    let mut output = prax_file_header(config, extensions);
+    output.push_str(&body);
+    Ok((output, warnings))
+}
+
+/// The head of a pulled `.prax` file: a comment, the datasource (with
+/// `extensions`) and the generator.
+fn prax_file_header(config: &Config, extensions: &[&str]) -> String {
     let mut output = String::new();
 
     output.push_str("// Generated by `prax db pull`\n");
@@ -2204,9 +3001,6 @@ pub fn format_as_prax_with(
     output.push_str("    provider = \"prax-client-rust\"\n");
     output.push_str("    output   = \"./src/generated\"\n");
     output.push_str("}\n\n");
-
-    output.push_str(&generate_prax_schema_with(schema, extras));
-
     output
 }
 
@@ -2355,5 +3149,69 @@ mod format_tests {
             out.contains("\")\n    extensions = [timescaledb, vector]\n}\n\ngenerator client {"),
             "{out}"
         );
+    }
+}
+
+#[cfg(test)]
+mod type_modifier_tests {
+    use super::postgres_type_modifiers as m;
+
+    #[test]
+    fn array_and_vector_modifiers_come_from_the_formatted_type() {
+        let none = (None, None, None, None);
+        assert_eq!(
+            m("ARRAY", "_varchar", Some("character varying(10)[]"), none),
+            (Some(10), None, None, None)
+        );
+        assert_eq!(
+            m("ARRAY", "_numeric", Some("numeric(10,2)[]"), none),
+            (None, Some(10), Some(2), None)
+        );
+        assert_eq!(
+            m(
+                "ARRAY",
+                "_timestamp",
+                Some("timestamp(3) without time zone[]"),
+                none
+            ),
+            (None, None, None, Some(3))
+        );
+        assert_eq!(
+            m("ARRAY", "_bpchar", Some("character(1)[]"), none),
+            (Some(1), None, None, None)
+        );
+        assert_eq!(m("ARRAY", "_text", Some("text[]"), none), none);
+        assert_eq!(
+            m("USER-DEFINED", "vector", Some("vector(1536)"), none),
+            (Some(1536), None, None, None)
+        );
+        // Anything else keeps what information_schema reported.
+        let reported = (Some(40), None, None, None);
+        assert_eq!(
+            m(
+                "character varying",
+                "varchar",
+                Some("character varying(40)"),
+                reported
+            ),
+            reported
+        );
+    }
+}
+
+#[cfg(test)]
+mod database_name_tests {
+    use super::sqlite_database_name;
+
+    /// A pulled SQLite schema's header names the database file.
+    #[test]
+    fn sqlite_database_name_is_the_file_name() {
+        assert_eq!(
+            sqlite_database_name("sqlite:./data/app.db?mode=rwc"),
+            "app.db"
+        );
+        assert_eq!(sqlite_database_name("sqlite:///tmp/x.sqlite"), "x.sqlite");
+        assert_eq!(sqlite_database_name("file:dev.db"), "dev.db");
+        assert_eq!(sqlite_database_name("sqlite::memory:"), ":memory:");
     }
 }

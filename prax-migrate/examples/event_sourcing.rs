@@ -190,6 +190,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("       Resolved by: {}", user);
                 }
             }
+            EventData::StepApplied {
+                step_index,
+                step_name,
+                duration_ms,
+                ..
+            } => {
+                println!("       Step {}: {}", step_index, step_name);
+                println!("       Duration: {}ms", duration_ms);
+            }
         }
         println!();
     }

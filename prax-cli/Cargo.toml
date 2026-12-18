@@ -44,6 +44,9 @@ time = { workspace = true }
 # Regex for parsing
 regex-lite = { workspace = true }
 
+# Reading the project's .env for ${VAR} references in prax.toml
+dotenvy = { workspace = true }
+
 # URL parsing
 url = "2.5"
 
@@ -95,7 +98,7 @@ prax-query = { workspace = true }
 
 [features]
 default = ["postgres", "seaorm"]
-postgres = ["tokio-postgres", "prax-postgres"]
+postgres = ["tokio-postgres", "prax-postgres", "prax-migrate/postgres"]
 mysql = ["dep:prax-mysql"]
 sqlite = ["dep:prax-sqlite"]
 mssql = ["dep:prax-mssql"]

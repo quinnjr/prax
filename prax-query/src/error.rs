@@ -437,9 +437,18 @@ impl QueryError {
     }
 
     /// Create a constraint violation error.
+    ///
+    /// An empty `model` (the driver did not say which) is left out of the
+    /// message and the context.
     pub fn constraint_violation(model: impl Into<String>, message: impl Into<String>) -> Self {
         let model = model.into();
         let message = message.into();
+        if model.is_empty() {
+            return Self::new(
+                ErrorCode::UniqueConstraint,
+                format!("Constraint violation: {}", message),
+            );
+        }
         Self::new(
             ErrorCode::UniqueConstraint,
             format!("Constraint violation on {}: {}", model, message),
@@ -499,9 +508,18 @@ impl QueryError {
     }
 
     /// Create an invalid input error.
+    ///
+    /// An empty `field` (the driver did not say which) is left out of the
+    /// message and the context.
     pub fn invalid_input(field: impl Into<String>, message: impl Into<String>) -> Self {
         let field = field.into();
         let message = message.into();
+        if field.is_empty() {
+            return Self::new(
+                ErrorCode::InvalidParameter,
+                format!("Invalid input: {}", message),
+            );
+        }
         Self::new(
             ErrorCode::InvalidParameter,
             format!("Invalid input for {}: {}", field, message),
@@ -865,6 +883,22 @@ macro_rules! query_error {
 
 #[cfg(test)]
 mod tests {
+    /// A constructor given no field or model (the driver did not say which)
+    /// leaves it out of the message instead of printing "for :".
+    #[test]
+    fn empty_field_or_model_is_left_out_of_the_message() {
+        let e = QueryError::invalid_input("", "null value in column \"x\"");
+        assert_eq!(e.message, "Invalid input: null value in column \"x\"");
+        assert!(e.context.field.is_none(), "{:?}", e.context.field);
+        let e = QueryError::constraint_violation("", "duplicate key");
+        assert_eq!(e.message, "Constraint violation: duplicate key");
+        assert!(e.context.model.is_none(), "{:?}", e.context.model);
+        assert_eq!(
+            QueryError::invalid_input("email", "bad").message,
+            "Invalid input for email: bad"
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -996,5 +1030,23 @@ mod tests {
             .source()
             .expect("source() should return the chained error");
         assert!(src.to_string().contains("boom"));
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    /// Carrying a SQLSTATE must not grow `QueryError`: the code lives in an
+    /// existing `Option<String>`, so the size stays at its base of 240 bytes
+    /// on 64-bit targets (measured before the SQLSTATE accessor was added).
+    /// The size depends on pointer width, so this only runs on 64-bit
+    /// targets, and it checks an upper bound so a layout that shrinks the
+    /// error does not fail it.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn query_error_size_unchanged() {
+        let size = std::mem::size_of::<QueryError>();
+        assert!(size <= 240, "QueryError grew to {size} bytes");
     }
 }

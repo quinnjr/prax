@@ -1,6 +1,7 @@
 //! TimescaleDB support for the migration engine.
 
 mod aggregates;
+pub(crate) use aggregates::normalize_sql;
 pub mod catalog;
 pub mod diff;
 pub(crate) mod quote;

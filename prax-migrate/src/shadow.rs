@@ -8,34 +8,96 @@
 //!
 //! # Implementation status
 //!
-//! The lifecycle operations (`ShadowDatabase::create`, `apply_migration`,
-//! `apply_migrations`, `reset`, `drop`, and
-//! `ShadowDatabaseManager::cleanup_all`) are **not yet implemented**: they
-//! require a query executor that is not wired up yet, and they return
+//! With the `postgres` feature the lifecycle operations
+//! (`ShadowDatabase::create`, `apply_migration`, `apply_migrations`, `reset`,
+//! `drop`, and `ShadowDatabaseManager::cleanup_all`) run against a real
+//! PostgreSQL server. DDL goes through an admin connection to the database
+//! named in [`ShadowConfig::base_url`]; migrations are applied over a
+//! connection to the shadow database itself, and
+//! `ShadowDatabase::migrator` / `migrator_builder` give a `PgMigrator`
+//! pointed at it.
+//!
+//! Each step runs the way `PgMigrator::deploy` runs it, so the shadow
+//! predicts deploy failures: a transactional step runs in a transaction with
+//! `SET LOCAL lock_timeout`, a `transactional = false` step runs as one
+//! plain batch on a session whose `lock_timeout` is set first, and session
+//! state is reset (`RESET ALL`) between steps. So a `CREATE INDEX
+//! CONCURRENTLY` in a transactional step fails on the shadow as it would in
+//! deploy (SQLSTATE `25001`). There is no lock-timeout retry: nothing else
+//! uses a shadow database.
+//!
+//! [`ShadowConfig::base_url`] must be a URL (`postgres://...`); key=value
+//! connection strings are refused, since the shadow's URL is derived by
+//! replacing the URL's database.
+//!
+//! Database names are interpolated into DDL, so every name is validated
+//! (ASCII letters, digits and `_`, at most 63 bytes) and double-quoted.
+//! `cleanup_all` drops only databases whose name starts with the
+//! configured prefix, compared literally (not as a `LIKE` pattern), and
+//! continues in the generated shape (`{prefix}{hex}_{hex}`).
+//!
+//! Without the `postgres` feature the lifecycle operations return
 //! [`MigrationError::ExecutionUnavailable`] instead of reporting success.
 //!
-//! The offline helpers in this module are functional:
+//! The offline helpers work either way:
 //! - Shadow database name/URL generation (`ShadowConfig`)
 //! - DDL statement generation (`create_sql`, `drop_sql`, `verify_schema_sql`)
 //! - Schema drift detection (`detect_drift`, `SchemaDrift`)
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{MigrateResult, MigrationError};
 use crate::file::MigrationFile;
 
+/// Hex digits of the millisecond timestamp in a generated shadow name
+/// (enough until the year 2527).
+const SHADOW_TIMESTAMP_HEX_DIGITS: usize = 11;
+/// Hex digits of the random part of a generated shadow name (a `u32`).
+const SHADOW_RANDOM_HEX_DIGITS: usize = 8;
+
 /// Configuration for shadow database operations.
 #[derive(Debug, Clone)]
 pub struct ShadowConfig {
-    /// Base connection URL (without database name).
+    /// Connection URL (`postgres://...`) of the admin database the shadow
+    /// databases are created from. The shadow's URL replaces its database.
+    /// Key=value connection strings are not supported.
     pub base_url: String,
     /// Prefix for shadow database names.
     pub prefix: String,
-    /// Whether to auto-cleanup on drop.
+    /// Drop a shadow database that is still `Ready` when its
+    /// [`ShadowDatabase`] is dropped (default `true`). The drop runs on a
+    /// separate thread with its own runtime, and `Drop` waits for it for at
+    /// most 10 seconds (connect plus `DROP DATABASE`), independent of
+    /// [`timeout_seconds`](Self::timeout_seconds); if it fails or times
+    /// out, a warning naming the database is logged (with the `tracing`
+    /// feature): it may be left behind. Call
+    /// [`ShadowDatabase::drop`] to handle errors yourself.
     pub auto_cleanup: bool,
-    /// Timeout for shadow operations in seconds.
+    /// Connect timeout, in seconds, for the connections `ShadowDatabase` and
+    /// `ShadowDatabaseManager` open (admin and migration connections); `0`
+    /// leaves the driver's default. A migrator from
+    /// [`ShadowDatabase::migrator_builder`] uses its own settings instead.
     pub timeout_seconds: u64,
+    /// Statement timeout, in seconds, on the connections that run
+    /// migrations (not on the admin connection's `CREATE` and `DROP
+    /// DATABASE`, which wait for a checkpoint). `None` (the default) sets
+    /// none, like `PgMigrator::deploy`, so a shadow run behaves as deploy
+    /// will; opt in with
+    /// [`with_statement_timeout`](Self::with_statement_timeout).
+    pub statement_timeout_seconds: Option<u64>,
 }
+
+/// How long [`ShadowDatabase`]'s `Drop` waits for its auto-cleanup
+/// (connect plus `DROP DATABASE`): 10 seconds, independent of
+/// [`ShadowConfig::timeout_seconds`] (1 second in this crate's unit tests).
+#[cfg(feature = "postgres")]
+const DROP_CLEANUP_TIMEOUT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(1)
+} else {
+    std::time::Duration::from_secs(10)
+};
 
 impl Default for ShadowConfig {
     fn default() -> Self {
@@ -44,6 +106,7 @@ impl Default for ShadowConfig {
             prefix: "_prax_shadow_".to_string(),
             auto_cleanup: true,
             timeout_seconds: 300, // 5 minutes
+            statement_timeout_seconds: None,
         }
     }
 }
@@ -69,35 +132,75 @@ impl ShadowConfig {
         self
     }
 
-    /// Set operation timeout.
+    /// Set the connect timeout ([`timeout_seconds`](Self::timeout_seconds)).
     pub fn with_timeout(mut self, seconds: u64) -> Self {
         self.timeout_seconds = seconds;
         self
     }
 
-    /// Generate a unique shadow database name.
+    /// Set a statement timeout on the shadow connections that run migrations
+    /// ([`statement_timeout_seconds`](Self::statement_timeout_seconds));
+    /// off by default.
+    pub fn with_statement_timeout(mut self, seconds: u64) -> Self {
+        self.statement_timeout_seconds = Some(seconds);
+        self
+    }
+
+    /// Generate a unique shadow database name: the prefix, the Unix time in
+    /// milliseconds as 11 lowercase hex digits, `_`, and 8 random lowercase
+    /// hex digits.
     pub fn generate_name(&self) -> String {
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
         let random: u32 = rand_simple();
-        format!("{}{:x}_{:x}", self.prefix, timestamp, random)
+        // Fixed widths, so `is_shadow_database` can require this exact shape.
+        format!(
+            "{}{:0ts$x}_{:0rnd$x}",
+            self.prefix,
+            timestamp,
+            random,
+            ts = SHADOW_TIMESTAMP_HEX_DIGITS,
+            rnd = SHADOW_RANDOM_HEX_DIGITS
+        )
+    }
+
+    /// Fail unless [`base_url`](Self::base_url) is a URL (`scheme://...`).
+    /// A key=value connection string (`host=... dbname=...`) has no
+    /// database segment to replace, so it cannot name a shadow database.
+    pub fn validate_base_url(&self) -> MigrateResult<()> {
+        if self.base_url.contains("://") {
+            return Ok(());
+        }
+        Err(MigrationError::ShadowDatabaseError(
+            "shadow databases need a URL base (postgres://user@host/db); \
+             key=value connection strings are not supported"
+                .to_string(),
+        ))
     }
 
     /// Get the full connection URL for a shadow database.
+    ///
+    /// The database name replaces the last path segment of the base URL; the
+    /// query string (`?sslmode=...`) is kept. The base must be a URL (see
+    /// [`validate_base_url`](Self::validate_base_url)); for a key=value
+    /// string the result is meaningless, and every operation refuses it.
     pub fn shadow_url(&self, db_name: &str) -> String {
-        // Parse base URL and replace database name
-        if self.base_url.contains("://") {
-            // Handle URL format: protocol://user:pass@host:port/dbname
-            if let Some(idx) = self.base_url.rfind('/') {
-                format!("{}/{}", &self.base_url[..idx], db_name)
-            } else {
-                format!("{}/{}", self.base_url, db_name)
-            }
-        } else {
-            // Simple format
-            format!("{}/{}", self.base_url, db_name)
+        let (base, query) = match self.base_url.split_once('?') {
+            Some((base, query)) => (base, Some(query)),
+            None => (self.base_url.as_str(), None),
+        };
+        // After `://` the first `/` starts the path; without one there is
+        // no database segment to replace.
+        let authority_start = base.find("://").map_or(0, |i| i + 3);
+        let prefix = match base[authority_start..].find('/') {
+            Some(i) => &base[..authority_start + i],
+            None => base,
+        };
+        match query {
+            Some(query) => format!("{prefix}/{db_name}?{query}"),
+            None => format!("{prefix}/{db_name}"),
         }
     }
 }
@@ -131,6 +234,9 @@ pub struct ShadowDatabase {
     db_name: String,
     state: ShadowState,
     applied_migrations: Vec<String>,
+    /// Set by [`ShadowDatabaseManager::cleanup_all`] when it drops this
+    /// database, so [`state`](Self::state) reports `Dropped`.
+    dropped_by_manager: Arc<AtomicBool>,
 }
 
 impl ShadowDatabase {
@@ -142,6 +248,7 @@ impl ShadowDatabase {
             db_name,
             state: ShadowState::NotCreated,
             applied_migrations: Vec::new(),
+            dropped_by_manager: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -155,9 +262,15 @@ impl ShadowDatabase {
         self.config.shadow_url(&self.db_name)
     }
 
-    /// Get the current state.
+    /// Get the current state. `Dropped` once [`drop`](Self::drop) or the
+    /// [`ShadowDatabaseManager::cleanup_all`] of the manager that created it
+    /// dropped the database.
     pub fn state(&self) -> ShadowState {
-        self.state
+        if self.dropped_by_manager.load(Ordering::SeqCst) {
+            ShadowState::Dropped
+        } else {
+            self.state
+        }
     }
 
     /// Get list of applied migrations.
@@ -167,21 +280,35 @@ impl ShadowDatabase {
 
     /// Create the shadow database.
     ///
-    /// Not yet implemented: creating a database requires a query executor,
-    /// which is not wired up yet. Always returns
+    /// Connects to the admin database named in the config's base URL and
+    /// runs [`Self::create_sql`]. Returns the shadow database name.
+    ///
+    /// Without the `postgres` feature this always returns
     /// [`MigrationError::ExecutionUnavailable`].
     pub async fn create(&mut self) -> MigrateResult<String> {
-        if self.state != ShadowState::NotCreated {
+        if self.state() != ShadowState::NotCreated {
             return Err(MigrationError::ShadowDatabaseError(format!(
                 "Shadow database already in state {:?}",
-                self.state
+                self.state()
             )));
         }
 
-        Err(MigrationError::execution_unavailable(format!(
-            "cannot create shadow database '{}': shadow databases require a query executor that is not wired up yet",
-            self.db_name
-        )))
+        #[cfg(feature = "postgres")]
+        {
+            pg::validate_prefix(&self.config.prefix)?;
+            pg::validate_name(&self.db_name)?;
+            self.config.validate_base_url()?;
+            let admin = pg::admin_client(&self.config).await?;
+            self.create_with(&admin).await?;
+            Ok(self.db_name.clone())
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            Err(MigrationError::execution_unavailable(format!(
+                "cannot create shadow database '{}': the `postgres` feature is not enabled",
+                self.db_name
+            )))
+        }
     }
 
     /// Generate the SQL to create this shadow database.
@@ -193,33 +320,120 @@ impl ShadowDatabase {
     }
 
     /// Generate the SQL to drop this shadow database.
+    ///
+    /// Uses `WITH (FORCE)` (PostgreSQL 13+) so open connections do not block
+    /// the drop.
     pub fn drop_sql(&self) -> String {
         format!(
-            "DROP DATABASE IF EXISTS {}",
+            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
             quote_identifier(&self.db_name)
         )
     }
 
     /// Apply a migration to the shadow database.
     ///
-    /// Not yet implemented: executing a migration requires a query executor,
-    /// which is not wired up yet. Always returns
+    /// Runs each of the migration's steps in order over a connection to the
+    /// shadow database, the way `PgMigrator::deploy` runs them (see the
+    /// module docs). `Rust` steps cannot run here (there is no step
+    /// registry) and fail the call; use [`Self::migrator_builder`] with
+    /// registered data steps for those. A failed step leaves the migration
+    /// unrecorded.
+    ///
+    /// Without the `postgres` feature this always returns
     /// [`MigrationError::ExecutionUnavailable`].
     pub async fn apply_migration(&mut self, migration: &MigrationFile) -> MigrateResult<()> {
-        Err(MigrationError::execution_unavailable(format!(
-            "cannot apply migration '{}' to shadow database '{}': shadow databases require a query executor that is not wired up yet",
-            migration.id, self.db_name
-        )))
+        self.apply_migrations(std::slice::from_ref(migration)).await
     }
 
-    /// Apply multiple migrations to the shadow database.
-    ///
-    /// Not yet implemented: delegates to [`Self::apply_migration`], which
-    /// returns [`MigrationError::ExecutionUnavailable`] on the first migration.
+    /// Apply multiple migrations to the shadow database, in order, over one
+    /// connection, stopping at the first failure.
     pub async fn apply_migrations(&mut self, migrations: &[MigrationFile]) -> MigrateResult<()> {
-        for migration in migrations {
-            self.apply_migration(migration).await?;
+        #[cfg(feature = "postgres")]
+        {
+            self.require_ready("apply migration to")?;
+            if migrations.is_empty() {
+                return Ok(());
+            }
+            let mut client = pg::connect_url(&self.url(), &self.config).await?;
+            let policy = crate::retry::LockRetryPolicy::default();
+            for migration in migrations {
+                pg::apply_steps(&mut client, migration, &policy)
+                    .await
+                    .map_err(|e| {
+                        MigrationError::ShadowDatabaseError(format!(
+                            "migration '{}' failed on shadow database '{}': {e}",
+                            migration.id, self.db_name
+                        ))
+                    })?;
+                self.applied_migrations.push(migration.id.clone());
+            }
+            Ok(())
         }
+        #[cfg(not(feature = "postgres"))]
+        {
+            match migrations.first() {
+                Some(migration) => Err(MigrationError::execution_unavailable(format!(
+                    "cannot apply migration '{}' to shadow database '{}': the `postgres` feature is not enabled",
+                    migration.id, self.db_name
+                ))),
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// A [`PgMigratorBuilder`](crate::postgres::PgMigratorBuilder) whose URL
+    /// is this shadow database (same host and credentials, shadow name
+    /// substituted). Set the migrations directory and anything else, then
+    /// `build()`.
+    #[cfg(feature = "postgres")]
+    pub fn migrator_builder(&self) -> crate::postgres::PgMigratorBuilder {
+        crate::postgres::PgMigrator::builder().url(self.url())
+    }
+
+    /// A [`PgMigrator`](crate::postgres::PgMigrator) connected to this shadow
+    /// database, reading migrations from the builder's default directory
+    /// (`./migrations`, which must exist). Use [`Self::migrator_builder`] to
+    /// choose the directory.
+    #[cfg(feature = "postgres")]
+    pub async fn migrator(&self) -> MigrateResult<crate::postgres::PgMigrator> {
+        self.require_ready("build a migrator for")?;
+        self.migrator_builder().build().await
+    }
+
+    #[cfg(feature = "postgres")]
+    fn require_ready(&self, action: &str) -> MigrateResult<()> {
+        if self.state() == ShadowState::Ready {
+            Ok(())
+        } else {
+            Err(MigrationError::ShadowDatabaseError(format!(
+                "cannot {action} shadow database '{}' in state {:?}",
+                self.db_name,
+                self.state()
+            )))
+        }
+    }
+
+    /// `CREATE DATABASE` over `admin`; the state becomes `Ready`.
+    #[cfg(feature = "postgres")]
+    async fn create_with(&mut self, admin: &tokio_postgres::Client) -> MigrateResult<()> {
+        admin
+            .batch_execute(&self.create_sql())
+            .await
+            .map_err(|e| pg::db_error(&format!("create shadow database '{}'", self.db_name), &e))?;
+        self.state = ShadowState::Ready;
+        self.dropped_by_manager.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// `DROP DATABASE` over `admin`; the state becomes `Dropped`.
+    #[cfg(feature = "postgres")]
+    async fn drop_with(&mut self, admin: &tokio_postgres::Client) -> MigrateResult<()> {
+        admin
+            .batch_execute(&self.drop_sql())
+            .await
+            .map_err(|e| pg::db_error(&format!("drop shadow database '{}'", self.db_name), &e))?;
+        self.state = ShadowState::Dropped;
+        self.applied_migrations.clear();
         Ok(())
     }
 
@@ -228,7 +442,7 @@ impl ShadowDatabase {
     /// The actual introspection should be done through a concrete `Introspector`
     /// implementation connected to this shadow database's URL.
     pub fn is_ready_for_introspection(&self) -> bool {
-        self.state == ShadowState::Ready
+        self.state() == ShadowState::Ready
     }
 
     /// Get SQL to verify the shadow database schema matches expected structure.
@@ -244,41 +458,116 @@ impl ShadowDatabase {
         )
     }
 
-    /// Reset the shadow database (drop and recreate).
+    /// Reset the shadow database (drop and recreate), leaving it empty under
+    /// the same name.
     ///
-    /// Not yet implemented: dropping and creating databases requires a query
-    /// executor that is not wired up yet. Always returns
+    /// Without the `postgres` feature this always returns
     /// [`MigrationError::ExecutionUnavailable`].
     pub async fn reset(&mut self) -> MigrateResult<()> {
-        Err(MigrationError::execution_unavailable(format!(
-            "cannot reset shadow database '{}': shadow databases require a query executor that is not wired up yet",
-            self.db_name
-        )))
+        #[cfg(feature = "postgres")]
+        {
+            pg::validate_prefix(&self.config.prefix)?;
+            pg::validate_name(&self.db_name)?;
+            self.config.validate_base_url()?;
+            let admin = pg::admin_client(&self.config).await?;
+            self.drop_with(&admin).await?;
+            self.create_with(&admin).await
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            Err(MigrationError::execution_unavailable(format!(
+                "cannot reset shadow database '{}': the `postgres` feature is not enabled",
+                self.db_name
+            )))
+        }
     }
 
-    /// Drop the shadow database.
+    /// Drop the shadow database (`DROP DATABASE IF EXISTS ... WITH (FORCE)`,
+    /// so open connections are terminated). Dropping one that is already gone
+    /// succeeds.
     ///
-    /// Not yet implemented: dropping a database requires a query executor,
-    /// which is not wired up yet. Always returns
+    /// Without the `postgres` feature this always returns
     /// [`MigrationError::ExecutionUnavailable`].
     pub async fn drop(&mut self) -> MigrateResult<()> {
-        Err(MigrationError::execution_unavailable(format!(
-            "cannot drop shadow database '{}': shadow databases require a query executor that is not wired up yet",
-            self.db_name
-        )))
+        #[cfg(feature = "postgres")]
+        {
+            pg::validate_name(&self.db_name)?;
+            self.config.validate_base_url()?;
+            let admin = pg::admin_client(&self.config).await?;
+            self.drop_with(&admin).await
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            Err(MigrationError::execution_unavailable(format!(
+                "cannot drop shadow database '{}': the `postgres` feature is not enabled",
+                self.db_name
+            )))
+        }
     }
 }
 
 impl Drop for ShadowDatabase {
+    /// With [`ShadowConfig::auto_cleanup`], drop a database that is still
+    /// `Ready`. The `DROP DATABASE` runs on a new thread with its own
+    /// runtime (so this works inside or outside a Tokio runtime, and cannot
+    /// deadlock one), and this waits for it, for at most 10 seconds
+    /// (connect plus drop) whatever `timeout_seconds` is. On failure or
+    /// timeout a warning names the database, which may be left behind.
+    // Without the `postgres` feature nothing follows the early return.
+    #[cfg_attr(not(feature = "postgres"), allow(clippy::needless_return))]
     fn drop(&mut self) {
-        if self.config.auto_cleanup && self.state == ShadowState::Ready {
-            // In a real implementation, we'd spawn a task to drop the database
-            // For now, we just log
-            #[cfg(feature = "tracing")]
-            tracing::warn!(
-                "Shadow database '{}' was not explicitly dropped. Consider calling drop() explicitly.",
-                self.db_name
-            );
+        if !self.config.auto_cleanup || self.state() != ShadowState::Ready {
+            return;
+        }
+        #[cfg(feature = "postgres")]
+        {
+            let config = self.config.clone();
+            let name = self.db_name.clone();
+            let sql = self.drop_sql();
+            let outcome = std::thread::spawn(move || -> MigrateResult<()> {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(MigrationError::Io)?;
+                let cleanup = async move {
+                    pg::validate_name(&name)?;
+                    config.validate_base_url()?;
+                    let admin = pg::admin_client(&config).await?;
+                    admin
+                        .batch_execute(&sql)
+                        .await
+                        .map_err(|e| pg::db_error(&format!("drop shadow database '{name}'"), &e))
+                };
+                // Bounded on its own, not by `timeout_seconds`: Drop must
+                // not hang on an unresponsive server.
+                let outcome = runtime
+                    .block_on(async { tokio::time::timeout(DROP_CLEANUP_TIMEOUT, cleanup).await });
+                // Do not wait on a stuck blocking task (e.g. DNS) either.
+                runtime.shutdown_timeout(std::time::Duration::from_millis(100));
+                outcome.unwrap_or_else(|_| {
+                    Err(MigrationError::ShadowDatabaseError(format!(
+                        "auto-cleanup timed out after {}s; the database may be left behind",
+                        DROP_CLEANUP_TIMEOUT.as_secs()
+                    )))
+                })
+            })
+            .join();
+            let failure = match outcome {
+                Ok(Ok(())) => {
+                    self.state = ShadowState::Dropped;
+                    None
+                }
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("cleanup thread panicked".to_string()),
+            };
+            if let Some(_reason) = failure {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    database = %self.db_name,
+                    error = %_reason,
+                    "could not confirm the shadow database was dropped; it may be left behind"
+                );
+            }
         }
     }
 }
@@ -288,11 +577,195 @@ fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Postgres-backed lifecycle helpers.
+#[cfg(feature = "postgres")]
+mod pg {
+    use std::time::Duration;
+
+    use prax_postgres::PgConfig;
+
+    use super::ShadowConfig;
+    use crate::error::{MigrateResult, MigrationError};
+    use crate::file::MigrationFile;
+    use crate::retry::LockRetryPolicy;
+
+    /// Longest identifier Postgres accepts (`NAMEDATALEN - 1`).
+    const MAX_IDENT_BYTES: usize = 63;
+    /// Room left for the generated `{timestamp:x}_{random:x}` suffix.
+    const MAX_PREFIX_BYTES: usize = 40;
+
+    fn is_safe(name: &str) -> bool {
+        name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+
+    /// A shadow database name: non-empty, at most 63 bytes, ASCII letters,
+    /// digits and `_` only.
+    pub(super) fn validate_name(name: &str) -> MigrateResult<()> {
+        if name.is_empty() || name.len() > MAX_IDENT_BYTES || !is_safe(name) {
+            return Err(MigrationError::ShadowDatabaseError(format!(
+                "invalid shadow database name {name:?}: expected 1-{MAX_IDENT_BYTES} ASCII letters, digits or '_'"
+            )));
+        }
+        Ok(())
+    }
+
+    /// A shadow prefix: as for names, but non-empty and short enough to
+    /// leave room for the generated suffix. An empty prefix would match
+    /// every database on the server.
+    pub(super) fn validate_prefix(prefix: &str) -> MigrateResult<()> {
+        if prefix.is_empty() || prefix.len() > MAX_PREFIX_BYTES || !is_safe(prefix) {
+            return Err(MigrationError::ShadowDatabaseError(format!(
+                "invalid shadow database prefix {prefix:?}: expected 1-{MAX_PREFIX_BYTES} ASCII letters, digits or '_'"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Keep the server's message: the driver's own `Display` is often just
+    /// "db error".
+    pub(super) fn db_error(context: &str, e: &dyn std::error::Error) -> MigrationError {
+        let mut message = format!("{context}: {e}");
+        let mut source = e.source();
+        while let Some(cause) = source {
+            let text = cause.to_string();
+            if !message.contains(&text) {
+                message.push_str(": ");
+                message.push_str(&text);
+            }
+            source = cause.source();
+        }
+        MigrationError::ShadowDatabaseError(message)
+    }
+
+    /// The connection settings for `url`: `shadow`'s connect timeout, and,
+    /// unless `admin`, its statement timeout, if one is set. An admin
+    /// session's `CREATE` and `DROP DATABASE` wait for a checkpoint, which
+    /// takes seconds while other databases are created or dropped: the
+    /// statement timeout bounds the migrations, not that wait.
+    pub(super) fn connection_config(
+        url: &str,
+        shadow: &ShadowConfig,
+        admin: bool,
+    ) -> MigrateResult<PgConfig> {
+        let mut config = PgConfig::from_url(url).map_err(|e| {
+            MigrationError::ShadowDatabaseError(format!("invalid database url: {e}"))
+        })?;
+        if shadow.timeout_seconds > 0 {
+            config.connect_timeout = Duration::from_secs(shadow.timeout_seconds);
+        }
+        // No statement timeout unless asked for, as in `PgMigrator::deploy`.
+        config.statement_timeout = if admin {
+            None
+        } else {
+            shadow
+                .statement_timeout_seconds
+                .filter(|seconds| *seconds > 0)
+                .map(Duration::from_secs)
+        };
+        Ok(config)
+    }
+
+    /// Connect to `url` to run migrations ([`connection_config`]).
+    pub(super) async fn connect_url(
+        url: &str,
+        shadow: &ShadowConfig,
+    ) -> MigrateResult<tokio_postgres::Client> {
+        connect_with(&connection_config(url, shadow, false)?).await
+    }
+
+    async fn connect_with(config: &PgConfig) -> MigrateResult<tokio_postgres::Client> {
+        prax_postgres::connect_standalone(config)
+            .await
+            .map_err(|e| db_error("connect", &e))
+    }
+
+    /// Connection to the admin (maintenance) database from the base URL,
+    /// without the statement timeout ([`connection_config`]).
+    pub(super) async fn admin_client(
+        config: &ShadowConfig,
+    ) -> MigrateResult<tokio_postgres::Client> {
+        config.validate_base_url()?;
+        connect_with(&connection_config(&config.base_url, config, true)?).await
+    }
+
+    /// Run every step of `migration` on `client`, as `PgMigrator::deploy`
+    /// runs it (see the module docs), resetting session state after each.
+    pub(super) async fn apply_steps(
+        client: &mut tokio_postgres::Client,
+        migration: &MigrationFile,
+        policy: &LockRetryPolicy,
+    ) -> MigrateResult<()> {
+        for step in &migration.steps {
+            let Some(sql) = step.sql_batch() else {
+                return Err(MigrationError::ShadowDatabaseError(format!(
+                    "step '{}' is a Rust data step, which shadow databases cannot run; use migrator_builder() and register it",
+                    step.name()
+                )));
+            };
+            let context = format!("step '{}'", step.name());
+            let outcome = run_step(client, &sql, step.transactional(), policy).await;
+            // Like deploy, no step sees another step's session settings
+            // (`SET search_path`, ...). A failed transaction has already
+            // rolled back, so the reset can run.
+            let reset = client.batch_execute("RESET ALL").await;
+            outcome.map_err(|e| db_error(&context, &e))?;
+            reset.map_err(|e| db_error("reset session after step", &e))?;
+        }
+        Ok(())
+    }
+
+    /// One step: in a transaction with `SET LOCAL lock_timeout`, or (not
+    /// transactional) as one plain batch after a session `lock_timeout`.
+    async fn run_step(
+        client: &mut tokio_postgres::Client,
+        sql: &str,
+        transactional: bool,
+        policy: &LockRetryPolicy,
+    ) -> Result<(), tokio_postgres::Error> {
+        if transactional {
+            let tx = client.transaction().await?;
+            tx.batch_execute(&policy.lock_timeout_sql()).await?;
+            if !sql.is_empty() {
+                tx.batch_execute(sql).await?;
+            }
+            tx.commit().await
+        } else {
+            client
+                .batch_execute(&format!("SET lock_timeout = '{}ms'", policy.timeout_ms()))
+                .await?;
+            if sql.is_empty() {
+                return Ok(());
+            }
+            client.batch_execute(sql).await
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn names_and_prefixes_are_validated() {
+            assert!(validate_name("_prax_shadow_18c_1f").is_ok());
+            for bad in ["", "a\"b", "a b", "a;DROP", "é", &"a".repeat(64)] {
+                assert!(validate_name(bad).is_err(), "{bad:?}");
+            }
+            assert!(validate_prefix("_prax_shadow_").is_ok());
+            for bad in ["", "x\"", "a%", &"a".repeat(41)] {
+                assert!(validate_prefix(bad).is_err(), "{bad:?}");
+            }
+        }
+    }
+}
+
 /// Manager for shadow database operations.
 #[derive(Debug)]
 pub struct ShadowDatabaseManager {
     config: ShadowConfig,
     active_shadows: Vec<String>,
+    /// Per shadow handed out by `create_shadow`: its name and the flag
+    /// `cleanup_all` sets when it drops that database.
+    handles: Vec<(String, Arc<AtomicBool>)>,
 }
 
 impl ShadowDatabaseManager {
@@ -301,25 +774,99 @@ impl ShadowDatabaseManager {
         Self {
             config,
             active_shadows: Vec::new(),
+            handles: Vec::new(),
         }
     }
 
-    /// Create a new shadow database.
+    /// Create a new shadow database. When [`cleanup_all`](Self::cleanup_all)
+    /// drops it, the returned value's state becomes `Dropped`.
     pub fn create_shadow(&mut self) -> ShadowDatabase {
         let shadow = ShadowDatabase::new(self.config.clone());
         self.active_shadows.push(shadow.name().to_string());
+        self.handles.push((
+            shadow.name().to_string(),
+            Arc::clone(&shadow.dropped_by_manager),
+        ));
         shadow
     }
 
-    /// Clean up all active shadow databases.
+    /// Drop every database on the server whose name has the shape of a
+    /// generated shadow name: this config's prefix, then `{hex}_{hex}` (see
+    /// [`is_shadow_database`](Self::is_shadow_database)).
     ///
-    /// Not yet implemented: dropping databases requires a query executor,
-    /// which is not wired up yet. Always returns
+    /// The prefix is validated and compared literally, never as a `LIKE`
+    /// pattern; the admin database and template databases are never dropped.
+    /// Databases the manager did not create but that carry the prefix and
+    /// shape (left over from a crashed run) are dropped too; one with the
+    /// prefix but another shape (`app_production` for prefix `app`) is not.
+    ///
+    /// A [`ShadowDatabase`] from this manager's
+    /// [`create_shadow`](Self::create_shadow) reports `Dropped` afterwards.
+    /// One created any other way (`ShadowDatabase::new`) is not told: its
+    /// [`state`](ShadowDatabase::state) stays `Ready` although the database
+    /// is gone.
+    ///
+    /// Without the `postgres` feature this always returns
     /// [`MigrationError::ExecutionUnavailable`].
     pub async fn cleanup_all(&mut self) -> MigrateResult<()> {
-        Err(MigrationError::execution_unavailable(
-            "cannot clean up shadow databases: shadow databases require a query executor that is not wired up yet",
-        ))
+        #[cfg(feature = "postgres")]
+        {
+            pg::validate_prefix(&self.config.prefix)?;
+            self.config.validate_base_url()?;
+            let admin = pg::admin_client(&self.config).await?;
+            let rows = admin
+                .query(
+                    "SELECT datname FROM pg_database \
+                     WHERE left(datname, length($1::text)) = $1::text \
+                       AND NOT datistemplate \
+                       AND datname <> current_database()",
+                    &[&self.config.prefix],
+                )
+                .await
+                .map_err(|e| pg::db_error("list shadow databases", &e))?;
+            let mut first_error = None;
+            for row in rows {
+                let name: String = row.get(0);
+                // Only generated shadow names (prefix plus `{hex}_{hex}`),
+                // and never a name that fails validation.
+                if !self.is_shadow_database(&name) || pg::validate_name(&name).is_err() {
+                    continue;
+                }
+                let sql = format!(
+                    "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                    quote_identifier(&name)
+                );
+                match admin.batch_execute(&sql).await {
+                    Ok(()) => {
+                        self.active_shadows.retain(|n| n != &name);
+                        for (handle_name, dropped) in &self.handles {
+                            if handle_name == &name {
+                                dropped.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        self.handles.retain(|(n, _)| n != &name);
+                    }
+                    Err(e) => {
+                        first_error.get_or_insert_with(|| {
+                            pg::db_error(&format!("drop shadow database '{name}'"), &e)
+                        });
+                    }
+                }
+            }
+            match first_error {
+                Some(e) => Err(e),
+                None => {
+                    self.active_shadows.clear();
+                    Ok(())
+                }
+            }
+        }
+        #[cfg(not(feature = "postgres"))]
+        {
+            Err(MigrationError::execution_unavailable(
+                "cannot clean up shadow databases: the `postgres` feature is not enabled",
+            ))
+        }
     }
 
     /// Get list of active shadow database names.
@@ -327,9 +874,28 @@ impl ShadowDatabaseManager {
         &self.active_shadows
     }
 
-    /// Check if a database name looks like a shadow database.
+    /// Whether `name` has the exact shape of a name
+    /// [`ShadowConfig::generate_name`] produces: the prefix, 11 lowercase
+    /// hex digits, `_`, and 8 lowercase hex digits.
+    ///
+    /// The prefix alone is not enough, so a prefix such as `app` never
+    /// matches a database such as `app_production`.
     pub fn is_shadow_database(&self, name: &str) -> bool {
-        name.starts_with(&self.config.prefix)
+        let Some(rest) = name.strip_prefix(&self.config.prefix) else {
+            return false;
+        };
+        let is_hex = |s: &str, len: usize| {
+            s.len() == len
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        match rest.split_once('_') {
+            Some((timestamp, random)) => {
+                is_hex(timestamp, SHADOW_TIMESTAMP_HEX_DIGITS)
+                    && is_hex(random, SHADOW_RANDOM_HEX_DIGITS)
+            }
+            None => false,
+        }
     }
 }
 
@@ -431,17 +997,26 @@ struct IndexSignature {
     fields: Vec<String>,
 }
 
-/// Extract normalized index signatures from a model's `@@index`/`@@unique` attributes.
+/// Extract normalized index signatures from a model's `@@index`/`@@unique`
+/// attributes, in declaration order.
 ///
 /// Field references are resolved to column names through each field's `@map`
 /// attribute via [`crate::diff::index_column_name`] — the same mapping the
 /// differ's `extract_index_diffs` uses — so a `@map`-renamed indexed field
 /// yields the same fallback index name on both paths.
-fn model_index_signatures(model: &prax_schema::Model) -> std::collections::HashSet<IndexSignature> {
+fn model_index_signatures(model: &prax_schema::Model) -> Vec<IndexSignature> {
     model
         .attributes
         .iter()
         .filter(|a| a.is("index") || a.is("unique"))
+        // An index a schema cannot declare (introspection's `unmanaged:
+        // true`) is not compared.
+        .filter(|a| {
+            !matches!(
+                a.get_arg("unmanaged"),
+                Some(prax_schema::ast::AttributeValue::Boolean(true))
+            )
+        })
         .filter_map(|attr| {
             let fields: Vec<String> = match attr.first_arg()? {
                 prax_schema::ast::AttributeValue::FieldRef(col) => vec![col.to_string()],
@@ -473,7 +1048,13 @@ fn model_index_signatures(model: &prax_schema::Model) -> std::collections::HashS
                 fields: columns,
             })
         })
-        .collect()
+        // Declaration order, each signature once.
+        .fold(Vec::new(), |mut signatures, signature| {
+            if !signatures.contains(&signature) {
+                signatures.push(signature);
+            }
+            signatures
+        })
 }
 
 /// Compare two schemas and detect drift.
@@ -481,42 +1062,35 @@ fn model_index_signatures(model: &prax_schema::Model) -> std::collections::HashS
 /// Compares model presence, field presence/types/modifiers, field defaults
 /// and unique constraints, and model-level `@@index`/`@@unique` attributes.
 pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema) -> SchemaDrift {
-    let mut drift = SchemaDrift::default();
-
-    // Collect model names (IndexMap returns (key, value) tuples)
-    let desired_models: std::collections::HashSet<&str> = desired
-        .models
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
-    let actual_models: std::collections::HashSet<&str> = actual
-        .models
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
-
-    // Find missing and extra models
-    drift.missing_models = desired_models
-        .difference(&actual_models)
-        .map(|s: &&str| s.to_string())
-        .collect();
-    drift.extra_models = actual_models
-        .difference(&desired_models)
-        .map(|s: &&str| s.to_string())
-        .collect();
+    // Missing and extra models, in each schema's order (the report is the
+    // same on every run).
+    let mut drift = SchemaDrift {
+        missing_models: desired
+            .models
+            .keys()
+            .filter(|name| !actual.models.contains_key(name.as_str()))
+            .map(|name| name.to_string())
+            .collect(),
+        extra_models: actual
+            .models
+            .keys()
+            .filter(|name| !desired.models.contains_key(name.as_str()))
+            .map(|name| name.to_string())
+            .collect(),
+        ..SchemaDrift::default()
+    };
 
     // Compare fields in common models
     for (model_name, desired_model) in &desired.models {
         let model_name_str = model_name.as_str();
         if let Some(actual_model) = actual.models.get(model_name_str) {
-            // Compare fields (fields is IndexMap<SmolStr, Field>)
-            let desired_field_names: std::collections::HashSet<&str> =
-                desired_model.fields.keys().map(|k| k.as_str()).collect();
-            let actual_field_names: std::collections::HashSet<&str> =
-                actual_model.fields.keys().map(|k| k.as_str()).collect();
-
-            // Check for missing and extra fields
-            for field_name in desired_field_names.difference(&actual_field_names) {
+            // Missing fields in the desired model's order, extra ones in
+            // the actual model's.
+            for field_name in desired_model
+                .fields
+                .keys()
+                .filter(|f| !actual_model.fields.contains_key(f.as_str()))
+            {
                 drift.field_differences.push(FieldDrift {
                     model: model_name_str.to_string(),
                     field: field_name.to_string(),
@@ -524,7 +1098,11 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
                 });
             }
 
-            for field_name in actual_field_names.difference(&desired_field_names) {
+            for field_name in actual_model
+                .fields
+                .keys()
+                .filter(|f| !desired_model.fields.contains_key(f.as_str()))
+            {
                 drift.field_differences.push(FieldDrift {
                     model: model_name_str.to_string(),
                     field: field_name.to_string(),
@@ -533,9 +1111,10 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
             }
 
             // Check for type/modifier differences in common fields
-            for field_name in desired_field_names.intersection(&actual_field_names) {
-                let desired_field = desired_model.fields.get(*field_name).unwrap();
-                let actual_field = actual_model.fields.get(*field_name).unwrap();
+            for (field_name, desired_field) in &desired_model.fields {
+                let Some(actual_field) = actual_model.fields.get(field_name.as_str()) else {
+                    continue;
+                };
 
                 if desired_field.field_type != actual_field.field_type {
                     drift.field_differences.push(FieldDrift {
@@ -593,7 +1172,10 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
             let desired_indexes = model_index_signatures(desired_model);
             let actual_indexes = model_index_signatures(actual_model);
 
-            for sig in desired_indexes.difference(&actual_indexes) {
+            for sig in desired_indexes
+                .iter()
+                .filter(|s| !actual_indexes.contains(s))
+            {
                 drift.index_differences.push(IndexDrift {
                     model: model_name_str.to_string(),
                     index: sig.name.clone(),
@@ -601,7 +1183,10 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
                 });
             }
 
-            for sig in actual_indexes.difference(&desired_indexes) {
+            for sig in actual_indexes
+                .iter()
+                .filter(|s| !desired_indexes.contains(s))
+            {
                 drift.index_differences.push(IndexDrift {
                     model: model_name_str.to_string(),
                     index: sig.name.clone(),
@@ -618,12 +1203,144 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
 mod tests {
     use super::*;
 
+    /// Drift is reported in schema order (models, then each model's fields
+    /// and indexes as declared), the same on every run.
+    #[test]
+    fn detect_drift_reports_in_schema_order() {
+        let models = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| format!("model {n} {{\n  id Int @id\n}}\n"))
+                .collect::<String>()
+        };
+        let fields = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| format!("  {n} Int\n"))
+                .collect::<String>()
+        };
+        let indexes = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| format!("  @@index([id], map: \"{n}\")\n"))
+                .collect::<String>()
+        };
+        let desired = prax_schema::parse_schema(&format!(
+            "{}model Common {{\n  id Int @id\n{}{}}}\n",
+            models(&["M5", "M1", "M4", "M2", "M3", "M8", "M6", "M7"]),
+            fields(&["f5", "f1", "f4", "f2", "f3", "f8", "f6", "f7"]),
+            indexes(&["i5", "i1", "i4", "i2", "i3", "i8", "i6", "i7"]),
+        ))
+        .unwrap();
+        let actual = prax_schema::parse_schema(&format!(
+            "{}model Common {{\n  id Int @id\n{}{}}}\n",
+            models(&["X3", "X1", "X2", "X8", "X5", "X7", "X4", "X6"]),
+            fields(&["g3", "g1", "g2", "g8", "g5", "g7", "g4", "g6"]),
+            indexes(&["j3", "j1", "j2", "j8", "j5", "j7", "j4", "j6"]),
+        ))
+        .unwrap();
+        for _ in 0..5 {
+            let drift = detect_drift(&desired, &actual);
+            assert_eq!(
+                drift.missing_models,
+                ["M5", "M1", "M4", "M2", "M3", "M8", "M6", "M7"]
+            );
+            assert_eq!(
+                drift.extra_models,
+                ["X3", "X1", "X2", "X8", "X5", "X7", "X4", "X6"]
+            );
+            let fields: Vec<&str> = drift
+                .field_differences
+                .iter()
+                .map(|f| f.field.as_str())
+                .collect();
+            assert_eq!(
+                fields,
+                [
+                    "f5", "f1", "f4", "f2", "f3", "f8", "f6", "f7", "g3", "g1", "g2", "g8", "g5",
+                    "g7", "g4", "g6"
+                ]
+            );
+            let indexes: Vec<&str> = drift
+                .index_differences
+                .iter()
+                .map(|i| i.index.as_str())
+                .collect();
+            assert_eq!(
+                indexes,
+                [
+                    "i5", "i1", "i4", "i2", "i3", "i8", "i6", "i7", "j3", "j1", "j2", "j8", "j5",
+                    "j7", "j4", "j6"
+                ]
+            );
+        }
+    }
+
     #[test]
     fn test_shadow_config_default() {
         let config = ShadowConfig::default();
         assert_eq!(config.prefix, "_prax_shadow_");
         assert!(config.auto_cleanup);
         assert_eq!(config.timeout_seconds, 300);
+        assert_eq!(config.statement_timeout_seconds, None);
+    }
+
+    #[test]
+    fn test_shadow_config_statement_timeout() {
+        let config = ShadowConfig::new("postgresql://localhost").with_statement_timeout(30);
+        assert_eq!(config.statement_timeout_seconds, Some(30));
+        assert_eq!(config.timeout_seconds, 300);
+    }
+
+    /// The statement timeout bounds the migrations a shadow runs, not its
+    /// admin statements: `CREATE` and `DROP DATABASE` wait for checkpoints,
+    /// which take seconds while other databases are created or dropped,
+    /// and must not fail for it. The connect timeout applies to both.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn statement_timeout_applies_to_migration_connections_only() {
+        let config = ShadowConfig::new("postgres://u:p@localhost/postgres")
+            .with_timeout(7)
+            .with_statement_timeout(1);
+        let url = "postgres://u:p@localhost/shadow";
+        let migration = pg::connection_config(url, &config, false).unwrap();
+        assert_eq!(
+            migration.statement_timeout,
+            Some(std::time::Duration::from_secs(1))
+        );
+        assert_eq!(migration.connect_timeout, std::time::Duration::from_secs(7));
+        let admin = pg::connection_config(url, &config, true).unwrap();
+        assert_eq!(admin.statement_timeout, None);
+        assert_eq!(admin.connect_timeout, std::time::Duration::from_secs(7));
+    }
+
+    /// Auto-cleanup on drop is bounded by its own short timeout, not
+    /// `timeout_seconds`: a server that never answers does not hold `Drop`.
+    #[cfg(feature = "postgres")]
+    #[test]
+    fn auto_cleanup_on_drop_is_bounded() {
+        // Accepts TCP connections (the kernel completes the handshake) but
+        // never answers the startup message.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = silent.local_addr().unwrap().port();
+        let mut shadow = ShadowDatabase::new(ShadowConfig::new(format!(
+            "postgres://prax:prax@127.0.0.1:{port}/postgres"
+        )));
+        assert_eq!(shadow.config.timeout_seconds, 300);
+        shadow.state = ShadowState::Ready;
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            drop(shadow);
+            let _ = done.send(());
+        });
+        let waited =
+            finished.recv_timeout(DROP_CLEANUP_TIMEOUT + std::time::Duration::from_secs(5));
+        assert!(
+            waited.is_ok(),
+            "Drop must give up after DROP_CLEANUP_TIMEOUT"
+        );
+        drop(silent);
     }
 
     #[test]
@@ -668,6 +1385,7 @@ mod tests {
         assert!(shadow.applied_migrations().is_empty());
     }
 
+    #[cfg(not(feature = "postgres"))]
     #[tokio::test]
     async fn test_shadow_database_lifecycle() {
         let config = ShadowConfig::new("postgresql://localhost");
@@ -686,6 +1404,10 @@ mod tests {
             up_sql: String::new(),
             down_sql: String::new(),
             checksum: String::new(),
+            steps: Vec::new(),
+            baseline: false,
+            snapshot: None,
+            has_manifest: false,
         };
         let err = shadow.apply_migration(&migration).await.unwrap_err();
         assert!(matches!(err, MigrationError::ExecutionUnavailable(_)));
@@ -700,6 +1422,85 @@ mod tests {
         let err = manager.cleanup_all().await.unwrap_err();
         assert!(matches!(err, MigrationError::ExecutionUnavailable(_)));
         assert_eq!(manager.active_shadows().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn key_value_base_is_refused() {
+        let config = ShadowConfig::new("host=localhost dbname=app user=me");
+        let err = config.validate_base_url().unwrap_err();
+        assert!(
+            matches!(&err, MigrationError::ShadowDatabaseError(m) if m.contains("key=value")),
+            "{err:?}"
+        );
+        assert!(
+            ShadowConfig::new("postgres://me@localhost/app")
+                .validate_base_url()
+                .is_ok()
+        );
+        #[cfg(feature = "postgres")]
+        {
+            let mut shadow = ShadowDatabase::new(config.clone());
+            let err = shadow.create().await.unwrap_err();
+            assert!(
+                matches!(&err, MigrationError::ShadowDatabaseError(m) if m.contains("key=value")),
+                "{err:?}"
+            );
+            assert_eq!(shadow.state(), ShadowState::NotCreated);
+            let err = ShadowDatabaseManager::new(config)
+                .cleanup_all()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&err, MigrationError::ShadowDatabaseError(m) if m.contains("key=value")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn unsafe_prefix_is_refused_before_connecting() {
+        // An empty prefix would make `cleanup_all` match every database.
+        for prefix in ["", "x\"; DROP DATABASE y; --", "a%"] {
+            let config = ShadowConfig::new("postgresql://localhost/admin").with_prefix(prefix);
+            let mut shadow = ShadowDatabase::new(config.clone());
+            let err = shadow.create().await.unwrap_err();
+            assert!(matches!(err, MigrationError::ShadowDatabaseError(m) if m.contains("prefix")));
+            assert_eq!(shadow.state(), ShadowState::NotCreated);
+
+            let mut manager = ShadowDatabaseManager::new(config);
+            let err = manager.cleanup_all().await.unwrap_err();
+            assert!(matches!(err, MigrationError::ShadowDatabaseError(m) if m.contains("prefix")));
+        }
+    }
+
+    #[cfg(feature = "postgres")]
+    #[tokio::test]
+    async fn apply_requires_a_created_shadow() {
+        let mut shadow = ShadowDatabase::new(ShadowConfig::new("postgresql://localhost/admin"));
+        let migration = MigrationFile::new(
+            "20240101000000_test",
+            "test",
+            crate::sql::MigrationSql {
+                up: "SELECT 1".to_string(),
+                down: String::new(),
+                warnings: Vec::new(),
+                irreversible: Vec::new(),
+            },
+        );
+        let err = shadow.apply_migration(&migration).await.unwrap_err();
+        assert!(matches!(err, MigrationError::ShadowDatabaseError(_)));
+    }
+
+    #[test]
+    fn test_shadow_url_keeps_query_and_handles_missing_database() {
+        let config = ShadowConfig::new("postgres://u:p@h:5432/admin?sslmode=require");
+        assert_eq!(
+            config.shadow_url("s"),
+            "postgres://u:p@h:5432/s?sslmode=require"
+        );
+        let config = ShadowConfig::new("postgresql://localhost");
+        assert_eq!(config.shadow_url("s"), "postgresql://localhost/s");
     }
 
     #[test]
@@ -719,6 +1520,7 @@ mod tests {
         let sql = shadow.drop_sql();
 
         assert!(sql.starts_with("DROP DATABASE IF EXISTS"));
+        assert!(sql.ends_with("WITH (FORCE)"));
         assert!(sql.contains(&shadow.name().to_string()));
     }
 
@@ -734,6 +1536,44 @@ mod tests {
         assert!(manager.is_shadow_database(shadow1.name()));
         assert!(manager.is_shadow_database(shadow2.name()));
         assert!(!manager.is_shadow_database("regular_db"));
+    }
+
+    #[test]
+    fn shadow_names_need_the_generated_shape() {
+        let config = ShadowConfig::new("postgresql://localhost").with_prefix("app");
+        let generated = config.generate_name();
+        let manager = ShadowDatabaseManager::new(config);
+        assert!(manager.is_shadow_database(&generated), "{generated}");
+        assert!(manager.is_shadow_database("app19b2c3d4e5f_a1b2c3d4"));
+        // The prefix alone is not enough.
+        for lookalike in [
+            "app",
+            "app_production",
+            "appproduction",
+            "app19b2c3d4e5f",
+            "app19b2c3d4e5f_",
+            "app_19b2c3d4e5f_a1",
+            "app19b2c3d4e5f_a1_b2",
+            "app19B2C3_a1",
+            "app19b2c3_a1x",
+            "xapp19b2c3_a1",
+            "app19b2c3d4e5f_a1b2c3",
+            "app19b2c3d4e5_a1b2c3d4",
+            "app19b2c3d4e5f0_a1b2c3d4",
+        ] {
+            assert!(!manager.is_shadow_database(lookalike), "{lookalike}");
+        }
+    }
+
+    #[test]
+    fn shadow_names_reject_hex_lookalikes_under_an_underscore_prefix() {
+        let config = ShadowConfig::new("postgresql://localhost").with_prefix("app_");
+        let generated = config.generate_name();
+        let manager = ShadowDatabaseManager::new(config);
+        assert!(manager.is_shadow_database(&generated), "{generated}");
+        for lookalike in ["app_dead_beef", "app_cafe_1", "app_beef_cafe", "app_0_0"] {
+            assert!(!manager.is_shadow_database(lookalike), "{lookalike}");
+        }
     }
 
     #[test]
@@ -834,7 +1674,7 @@ mod tests {
         let sigs = model_index_signatures(model);
 
         assert_eq!(sigs.len(), 1);
-        let sig = sigs.iter().next().unwrap();
+        let sig = sigs.first().unwrap();
         assert_eq!(sig.name, "idx_User_email_address");
         assert_eq!(sig.fields, vec!["email_address".to_string()]);
     }

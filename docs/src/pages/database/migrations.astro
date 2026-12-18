@@ -2,43 +2,172 @@
 import DocsLayout from '../../layouts/DocsLayout.astro';
 import CodeBlock from '../../components/CodeBlock.astro';
 
-const devWorkflow = `# Generate a new migration from schema changes (does NOT apply it)
+const devWorkflow = `# Generate a migration from schema changes and apply it (PostgreSQL)
+prax migrate dev --name add_user_roles
+
+# Only generate the migration, do not apply it
 prax migrate dev --name add_user_roles --create-only
 
 # This writes:
-#   prax/migrations/<timestamp>_add_user_roles/migration.sql
-
-# Apply the SQL with an external tool, e.g.:
-psql "$DATABASE_URL" -f prax/migrations/<timestamp>_add_user_roles/migration.sql
-# (or: mysql ... / sqlite3 ...)
+#   prax/migrations/<timestamp>_add_user_roles/up.sql
+#   prax/migrations/<timestamp>_add_user_roles/down.sql
+#
+# down.sql undoes up.sql statement by statement, in reverse order (an added
+# column is dropped, an added index or foreign key is dropped, a dropped or
+# renamed index is restored from the database's definition (a UNIQUE
+# constraint as a constraint), a dropped foreign key is added back, a renamed
+# one renamed back, new tables and enum types are dropped last, never with
+# CASCADE). Foreign keys are compared on their whole definition (columns,
+# referenced table and columns, onDelete/onUpdate): one that changes is
+# dropped and added again, and one with the same definition under another
+# name (a raw-SQL <table>_<column>_fkey) is renamed. The primary key is
+# compared too (its columns, and its name: <table>_pkey, or map: on @id or
+# @@id): one that moves is dropped and added (an @id column is always NOT
+# NULL), the foreign keys referencing its old columns dropped first and added
+# again after; one renamed is renamed. PostgreSQL keeps at most 63 bytes of a
+# name: a derived name (a table, column, enum, index, unique, foreign key or
+# primary key name prax derives) is compared and created as PostgreSQL cuts
+# it, and an explicit one (@@map, @map, map: or name:) over 63 bytes is a
+# schema error (exit code 3) naming it and its length. Foreign keys
+# are added after every table, column and unique the migration creates, so
+# a new table can reference a unique added in the same migration. Dropping
+# an index, a unique or a foreign key loses no data, so it needs no
+# --allow-destructive; what a held-back drop still needs (the unique a kept
+# table's foreign key references) is held back with it. When any statement cannot
+# be undone (a dropped table or column, a column type change other than
+# widening an integer, an added enum value, ...) no down.sql is written: dev
+# warns "No down.sql written" and names those statements, and rollback
+# refuses the migration. Widening an integer column (SMALLINT -> INTEGER ->
+# BIGINT) is undone by narrowing it back, which fails, rather than loses a
+# value, when one no longer fits; the views recreated around it (only it
+# reaching them) are recreated around the change back too.
 
 # Regenerate the Prax client (never done automatically)
-prax generate
+prax generate`;
 
-# WARNING: without --create-only, "prax migrate dev" fails at the apply
-# step with "not yet implemented" and exits non-zero.`;
-
-const prodWorkflow = `# Check migration status (file-based)
+const prodWorkflow = `# Show applied and pending migrations (exits non-zero when an applied
+# migration's file changed since it was applied, which deploy refuses, or
+# when a migration is partly applied)
 prax migrate status
 
-# WARNING: "prax migrate deploy" is not yet implemented — it fails with
-# "not yet implemented" for any pending migration.
+# Apply every pending migration (under an advisory lock)
+prax migrate deploy
 
-# Instead, apply each pending migration's SQL with an external tool:
-psql "$DATABASE_URL" -f prax/migrations/<timestamp>_add_user_roles/migration.sql`;
+# Show what would be applied, without changing anything
+prax migrate deploy --dry-run
+
+# Roll back the last applied migration (runs its down.sql)
+prax migrate rollback --reason "bad index" --user joseph
+
+# Roll back until a migration is the last applied one
+# (<id> is the directory name, which always names that directory, or its
+# timestamp; a timestamp that a Rename resolution makes ambiguous is refused)
+prax migrate rollback --to <id>
+
+# Record that a migration was applied / rolled back by hand
+prax migrate resolve <id> --applied
+prax migrate resolve <id> --rolled-back
+
+# Accept an applied migration whose file changed (deploy fails with a
+# checksum mismatch until then); --reason is recorded with any resolve
+prax migrate resolve <id> --checksum --reason "reformatted comments"
+
+# Print the event log, optionally for one migration
+prax migrate history --migration <id>
+
+# Drop and recreate the [migrate].schema schema (the one holding the event
+# log), then deploy, under the advisory lock (local databases only)
+prax migrate reset
+prax migrate reset --force-remote   # allow a database that is not local`;
+
+const migrateConfig = `# prax.toml - every [migrate] field is optional
+[migrate]
+schema = "public"              # event log schema; default: [migrations].schema, then "public"
+lock_key = 42424242            # advisory lock key (i64)
+lock_timeout_ms = 5000         # per-statement lock_timeout, 1..=2147483647
+                               # (env PRAX_MIGRATE_LOCK_TIMEOUT_MS overrides)
+lock_retries = 9               # retries after a lock timeout
+                               # (env PRAX_MIGRATE_LOCK_RETRIES overrides)
+lock_backoff_ms = 4000         # pause between retries
+
+# Take over a legacy tracking table on the first deploy
+[migrate.adopt]
+legacy_table = "_prax_migrations"
+key_column = "filename"
+rename_to = "_prax_migrations_legacy"
+expected_entries_file = "prax/legacy_migrations.txt"  # one entry per line
+baseline = "20261216000000_baseline"                  # id or directory name; its
+                                                      # migration.toml needs baseline = true
+legacy_objects = [{ trigger = "users_credential_epoch", table = "users" }]`;
+
+const removedExample = `# prax/migrations/resolutions.toml (written by \`prax migrate resolve <id> --removed\`)
+[resolutions.20240101000000]
+migration_id = "20240101000000"
+action = { type = "removed" }
+reason = "squashed into 20260301000000_baseline"
+created_at = "2026-03-01T00:00:00Z"`;
 
 const migrationFiles = `prax/
 ├── schema.prax          # Your schema definition
 └── migrations/          # Migration directory
     ├── 20240101_init/
-    │   └── migration.sql
+    │   └── up.sql
     ├── 20240115_add_posts/
-    │   └── migration.sql
+    │   └── up.sql
     └── 20240201_add_user_roles/
-        └── migration.sql
+        └── up.sql
 
-# Each migration.sql contains the raw SQL
-# that was generated from your schema changes`;
+# Each up.sql contains the raw SQL
+# that was generated from your schema changes.
+# A down.sql, when present, is run by \`prax migrate rollback\`.
+# Directories from older versions that hold a migration.sql
+# instead of up.sql are still read.`;
+
+const manifestExample = `# prax/migrations/20260301000000_backfill_emails/migration.toml
+# Every key is optional except [[steps]]; unknown keys are errors.
+
+baseline = false              # true only for the [migrate.adopt] baseline
+snapshot = "schema.json"      # optional schema snapshot (JSON) in this directory
+
+# Steps run in order; each needs exactly one of sql, rust or drop_legacy.
+[[steps]]
+sql = "schema.sql"            # a SQL file in this directory (no ../ paths)
+
+[[steps]]
+rust = "backfill_emails"      # a Rust data step registered with
+                              # PgMigratorBuilder::data_step (the CLI cannot run it)
+
+[[steps]]
+sql = "index.sql"
+transactional = false         # default true; false runs the step outside a
+                              # transaction (CREATE INDEX CONCURRENTLY) and
+                              # never retries it
+
+[[steps]]
+drop_legacy = [               # drop objects the legacy tool left behind
+  { trigger = "users_audit", table = "users" },          # schema = "..." optional
+  { function = "audit_fn", args = "integer, text" },     # schema = "..." optional
+]`;
+
+const adoptExample = `# prax.toml
+[migrate.adopt]
+legacy_table = "schema_migrations"
+key_column = "version"
+expected_entries_file = "prax/legacy_migrations.txt"
+baseline = "20260101000000_baseline"
+
+# prax/legacy_migrations.txt: the legacy table's keys, one per line
+001_init.sql
+002_users.sql
+
+# prax/migrations/20260101000000_baseline/migration.toml
+baseline = true
+
+[[steps]]
+sql = "up.sql"
+
+# prax/migrations/20260101000000_baseline/up.sql: the schema the legacy tool
+# built (used for new databases; on the adopted one it is recorded, not run)`;
 ---
 
 <DocsLayout title="Migrations - Prax ORM">
@@ -52,22 +181,36 @@ const migrationFiles = `prax/
 
     <div class="space-y-12">
       <div class="p-4 bg-amber-500/10 border border-amber-500/20 rounded-lg">
-        <h4 class="font-medium mb-2">⚠️ v0.11: the CLI does not execute migrations yet</h4>
+        <h4 class="font-medium mb-2">Migrations run on PostgreSQL only</h4>
         <p class="text-sm text-muted mb-2">
-          <code>prax migrate dev</code> (without <code>--create-only</code>),
-          <code>prax migrate deploy</code>, and <code>prax migrate reset</code> fail loudly with
-          "not yet implemented" and a non-zero exit code — no changes are made to the database.
+          <code>prax migrate deploy</code>, <code>resolve</code>, <code>history</code>,
+          <code>rollback</code>, <code>reset</code> and the apply step of
+          <code>prax migrate dev</code> need a PostgreSQL provider; for MySQL, SQLite and SQL Server
+          they fail with an error. <code>prax migrate status</code> reads the event log on
+          PostgreSQL and is file-based (it lists the migration directories) on the other providers.
+          A prax built without the <code>postgres</code> feature tells a PostgreSQL project to
+          rebuild with <code>--features postgres</code>.
+          Generate the SQL with <code>prax migrate dev --create-only</code> and apply it with your
+          database tool.
         </p>
         <p class="text-sm text-muted">
-          The current workflow is: generate SQL with
-          <code>prax migrate dev --name &lt;name&gt; --create-only</code>, apply it with an external
-          tool (psql, mysql, sqlite3), then run <code>prax generate</code>.
+          A migration with a Rust data step (<code>rust = "name"</code> in
+          <code>migration.toml</code>) cannot be run by the CLI: <code>deploy</code> fails and tells
+          you to apply it from your application with <code>PgMigrator</code>, which registers the
+          step.
         </p>
       </div>
 
       <section>
         <h2 class="text-2xl font-semibold mb-4">Development Workflow</h2>
         <CodeBlock code={devWorkflow} lang="bash" />
+        <p class="text-muted mt-4">
+          Implicit many-to-many relations (<code>Post.tags Tag[]</code> with
+          <code>Tag.posts Post[]</code> and no foreign key) are not supported yet: no join table is
+          generated and the client cannot load them. <code>migrate dev</code> warns about each one
+          (and about any list relation whose target has no field pointing back) and shows the
+          explicit join model to write instead.
+        </p>
       </section>
 
       <section>
@@ -76,8 +219,229 @@ const migrationFiles = `prax/
       </section>
 
       <section>
+        <h2 class="text-2xl font-semibold mb-4">Configuration</h2>
+        <p class="text-muted mb-4">
+          <code>[migrate].schema</code> is the schema holding the <code>_prax_migrations</code>
+          event log, and nothing else: migration SQL runs under the connection's
+          <code>search_path</code> (from the URL's <code>options</code>, the role or the database),
+          so unqualified objects land wherever that points. Qualify names in your migrations, or
+          set the search path, to put them in the same schema.
+        </p>
+        <p class="text-muted mb-4">
+          <code>prax migrate dev</code> compares your schema with the tables of
+          <code>[migrate].schema</code> (<code>public</code> by default) and writes unqualified DDL,
+          so point the connection's <code>search_path</code> at that schema too (for example
+          <code>?options=-csearch_path%3Dapp</code> in the URL) when it is not <code>public</code>.
+          The event log and the table <code>[migrate.adopt]</code> renames a legacy tracking table
+          to (<code>rename_to</code>, default <code>_prax_migrations_legacy</code>) are never part
+          of the comparison, so <code>dev</code> never proposes to drop them.
+        </p>
+        <p class="text-muted mb-4">
+          Everything else in <code>[migrate].schema</code> is compared, views and materialized
+          views included (but what an extension created there, such as
+          <code>pg_stat_statements</code>'s views). A table or view made by hand that the schema
+          does not declare is one <code>dev</code> would drop, and dropping needs
+          <code>--allow-destructive</code>: until you declare it (<code>prax db pull
+          --include-views --include-materialized-views</code> writes the declaration) or rerun with
+          <code>--allow-destructive</code>, <code>dev</code> lists the drop as skipped and exits
+          non-zero (exit code 5) when nothing else changed (other changes are applied, the drop
+          listed as skipped). What the kept object stands in the way of is held back with it,
+          listed as skipped too: a column type change of a column a kept view reads, or the
+          recreation of a view it reads. So is the recreation of a declared view that only a
+          change held back reaches (it reads the column whose type change is held back), so
+          <code>dev</code> writes nothing until you decide, run after run.
+        </p>
+        <p class="text-muted mb-4">
+          A view is recreated (dropped and created again from the schema) when its SQL changes,
+          when it was changed by hand since <code>dev</code> created it, or when a change reaches
+          it: a column it reads is retyped or dropped, a table it reads dropped, an enum it uses,
+          or a column of which it reads, recreated (a value removed from it), or a view it reads recreated. What reads what comes from the database (<code>pg_depend</code>), so a
+          view reading a table but not the changed column is left alone; a view reading a whole
+          row (<code>row_to_json(p)</code>), which PostgreSQL records no column for, counts as
+          reading every column of the table. Views are dropped
+          without <code>CASCADE</code>, readers first. A declared view whose unchanged SQL reads a
+          column or table the schema drops is refused before anything is written: change its
+          <code>&#64;&#64;sql</code>, or keep the column.
+        </p>
+        <p class="text-muted mb-4">
+          A view recreated keeps what was set on it in the database: its privileges (column
+          privileges too), owner, options (<code>security_barrier</code>,
+          <code>security_invoker</code>, <code>check_option</code>, a materialized view's storage
+          parameters and statistics targets), comments, column defaults, rules and triggers
+          (<code>INSTEAD OF</code>); what the schema's default privileges
+          (<code>ALTER DEFAULT PRIVILEGES</code>) would grant on the new view is revoked, so a
+          recreation never widens who can read it. The migration
+          captures them, in a temporary table dropped at commit, before it drops any view,
+          and sets them again once the view (and its indexes) is created, so it keeps each
+          database's own when deployed elsewhere; the migration says so in a comment. Grants are
+          made again by the view's owner (a grant someone else made names the owner as its
+          grantor afterwards), and a view owned by another role needs that role to have
+          <code>CREATE</code> on the schema, as any change of owner does, unless a superuser
+          migrates; an option, rule or trigger that no longer applies (the view became a
+          materialized one) and the comment or privileges of a column the view no longer has are
+          left out, while one that no longer fits (a rule using a column the view no longer has)
+          fails the migration, naming the view.
+        </p>
+        <p class="text-muted mb-4">
+          A materialized view that held data is filled again inside the migration's
+          transaction: its query runs in full while the migration holds its locks on the tables
+          it changes (a type change locks its table <code>ACCESS EXCLUSIVE</code>), so recreating
+          a large materialized view keeps those tables locked for as long as the query takes.
+          Plan such a change for a quiet time, or change the view's SQL so a smaller one is
+          recreated. One that held no data (<code>WITH NO DATA</code>) stays empty. One that held data but
+          reads another left without any cannot be filled: the migration fails, naming it, until
+          that other one is refreshed.
+        </p>
+        <p class="text-muted mb-4">
+          Whether a view's SQL changed is decided on PostgreSQL's definitions: the schema's,
+          rendered through a temporary view, against the database's
+          (<code>pg_get_viewdef</code>). <code>dev</code> also records the SQL in the view's comment,
+          after any comment text of yours, but only as a cache: when that record is missing or out
+          of date (you ran <code>COMMENT ON VIEW</code>, or a major PostgreSQL upgrade prints the
+          definition differently) and the definitions match, <code>dev</code> writes a migration
+          that only records it again, and the view stays in place.
+        </p>
+        <p class="text-muted mb-4">
+          SQL expressions (column defaults, partial index predicates, views) are compared in
+          PostgreSQL's own form: <code>dev</code> renders the schema's through the database in a
+          transaction it rolls back, resolving unqualified names in <code>[migrate].schema</code>
+          first. That transaction waits at most 5 seconds for a lock (a table locked by another
+          session) and runs no statement longer than 10 seconds; past that, <code>dev</code> warns
+          and compares the expressions as written.
+          Reading the database itself (over which <code>dev</code> and <code>diff</code> compare,
+          and which <code>prax db pull</code> renders) waits at most 10 seconds for a lock on a table: past that the command fails, naming
+          the locked table, having written nothing.
+        </p>
+        <p class="text-muted mb-4">
+          When the migration <code>dev</code> just generated fails to apply (a cast the data
+          rejects, say), <code>dev</code> removes that migration's directory, and only that one,
+          and prints its SQL with the error, so the next <code>dev</code> generates it afresh; the
+          failure stays in the event log without counting as an applied migration. A migration
+          one of whose steps was applied before the failure is kept.
+        </p>
+        <p class="text-muted mb-4">
+          <code>reset</code> drops <code>[migrate].schema</code> (with CASCADE, so the event log and
+          every object, extension and grant in it go too), recreates it and redeploys, holding the
+          advisory lock throughout. Objects migrations created in other schemas are not dropped. It
+          refuses a database that is not on localhost, 127.0.0.1, ::1 or a unix socket unless you
+          pass <code>--force-remote</code>.
+        </p>
+        <p class="text-muted mb-4">
+          The environment variables <code>PRAX_MIGRATE_LOCK_TIMEOUT_MS</code> and
+          <code>PRAX_MIGRATE_LOCK_RETRIES</code> override <code>lock_timeout_ms</code> and
+          <code>lock_retries</code> (an invalid value is ignored with a warning). A
+          <code>resolutions.toml</code> in the migrations directory is honoured by every command
+          (skip, baseline, rename, accept-checksum, force-apply and removed entries). A force-apply entry
+          re-runs a changed applied migration from its first step; if that re-run fails part-way,
+          the next deploy resumes after the steps it completed. A rename entry's
+          <code>migration_id</code> is the id the history records the migration under; its
+          <code>from_id</code> is the id of the migration's directory on disk.
+        </p>
+        <CodeBlock code={migrateConfig} lang="toml" />
+      </section>
+
+      <section>
         <h2 class="text-2xl font-semibold mb-4">Migration Files</h2>
         <CodeBlock code={migrationFiles} lang="text" />
+      </section>
+
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Multi-step migrations: <code>migration.toml</code></h2>
+        <p class="text-muted mb-4">
+          A migration directory may hold a <code>migration.toml</code> manifest. Without one, the
+          migration is its <code>up.sql</code>, run in one transaction. With one, the manifest's
+          <code>[[steps]]</code> are the migration (<code>up.sql</code> is read only if a step
+          names it); <code>down.sql</code> is still what rollback runs. Each completed step is
+          recorded, so an interrupted migration resumes at its first incomplete step (refused if a
+          completed step changed). The checksum covers the manifest and every SQL step.
+        </p>
+        <p class="text-muted mb-4">
+          A migration whose run failed at a step after its first is <strong>partly applied</strong>:
+          the steps before the failed one stay committed. <code>prax migrate deploy</code> (and
+          <code>prax migrate dev</code>, which applies pending migrations first) fails saying so,
+          with exit code 5 (and applies nothing while its directory is gone, since it cannot
+          finish it);
+          <code>prax migrate status</code> lists it as <code>◐ Partly applied (step N of M
+          failed)</code> (on a row of its own when its directory is gone) and exits 5; and
+          <code>prax migrate rollback</code> refuses to run, since it would undo an earlier
+          migration underneath it. Recover it in one of two ways:
+        </p>
+        <ul class="list-disc pl-6 text-muted mb-4 space-y-1">
+          <li>fix the failing step and run <code>prax migrate deploy</code>: it resumes at that
+            step and finishes the migration;</li>
+          <li>revert the steps it applied by hand and run <code>prax migrate resolve
+            &lt;migration&gt; --rolled-back</code> (library: <code>PgMigrator::resolve(id, false,
+            reason)</code>).</li>
+        </ul>
+        <ul class="list-disc pl-6 text-muted mb-4 space-y-1">
+          <li><code>baseline</code> (default <code>false</code>): marks the migration
+            <code>[migrate.adopt].baseline</code> names. Adoption refuses a baseline without it.</li>
+          <li><code>snapshot</code>: a JSON schema snapshot file in the directory.</li>
+          <li><code>[[steps]]</code> (at least one), each with exactly one of <code>sql</code> (a
+            file in the directory), <code>rust</code> (a registered data step) or
+            <code>drop_legacy</code> (triggers and functions to drop), plus
+            <code>transactional</code> (default <code>true</code>). A transactional SQL step may
+            not contain top-level <code>BEGIN</code>/<code>COMMIT</code>/<code>ROLLBACK</code>;
+            an empty SQL step (only whitespace or comments) is refused.</li>
+        </ul>
+        <CodeBlock code={manifestExample} lang="toml" />
+      </section>
+
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Squashing migrations</h2>
+        <p class="text-muted mb-4">
+          To replace old migrations with one that creates the same schema:
+        </p>
+        <ol class="list-decimal pl-6 text-muted mb-4 space-y-2">
+          <li>Deploy the old migrations to every database first.</li>
+          <li>Generate the squashed migration's DDL with
+            <code>prax migrate diff --from-empty --output up.sql</code> (the full schema, without
+            reading any database; plain <code>migrate diff</code> compares with the configured
+            database, which already has everything, so it prints nothing). Put it in a new
+            directory, and on each existing database run
+            <code>prax migrate resolve &lt;squashed&gt; --applied</code> so it is recorded without
+            running. New databases run it.</li>
+          <li>Delete the old directories. <code>status</code> then fails (exit code 5) and
+            <code>deploy</code> and <code>dev</code> warn that applied migrations have no
+            directory, but still exit 0: <code>status</code> is the check a pipeline should
+            gate on.</li>
+          <li>For each deleted migration, run <code>prax migrate resolve &lt;id&gt; --removed
+            --reason "squashed"</code> once, against a database that applied it. This adds a
+            <code>removed</code> entry to <code>resolutions.toml</code>. Commit that file: with it,
+            <code>status</code> exits 0 and <code>deploy</code> stops warning. A removed migration
+            cannot be rolled back.</li>
+        </ol>
+        <CodeBlock code={removedExample} lang="toml" />
+      </section>
+
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Upgrading a prax V1 migration table</h2>
+        <p class="text-muted mb-4">
+          Older prax versions kept a <code>_prax_migrations</code> table with a boolean
+          <code>rolled_back</code> column. Nothing upgrades it automatically:
+          <code>prax migrate status</code>, <code>deploy</code> and <code>dev</code> refuse it, and
+          <code>[migrate.adopt]</code> cannot take it over. The error prints the SQL to run once,
+          for your schema. Back up the database first, then run that SQL (for example with
+          <code>psql</code>). In one transaction it renames the table to
+          <code>_prax_migrations_v1_backup</code>, creates the event log, and records each
+          migration the V1 table lists as applied. Afterwards <code>prax migrate status</code>
+          lists those migrations as applied, and <code>prax migrate deploy</code> applies only
+          newer ones. Drop the backup table when you no longer need it. Library users get the same
+          SQL from <code>Bootstrap::upgrade_sql(schema, "_prax_migrations", "_prax_migrations")</code>.
+        </p>
+      </section>
+
+      <section>
+        <h2 class="text-2xl font-semibold mb-4">Adopting a legacy tracking table</h2>
+        <p class="text-muted mb-4">
+          <code>[migrate.adopt]</code> lets the first <code>prax migrate deploy</code> take over
+          another tool's tracking table: it checks the table holds exactly the entries in
+          <code>expected_entries_file</code>, renames it to <code>rename_to</code>, and records the
+          baseline migration as adopted without running it. The baseline must be the first
+          migration and its <code>migration.toml</code> must say <code>baseline = true</code>; if it
+          does not, deploy refuses and prints the exact manifest to write.
+        </p>
+        <CodeBlock code={adoptExample} lang="toml" />
       </section>
 
       <section>
@@ -93,23 +457,39 @@ const migrationFiles = `prax/
             <tbody class="text-muted">
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate dev</code></td>
-                <td class="py-3 px-4">Generate a migration file from schema changes — in v0.11 only with <code>--create-only</code>; without it the apply step fails "not yet implemented"</td>
+                <td class="py-3 px-4">Generate a migration from schema changes and apply it (PostgreSQL). Pending migrations are applied first, so the new one does not repeat them; <code>--create-only</code> only generates it, and refuses while migrations are pending (run <code>prax migrate deploy</code> first)</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate deploy</code></td>
-                <td class="py-3 px-4">Not yet implemented — fails for any pending migration; apply the generated SQL externally</td>
-              </tr>
-              <tr class="border-b border-border">
-                <td class="py-3 px-4"><code class="text-primary-400">prax migrate reset</code></td>
-                <td class="py-3 px-4">Not yet implemented — always errors without making changes</td>
+                <td class="py-3 px-4">Apply pending migrations; <code>--dry-run</code> shows what would run. Rust data steps must be applied from the application. An applied migration whose directory is missing only draws a warning: deploy still exits 0 (<code>status</code> exits 5 for it, so gate on <code>status</code>)</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate status</code></td>
-                <td class="py-3 px-4">Show migration status (file-based)</td>
+                <td class="py-3 px-4">Applied and pending migrations sorted by id, from the event log (PostgreSQL); an applied migration whose file changed is marked, with the <code>resolve --checksum</code> command to accept it, and makes <code>status</code> exit non-zero (pending migrations do not), as does a partly applied migration, listed as <code>◐ Partly applied (step N of M failed)</code> (see Multi-step migrations). Before a legacy tracking table is adopted (<code>[migrate.adopt]</code>), the baseline is listed as <code>Adopt pending (baseline)</code>: the next <code>deploy</code> records it as applied without running it</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">prax migrate resolve</code></td>
+                <td class="py-3 px-4">Mark a migration applied (<code>--applied</code>) or rolled back (<code>--rolled-back</code>) without running it, accept a changed migration's checksum (<code>--checksum</code>), or acknowledge that an applied migration's directory was removed on purpose (<code>--removed</code>, see Squashing migrations); records <code>--reason</code></td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">prax migrate history</code></td>
+                <td class="py-3 px-4">Print the migration event log, optionally for one migration (<code>--migration</code>)</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">prax migrate rollback</code></td>
+                <td class="py-3 px-4">Roll back the last applied migration, or all newer than <code>--to</code>; records <code>--reason</code> and <code>--user</code>. Refuses a migration changed since it was applied until the change is accepted (<code>resolve --checksum</code>), and refuses to run at all while a migration is partly applied. Stops at a migration without a <code>down.sql</code>; for an <code>_enum_values</code> migration it says why (PostgreSQL cannot drop an enum value): leave it applied, or start over locally with <code>reset</code></td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">prax migrate reset</code></td>
+                <td class="py-3 px-4">Drop and recreate <code>[migrate].schema</code> (the event log's schema), then deploy, under the advisory lock; local databases only unless <code>--force-remote</code>. A table in the schema another session keeps locked fails it after <code>lock_timeout_ms</code> and <code>lock_retries</code>, dropping nothing</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">prax db push</code></td>
+                <td class="py-3 px-4">Not yet available: it exits with an error. Use <code>prax migrate dev</code>, which records the change as a migration</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate diff</code></td>
-                <td class="py-3 px-4">Print PostgreSQL-flavored DDL for the full schema (not a diff against live database state)</td>
+                <td class="py-3 px-4">Print the DDL that would bring the configured database to the schema (introspected, as <code>dev</code> compares; full DDL when no URL is configured). Writes nothing; <code>--output &lt;file&gt;</code> saves it. <code>--from-empty</code> prints the schema's full DDL without connecting; <code>--allow-destructive</code> includes drops</td>
               </tr>
             </tbody>
           </table>

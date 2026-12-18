@@ -345,7 +345,7 @@ pub use data::{
 pub use introspection::{
     CheckConstraint, ColumnInfo, DatabaseSchema, EnumInfo, ForeignKeyInfo, IndexColumn, IndexInfo,
     NormalizedType, ReferentialAction, SequenceInfo, TableInfo, UniqueConstraint, ViewInfo,
-    generate_prax_schema, normalize_type,
+    generate_prax_schema, normalize_type, postgres_column_type,
 };
 
 // Re-export tenant types

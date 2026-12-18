@@ -23,7 +23,7 @@
 #[allow(unused_imports)]
 use prax_cli::commands::introspect::{IntrospectionOptions, introspect_database};
 #[allow(unused_imports)]
-use prax_cli::commands::schema_from_db::schema_from_database;
+use prax_cli::commands::schema_from_db::{postgres_schema_from_database, schema_from_database};
 #[allow(unused_imports)]
 use prax_migrate::{IntrospectionConfig, SchemaDiffer};
 
@@ -140,7 +140,8 @@ mod postgres {
         let db = introspect_database("postgres", &url, &opts)
             .await
             .expect("introspect");
-        let source = schema_from_database(&db, IntrospectionConfig::default())
+        // As `migrate dev` maps a PostgreSQL source.
+        let source = postgres_schema_from_database(&db, IntrospectionConfig::default())
             .expect("map")
             .schema;
 
@@ -172,6 +173,7 @@ mod postgres {
         assert_eq!(delta.alter_models.len(), 1, "one altered model");
         assert_eq!(delta.alter_models[0].add_fields.len(), 1);
         assert_eq!(delta.alter_models[0].add_fields[0].column_name, "bio");
+        exec(&url, "DROP TABLE IF EXISTS pg_rt_posts, pg_rt_users;").await;
     }
 }
 

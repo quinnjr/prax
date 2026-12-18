@@ -1,10 +1,12 @@
 //! Schema diffing for generating migrations.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use prax_schema::Schema;
 use prax_schema::ast::{Field, FieldType, GeneratedAttribute, IndexType, Model, VectorOps, View};
 
+use crate::canonical::{CanonicalForms, CanonicalKind, CanonicalRequest};
+use crate::dialect::SqlBackend;
 use crate::error::{MigrateResult, MigrationError};
 use crate::procedure::{
     ProcedureDefinition, ProcedureDiff, ProcedureDiffer, ProcedureLanguage, Volatility,
@@ -38,15 +40,36 @@ pub struct SchemaDiff {
     pub drop_views: Vec<String>,
     /// Views to alter (recreate with new definition).
     pub alter_views: Vec<ViewDiff>,
+    /// Existing views whose definition is the schema's though the SQL
+    /// differs as written (prax's record of it, in the view's comment, is
+    /// missing or stale, or the schema's SQL was reworded): only their
+    /// comment is written again (its text kept, then the record).
+    pub record_views: Vec<ViewDiff>,
     /// Indexes to create.
     pub create_indexes: Vec<IndexDiff>,
     /// Indexes to drop.
     pub drop_indexes: Vec<IndexDiff>,
+    /// The indexes to drop of the materialized views kept as they are: one
+    /// the schema does not declare (destructive: `migrate dev` holds it
+    /// back without `--allow-destructive`), or one it declares changed
+    /// (also in `create_indexes`). Dropped with `DROP INDEX` alone: a
+    /// materialized view has no constraints.
+    pub drop_view_indexes: Vec<IndexDiff>,
     /// Procedure changes.
     pub procedures: Option<ProcedureDiff>,
     /// TimescaleDB changes (hypertables, columnstore, retention, continuous
     /// aggregates).
     pub timescale: TimescaleDiff,
+    /// Warnings about differences the diff leaves alone, e.g. a column of a
+    /// type prax cannot change that the schema declares with another type.
+    /// [`SqlDialect::generate_migration`](crate::SqlDialect::generate_migration)
+    /// carries them into [`MigrationSql::warnings`](crate::MigrationSql::warnings).
+    pub warnings: Vec<String>,
+    /// What the database's existing views read, when known
+    /// ([`SchemaDiffer::with_view_dependencies`]): the views dropped (and
+    /// the old form of those recreated) are dropped in an order where a
+    /// view goes before the views it reads, none with `CASCADE`.
+    pub view_dependencies: Vec<ViewDependency>,
 }
 
 /// Diff for PostgreSQL extensions.
@@ -74,8 +97,10 @@ impl SchemaDiff {
             && self.create_views.is_empty()
             && self.drop_views.is_empty()
             && self.alter_views.is_empty()
+            && self.record_views.is_empty()
             && self.create_indexes.is_empty()
             && self.drop_indexes.is_empty()
+            && self.drop_view_indexes.is_empty()
             && self.procedures.as_ref().is_none_or(|p| p.is_empty())
             && self.timescale.is_empty()
     }
@@ -166,11 +191,20 @@ impl SchemaDiff {
         if !self.alter_views.is_empty() {
             parts.push(format!("Alter {} views", self.alter_views.len()));
         }
+        if !self.record_views.is_empty() {
+            parts.push(format!("Record {} views", self.record_views.len()));
+        }
         if !self.create_indexes.is_empty() {
             parts.push(format!("Create {} indexes", self.create_indexes.len()));
         }
         if !self.drop_indexes.is_empty() {
             parts.push(format!("Drop {} indexes", self.drop_indexes.len()));
+        }
+        if !self.drop_view_indexes.is_empty() {
+            parts.push(format!(
+                "Drop {} materialized view indexes",
+                self.drop_view_indexes.len()
+            ));
         }
 
         if let Some(proc_diff) = &self.procedures {
@@ -309,6 +343,10 @@ pub struct ModelDiff {
     pub fields: Vec<FieldDiff>,
     /// Primary key columns.
     pub primary_key: Vec<String>,
+    /// The primary key constraint's name when the schema names it
+    /// (`@@id(..., map: "...")` or `@id(map: "...")`); `None` leaves it to
+    /// the database (`<table>_pkey` on PostgreSQL).
+    pub primary_key_name: Option<String>,
     /// Indexes.
     pub indexes: Vec<IndexDiff>,
     /// Unique constraints.
@@ -318,7 +356,7 @@ pub struct ModelDiff {
 }
 
 /// Diff for altering a model.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ModelAlterDiff {
     /// Model name.
     pub name: String,
@@ -332,12 +370,88 @@ pub struct ModelAlterDiff {
     pub alter_fields: Vec<FieldAlterDiff>,
     /// Indexes to add.
     pub add_indexes: Vec<IndexDiff>,
-    /// Indexes to drop.
-    pub drop_indexes: Vec<String>,
+    /// Indexes to drop, as the database has them.
+    pub drop_indexes: Vec<IndexDiff>,
+    /// Indexes whose definition (method, operator class, predicate,
+    /// `NULLS NOT DISTINCT`, storage parameters) changes: dropped and
+    /// created again. Not destructive (no data is lost), and reversible.
+    pub change_indexes: Vec<IndexChange>,
+    /// Indexes the schema names differently (`map:`), with the same
+    /// definition: renamed (`ALTER INDEX ... RENAME TO`, or `RENAME
+    /// CONSTRAINT` for a UNIQUE constraint's), reversibly. `old` carries
+    /// the database's name, `new` the schema's.
+    pub rename_indexes: Vec<IndexChange>,
     /// Foreign keys to add.
     pub add_foreign_keys: Vec<ForeignKeyDiff>,
-    /// Foreign keys to drop (by constraint name).
-    pub drop_foreign_keys: Vec<String>,
+    /// Foreign keys to drop, as the database has them. Not destructive (a
+    /// foreign key holds no data): the down adds each back when its
+    /// columns and the ones it references still exist. A foreign key whose
+    /// definition changes (columns, referenced table or columns, actions)
+    /// is dropped here and added again in `add_foreign_keys`.
+    pub drop_foreign_keys: Vec<ForeignKeyDiff>,
+    /// Foreign keys the schema names differently, with the same
+    /// definition: renamed (`ALTER TABLE ... RENAME CONSTRAINT`),
+    /// reversibly. `old` carries the database's name, `new` the schema's.
+    pub rename_foreign_keys: Vec<ForeignKeyRename>,
+    /// Foreign keys (PostgreSQL) whose only change is when they are checked
+    /// ([`Deferrability`]): altered in place (`ALTER TABLE ... ALTER
+    /// CONSTRAINT`, which revalidates no rows), reversibly. `old` carries
+    /// the database's deferrability, `new` the schema's; their names match.
+    pub alter_foreign_keys: Vec<ForeignKeyRename>,
+    /// The primary key, when its columns or its name change.
+    pub primary_key: Option<PrimaryKeyChange>,
+}
+
+/// A table's primary key constraint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryKeyDiff {
+    /// Constraint name.
+    pub name: String,
+    /// Columns, in key order.
+    pub columns: Vec<String>,
+}
+
+/// A primary key that changes: `old` (the database's) is dropped and `new`
+/// (the schema's) added, unless only the name changes, which renames it.
+/// The foreign keys that reference the old key's columns (in other tables
+/// too) are dropped first and added again after.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrimaryKeyChange {
+    /// The primary key the database has, if any.
+    pub old: Option<PrimaryKeyDiff>,
+    /// The primary key the schema declares, if any.
+    pub new: Option<PrimaryKeyDiff>,
+}
+
+impl PrimaryKeyChange {
+    /// Whether only the name changes (same columns): a rename.
+    #[must_use]
+    pub fn is_rename(&self) -> bool {
+        match (&self.old, &self.new) {
+            (Some(old), Some(new)) => old.columns == new.columns && old.name != new.name,
+            _ => false,
+        }
+    }
+}
+
+/// A foreign key as the database has it and as the schema declares it:
+/// renamed, its definition unchanged (`rename_foreign_keys`), or under its
+/// name with another deferrability (`alter_foreign_keys`).
+#[derive(Debug, Clone)]
+pub struct ForeignKeyRename {
+    /// The foreign key as the database has it.
+    pub old: ForeignKeyDiff,
+    /// The foreign key as the schema declares it.
+    pub new: ForeignKeyDiff,
+}
+
+/// An index recreated with a new definition.
+#[derive(Debug, Clone)]
+pub struct IndexChange {
+    /// The index as the database has it.
+    pub old: IndexDiff,
+    /// The index as the schema declares it.
+    pub new: IndexDiff,
 }
 
 impl ModelAlterDiff {
@@ -349,8 +463,13 @@ impl ModelAlterDiff {
             && self.alter_fields.is_empty()
             && self.add_indexes.is_empty()
             && self.drop_indexes.is_empty()
+            && self.change_indexes.is_empty()
+            && self.rename_indexes.is_empty()
             && self.add_foreign_keys.is_empty()
             && self.drop_foreign_keys.is_empty()
+            && self.rename_foreign_keys.is_empty()
+            && self.alter_foreign_keys.is_empty()
+            && self.primary_key.is_none()
     }
 }
 
@@ -376,6 +495,81 @@ pub struct ForeignKeyDiff {
     pub on_delete: Option<String>,
     /// On update action.
     pub on_update: Option<String>,
+    /// When the constraint is checked (PostgreSQL's `DEFERRABLE`): the
+    /// relation's `deferrable:` (introspection writes the database's
+    /// there). Compared on PostgreSQL: a change alone alters the foreign
+    /// key in place (`ALTER CONSTRAINT`), and the down restores the
+    /// database's.
+    pub deferrability: Deferrability,
+}
+
+/// When a foreign key is checked: PostgreSQL's `NOT DEFERRABLE` (the
+/// default), `DEFERRABLE` (`INITIALLY IMMEDIATE`) or `DEFERRABLE INITIALLY
+/// DEFERRED`.
+///
+/// A schema declares it with `@relation(..., deferrable: Immediate)` or
+/// `deferrable: Deferred` (PostgreSQL only; the other generators ignore
+/// it), and introspection reads it back into the same argument.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Deferrability {
+    /// `NOT DEFERRABLE`: checked after each statement.
+    #[default]
+    NotDeferrable,
+    /// `DEFERRABLE INITIALLY IMMEDIATE`: checked after each statement
+    /// unless a transaction defers it (`SET CONSTRAINTS ... DEFERRED`).
+    Immediate,
+    /// `DEFERRABLE INITIALLY DEFERRED`: checked at commit.
+    Deferred,
+}
+
+impl Deferrability {
+    /// The clause PostgreSQL adds to the constraint (with a leading
+    /// space), or `""` for the default.
+    #[must_use]
+    pub fn as_sql(self) -> &'static str {
+        match self {
+            Self::NotDeferrable => "",
+            Self::Immediate => " DEFERRABLE INITIALLY IMMEDIATE",
+            Self::Deferred => " DEFERRABLE INITIALLY DEFERRED",
+        }
+    }
+
+    /// From PostgreSQL's `condeferrable` and `condeferred`.
+    #[must_use]
+    pub fn from_flags(deferrable: bool, initially_deferred: bool) -> Self {
+        match (deferrable, initially_deferred) {
+            (false, _) => Self::NotDeferrable,
+            (true, false) => Self::Immediate,
+            (true, true) => Self::Deferred,
+        }
+    }
+
+    /// The value of the `deferrable:` argument introspection writes on
+    /// the source's `@relation` (`None` for the default).
+    #[must_use]
+    pub fn as_argument(self) -> Option<&'static str> {
+        match self {
+            Self::NotDeferrable => None,
+            Self::Immediate => Some("Immediate"),
+            Self::Deferred => Some("Deferred"),
+        }
+    }
+
+    /// The deferrability `@relation(deferrable: ...)` gives.
+    fn of_relation(field: &Field) -> Self {
+        let value = field
+            .get_attribute("relation")
+            .and_then(|a| a.get_arg("deferrable"));
+        match value {
+            Some(prax_schema::ast::AttributeValue::Ident(v)) if v.as_str() == "Deferred" => {
+                Self::Deferred
+            }
+            Some(prax_schema::ast::AttributeValue::Ident(v)) if v.as_str() == "Immediate" => {
+                Self::Immediate
+            }
+            _ => Self::NotDeferrable,
+        }
+    }
 }
 
 /// Diff for a field.
@@ -438,9 +632,9 @@ pub struct FieldAlterDiff {
     /// Old default (if changed). Rendered in ANSI/Postgres form — see
     /// `render_default_sql_ansi` for the dialect-remapping contract.
     pub old_default: Option<String>,
-    /// New default (if changed). `Some(old)` → `None` means the default was
-    /// removed and requires `DROP DEFAULT`; generators that only inspect
-    /// `new_default` do not currently emit that statement.
+    /// New default (if changed). `old_default` `Some` and this `None` means
+    /// the default was removed: every generator drops it (`DROP DEFAULT`,
+    /// or on SQL Server the column's default constraint).
     pub new_default: Option<String>,
 }
 
@@ -449,27 +643,45 @@ pub struct FieldAlterDiff {
 pub struct EnumDiff {
     /// Enum name.
     pub name: String,
-    /// Values.
+    /// The values the database stores, in order: each variant's `@map`,
+    /// else its name.
     pub values: Vec<String>,
 }
 
-/// Diff for altering an enum.
-#[derive(Debug, Clone)]
+/// Diff for altering an enum. Its values are the values the database
+/// stores (each variant's `@map`, else its name).
+#[derive(Debug, Clone, Default)]
 pub struct EnumAlterDiff {
     /// Enum name.
     pub name: String,
     /// Values to add.
     pub add_values: Vec<String>,
+    /// Values to rename, `(old, new)`: a variant whose stored value
+    /// changed (its `@map` added, changed or removed). PostgreSQL renames
+    /// the label in place (`ALTER TYPE ... RENAME VALUE`), so the rows
+    /// keep their value and the down renames it back. The DuckDB generator
+    /// ignores it (DuckDB cannot rename an enum value).
+    pub rename_values: Vec<(String, String)>,
     /// Values to remove.
     ///
-    /// LIMITATION: the Postgres and DuckDB generators currently ignore
-    /// `remove_values` (enum value removal requires dropping and recreating
-    /// the type plus rewriting dependent columns, which they do not emit),
-    /// and `SchemaDiff` has no warnings channel to surface that gap. A
-    /// non-empty `remove_values` therefore requires a hand-written migration
-    /// to take effect on those dialects.
+    /// The PostgreSQL generator recreates the type without them (one `DO`
+    /// block: it fails, changing nothing, while a row holds a removed
+    /// value, and rewrites every column of the type, keeping their
+    /// defaults, index predicates and check constraints); the migration has
+    /// no down. LIMITATION: the DuckDB generator ignores `remove_values`, so
+    /// there a removal needs a hand-written migration.
     pub remove_values: Vec<String>,
 }
+
+/// pgvector's HNSW `m` when an index does not set it (`HNSW_DEFAULT_M`;
+/// these defaults are read back from the index metapages of pgvector 1.0).
+pub const PGVECTOR_HNSW_DEFAULT_M: u32 = 16;
+/// pgvector's HNSW `ef_construction` when an index does not set it
+/// (`HNSW_DEFAULT_EF_CONSTRUCTION`).
+pub const PGVECTOR_HNSW_DEFAULT_EF_CONSTRUCTION: u32 = 64;
+/// pgvector's IVFFlat `lists` when an index does not set it
+/// (`IVFFLAT_DEFAULT_LISTS`).
+pub const PGVECTOR_IVFFLAT_DEFAULT_LISTS: u32 = 100;
 
 /// Index diff.
 #[derive(Debug, Clone)]
@@ -492,6 +704,34 @@ pub struct IndexDiff {
     pub hnsw_ef_construction: Option<u32>,
     /// IVFFlat lists parameter.
     pub ivfflat_lists: Option<u32>,
+    /// Operator classes (`ops:`): none; one, applied to every column; or
+    /// one per column. A pgvector distance is stored as its operator class
+    /// (`Cosine` is `vector_cosine_ops`, see `vector_ops`).
+    pub opclasses: Vec<String>,
+    /// The operator classes an introspected index uses when they are their
+    /// column types' defaults (no `ops:` needed): one for every column, or
+    /// one per column; an explicit `ops:` naming them matches. Set by
+    /// introspection only.
+    pub default_opclasses: Vec<String>,
+    /// Partial index predicate (`where:`), SQL.
+    pub predicate: Option<String>,
+    /// `NULLS NOT DISTINCT` (`nulls: NotDistinct`, unique indexes only).
+    pub nulls_not_distinct: bool,
+    /// Whether the index is a UNIQUE constraint's (a field-level `@unique`,
+    /// or one introspection read as such: `constraint: true`): created
+    /// with `ADD CONSTRAINT ... UNIQUE` and dropped with `DROP CONSTRAINT`.
+    pub constraint: bool,
+    /// Whether the schema names the index itself (`map:` or `name:`)
+    /// rather than leaving it to the derived name. An explicit name that
+    /// differs from the database's on an otherwise identical index renames
+    /// it; a derived one leaves the database's name alone.
+    pub explicit_name: bool,
+    /// Whether the index is one the database has but a schema cannot
+    /// declare as it is (a key that is an expression, `INCLUDE` columns, a
+    /// DESC column, an unknown method): introspection marks it
+    /// `unmanaged: true`, with no columns. It is never compared, dropped or
+    /// recreated, and a schema index of the same name is taken to be it.
+    pub unmanaged: bool,
 }
 
 impl IndexDiff {
@@ -511,7 +751,101 @@ impl IndexDiff {
             hnsw_m: None,
             hnsw_ef_construction: None,
             ivfflat_lists: None,
+            opclasses: Vec::new(),
+            default_opclasses: Vec::new(),
+            predicate: None,
+            nulls_not_distinct: false,
+            constraint: false,
+            explicit_name: false,
+            unmanaged: false,
         }
+    }
+
+    /// Set the operator class applied to every column.
+    pub fn with_opclass(mut self, opclass: impl Into<String>) -> Self {
+        self.opclasses = vec![opclass.into()];
+        self
+    }
+
+    /// Set one operator class per column.
+    pub fn with_opclasses(mut self, opclasses: Vec<String>) -> Self {
+        self.opclasses = opclasses;
+        self
+    }
+
+    /// Make this a partial index with `predicate`.
+    pub fn with_predicate(mut self, predicate: impl Into<String>) -> Self {
+        self.predicate = Some(predicate.into());
+        self
+    }
+
+    /// Treat NULLs as equal (`NULLS NOT DISTINCT`).
+    pub fn nulls_not_distinct(mut self) -> Self {
+        self.nulls_not_distinct = true;
+        self
+    }
+
+    /// The operator class of each column: `opclasses` (one for all, or
+    /// one per column), else the pgvector distance's (`vector_ops`), else,
+    /// for a vector index (HNSW, IVFFlat), `vector_cosine_ops`; `None` for
+    /// a column without one.
+    pub fn column_opclasses(&self) -> Vec<Option<String>> {
+        let all = match self.opclasses.as_slice() {
+            [] => self
+                .vector_ops
+                .map(|o| o.as_ops_class().to_string())
+                .or_else(|| {
+                    self.is_vector_index()
+                        .then(|| VectorOps::Cosine.as_ops_class().to_string())
+                }),
+            [one] => Some(one.clone()),
+            per_column => return per_column.iter().cloned().map(Some).collect(),
+        };
+        vec![all; self.columns.len()]
+    }
+
+    /// The default operator class of each column, as introspection read
+    /// it (`default_opclasses`: one for all, or one per column).
+    fn column_default_opclasses(&self) -> Vec<Option<String>> {
+        match self.default_opclasses.as_slice() {
+            [] => vec![None; self.columns.len()],
+            [one] => vec![Some(one.clone()); self.columns.len()],
+            per_column => per_column.iter().cloned().map(Some).collect(),
+        }
+    }
+
+    /// Whether the index has an option beyond its columns and uniqueness:
+    /// a method other than B-tree, an operator class, a predicate,
+    /// `NULLS NOT DISTINCT` or a storage parameter.
+    pub fn has_options(&self) -> bool {
+        !matches!(self.index_type, None | Some(IndexType::BTree))
+            || self.column_opclasses().iter().any(Option::is_some)
+            || self.predicate.is_some()
+            || self.nulls_not_distinct
+            || self.hnsw_m.is_some()
+            || self.hnsw_ef_construction.is_some()
+            || self.ivfflat_lists.is_some()
+    }
+
+    /// Whether the index can be a UNIQUE constraint's: unique, with no
+    /// method other than B-tree, operator class, predicate or parameters
+    /// (`NULLS NOT DISTINCT` is allowed). A schema's `@unique` and
+    /// `@@unique` that can be are always created as constraints, so a
+    /// table gets the same form whether it is created or altered.
+    #[must_use]
+    pub fn fits_a_constraint(&self) -> bool {
+        let plain = IndexDiff {
+            nulls_not_distinct: false,
+            ..self.clone()
+        };
+        self.unique && !plain.has_options()
+    }
+
+    /// Make this a UNIQUE constraint's index (implies unique).
+    pub fn as_constraint(mut self) -> Self {
+        self.unique = true;
+        self.constraint = true;
+        self
     }
 
     /// Set as unique index.
@@ -550,6 +884,32 @@ impl IndexDiff {
         self
     }
 
+    /// The HNSW `m` the index is built with: `m:`, else pgvector's default
+    /// ([`PGVECTOR_HNSW_DEFAULT_M`]); `None` unless an HNSW index.
+    pub fn effective_hnsw_m(&self) -> Option<u32> {
+        (self.index_type == Some(IndexType::Hnsw))
+            .then(|| self.hnsw_m.unwrap_or(PGVECTOR_HNSW_DEFAULT_M))
+    }
+
+    /// The HNSW `ef_construction` the index is built with:
+    /// `ef_construction:`, else pgvector's default
+    /// ([`PGVECTOR_HNSW_DEFAULT_EF_CONSTRUCTION`]); `None` unless an HNSW
+    /// index.
+    pub fn effective_hnsw_ef_construction(&self) -> Option<u32> {
+        (self.index_type == Some(IndexType::Hnsw)).then(|| {
+            self.hnsw_ef_construction
+                .unwrap_or(PGVECTOR_HNSW_DEFAULT_EF_CONSTRUCTION)
+        })
+    }
+
+    /// The IVFFlat `lists` the index is built with: `lists:`, else
+    /// pgvector's default ([`PGVECTOR_IVFFLAT_DEFAULT_LISTS`]); `None`
+    /// unless an IVFFlat index.
+    pub fn effective_ivfflat_lists(&self) -> Option<u32> {
+        (self.index_type == Some(IndexType::IvfFlat))
+            .then(|| self.ivfflat_lists.unwrap_or(PGVECTOR_IVFFLAT_DEFAULT_LISTS))
+    }
+
     /// Check if this is a vector index.
     pub fn is_vector_index(&self) -> bool {
         self.index_type
@@ -565,10 +925,12 @@ pub struct UniqueConstraint {
     pub name: Option<String>,
     /// Columns.
     pub columns: Vec<String>,
+    /// `NULLS NOT DISTINCT` (PostgreSQL 15+; `nulls: NotDistinct`).
+    pub nulls_not_distinct: bool,
 }
 
 /// Diff for creating or altering a view.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ViewDiff {
     /// View name.
     pub name: String,
@@ -582,6 +944,111 @@ pub struct ViewDiff {
     pub refresh_interval: Option<String>,
     /// Fields in the view (for documentation/validation).
     pub fields: Vec<ViewFieldDiff>,
+    /// A materialized view's indexes (`@@index`, `@@unique`), created
+    /// after it.
+    pub indexes: Vec<IndexDiff>,
+    /// The indexes the database has on a materialized view this recreates
+    /// that the schema does not declare: lost with the old view
+    /// (destructive).
+    pub lost_indexes: Vec<String>,
+    /// For an existing materialized view recreated only because a change
+    /// reaches it: the indexes its schema adds or changes, each with the
+    /// one of that name it replaces, if any. Recreating the view creates
+    /// them ([`Self::indexes`]); held back, the view gets them in place
+    /// ([`Self::keep`]).
+    pub index_changes: Vec<(Option<IndexDiff>, IndexDiff)>,
+    /// What reaches an existing view recreated only because a change
+    /// reaches it (its own definition unchanged); empty for one recreated
+    /// for a change of its own (its SQL, its kind, or a change by hand).
+    /// A view no change still made reaches is not recreated: `migrate dev`
+    /// holds it back with the changes it holds back.
+    pub reached_by: Vec<ViewReach>,
+    /// The view as the database has it, for one recreated only because a
+    /// change reaches it: the down drops the new form and creates this one
+    /// again (with its indexes), so the recreation is reversible. `None`
+    /// when not known (the recreation then has no down).
+    pub previous: Option<Box<ViewDiff>>,
+}
+
+impl ViewDiff {
+    /// Keep the view, its recreation held back: what changes of its
+    /// indexes is made in place, in `diff`.
+    pub fn keep(self, diff: &mut SchemaDiff) {
+        for (replaced, index) in self.index_changes {
+            diff.drop_view_indexes.extend(replaced);
+            diff.create_indexes.push(index);
+        }
+    }
+}
+
+/// A change that reaches an existing view, recreating it
+/// ([`ViewDiff::reached_by`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewReach {
+    /// Column `column` of table `table`, which it reads, is retyped (or,
+    /// for a view reading the table's whole row, retyped or dropped).
+    Column {
+        /// The table's database name.
+        table: String,
+        /// The column's database name.
+        column: String,
+    },
+    /// The view it reads (its database name) is recreated or dropped.
+    View(String),
+    /// The enum type it uses (its database name) is recreated: values are
+    /// removed from it.
+    Enum(String),
+}
+
+impl ViewReach {
+    /// Whether `diff` still makes the change.
+    pub fn is_made_by(&self, diff: &SchemaDiff) -> bool {
+        match self {
+            Self::Column { table, column } => diff
+                .alter_models
+                .iter()
+                .filter(|a| a.table_name == *table)
+                .any(|a| {
+                    a.drop_fields.iter().any(|c| c == column)
+                        || a.alter_fields
+                            .iter()
+                            .any(|f| f.column_name == *column && f.new_type.is_some())
+                }),
+            Self::View(name) => {
+                diff.alter_views.iter().any(|v| v.view_name == *name)
+                    || diff.drop_views.iter().any(|v| v == name)
+            }
+            Self::Enum(name) => diff
+                .alter_enums
+                .iter()
+                .any(|a| a.name == *name && !a.remove_values.is_empty()),
+        }
+    }
+}
+
+/// An existing view's definition as the database has it (PostgreSQL:
+/// `pg_get_viewdef`, read with only `pg_catalog` searched).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewDefinition {
+    /// The view's database name.
+    pub view: String,
+    /// PostgreSQL's definition of it.
+    pub viewdef: String,
+}
+
+/// A relation an existing view (or materialized view) reads, as the
+/// database records it (PostgreSQL: `pg_depend` of the view's rewrite
+/// rule).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewDependency {
+    /// The view's database name.
+    pub view: String,
+    /// The table or view it reads, or the enum type it uses (its database
+    /// name: a type never shares one with a relation of its schema).
+    pub relation: String,
+    /// The column of `relation` it reads; `None` for the relation as a
+    /// whole (no column of it in particular: every column), or a type.
+    pub column: Option<String>,
 }
 
 /// Field in a view diff (for documentation purposes).
@@ -597,6 +1064,1238 @@ pub struct ViewFieldDiff {
     pub nullable: bool,
 }
 
+/// The text of a string quoted with `quote` whose opening quote is just
+/// before `body` (a doubled quote is one quote; with `backslash_escapes`, as
+/// in `E'...'`, a backslash escapes the next character), and what follows
+/// its closing quote.
+fn quoted(body: &str, quote: char, backslash_escapes: bool) -> (String, &str) {
+    let mut text = String::new();
+    let mut chars = body.char_indices();
+    while let Some((i, d)) = chars.next() {
+        if backslash_escapes && d == '\\' {
+            if let Some((_, escaped)) = chars.next() {
+                text.push(escaped);
+            }
+            continue;
+        }
+        if d == quote {
+            let after = &body[i + d.len_utf8()..];
+            if after.starts_with(quote) {
+                text.push(quote);
+                chars.next();
+                continue;
+            }
+            return (text, after);
+        }
+        text.push(d);
+    }
+    (text, "")
+}
+
+/// The extensions `sql` creates (`CREATE EXTENSION [IF NOT EXISTS] name`,
+/// keywords in any case, the name quoted or not), lowercased, in the order
+/// they appear. Comments, string literals (`'...'`, `E'...'` with its
+/// backslash escapes) and dollar-quoted bodies (`$$...$$`, `$tag$...$tag$`,
+/// as a function's) are skipped: a CREATE EXTENSION in one is text.
+///
+/// [`SchemaDiffer::with_migrated_extensions`] takes these, read from every
+/// migration file, so a declared extension is written into a migration
+/// unless an earlier one already creates it.
+#[must_use]
+pub fn extensions_created_by(sql: &str) -> Vec<String> {
+    #[derive(PartialEq)]
+    enum Token {
+        Word(String),
+        Quoted(String),
+        Other,
+    }
+    let mut tokens = Vec::new();
+    let mut rest = sql;
+    while let Some(c) = rest.chars().next() {
+        let after = &rest[c.len_utf8()..];
+        if c.is_whitespace() {
+            rest = after;
+            continue;
+        }
+        if rest.starts_with("--") {
+            rest = rest.find('\n').map_or("", |end| &rest[end + 1..]);
+            continue;
+        }
+        if let Some(body) = rest.strip_prefix("/*") {
+            rest = body.find("*/").map_or("", |end| &body[end + 2..]);
+            continue;
+        }
+        // A dollar-quoted string (`$$...$$`, `$tag$...$tag$`): text up to
+        // the same delimiter. `$1` (a parameter) is not one.
+        if c == '$'
+            && let Some(close) = after.find('$')
+            && after[..close]
+                .chars()
+                .enumerate()
+                .all(|(i, d)| d == '_' || d.is_alphabetic() || (i > 0 && d.is_ascii_digit()))
+        {
+            let delimiter = &rest[..close + 2];
+            let body = &rest[delimiter.len()..];
+            rest = body
+                .find(delimiter)
+                .map_or("", |end| &body[end + delimiter.len()..]);
+            tokens.push(Token::Other);
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            let (text, remainder) = quoted(after, c, false);
+            rest = remainder;
+            tokens.push(if c == '"' {
+                Token::Quoted(text)
+            } else {
+                Token::Other
+            });
+            continue;
+        }
+        if c.is_alphanumeric() || c == '_' {
+            let end = rest
+                .find(|d: char| !(d.is_alphanumeric() || d == '_' || d == '$'))
+                .unwrap_or(rest.len());
+            let word = rest[..end].to_ascii_lowercase();
+            rest = &rest[end..];
+            // An escape string (`E'...'`): a backslash escapes the next
+            // character, a quote included.
+            if word == "e"
+                && let Some(body) = rest.strip_prefix('\'')
+            {
+                let (_, remainder) = quoted(body, '\'', true);
+                rest = remainder;
+                tokens.push(Token::Other);
+                continue;
+            }
+            tokens.push(Token::Word(word));
+            continue;
+        }
+        rest = after;
+        tokens.push(Token::Other);
+    }
+
+    let word = |t: Option<&Token>, w: &str| matches!(t, Some(Token::Word(x)) if x == w);
+    let mut names = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if word(tokens.get(i), "create") && word(tokens.get(i + 1), "extension") {
+            let mut j = i + 2;
+            if word(tokens.get(j), "if")
+                && word(tokens.get(j + 1), "not")
+                && word(tokens.get(j + 2), "exists")
+            {
+                j += 3;
+            }
+            match tokens.get(j) {
+                Some(Token::Word(name)) | Some(Token::Quoted(name)) => {
+                    names.push(name.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+            i = j;
+        }
+        i += 1;
+    }
+    names
+}
+
+/// `value` as a schema writes it (`[a, b]`, `"text"`, `Gin`, ...).
+fn render_attribute_value(value: &prax_schema::ast::AttributeValue) -> String {
+    use prax_schema::ast::AttributeValue;
+    let list = |items: Vec<String>| format!("[{}]", items.join(", "));
+    match value {
+        AttributeValue::String(s) => format!("{s:?}"),
+        AttributeValue::Int(n) => n.to_string(),
+        AttributeValue::Float(f) => f.to_string(),
+        AttributeValue::Boolean(b) => b.to_string(),
+        AttributeValue::Ident(s) | AttributeValue::FieldRef(s) => s.to_string(),
+        AttributeValue::Function(name, args) => format!(
+            "{name}({})",
+            args.iter()
+                .map(render_attribute_value)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        AttributeValue::Array(items) => list(items.iter().map(render_attribute_value).collect()),
+        AttributeValue::FieldRefList(items) => list(items.iter().map(|i| i.to_string()).collect()),
+    }
+}
+
+/// A model-level attribute as a schema writes it: `@@index([name], type: Gin)`.
+fn render_model_attribute(attr: &prax_schema::ast::Attribute) -> String {
+    let args: Vec<String> = attr
+        .args
+        .iter()
+        .map(|arg| match &arg.name {
+            Some(name) => format!("{}: {}", name.as_str(), render_attribute_value(&arg.value)),
+            None => render_attribute_value(&arg.value),
+        })
+        .collect();
+    format!("@@{}({})", attr.name(), args.join(", "))
+}
+
+/// The database name of `@@index`/`@@unique` `attr` of `model`: its `map:`
+/// (or `name:`), else `idx_`/`uq_`, the table and the columns; `None` when
+/// it lists no columns.
+fn model_index_name(model: &Model, attr: &prax_schema::ast::Attribute) -> Option<String> {
+    let columns: Vec<String> = match attr.first_arg()? {
+        prax_schema::ast::AttributeValue::FieldRef(col) => vec![col.to_string()],
+        prax_schema::ast::AttributeValue::FieldRefList(cols) => {
+            cols.iter().map(|c| c.to_string()).collect()
+        }
+        _ => return None,
+    };
+    let custom = attr
+        .get_arg("map")
+        .or_else(|| attr.get_arg("name"))
+        .and_then(|v| v.as_string());
+    Some(match custom {
+        Some(name) => name.to_string(),
+        None => {
+            let prefix = if attr.name() == "unique" { "uq" } else { "idx" };
+            let column_names: Vec<String> = columns
+                .iter()
+                .map(|field| index_column_name(model, field))
+                .collect();
+            format!("{prefix}_{}_{}", model.table_name(), column_names.join("_"))
+        }
+    })
+}
+
+/// PostgreSQL's longest identifier, in bytes (`NAMEDATALEN - 1`).
+const PG_MAX_IDENTIFIER_BYTES: usize = 63;
+
+/// `name` as PostgreSQL keeps it: cut to 63 bytes, never inside a
+/// character (as `pg_mbcliplen` cuts it).
+pub(crate) fn pg_identifier(name: &str) -> String {
+    clip_to_bytes(name, PG_MAX_IDENTIFIER_BYTES).to_string()
+}
+
+/// The longest prefix of `text` of at most `bytes` bytes that ends on a
+/// character boundary.
+fn clip_to_bytes(text: &str, bytes: usize) -> &str {
+    if text.len() <= bytes {
+        return text;
+    }
+    let mut end = bytes;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// The name PostgreSQL gives an object it names itself (`makeObjectName`):
+/// `<name1>_<name2>_<label>`, with `name1` and `name2` shortened (the
+/// longer first) so the whole fits in 63 bytes and the label survives. An
+/// inline `UNIQUE` on column `c` of table `t` is `t_c_key`, a primary key
+/// `t_pkey`.
+pub(crate) fn pg_object_name(name1: &str, name2: Option<&str>, label: &str) -> String {
+    let overhead = label.len() + 1 + usize::from(name2.is_some());
+    let available = PG_MAX_IDENTIFIER_BYTES.saturating_sub(overhead);
+    let mut len1 = name1.len();
+    let mut len2 = name2.map_or(0, str::len);
+    while len1 + len2 > available {
+        if len1 > len2 {
+            len1 -= 1;
+        } else {
+            len2 -= 1;
+        }
+    }
+    let mut name = clip_to_bytes(name1, len1).to_string();
+    if let Some(name2) = name2 {
+        name.push('_');
+        name.push_str(clip_to_bytes(name2, len2));
+    }
+    name.push('_');
+    name.push_str(label);
+    name
+}
+
+/// Whether the database cuts names to 63 bytes (PostgreSQL; also assumed
+/// when the schema names no provider).
+fn names_are_truncated(schema: &Schema) -> bool {
+    use prax_schema::ast::DatabaseProvider;
+    matches!(
+        schema.datasource.as_ref().map(|d| &d.provider),
+        None | Some(&DatabaseProvider::PostgreSQL)
+    )
+}
+
+/// One name a schema gives the database: what declares it (`model Tag`,
+/// `view Stats`), the name as written or derived, and the declaration as
+/// written.
+struct DeclaredName {
+    model: String,
+    name: String,
+    declaration: String,
+    kind: NameKind,
+}
+
+/// What a [`DeclaredName`] names, which says what it can clash with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameKind {
+    /// A table: two of those never clash here (a duplicate table is
+    /// another error); a table and an index (a primary key's or a
+    /// unique's included) do, as on PostgreSQL both are relations.
+    Table,
+    /// A view (materialized or not): a relation, as a table is.
+    View,
+    /// A serial column's sequence (PostgreSQL): a relation too.
+    Sequence,
+    /// A primary key: a constraint of its table, and an index.
+    PrimaryKey,
+    /// A UNIQUE constraint: a constraint of its table, and an index.
+    Unique,
+    /// An index that is no constraint's.
+    Index,
+    /// A foreign key: a constraint of its table, and no index.
+    ForeignKey,
+}
+
+impl NameKind {
+    /// Whether the name is a relation's (a table or an index), in the
+    /// namespace shared by the database schema (PostgreSQL, SQLite) or
+    /// by the table (MySQL).
+    fn is_relation(self) -> bool {
+        self != Self::ForeignKey
+    }
+
+    /// Whether the name is a table's, a view's or a sequence's.
+    fn is_object(self) -> bool {
+        matches!(self, Self::Table | Self::View | Self::Sequence)
+    }
+
+    /// Whether the name is a constraint's, which its table's other
+    /// constraints cannot share.
+    fn is_constraint(self) -> bool {
+        matches!(self, Self::PrimaryKey | Self::Unique | Self::ForeignKey)
+    }
+
+    /// Whether two names of these kinds clash when equal: two relations
+    /// (in the namespace `shared` says: PostgreSQL's tables, indexes and
+    /// index-backed constraints share one per database schema), or two
+    /// constraints of one table (a foreign key's name need only be unique
+    /// among its table's constraints).
+    fn clash(self, other: Self, same_model: bool, shared: bool) -> bool {
+        // Tables, views and sequences among themselves are
+        // [`namespace_conflicts`]'s.
+        if self.is_object() && other.is_object() {
+            return false;
+        }
+        (self.is_relation() && other.is_relation() && (shared || same_model))
+            || (self.is_constraint() && other.is_constraint() && same_model)
+    }
+}
+
+/// Every index name two declarations share, as a message naming both
+/// declarations: two `@@index([name])` with different options (both
+/// `idx_<Model>_name`), an `@@unique` and an explicit `map:`, a field's
+/// `@unique` (`<table>_<column>_key`) and another index's `map:`. The
+/// database would have only one of them; `map:` gives each its own name.
+/// Empty when every name is distinct.
+///
+/// On PostgreSQL (and when the schema names no provider) names are compared
+/// as the database keeps them, cut to 63 bytes, and across every model:
+/// indexes, UNIQUE constraints, primary keys (`<table>_pkey`) and tables
+/// share one namespace per database schema. SQLite shares the namespace
+/// too; MySQL names indexes per table.
+///
+/// [`SchemaDiffer::diff`] fails with these, so `prax migrate dev` and
+/// `diff` write nothing; `prax validate` reports them too.
+#[must_use]
+pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
+    index_conflicts(schema, NameRules::of(schema, None))
+}
+
+/// Whose naming rules a schema's names follow: the backend's when it is
+/// known, else the schema's provider's (PostgreSQL's when it names none).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameRules {
+    /// Names cut to 63 bytes; tables, views, sequences, composite types,
+    /// indexes and index-backed constraints share a namespace per
+    /// database schema, and enums, composite types and row types another.
+    Postgres,
+    /// Tables, views and indexes share a namespace; a primary key has no
+    /// name of its own there.
+    Sqlite,
+    /// Indexes are named per table; tables and views share a namespace.
+    MySql,
+    /// Indexes are named per table; tables and views share a namespace.
+    Mssql,
+    /// DuckDB: tables, views and indexes share a namespace.
+    DuckDb,
+    /// MongoDB: indexes are named per collection, and nothing else here.
+    MongoDb,
+}
+
+impl NameRules {
+    fn of(schema: &Schema, backend: Option<SqlBackend>) -> Self {
+        use prax_schema::ast::DatabaseProvider;
+        match backend {
+            Some(SqlBackend::Postgres) => Self::Postgres,
+            Some(SqlBackend::MySql) => Self::MySql,
+            Some(SqlBackend::Sqlite) => Self::Sqlite,
+            Some(SqlBackend::Mssql) => Self::Mssql,
+            Some(SqlBackend::DuckDb) => Self::DuckDb,
+            None => match schema.datasource.as_ref().map(|d| &d.provider) {
+                None | Some(DatabaseProvider::PostgreSQL) => Self::Postgres,
+                Some(DatabaseProvider::MySQL) => Self::MySql,
+                Some(DatabaseProvider::SQLite) => Self::Sqlite,
+                Some(DatabaseProvider::MongoDB) => Self::MongoDb,
+            },
+        }
+    }
+
+    /// Whether indexes (and index-backed constraints) share the database
+    /// schema's namespace with tables, rather than being named per table.
+    fn indexes_shared(self) -> bool {
+        matches!(self, Self::Postgres | Self::Sqlite | Self::DuckDb)
+    }
+}
+
+/// [`index_name_conflicts`] under `rules`.
+fn index_conflicts(schema: &Schema, rules: NameRules) -> Vec<String> {
+    index_checks(schema, rules, false)
+}
+
+/// [`index_conflicts`], or with `sequences` the clashes of a sequence with
+/// an index or index-backed constraint, as [`sequence_name_warnings`]
+/// reports them.
+fn index_checks(schema: &Schema, rules: NameRules, sequences: bool) -> Vec<String> {
+    let truncate = rules == NameRules::Postgres;
+    let shared = rules.indexes_shared();
+    let mut models: Vec<&Model> = schema.models.values().collect();
+    models.sort_by_key(|m| m.name());
+    let mut declared: Vec<DeclaredName> = Vec::new();
+    for model in models {
+        let mut push = |name: String, declaration: String, kind: NameKind| {
+            declared.push(DeclaredName {
+                model: format!("model {}", model.name()),
+                name,
+                declaration,
+                kind,
+            });
+        };
+        if shared {
+            push(
+                model.table_name().to_string(),
+                format!("the table of model {}", model.name()),
+                NameKind::Table,
+            );
+        }
+        // A named primary key is PostgreSQL's (SQLite's has no name in the
+        // namespace; SQL Server names its own).
+        if truncate {
+            push(
+                primary_key_name(model),
+                format!("the primary key of model {}", model.name()),
+                NameKind::PrimaryKey,
+            );
+            for (name, declaration) in sequences_of(model) {
+                push(name, declaration, NameKind::Sequence);
+            }
+        }
+        for attr in &model.attributes {
+            if attr.name() != "index" && attr.name() != "unique" {
+                continue;
+            }
+            // A `@@unique` with no method, operator class or predicate is
+            // a UNIQUE constraint.
+            let constraint = attr.is("unique")
+                && ["where", "type", "ops", "m", "ef_construction", "lists"]
+                    .iter()
+                    .all(|a| attr.get_arg(a).is_none());
+            let kind = if constraint {
+                NameKind::Unique
+            } else {
+                NameKind::Index
+            };
+            if let Some(name) = model_index_name(model, attr) {
+                push(name, render_model_attribute(attr), kind);
+            }
+        }
+        for field in model.fields.values() {
+            if field.is_relation() {
+                continue;
+            }
+            let Some(unique) = field.get_attribute("unique") else {
+                continue;
+            };
+            let name = match unique.get_arg("map").and_then(|v| v.as_string()) {
+                Some(name) => name.to_string(),
+                None if truncate => {
+                    pg_object_name(model.table_name(), Some(field_column_name(field)), "key")
+                }
+                None => format!("{}_{}_key", model.table_name(), field_column_name(field)),
+            };
+            push(
+                name,
+                format!("@unique on {}", field.name()),
+                NameKind::Unique,
+            );
+        }
+        for field in model.fields.values().filter(|f| f.is_relation()) {
+            let Some(relation) = field.extract_attributes().relation else {
+                continue;
+            };
+            if relation.fields.is_empty() || relation.references.is_empty() {
+                continue;
+            }
+            let name = relation.map.clone().unwrap_or_else(|| {
+                let columns: Vec<String> = relation
+                    .fields
+                    .iter()
+                    .map(|f| index_column_name(model, f))
+                    .collect();
+                format!("fk_{}_{}", model.table_name(), columns.join("_"))
+            });
+            push(
+                name,
+                format!("@relation on {}", field.name()),
+                NameKind::ForeignKey,
+            );
+        }
+    }
+
+    if shared {
+        let mut views: Vec<_> = schema.views.values().collect();
+        views.sort_by_key(|v| v.name());
+        for view in views {
+            declared.push(DeclaredName {
+                model: format!("view {}", view.name()),
+                name: view.view_name().to_string(),
+                declaration: format!("the view {}", view.name()),
+                kind: NameKind::View,
+            });
+        }
+    }
+
+    let kept = |name: &str| {
+        if truncate {
+            pg_identifier(name)
+        } else {
+            name.to_string()
+        }
+    };
+    let mut conflicts = Vec::new();
+    let is_sequence = |kind: NameKind| kind == NameKind::Sequence;
+    for (i, first) in declared.iter().enumerate() {
+        let Some(second) = declared[i + 1..].iter().find(|other| {
+            (is_sequence(first.kind) || is_sequence(other.kind)) == sequences
+                && first
+                    .kind
+                    .clash(other.kind, other.model == first.model, shared)
+                && kept(&other.name) == kept(&first.name)
+        }) else {
+            continue;
+        };
+        let name = kept(&first.name);
+        if sequences {
+            let (sequence, other) = if is_sequence(first.kind) {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            conflicts.push(sequence_name_warning(
+                &format!("{}: {}", sequence.model, sequence.declaration),
+                &format!("{}: {}", other.model, other.declaration),
+                &name,
+            ));
+            continue;
+        }
+        let truncated = if first.name != second.name {
+            format!(
+                " (PostgreSQL cuts names to 63 bytes: \"{}\" and \"{}\" are both \"{name}\")",
+                first.name, second.name
+            )
+        } else {
+            String::new()
+        };
+        conflicts.push(if first.model == second.model {
+            format!(
+                "{}: {} and {} are both named \"{name}\"{truncated}, but a table's \
+                 indexes and constraints need names of their own; give one of them its own \
+                 name with `map:` (e.g. `map: \"{}_2\"`)",
+                first.model,
+                first.declaration,
+                second.declaration,
+                clip_to_bytes(&name, PG_MAX_IDENTIFIER_BYTES - 2)
+            )
+        } else {
+            format!(
+                "{}: {} and {}: {} are both named \"{name}\"{truncated}, but index, \
+                 constraint, table and view names share one namespace per database schema; \
+                 give one of them its own name with `map:` (e.g. `map: \"{}_2\"`)",
+                first.model,
+                first.declaration,
+                second.model,
+                second.declaration,
+                clip_to_bytes(&name, PG_MAX_IDENTIFIER_BYTES - 2)
+            )
+        });
+    }
+    conflicts
+}
+
+/// The sequences a model's serial columns (`@auto`,
+/// `@default(autoincrement())`) get on PostgreSQL: `<table>_<column>_seq`
+/// (cut as PostgreSQL cuts it), with the declaration making each.
+fn sequences_of(model: &Model) -> Vec<(String, String)> {
+    model
+        .fields
+        .values()
+        .filter(|f| !f.is_relation() && is_auto_increment(f))
+        .map(|f| {
+            (
+                pg_object_name(model.table_name(), Some(field_column_name(f)), "seq"),
+                format!("the sequence of {}", f.name()),
+            )
+        })
+        .collect()
+}
+
+/// Every name two of `schema`'s database objects share in one namespace,
+/// as a message naming both declarations. Empty when every name is
+/// distinct.
+///
+/// - Tables and views (materialized or not) share one namespace per
+///   database schema on every SQL database. On PostgreSQL (and when the
+///   schema names no provider) so do serial columns' sequences and
+///   composite types (the relation namespace), and enums, composite types
+///   and the row type every table and view has share the type namespace.
+/// - A table's columns need names of their own (two fields `@map`ped to
+///   one column, or a field named as another's `@map`).
+///
+/// On PostgreSQL names are compared as the database keeps them, cut to 63
+/// bytes. MongoDB has none of these. [`index_name_conflicts`] covers
+/// indexes and constraints.
+///
+/// [`SchemaDiffer::diff`] fails with these, so `prax migrate dev` and
+/// `diff` write nothing; `prax validate` reports them too.
+///
+/// `backend` says whose rules apply; `None` takes them from the schema's
+/// provider (PostgreSQL's when it names none).
+///
+/// A serial column's sequence sharing a relation's name is no conflict:
+/// PostgreSQL picks another name for the sequence when the name is taken.
+/// [`sequence_name_warnings`] reports those.
+#[must_use]
+pub fn namespace_conflicts(schema: &Schema, backend: Option<SqlBackend>) -> Vec<String> {
+    namespace_checks(schema, backend, false)
+}
+
+/// Every name a serial column's sequence (PostgreSQL's
+/// `<table>_<column>_seq`) shares with another relation (a table, view,
+/// composite type, index or index-backed constraint), as a warning naming
+/// both. PostgreSQL picks another name for the sequence when a relation
+/// already has its name as the column is created (`ChooseRelationName`),
+/// so that order works; creating the other relation after the sequence
+/// fails, as its name is taken. Empty unless PostgreSQL's rules apply
+/// (`backend`, else the schema's provider).
+#[must_use]
+pub fn sequence_name_warnings(schema: &Schema, backend: Option<SqlBackend>) -> Vec<String> {
+    let mut warnings = namespace_checks(schema, backend, true);
+    warnings.extend(index_checks(schema, NameRules::of(schema, backend), true));
+    warnings
+}
+
+/// The warning for a sequence (`sequence`) and another relation (`other`)
+/// both named `name`.
+fn sequence_name_warning(sequence: &str, other: &str, name: &str) -> String {
+    format!(
+        "{sequence} and {other} are both named \"{name}\": PostgreSQL picks another name for \
+         the sequence when the name is taken as the column is created, but the other relation \
+         created after the sequence fails, as its name is taken; give one of them its own name \
+         (`@@map`, or `map:` for an index)"
+    )
+}
+
+/// [`namespace_conflicts`], or with `sequences` the clashes of a sequence
+/// with another relation, as [`sequence_name_warnings`] reports them.
+fn namespace_checks(schema: &Schema, backend: Option<SqlBackend>, sequences: bool) -> Vec<String> {
+    let rules = NameRules::of(schema, backend);
+    if rules == NameRules::MongoDb {
+        return Vec::new();
+    }
+    let postgres = rules == NameRules::Postgres;
+    let kept = |name: &str| {
+        if postgres {
+            pg_identifier(name)
+        } else {
+            name.to_string()
+        }
+    };
+    let truncated = |a: &str, b: &str, name: &str| {
+        if a != b {
+            format!(" (PostgreSQL cuts names to 63 bytes: \"{a}\" and \"{b}\" are both \"{name}\")")
+        } else {
+            String::new()
+        }
+    };
+    let mut conflicts = Vec::new();
+
+    // Database objects: what declares each, its name, whether it is in
+    // the relation and the type namespace, and whether it is a sequence
+    // (PostgreSQL picks another name for a serial column's sequence when
+    // another sequence has its name).
+    struct Object {
+        owner: String,
+        name: String,
+        relation: bool,
+        is_type: bool,
+        sequence: bool,
+    }
+    let mut objects: Vec<Object> = Vec::new();
+    let mut models: Vec<&Model> = schema.models.values().collect();
+    models.sort_by_key(|m| m.name());
+    for model in &models {
+        objects.push(Object {
+            owner: format!("model {} (table \"{}\")", model.name(), model.table_name()),
+            name: model.table_name().to_string(),
+            relation: true,
+            is_type: postgres,
+            sequence: false,
+        });
+        if postgres {
+            for (name, declaration) in sequences_of(model) {
+                objects.push(Object {
+                    owner: format!("model {}: {declaration} (\"{name}\")", model.name()),
+                    name,
+                    relation: true,
+                    is_type: false,
+                    sequence: true,
+                });
+            }
+        }
+    }
+    let mut views: Vec<&View> = schema.views.values().collect();
+    views.sort_by_key(|v| v.name());
+    for view in views {
+        let kind = if view.is_materialized() || view.declares_timescale() {
+            "materialized view"
+        } else {
+            "view"
+        };
+        objects.push(Object {
+            owner: format!("{kind} {} (\"{}\")", view.name(), view.view_name()),
+            name: view.view_name().to_string(),
+            relation: true,
+            is_type: postgres,
+            sequence: false,
+        });
+    }
+    if postgres {
+        let mut enums: Vec<_> = schema.enums.values().collect();
+        enums.sort_by_key(|e| e.name());
+        for enum_def in enums {
+            objects.push(Object {
+                owner: format!(
+                    "enum {} (type \"{}\")",
+                    enum_def.name(),
+                    enum_def.database_name()
+                ),
+                name: enum_def.database_name().to_string(),
+                relation: false,
+                is_type: true,
+                sequence: false,
+            });
+        }
+        let mut types: Vec<_> = schema.types.values().collect();
+        types.sort_by_key(|t| t.name.as_str().to_string());
+        for composite in types {
+            objects.push(Object {
+                owner: format!(
+                    "type {} (composite type \"{}\")",
+                    composite.name, composite.name
+                ),
+                name: composite.name.to_string(),
+                relation: true,
+                is_type: true,
+                sequence: false,
+            });
+        }
+    }
+    for (i, first) in objects.iter().enumerate() {
+        let Some(second) = objects[i + 1..].iter().find(|other| {
+            // Two sequences never clash (PostgreSQL picks another name),
+            // and a sequence and another relation are only a warning.
+            (first.sequence || other.sequence) == sequences
+                && !(first.sequence && other.sequence)
+                && kept(&other.name) == kept(&first.name)
+                && ((first.relation && other.relation) || (first.is_type && other.is_type))
+        }) else {
+            continue;
+        };
+        let name = kept(&first.name);
+        if sequences {
+            let (sequence, other) = if first.sequence {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            conflicts.push(sequence_name_warning(&sequence.owner, &other.owner, &name));
+            continue;
+        }
+        let namespace = if first.relation && second.relation {
+            if postgres {
+                "tables, views, materialized views and composite types share one namespace \
+                 per database schema"
+            } else {
+                "tables and views share one namespace"
+            }
+        } else {
+            "enums, composite types and the row type of each table and view share one type \
+             namespace per database schema"
+        };
+        conflicts.push(format!(
+            "{} and {} are both named \"{name}\"{}, but {namespace}; give one of them its own \
+             name with `@@map`",
+            first.owner,
+            second.owner,
+            truncated(&first.name, &second.name, &name)
+        ));
+    }
+
+    if sequences {
+        return conflicts;
+    }
+
+    // Each table's columns.
+    for model in &models {
+        let fields: Vec<&Field> = model.fields.values().filter(|f| !f.is_relation()).collect();
+        for (i, first) in fields.iter().enumerate() {
+            let column = field_column_name(first);
+            let Some(second) = fields[i + 1..]
+                .iter()
+                .find(|other| kept(field_column_name(other)) == kept(column))
+            else {
+                continue;
+            };
+            let name = kept(column);
+            conflicts.push(format!(
+                "model {}: fields {} and {} are both column \"{name}\"{}, but a table's columns \
+                 need names of their own; give one of them its own column name with `@map`",
+                model.name(),
+                first.name(),
+                second.name(),
+                truncated(column, field_column_name(second), &name)
+            ));
+        }
+    }
+    conflicts
+}
+
+/// Every name clash in `schema` under `backend`'s rules (`None`: the
+/// schema's provider's): [`namespace_conflicts`], then
+/// [`index_name_conflicts`]. `prax validate`, `prax migrate dev` and
+/// [`SchemaDiffer::diff`] report these.
+#[must_use]
+pub fn name_conflicts(schema: &Schema, backend: Option<SqlBackend>) -> Vec<String> {
+    let mut conflicts = namespace_conflicts(schema, backend);
+    conflicts.extend(index_conflicts(schema, NameRules::of(schema, backend)));
+    conflicts
+}
+
+/// Every name `schema` gives explicitly that PostgreSQL would cut (over
+/// 63 bytes), as a message naming it, where it is given and its length: a
+/// table's or enum's `@@map`, a column's `@map`, the `map:` (or `name:`) of
+/// an `@@index`, `@@unique`, `@unique`, `@relation`, `@id` or `@@id`. A
+/// derived name over 63 bytes is not one: it is compared and emitted as
+/// PostgreSQL keeps it. Empty unless the schema is PostgreSQL's (or names
+/// no provider).
+///
+/// [`SchemaDiffer::diff`] fails with these, and `prax validate` and `prax
+/// migrate dev` report them as schema errors.
+#[must_use]
+pub fn identifier_length_problems(schema: &Schema) -> Vec<String> {
+    if !names_are_truncated(schema) {
+        return Vec::new();
+    }
+    let mut problems = Vec::new();
+    let mut check = |owner: String, given: String, name: &str| {
+        if name.len() > PG_MAX_IDENTIFIER_BYTES {
+            problems.push(format!(
+                "{owner}: {given} names \"{name}\", which is {} bytes, but PostgreSQL names are \
+                 at most {PG_MAX_IDENTIFIER_BYTES} bytes (it would cut it to \"{}\"); give it a \
+                 shorter name",
+                name.len(),
+                pg_identifier(name)
+            ));
+        }
+    };
+    let named = |attr: &prax_schema::ast::Attribute, args: &[&str]| -> Option<String> {
+        args.iter()
+            .find_map(|a| attr.get_arg(a))
+            .and_then(|v| v.as_string())
+            .map(str::to_string)
+    };
+    let mut models: Vec<&Model> = schema.models.values().collect();
+    models.sort_by_key(|m| m.name());
+    for model in models {
+        let owner = format!("model {}", model.name());
+        for attr in &model.attributes {
+            let name = match attr.name() {
+                "map" => attr
+                    .first_arg()
+                    .and_then(|v| v.as_string())
+                    .map(str::to_string),
+                "index" | "unique" => named(attr, &["map", "name"]),
+                "id" => named(attr, &["map"]),
+                _ => None,
+            };
+            if let Some(name) = name {
+                check(owner.clone(), render_model_attribute(attr), &name);
+            }
+        }
+        for field in model.fields.values() {
+            for attr in &field.attributes {
+                let name = match attr.name() {
+                    "map" => attr
+                        .first_arg()
+                        .and_then(|v| v.as_string())
+                        .map(str::to_string),
+                    "unique" | "id" | "relation" => named(attr, &["map"]),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    check(
+                        owner.clone(),
+                        format!("@{} on {}", attr.name(), field.name()),
+                        &name,
+                    );
+                }
+            }
+        }
+    }
+    let mut enums: Vec<_> = schema.enums.values().collect();
+    enums.sort_by_key(|e| e.name());
+    for enum_def in enums {
+        if let Some(name) = enum_def
+            .attributes
+            .iter()
+            .find(|a| a.is("map"))
+            .and_then(|a| a.first_arg())
+            .and_then(|v| v.as_string())
+        {
+            check(
+                format!("enum {}", enum_def.name()),
+                "@@map".to_string(),
+                name,
+            );
+        }
+    }
+    problems
+}
+
+/// `schema` with every name it leaves to be derived that is over 63 bytes
+/// pinned to the name PostgreSQL keeps for it (cut to 63 bytes, see
+/// [`pg_identifier`]): a model's table (`@@map`), a field's column
+/// (`@map`), an enum's type (`@@map`), and a relation's foreign key
+/// (`fk_<table>_<columns>`, `map:`). `None` when no name needs it. Index
+/// names are cut where they are derived (see [`names_as_kept`]).
+/// `schema` with each enum field's default written as the value the
+/// database stores: `@default(read_only)` on a value declared `read_only
+/// @map("read only")` is `'read only'`, not `'read_only'` (which the enum
+/// does not have). `None` when no default names a mapped value.
+fn enum_defaults_as_stored(schema: &Schema) -> Option<Schema> {
+    use prax_schema::ast::AttributeValue;
+    let stored = |enum_def: &prax_schema::ast::Enum, value: &AttributeValue| match value {
+        AttributeValue::Ident(name) => enum_def
+            .variants
+            .iter()
+            .find(|v| v.name() == name.as_str() && v.db_value() != v.name())
+            .map(|v| AttributeValue::String(v.db_value().to_string())),
+        _ => None,
+    };
+    let mut kept = schema.clone();
+    let mut changed = false;
+    for model in kept.models.values_mut() {
+        for field in model.fields.values_mut() {
+            let (FieldType::Enum(name) | FieldType::Model(name)) = &field.field_type else {
+                continue;
+            };
+            let Some(enum_def) = schema.enums.get(name.as_str()) else {
+                continue;
+            };
+            let Some(default) = field.attributes.iter_mut().find(|a| a.is("default")) else {
+                continue;
+            };
+            let Some(arg) = default.args.first_mut() else {
+                continue;
+            };
+            // `[a, b]` reads as a list of field references.
+            if let AttributeValue::FieldRefList(names) = &arg.value {
+                arg.value = AttributeValue::Array(
+                    names
+                        .iter()
+                        .map(|n| AttributeValue::Ident(n.as_str().into()))
+                        .collect(),
+                );
+            }
+            match &mut arg.value {
+                AttributeValue::Array(items) => {
+                    for item in items.iter_mut() {
+                        if let Some(value) = stored(enum_def, item) {
+                            *item = value;
+                            changed = true;
+                        }
+                    }
+                }
+                value => {
+                    if let Some(new) = stored(enum_def, value) {
+                        *value = new;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed.then_some(kept)
+}
+
+fn names_as_postgres_keeps_them(schema: &Schema) -> Option<Schema> {
+    use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Ident, Span};
+    let long = |name: &str| name.len() > PG_MAX_IDENTIFIER_BYTES;
+    let map = |name: &str| {
+        let span = Span::new(0, 0);
+        Attribute::new(
+            Ident::new("map", span),
+            vec![AttributeArg::positional(
+                AttributeValue::String(pg_identifier(name)),
+                span,
+            )],
+            span,
+        )
+    };
+    let mut kept = schema.clone();
+    let mut changed = false;
+    for model in kept.models.values_mut() {
+        if !model.attributes.iter().any(|a| a.is("map")) && long(model.name()) {
+            let attr = map(model.name());
+            model.attributes.push(attr);
+            changed = true;
+        }
+        for field in model.fields.values_mut() {
+            if !field.is_relation() && !field.has_attribute("map") && long(field.name()) {
+                let attr = map(field.name());
+                field.attributes.push(attr);
+                changed = true;
+            }
+        }
+    }
+    for model in kept.models.values_mut() {
+        let table = model.table_name().to_string();
+        let derived: Vec<(String, String)> = model
+            .fields
+            .values()
+            .filter_map(|field| {
+                let relation = field.extract_attributes().relation?;
+                if relation.fields.is_empty() || relation.map.is_some() {
+                    return None;
+                }
+                let columns: Vec<String> = relation
+                    .fields
+                    .iter()
+                    .map(|f| index_column_name(model, f))
+                    .collect();
+                let name = format!("fk_{table}_{}", columns.join("_"));
+                long(&name).then(|| (field.name().to_string(), pg_identifier(&name)))
+            })
+            .collect();
+        for (field_name, name) in derived {
+            if let Some(attr) = model
+                .fields
+                .get_mut(field_name.as_str())
+                .and_then(|f| f.attributes.iter_mut().find(|a| a.is("relation")))
+            {
+                let span = attr.span;
+                attr.args.push(AttributeArg::named(
+                    Ident::new("map", span),
+                    AttributeValue::String(name),
+                    span,
+                ));
+                changed = true;
+            }
+        }
+    }
+    for enum_def in kept.enums.values_mut() {
+        if !enum_def.attributes.iter().any(|a| a.is("map")) && long(enum_def.name()) {
+            let attr = map(enum_def.name());
+            enum_def.attributes.push(attr);
+            changed = true;
+        }
+    }
+    changed.then_some(kept)
+}
+
+/// Cut each derived name of `indexes` (of `schema`) to the name the
+/// database keeps for it (PostgreSQL: 63 bytes); an explicit one is never
+/// over (see [`identifier_length_problems`]).
+fn names_as_kept(indexes: &mut [IndexDiff], schema: &Schema) {
+    if names_are_truncated(schema) {
+        for index in indexes.iter_mut().filter(|i| !i.explicit_name) {
+            index.name = pg_identifier(&index.name);
+        }
+    }
+}
+
+/// Every relation of `schema` whose `references:` is neither its model's
+/// primary key nor one of its unique keys (`@unique`, `@@unique` without
+/// `where:`, in any column order), as a message naming the relation and
+/// the referenced fields: a foreign key can only reference such a key, so
+/// removing the `@unique` a relation references (and keeping the
+/// relation) is an error. That holds on PostgreSQL, SQLite and SQL Server
+/// (and when the schema names no provider). MySQL (InnoDB) only needs the
+/// referenced columns indexed, unique or not: an index (the primary key,
+/// a unique or a plain one) whose first columns are the referenced ones,
+/// in order. Empty for a MongoDB schema (no foreign keys).
+///
+/// [`SchemaDiffer::diff`] fails with these, and `prax validate` and `prax
+/// migrate dev` report them as schema errors.
+#[must_use]
+pub fn relation_reference_problems(schema: &Schema) -> Vec<String> {
+    if matches!(
+        schema.datasource.as_ref().map(|d| &d.provider),
+        Some(&prax_schema::ast::DatabaseProvider::MongoDB)
+    ) {
+        return Vec::new();
+    }
+    let sorted = |mut names: Vec<String>| {
+        names.sort();
+        names
+    };
+    // The unique keys of `model`, each as its sorted field names.
+    let keys = |model: &Model| -> Vec<Vec<String>> {
+        let mut keys: Vec<Vec<String>> = model
+            .fields
+            .values()
+            .filter(|f| !f.is_relation() && (f.has_attribute("id") || f.has_attribute("unique")))
+            .map(|f| vec![f.name().to_string()])
+            .collect();
+        for attr in &model.attributes {
+            let partial = attr.get_arg("where").is_some();
+            if !(attr.is("id") || (attr.is("unique") && !partial)) {
+                continue;
+            }
+            if let Some(names) = attr
+                .get_arg("fields")
+                .or_else(|| attr.first_arg())
+                .and_then(|v| v.as_field_names())
+            {
+                keys.push(sorted(names.into_iter().map(str::to_string).collect()));
+            }
+        }
+        keys
+    };
+    let mysql = matches!(
+        schema.datasource.as_ref().map(|d| &d.provider),
+        Some(&prax_schema::ast::DatabaseProvider::MySQL)
+    );
+    // The indexes of `model` (MySQL), each as its field names in order:
+    // the primary key, each `@unique`, each `@@unique` and `@@index`.
+    let indexes = |model: &Model| -> Vec<Vec<String>> {
+        let mut indexes: Vec<Vec<String>> = Vec::new();
+        let ids: Vec<String> = model
+            .fields
+            .values()
+            .filter(|f| !f.is_relation() && f.has_attribute("id"))
+            .map(|f| f.name().to_string())
+            .collect();
+        if !ids.is_empty() {
+            indexes.push(ids);
+        }
+        indexes.extend(
+            model
+                .fields
+                .values()
+                .filter(|f| !f.is_relation() && f.has_attribute("unique"))
+                .map(|f| vec![f.name().to_string()]),
+        );
+        for attr in &model.attributes {
+            if !(attr.is("id") || attr.is("unique") || attr.is("index")) {
+                continue;
+            }
+            if let Some(names) = attr
+                .get_arg("fields")
+                .or_else(|| attr.first_arg())
+                .and_then(|v| v.as_field_names())
+            {
+                indexes.push(names.into_iter().map(str::to_string).collect());
+            }
+        }
+        indexes
+    };
+    let mut models: Vec<&Model> = schema.models.values().collect();
+    models.sort_by_key(|m| m.name());
+    let mut problems = Vec::new();
+    for model in models {
+        for field in model.fields.values().filter(|f| f.is_relation()) {
+            let attrs = field.extract_attributes();
+            let Some(relation) = &attrs.relation else {
+                continue;
+            };
+            if relation.fields.is_empty() || relation.references.is_empty() {
+                continue;
+            }
+            let FieldType::Model(target_name) = &field.field_type else {
+                continue;
+            };
+            let Some(target) = schema.models.get(target_name.as_str()) else {
+                continue;
+            };
+            let references: Vec<String> =
+                relation.references.iter().map(|r| r.to_string()).collect();
+            let referenced: Vec<String> = references
+                .iter()
+                .map(|r| format!("{}.{r}", target.name()))
+                .collect();
+            if mysql {
+                if indexes(target)
+                    .iter()
+                    .any(|index| index.starts_with(&references))
+                {
+                    continue;
+                }
+                problems.push(format!(
+                    "relation {}.{} references {}, which no index of model {} covers: MySQL \
+                     needs an index whose first columns are the referenced ones; add \
+                     `@@index([{}])` to {}, or reference its primary key",
+                    model.name(),
+                    field.name(),
+                    referenced.join(", "),
+                    target.name(),
+                    references.join(", "),
+                    target.name(),
+                ));
+                continue;
+            }
+            if keys(target).contains(&sorted(references.clone())) {
+                continue;
+            }
+            let suggestion = if references.len() == 1 {
+                format!("add `@unique` to {}", referenced[0])
+            } else {
+                format!(
+                    "add `@@unique([{}])` to {}",
+                    references.join(", "),
+                    target.name()
+                )
+            };
+            problems.push(format!(
+                "relation {}.{} references {}, which is neither the primary key nor a unique \
+                 key of model {}: a foreign key can only reference one; {suggestion}, or \
+                 reference its primary key",
+                model.name(),
+                field.name(),
+                referenced.join(", "),
+                target.name(),
+            ));
+        }
+    }
+    problems
+}
+
 /// Schema differ for comparing schemas.
 pub struct SchemaDiffer {
     /// Source schema (current database state).
@@ -605,8 +2304,19 @@ pub struct SchemaDiffer {
     target: Schema,
     /// Extensions known to be installed in the database, if introspected.
     installed_extensions: Option<Vec<String>>,
+    /// Extensions the project's existing migration files create, if read.
+    migrated_extensions: Option<Vec<String>>,
     /// The database's TimescaleDB state, if introspected.
     timescale_catalog: Option<TimescaleCatalog>,
+    /// The backend the diff is generated for, if known.
+    backend: Option<SqlBackend>,
+    /// PostgreSQL's form of the target's expressions, when read.
+    canonical: CanonicalForms,
+    /// What the database's existing views read, when introspected.
+    view_dependencies: Option<Vec<ViewDependency>>,
+    /// The database's definitions of its existing views (by name), when
+    /// read.
+    view_definitions: HashMap<String, String>,
 }
 
 impl SchemaDiffer {
@@ -616,8 +2326,70 @@ impl SchemaDiffer {
             source: None,
             target,
             installed_extensions: None,
+            migrated_extensions: None,
             timescale_catalog: None,
+            backend: None,
+            canonical: CanonicalForms::new(),
+            view_dependencies: None,
+            view_definitions: HashMap::new(),
         }
+    }
+
+    /// Set the database's definitions of its existing views (PostgreSQL:
+    /// `pg_get_viewdef`).
+    /// [`diff`](Self::diff) then decides whether a view changed on
+    /// PostgreSQL's definitions: one whose SQL differs, as written, from
+    /// the database's is recreated only when PostgreSQL's form of the
+    /// schema's SQL ([`CanonicalKind::View`], see
+    /// [`with_canonical_forms`](Self::with_canonical_forms)) is not its
+    /// definition; when it is, only prax's record of its SQL is written
+    /// again ([`SchemaDiff::record_views`]). A view
+    /// without PostgreSQL's form of its SQL is compared as written.
+    #[must_use]
+    pub fn with_view_definitions(mut self, definitions: Vec<ViewDefinition>) -> Self {
+        self.view_definitions = definitions
+            .into_iter()
+            .map(|d| (d.view, d.viewdef))
+            .collect();
+        self
+    }
+
+    /// Set what the database's existing views read (PostgreSQL: from
+    /// `pg_depend`). [`diff`](Self::diff) then recreates every existing
+    /// view a change reaches: one reading a column retyped or dropped, or
+    /// a table dropped, and every view reading one of those (or a view
+    /// altered or dropped), directly or not, materialized ones too. One the
+    /// schema declares is recreated from its SQL; one it does not is
+    /// dropped (as every view it does not declare). A declared view whose
+    /// SQL is unchanged but reads a column or table the schema drops is an
+    /// error. Without them, only views whose SQL names an altered view are
+    /// recreated.
+    #[must_use]
+    pub fn with_view_dependencies(mut self, dependencies: Vec<ViewDependency>) -> Self {
+        self.view_dependencies = Some(dependencies);
+        self
+    }
+
+    /// Compare the target's SQL expressions (column defaults) in
+    /// PostgreSQL's form: `forms` holds PostgreSQL's rendering of the
+    /// expressions [`crate::canonical_requests`] listed (see
+    /// [`crate::canonical`]). An expression without one is compared as
+    /// written. The generated DDL still uses the schema's text.
+    #[must_use]
+    pub fn with_canonical_forms(mut self, forms: CanonicalForms) -> Self {
+        self.canonical = forms;
+        self
+    }
+
+    /// Set the backend the diff will be generated for. Columns to create
+    /// are then also checked against it: on PostgreSQL a `@db.*` type
+    /// PostgreSQL does not have (`@db.TinyText`, `@db.NVarChar`, ...) is an
+    /// error naming the field, as is `@db.Citext` without the `citext`
+    /// extension declared or installed.
+    #[must_use]
+    pub fn with_backend(mut self, backend: SqlBackend) -> Self {
+        self.backend = Some(backend);
+        self
     }
 
     /// Set the source schema.
@@ -644,6 +2416,22 @@ impl SchemaDiffer {
         self
     }
 
+    /// Set the extensions the project's existing migration files create
+    /// (see [`extensions_created_by`]): the files, not the database, are
+    /// then the source of truth for extensions.
+    ///
+    /// When set, [`diff`](Self::diff) adds a `create_extensions` entry for
+    /// every extension the target's datasource declares that none of
+    /// `names` is, whether or not the database has it installed, so a
+    /// database built from the migration files alone (a fresh one, or one
+    /// `migrate reset` emptied) gets it too. The installed extensions still
+    /// count as available to the columns being created.
+    #[must_use]
+    pub fn with_migrated_extensions(mut self, names: Vec<String>) -> Self {
+        self.migrated_extensions = Some(names);
+        self
+    }
+
     /// Set the database's TimescaleDB state.
     ///
     /// The catalog, not the source schema, is the source of Timescale state;
@@ -660,8 +2448,10 @@ impl SchemaDiffer {
     /// Compute the diff between schemas.
     ///
     /// Extensions are create-only: every extension the target's datasource
-    /// declares that is not installed becomes a `create_extensions` entry.
-    /// "Installed" means the list passed to
+    /// declares that is not present becomes a `create_extensions` entry.
+    /// "Present" means created by the migration files, when
+    /// [`with_migrated_extensions`](Self::with_migrated_extensions) was
+    /// given; else installed: the list passed to
     /// [`with_installed_extensions`](Self::with_installed_extensions), or else
     /// the source schema's datasource `extensions`, or else nothing. Pass the
     /// installed extensions when the source is introspected, or each
@@ -675,9 +2465,306 @@ impl SchemaDiffer {
     /// `@@timescale.*` attributes are invalid, or when a TimescaleDB change
     /// cannot be made (see [`crate::timescale::diff_timescale`]).
     pub fn diff(&self) -> MigrateResult<SchemaDiff> {
+        // An explicit name PostgreSQL would cut is an error; the derived
+        // ones are compared and emitted as PostgreSQL keeps them.
+        let problems = identifier_length_problems(&self.target);
+        if !problems.is_empty() {
+            return Err(MigrationError::InvalidMigration(problems.join("; ")));
+        }
+        let stored = enum_defaults_as_stored(&self.target);
+        let target = stored.as_ref().unwrap_or(&self.target);
+        if names_are_truncated(target)
+            && self.backend.is_none_or(|b| b == SqlBackend::Postgres)
+            && let Some(target) = names_as_postgres_keeps_them(target)
+        {
+            return self.diff_against(&target);
+        }
+        self.diff_against(target)
+    }
+
+    /// The indexes of the materialized views: a view created or recreated
+    /// gets the ones the target declares (and, recreated, loses the ones
+    /// the database has that it does not declare); on one kept as it is,
+    /// those the target adds are created and those it no longer declares
+    /// dropped (an index whose definition changes is both).
+    fn diff_view_indexes(
+        &self,
+        result: &mut SchemaDiff,
+        source_views: &HashMap<&str, &View>,
+        target_views: &HashMap<&str, &View>,
+    ) -> MigrateResult<()> {
+        for view in result
+            .create_views
+            .iter_mut()
+            .chain(&mut result.alter_views)
+        {
+            let Some(target_view) = target_views.get(view.view_name.as_str()) else {
+                continue;
+            };
+            if !target_view.is_materialized() {
+                continue;
+            }
+            view.indexes = view_indexes(target_view)?;
+            if let (Some(previous), Some(source_view)) = (
+                view.previous.as_mut(),
+                source_views.get(view.view_name.as_str()),
+            ) && source_view.is_materialized()
+            {
+                previous.indexes = view_indexes(source_view)?;
+                let (mut drops, creates) = self.view_index_changes(source_view, target_view)?;
+                view.index_changes = creates
+                    .into_iter()
+                    .map(|index| {
+                        let replaced = drops.iter().position(|d| d.name == index.name);
+                        (replaced.map(|i| drops.swap_remove(i)), index)
+                    })
+                    .collect();
+            }
+            if let Some(source_view) = source_views.get(view.view_name.as_str()) {
+                view.lost_indexes = view_indexes(source_view)?
+                    .into_iter()
+                    .map(|i| i.name)
+                    .filter(|name| !view.indexes.iter().any(|i| i.name == *name))
+                    .collect();
+            }
+        }
+        let recreated: HashSet<&str> = result
+            .create_views
+            .iter()
+            .chain(&result.alter_views)
+            .map(|v| v.view_name.as_str())
+            .collect();
+        let mut kept: Vec<&&str> = target_views
+            .keys()
+            .filter(|name| !recreated.contains(**name))
+            .collect();
+        kept.sort_unstable();
+        for name in kept {
+            let (Some(target_view), Some(source_view)) =
+                (target_views.get(*name), source_views.get(*name))
+            else {
+                continue;
+            };
+            if !source_view.is_materialized() || !target_view.is_materialized() {
+                continue;
+            }
+            let (drops, creates) = self.view_index_changes(source_view, target_view)?;
+            result.drop_view_indexes.extend(drops);
+            result.create_indexes.extend(creates);
+        }
+        Ok(())
+    }
+
+    /// The indexes to drop from and create on existing materialized view
+    /// `source`, kept as it is, to have `target`'s (one whose definition
+    /// changes is both).
+    fn view_index_changes(
+        &self,
+        source: &View,
+        target: &View,
+    ) -> MigrateResult<(Vec<IndexDiff>, Vec<IndexDiff>)> {
+        let mut creates = view_indexes(target)?;
+        let mut drops = view_indexes(source)?;
+        let existing = drops.clone();
+        drops.retain(|index| {
+            !index.unmanaged
+                && !creates
+                    .iter()
+                    .any(|d| d.name == index.name && index_matches(index, d, &self.canonical))
+        });
+        creates.retain(|index| {
+            !existing
+                .iter()
+                .any(|e| e.name == index.name && index_matches(e, index, &self.canonical))
+        });
+        Ok((drops, creates))
+    }
+
+    /// Whether `dep` is a view reading a column of enum type `name` (or an
+    /// array of it) of a table: that column, or the table's whole row.
+    fn reads_enum_column(&self, dep: &ViewDependency, name: &str) -> bool {
+        let Some(source) = &self.source else {
+            return false;
+        };
+        let Some(model) = source
+            .models
+            .values()
+            .find(|m| m.table_name() == dep.relation)
+        else {
+            return false;
+        };
+        model.fields.values().any(|field| {
+            let (FieldType::Enum(type_name) | FieldType::Model(type_name)) = &field.field_type
+            else {
+                return false;
+            };
+            source
+                .enums
+                .get(type_name.as_str())
+                .is_some_and(|e| e.database_name() == name)
+                && dep
+                    .column
+                    .as_deref()
+                    .is_none_or(|column| column == field_column_name(field))
+        })
+    }
+
+    /// Recreate (into `result.alter_views`) every existing view a change
+    /// in `result` reaches, by the database's `dependencies`: a view
+    /// reading a column retyped or dropped or a table dropped, and every
+    /// view reading one of those or a view altered or dropped, directly or
+    /// not. A view the target does not declare is already dropped. One it
+    /// declares with the SQL the database has, reading a column or table
+    /// the target drops, cannot be recreated: an error naming both.
+    fn recreate_reached_views(
+        &self,
+        result: &mut SchemaDiff,
+        dependencies: &[ViewDependency],
+        source_views: &HashMap<&str, &View>,
+        target_views: &HashMap<&str, &View>,
+        target: &Schema,
+    ) -> MigrateResult<()> {
+        // The view a change reaches directly -> what it reads that the
+        // target drops, if anything (else a column retyped), and the
+        // changes reaching it.
+        let mut reached: BTreeMap<&str, Option<String>> = BTreeMap::new();
+        let mut reaches: BTreeMap<&str, Vec<ViewReach>> = BTreeMap::new();
+        for dep in dependencies {
+            // What it reads that the target drops, and the columns it
+            // reads that change: the one it reads (`column`), or, reading
+            // the table's whole row (no column recorded: `row_to_json(p)`,
+            // `SELECT p FROM people p`), every one retyped or dropped,
+            // none of which it reads by name.
+            let mut dropped: Option<String> = None;
+            let mut columns: Vec<&str> = Vec::new();
+            // The enums recreated without the values removed it uses, or
+            // whose columns it reads: recreating the type changes the type
+            // of every column of it, and PostgreSQL records a view reading
+            // one (`role IS NOT NULL`) as using the column alone.
+            let enums: Vec<&str> = result
+                .alter_enums
+                .iter()
+                .filter(|a| !a.remove_values.is_empty())
+                .map(|a| a.name.as_str())
+                .filter(|name| {
+                    (dep.column.is_none() && *name == dep.relation)
+                        || self.reads_enum_column(dep, name)
+                })
+                .collect();
+            if result.drop_models.contains(&dep.relation) {
+                dropped = Some(format!("table \"{}\"", dep.relation));
+            } else if let Some(alter) = result
+                .alter_models
+                .iter()
+                .find(|a| a.table_name == dep.relation)
+            {
+                let retyped = alter
+                    .alter_fields
+                    .iter()
+                    .filter(|f| f.new_type.is_some())
+                    .map(|f| f.column_name.as_str());
+                match dep.column.as_deref() {
+                    Some(column) if alter.drop_fields.iter().any(|c| c == column) => {
+                        dropped =
+                            Some(format!("column \"{column}\" of table \"{}\"", dep.relation));
+                        columns.push(column);
+                    }
+                    Some(column) => columns.extend(retyped.filter(|c| *c == column)),
+                    None => {
+                        columns.extend(retyped);
+                        columns.extend(alter.drop_fields.iter().map(String::as_str));
+                    }
+                }
+            }
+            if dropped.is_none() && columns.is_empty() && enums.is_empty() {
+                continue;
+            }
+            let entry = reached.entry(dep.view.as_str()).or_default();
+            if entry.is_none() {
+                *entry = dropped;
+            }
+            let list = reaches.entry(dep.view.as_str()).or_default();
+            for name in enums {
+                let reach = ViewReach::Enum(name.to_string());
+                if !list.contains(&reach) {
+                    list.push(reach);
+                }
+            }
+            for column in columns {
+                let reach = ViewReach::Column {
+                    table: dep.relation.clone(),
+                    column: column.to_string(),
+                };
+                if !list.contains(&reach) {
+                    list.push(reach);
+                }
+            }
+        }
+        // Then every view reading a view reached, altered or dropped.
+        let mut changed: HashSet<&str> = reached.keys().copied().collect();
+        changed.extend(result.alter_views.iter().map(|v| v.view_name.as_str()));
+        changed.extend(result.drop_views.iter().map(String::as_str));
+        loop {
+            let next = dependencies.iter().find(|d| {
+                changed.contains(d.relation.as_str()) && !changed.contains(d.view.as_str())
+            });
+            let Some(dep) = next else {
+                break;
+            };
+            changed.insert(dep.view.as_str());
+            reached.entry(dep.view.as_str()).or_default();
+        }
+        // A view reached also through the views it reads that change.
+        for name in reached.keys() {
+            for dep in dependencies.iter().filter(|d| d.view == *name) {
+                let reach = ViewReach::View(dep.relation.clone());
+                let list = reaches.entry(name).or_default();
+                if changed.contains(dep.relation.as_str()) && !list.contains(&reach) {
+                    list.push(reach);
+                }
+            }
+        }
+        for (name, dropped) in reached {
+            if !source_views.contains_key(name)
+                || result.alter_views.iter().any(|a| a.view_name == name)
+            {
+                continue;
+            }
+            let Some(view) = target_views.get(name) else {
+                continue;
+            };
+            if let Some(dropped) = dropped {
+                return Err(MigrationError::InvalidMigration(format!(
+                    "view \"{name}\" reads {dropped}, which the schema drops; change the \
+                     view's SQL (`@@sql`) so it no longer reads it, or remove the view"
+                )));
+            }
+            if let Some(mut view_diff) = view_to_diff(view, target) {
+                view_diff.reached_by = reaches.remove(name).unwrap_or_default();
+                // Its definition is the database's: the down recreates it,
+                // from the schema's SQL (the database's may be PostgreSQL's
+                // definition, which names the schema of this database).
+                view_diff.previous = self
+                    .source
+                    .as_ref()
+                    .zip(source_views.get(name))
+                    .and_then(|(source, existing)| view_to_diff(existing, source))
+                    .map(|mut previous| {
+                        previous.sql_query.clone_from(&view_diff.sql_query);
+                        Box::new(previous)
+                    });
+                result.alter_views.push(view_diff);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::diff`] against `target` (the target schema, its derived
+    /// names as the database keeps them).
+    fn diff_against(&self, target: &Schema) -> MigrateResult<SchemaDiff> {
         // The Timescale catalog only applies to a target that opts in.
         let timescale_catalog = match &self.timescale_catalog {
-            Some(catalog) if opts_into_timescale(&self.target) => {
+            Some(catalog) if opts_into_timescale(target) => {
                 if let Some(message) = catalog.version_error() {
                     return Err(MigrationError::InvalidMigration(message));
                 }
@@ -704,10 +2791,23 @@ impl SchemaDiffer {
                 .collect(),
             (None, None) => HashSet::new(),
         };
-        if let Some(ds) = &self.target.datasource {
+        // With the migration files read, they decide: an extension no file
+        // creates is created, installed or not.
+        let created_by_files: Option<HashSet<String>> =
+            self.migrated_extensions.as_ref().map(|names| {
+                names
+                    .iter()
+                    .map(|n| prax_schema::ast::canonical_extension_name(n).to_ascii_lowercase())
+                    .collect()
+            });
+        if let Some(ds) = &target.datasource {
             for ext in &ds.extensions {
                 let name = prax_schema::ast::canonical_extension_name(&ext.name);
-                if !installed.contains(&name) {
+                let present = match &created_by_files {
+                    Some(files) => files.contains(&name.to_ascii_lowercase()),
+                    None => installed.contains(&name),
+                };
+                if !present {
                     result.create_extensions.push(ExtensionDiff {
                         name,
                         schema: ext.schema.as_ref().map(|s| s.to_string()),
@@ -728,29 +2828,67 @@ impl SchemaDiffer {
             .map(|s| s.models.values().map(|m| (m.table_name(), m)).collect())
             .unwrap_or_default();
 
-        let target_models: HashMap<&str, &Model> = self
-            .target
+        let target_models: HashMap<&str, &Model> = target
             .models
             .values()
             .map(|m| (m.table_name(), m))
             .collect();
 
-        // Find models to create
-        for (name, model) in &target_models {
-            if !source_models.contains_key(name) {
-                let model_diff = model_to_diff(model, &self.target);
+        let mut available_extensions = installed.clone();
+        available_extensions.extend(
+            result
+                .create_extensions
+                .iter()
+                .map(|e| prax_schema::ast::canonical_extension_name(&e.name)),
+        );
+        let checks = CreateChecks {
+            backend: self.backend,
+            extensions: &available_extensions,
+        };
+
+        // Two objects (tables, views, types, indexes, columns of a table)
+        // cannot share a name, and a relation must reference a unique key.
+        let mut problems = name_conflicts(target, self.backend);
+        problems.extend(relation_reference_problems(target));
+        if !problems.is_empty() {
+            return Err(MigrationError::InvalidMigration(problems.join("; ")));
+        }
+
+        // Every index option must be one the backend can honour.
+        if let Some(backend) = self.backend {
+            let mut models: Vec<&Model> = target.models.values().collect();
+            models.sort_by_key(|m| m.name());
+            for model in models {
+                for index in extract_index_diffs(model)? {
+                    check_index_support(backend, model.name(), &index)?;
+                }
+            }
+        }
+
+        // Find models to create, in the schema's order (never a map's: the
+        // migration must come out the same every run).
+        for model in target.models.values() {
+            if !source_models.contains_key(model.table_name()) {
+                for field in model.fields.values().filter(|f| !f.is_relation()) {
+                    checks.check(model.name(), field)?;
+                }
+                let model_diff = model_to_diff(model, target)?;
                 // Populate create_indexes from the model's indexes
                 result.create_indexes.extend(model_diff.indexes.clone());
                 result.create_models.push(model_diff);
             }
         }
 
-        // Find models to drop
-        for name in source_models.keys() {
-            if !target_models.contains_key(name) {
-                result.drop_models.push((*name).to_string());
-            }
-        }
+        // Find models to drop, by table name.
+        let mut dropped: Vec<&str> = source_models
+            .keys()
+            .filter(|name| !target_models.contains_key(*name))
+            .copied()
+            .collect();
+        dropped.sort_unstable();
+        result
+            .drop_models
+            .extend(dropped.into_iter().map(str::to_string));
 
         // Find models to alter
         //
@@ -759,83 +2897,167 @@ impl SchemaDiffer {
         // names), so pass it explicitly. `source_models` is only non-empty
         // when `self.source` is `Some`, so the fallback to target is never
         // taken in the alter path — it only keeps the call total.
-        let source_schema = self.source.as_ref().unwrap_or(&self.target);
-        for (name, target_model) in &target_models {
+        let source_schema = self.source.as_ref().unwrap_or(target);
+        // By table name, so the alters (and the warnings they raise) come
+        // out in the same order every run.
+        let mut sorted_targets: Vec<(&&str, &&Model)> = target_models.iter().collect();
+        sorted_targets.sort_by_key(|(name, _)| **name);
+        for (name, target_model) in sorted_targets {
             if let Some(source_model) = source_models.get(name)
-                && let Some(alter) =
-                    diff_models(source_model, target_model, source_schema, &self.target)
+                && let Some(alter) = diff_models(
+                    source_model,
+                    target_model,
+                    source_schema,
+                    target,
+                    &checks,
+                    &self.canonical,
+                    &mut result.warnings,
+                )?
             {
                 result.alter_models.push(alter);
             }
         }
 
-        // Diff enums similarly
+        // A primary key that changes (not only its name) cannot be dropped
+        // while a foreign key references it: each foreign key of the
+        // database referencing the old key's columns, which the migration
+        // keeps, is dropped first and added again after (its definition
+        // unchanged; the schema must still give those columns a unique
+        // key, see `relation_reference_problems`). One renamed is dropped
+        // and added under its new name instead. A table dropped takes its
+        // foreign keys with it.
+        if let Some(source) = &self.source {
+            let sorted = |columns: &[String]| {
+                let mut columns = columns.to_vec();
+                columns.sort();
+                columns
+            };
+            let changed_keys: Vec<(String, Vec<String>)> = result
+                .alter_models
+                .iter()
+                .filter_map(|a| {
+                    let change = a.primary_key.as_ref().filter(|c| !c.is_rename())?;
+                    let old = change.old.as_ref()?;
+                    Some((a.table_name.clone(), sorted(&old.columns)))
+                })
+                .collect();
+            let mut referencing: Vec<&Model> = source.models.values().collect();
+            referencing.sort_by_key(|m| m.table_name());
+            for (table, columns) in &changed_keys {
+                for model in &referencing {
+                    let model_table = model.table_name();
+                    if result.drop_models.iter().any(|t| t == model_table) {
+                        continue;
+                    }
+                    for fk in extract_foreign_keys(model, source) {
+                        if fk.referenced_table != *table
+                            || sorted(&fk.referenced_columns) != *columns
+                        {
+                            continue;
+                        }
+                        let position = match result
+                            .alter_models
+                            .iter()
+                            .position(|a| a.table_name == model_table)
+                        {
+                            Some(i) => i,
+                            None => {
+                                let name = target_models
+                                    .get(model_table)
+                                    .map_or_else(|| model.name(), |m| m.name());
+                                let at = result
+                                    .alter_models
+                                    .partition_point(|a| a.table_name.as_str() < model_table);
+                                result.alter_models.insert(
+                                    at,
+                                    ModelAlterDiff {
+                                        name: name.to_string(),
+                                        table_name: model_table.to_string(),
+                                        ..Default::default()
+                                    },
+                                );
+                                at
+                            }
+                        };
+                        let alter = &mut result.alter_models[position];
+                        if alter
+                            .drop_foreign_keys
+                            .iter()
+                            .any(|d| d.constraint_name == fk.constraint_name)
+                        {
+                            continue;
+                        }
+                        if let Some(i) = alter
+                            .rename_foreign_keys
+                            .iter()
+                            .position(|r| r.old.constraint_name == fk.constraint_name)
+                        {
+                            let rename = alter.rename_foreign_keys.remove(i);
+                            alter.drop_foreign_keys.push(rename.old);
+                            alter.add_foreign_keys.push(rename.new);
+                            continue;
+                        }
+                        if let Some(i) = alter
+                            .alter_foreign_keys
+                            .iter()
+                            .position(|r| r.old.constraint_name == fk.constraint_name)
+                        {
+                            let altered = alter.alter_foreign_keys.remove(i);
+                            alter.drop_foreign_keys.push(altered.old);
+                            alter.add_foreign_keys.push(altered.new);
+                            continue;
+                        }
+                        alter.drop_foreign_keys.push(fk.clone());
+                        alter.add_foreign_keys.push(fk);
+                    }
+                }
+            }
+        }
+
+        // Diff enums by the database type they map to (`@@map`, else the
+        // name): introspection names a type `user_role` `UserRole`, while
+        // the schema may call it `Role @@map("user_role")`; both are the
+        // `user_role` type. Every name below is the database name.
         let source_enums: HashMap<&str, _> = self
             .source
             .as_ref()
-            .map(|s| s.enums.values().map(|e| (e.name(), e)).collect())
+            .map(|s| s.enums.values().map(|e| (e.database_name(), e)).collect())
             .unwrap_or_default();
 
-        let target_enums: HashMap<&str, _> =
-            self.target.enums.values().map(|e| (e.name(), e)).collect();
+        let target_enums: HashMap<&str, _> = target
+            .enums
+            .values()
+            .map(|e| (e.database_name(), e))
+            .collect();
 
-        for (name, enum_def) in &target_enums {
-            if !source_enums.contains_key(name) {
+        // In the schema's order.
+        for enum_def in target.enums.values() {
+            if !source_enums.contains_key(enum_def.database_name()) {
                 result.create_enums.push(EnumDiff {
                     // Emit the enum's database name (`@@map`), so a schema enum
                     // `TeamRole @@map("team_role")` creates the `team_role`
                     // Postgres type — matching how columns reference it and how
                     // introspection reads it back.
                     name: enum_def.database_name().to_string(),
+                    // The values the database stores (a variant's `@map`),
+                    // as defaults and the generated client write them.
                     values: enum_def
                         .variants
                         .iter()
-                        .map(|v| v.name.to_string())
+                        .map(|v| v.db_value().to_string())
                         .collect(),
                 });
             }
         }
 
-        // Find enums to alter (variant set changes on enums present in both)
+        // Find enums to alter: the stored values of enums present in both
+        // (introspection reads the database's labels as the source's
+        // stored values).
         for (name, target_enum) in &target_enums {
-            if let Some(source_enum) = source_enums.get(name) {
-                let source_values: Vec<&str> = source_enum
-                    .variants
-                    .iter()
-                    .map(|v| v.name.as_str())
-                    .collect();
-                let target_values: Vec<&str> = target_enum
-                    .variants
-                    .iter()
-                    .map(|v| v.name.as_str())
-                    .collect();
-
-                if source_values == target_values {
-                    continue;
-                }
-
-                let source_set: HashSet<&str> = source_values.iter().copied().collect();
-                let target_set: HashSet<&str> = target_values.iter().copied().collect();
-
-                let add_values: Vec<String> = target_values
-                    .iter()
-                    .filter(|v| !source_set.contains(**v))
-                    .map(|v| (*v).to_string())
-                    .collect();
-                let remove_values: Vec<String> = source_values
-                    .iter()
-                    .filter(|v| !target_set.contains(**v))
-                    .map(|v| (*v).to_string())
-                    .collect();
-
-                // A pure reorder produces empty add/remove lists and needs no DDL.
-                if !add_values.is_empty() || !remove_values.is_empty() {
-                    result.alter_enums.push(EnumAlterDiff {
-                        name: (*name).to_string(),
-                        add_values,
-                        remove_values,
-                    });
-                }
+            if let Some(source_enum) = source_enums.get(name)
+                && let Some(alter) = enum_alter(name, source_enum, target_enum)
+            {
+                result.alter_enums.push(alter);
             }
         }
 
@@ -843,11 +3065,15 @@ impl SchemaDiffer {
         // generated migration SQL (and its checksum) is stable run-to-run.
         result.alter_enums.sort_by(|a, b| a.name.cmp(&b.name));
 
-        for name in source_enums.keys() {
-            if !target_enums.contains_key(name) {
-                result.drop_enums.push((*name).to_string());
-            }
-        }
+        let mut dropped: Vec<&str> = source_enums
+            .keys()
+            .filter(|name| !target_enums.contains_key(*name))
+            .copied()
+            .collect();
+        dropped.sort_unstable();
+        result
+            .drop_enums
+            .extend(dropped.into_iter().map(str::to_string));
 
         // Diff views. Continuous aggregates are left to `diff_timescale`: the
         // target's (views declaring `@@timescale.*`) on both sides, and the
@@ -855,8 +3081,7 @@ impl SchemaDiffer {
         // plain or materialized view (a hand-off, dropped by the Timescale
         // pre-phase) is then a target view missing from the source, so it is
         // created below.
-        let target_aggregates: HashSet<&str> = self
-            .target
+        let target_aggregates: HashSet<&str> = target
             .views
             .values()
             .filter(|v| v.declares_timescale())
@@ -873,57 +3098,149 @@ impl SchemaDiffer {
                         !target_aggregates.contains(name)
                             && !timescale_catalog.is_some_and(|c| c.aggregates.contains_key(name))
                     })
-                    .map(|v| (v.name(), v))
+                    .map(|v| (v.view_name(), v))
                     .collect()
             })
             .unwrap_or_default();
 
-        let target_views: HashMap<&str, &View> = self
-            .target
+        // Views are matched by their database name.
+        let target_views: HashMap<&str, &View> = target
             .views
             .values()
             .filter(|v| !v.declares_timescale())
-            .map(|v| (v.name(), v))
+            .map(|v| (v.view_name(), v))
+            .collect();
+
+        // The target's views in the schema's order.
+        let ordered_target_views: Vec<&View> = target
+            .views
+            .values()
+            .filter(|v| target_views.contains_key(v.view_name()))
             .collect();
 
         // Find views to create
-        for (name, view) in &target_views {
-            if !source_views.contains_key(name)
-                && let Some(view_diff) = view_to_diff(view, &self.target)
+        for view in &ordered_target_views {
+            if !source_views.contains_key(view.view_name())
+                && let Some(view_diff) = view_to_diff(view, target)
             {
                 result.create_views.push(view_diff);
             }
         }
 
-        // Find views to drop
-        for name in source_views.keys() {
-            if !target_views.contains_key(name) {
-                result.drop_views.push((*name).to_string());
-            }
-        }
+        // Find views to drop, by their database name: a view before the
+        // ones it reads (reverse dependency order), ties by name.
+        let mut dropped: Vec<&View> = source_views
+            .iter()
+            .filter(|(name, _)| !target_views.contains_key(*name))
+            .map(|(_, v)| *v)
+            .collect();
+        dropped.sort_unstable_by(|a, b| a.view_name().cmp(b.view_name()));
+        let named: Vec<(&str, &str)> = dropped
+            .iter()
+            .map(|v| {
+                let sql = self
+                    .source
+                    .as_ref()
+                    .and_then(|s| v.resolved_sql(s))
+                    .unwrap_or_default();
+                (v.view_name(), sql)
+            })
+            .collect();
+        let mut order = crate::sql::view_dependency_order(&named);
+        order.reverse();
+        result
+            .drop_views
+            .extend(order.into_iter().map(|i| named[i].0.to_string()));
 
         // Find views to alter (if SQL changed)
-        for (name, target_view) in &target_views {
-            if let Some(source_view) = source_views.get(name) {
+        for target_view in &ordered_target_views {
+            if let Some(source_view) = source_views.get(target_view.view_name()) {
                 // Views are altered by dropping and recreating
                 let source_sql = self
                     .source
                     .as_ref()
                     .and_then(|s| source_view.resolved_sql(s));
-                let target_sql = target_view.resolved_sql(&self.target);
+                let target_sql = target_view.resolved_sql(target);
 
-                // Check if SQL or materialized status changed
-                let sql_changed = source_sql != target_sql;
+                // Check if SQL (whitespace aside) or materialized status
+                // changed
+                let sql_changed = source_sql.map(crate::timescale::normalize_sql)
+                    != target_sql.map(crate::timescale::normalize_sql);
                 let materialized_changed =
                     source_view.is_materialized() != target_view.is_materialized();
 
-                if (sql_changed || materialized_changed)
-                    && let Some(view_diff) = view_to_diff(target_view, &self.target)
-                {
+                // The SQL differs as written, but PostgreSQL's form of the
+                // schema's is the database's definition: the same view.
+                // Only its record (a cache of that SQL) is written again.
+                let same_definition = sql_changed
+                    && self
+                        .view_definitions
+                        .get(target_view.view_name())
+                        .is_some_and(|viewdef| {
+                            target_sql.and_then(|sql| {
+                                self.canonical.view_of(target_view.view_name(), sql)
+                            }) == Some(viewdef.as_str())
+                        });
+                let Some(view_diff) = view_to_diff(target_view, target) else {
+                    continue;
+                };
+                if materialized_changed || (sql_changed && !same_definition) {
                     result.alter_views.push(view_diff);
+                } else if same_definition {
+                    result.record_views.push(view_diff);
                 }
             }
         }
+        match &self.view_dependencies {
+            Some(dependencies) => {
+                // Dropped as the database records them reading, a reader
+                // first (their SQL is only what was recorded, if that).
+                let names: Vec<&str> = result.drop_views.iter().map(String::as_str).collect();
+                result.drop_views = crate::sql::view_drop_order(&names, dependencies)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+                self.recreate_reached_views(
+                    &mut result,
+                    dependencies,
+                    &source_views,
+                    &target_views,
+                    target,
+                )?;
+                result.view_dependencies = dependencies.clone();
+            }
+            // Not known: a kept view whose SQL names an altered one,
+            // directly or not, is recreated too.
+            None => loop {
+                let dependant = ordered_target_views.iter().find(|v| {
+                    source_views.contains_key(v.view_name())
+                        && !result
+                            .alter_views
+                            .iter()
+                            .any(|a| a.view_name == v.view_name())
+                        && v.resolved_sql(target).is_some_and(|sql| {
+                            result
+                                .alter_views
+                                .iter()
+                                .any(|a| crate::sql::sql_references(sql, &a.view_name))
+                        })
+                });
+                let Some(view_diff) = dependant.and_then(|v| view_to_diff(v, target)) else {
+                    break;
+                };
+                result.alter_views.push(view_diff);
+            },
+        }
+        // A view recreated is recorded with it.
+        let recreated: HashSet<String> = result
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.clone())
+            .collect();
+        result
+            .record_views
+            .retain(|v| !recreated.contains(&v.view_name));
+        self.diff_view_indexes(&mut result, &source_views, &target_views)?;
 
         // Diff procedures
         let source_procedures: Vec<ProcedureDefinition> = self
@@ -937,8 +3254,7 @@ impl SchemaDiffer {
             })
             .unwrap_or_default();
 
-        let target_procedures: Vec<ProcedureDefinition> = self
-            .target
+        let target_procedures: Vec<ProcedureDefinition> = target
             .procedures
             .values()
             .map(ast_procedure_to_definition)
@@ -951,28 +3267,22 @@ impl SchemaDiffer {
 
         // Normalize enum type names to their database names (`@@map`).
         //
-        // Field/enum diffs are built with the enum's *schema* name (e.g.
+        // Field diffs are built with the enum's *schema* name (e.g.
         // `RepoRole`), but the emitted SQL must reference the real Postgres
         // type — `repo_role` when the enum carries `@@map("repo_role")`.
-        // Resolve once here so every consumer (CREATE TYPE, ALTER TYPE, DROP
-        // TYPE, and every column's `enum_name`) uses the database name.
+        // Resolve once here so every column's `enum_name` uses the database
+        // name.
         {
             use std::collections::HashMap as Map;
-            let enum_db: Map<String, String> = self
-                .target
+            let enum_db: Map<String, String> = target
                 .enums
                 .values()
                 .map(|e| (e.name().to_string(), e.database_name().to_string()))
                 .collect();
             let resolve =
                 |n: &str| -> String { enum_db.get(n).cloned().unwrap_or_else(|| n.to_string()) };
-            for e in &mut result.alter_enums {
-                e.name = resolve(&e.name);
-            }
-            for n in &mut result.drop_enums {
-                *n = resolve(n);
-            }
-            // create_enums already store database_name(); leave them.
+            // Created, altered and dropped enums already carry their
+            // database names (the enums are diffed by them); leave them.
             let fix_field = |f: &mut FieldDiff| {
                 if let Some(en) = &f.enum_name {
                     f.enum_name = Some(resolve(en));
@@ -990,19 +3300,108 @@ impl SchemaDiffer {
             }
         }
 
-        result.timescale = diff_timescale(
-            &self.target,
-            self.source.as_ref(),
-            timescale_catalog,
-            &result,
-        )?;
+        result.timescale =
+            diff_timescale(target, self.source.as_ref(), timescale_catalog, &result)?;
 
         Ok(result)
     }
 }
 
+/// How enum `name` changes from the database's (`source`) to the schema's
+/// (`target`), compared by stored value ([`EnumVariant::db_value`]):
+/// `None` when the values are the same (in any order: a reorder needs no
+/// DDL).
+///
+/// A value the schema drops and one it adds are a rename only when they
+/// stand for one variant whose stored value (its `@map`) changed: the
+/// variant's name identifies the database's variant, compared by
+/// [`variant_identity`] (introspection names a label after the label, so
+/// `ACTIVE` read back from the database is the schema's `ACTIVE
+/// @map("active")`, and `active` is `Active @map("act")`), and no other
+/// removed or added value shares it. Never by place: a variant replaced by
+/// a different one (`ADMIN` by `OWNER`) is a value removed (destructive)
+/// and one added, as a rename would relabel the old value's rows.
+///
+/// [`EnumVariant::db_value`]: prax_schema::ast::EnumVariant::db_value
+fn enum_alter(
+    name: &str,
+    source: &prax_schema::ast::Enum,
+    target: &prax_schema::ast::Enum,
+) -> Option<EnumAlterDiff> {
+    let source_values: Vec<&str> = source.variants.iter().map(|v| v.db_value()).collect();
+    let target_values: Vec<&str> = target.variants.iter().map(|v| v.db_value()).collect();
+    if source_values == target_values {
+        return None;
+    }
+    let source_set: HashSet<&str> = source_values.iter().copied().collect();
+    let target_set: HashSet<&str> = target_values.iter().copied().collect();
+    // Positions (in their own enum) of the values only one side has.
+    let mut removed: Vec<usize> = (0..source_values.len())
+        .filter(|&i| !target_set.contains(source_values[i]))
+        .collect();
+    let mut added: Vec<usize> = (0..target_values.len())
+        .filter(|&i| !source_set.contains(target_values[i]))
+        .collect();
+
+    let mut renames: Vec<(usize, usize)> = Vec::new();
+    // Paired by the variant's identity, and only when exactly one removed
+    // and one added value carry it.
+    let mut a = 0;
+    while a < added.len() {
+        let t = added[a];
+        let identity = variant_identity(target.variants[t].name());
+        let sources: Vec<usize> = removed
+            .iter()
+            .enumerate()
+            .filter(|&(_, &s)| variant_identity(source.variants[s].name()) == identity)
+            .map(|(r, _)| r)
+            .collect();
+        let targets = added
+            .iter()
+            .filter(|&&o| variant_identity(target.variants[o].name()) == identity)
+            .count();
+        if sources.len() == 1 && targets == 1 {
+            renames.push((removed.remove(sources[0]), added.remove(a)));
+        } else {
+            a += 1;
+        }
+    }
+    renames.sort_by_key(|&(_, t)| t);
+    // A pure reorder produces empty add/remove lists and needs no DDL.
+    if renames.is_empty() && added.is_empty() && removed.is_empty() {
+        return None;
+    }
+    Some(EnumAlterDiff {
+        name: name.to_string(),
+        add_values: added
+            .iter()
+            .map(|&t| target_values[t].to_string())
+            .collect(),
+        rename_values: renames
+            .iter()
+            .map(|&(s, t)| (source_values[s].to_string(), target_values[t].to_string()))
+            .collect(),
+        remove_values: removed
+            .iter()
+            .map(|&s| source_values[s].to_string())
+            .collect(),
+    })
+}
+
+/// The identity of an enum variant's name for pairing a changed stored
+/// value: its ASCII letters and digits, lowercased. Introspection names a
+/// label after the label (non-identifier characters become `_`), so the
+/// name it gives a variant whose `@map` was `active` matches the schema's
+/// `Active`, while a different variant (`ADMIN`, `OWNER`) never matches.
+fn variant_identity(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 /// Convert a model to a diff for creation.
-fn model_to_diff(model: &Model, schema: &Schema) -> ModelDiff {
+fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
     let fields: Vec<FieldDiff> = model
         .fields
         .values()
@@ -1014,31 +3413,47 @@ fn model_to_diff(model: &Model, schema: &Schema) -> ModelDiff {
 
     let foreign_keys = extract_foreign_keys(model, schema);
 
-    // Extract indexes from @@index/@@unique attributes; @@unique becomes a
-    // unique constraint in CREATE TABLE rather than a separate index.
+    // Extract indexes from @@index/@@unique attributes; a @@unique that
+    // fits a constraint ([`IndexDiff::fits_a_constraint`]) becomes a unique
+    // constraint in CREATE TABLE rather than a separate index, as it is
+    // added to an existing table (one with options, e.g. a predicate,
+    // stays an index).
     let mut indexes = Vec::new();
     let mut unique_constraints = Vec::new();
 
-    for index in extract_index_diffs(model) {
-        if index.unique {
+    // A field's `@unique` that its column does not carry inline (one named
+    // with `map:`, or on an `@id` field) is a named table constraint.
+    let inline: Vec<String> = fields
+        .iter()
+        .filter(|f| f.is_unique)
+        .map(|f| f.column_name.clone())
+        .collect();
+    let mut model_indexes = field_unique_indexes(model, &inline);
+    let mut declared = extract_index_diffs(model)?;
+    names_as_kept(&mut declared, schema);
+    model_indexes.extend(declared);
+    for index in model_indexes {
+        if index.fits_a_constraint() {
             unique_constraints.push(UniqueConstraint {
                 name: Some(index.name),
                 columns: index.columns,
+                nulls_not_distinct: index.nulls_not_distinct,
             });
         } else {
             indexes.push(index);
         }
     }
 
-    ModelDiff {
+    Ok(ModelDiff {
         name: model.name().to_string(),
         table_name: model.table_name().to_string(),
         fields,
         primary_key,
+        primary_key_name: explicit_primary_key_name(model),
         indexes,
         unique_constraints,
         foreign_keys,
-    }
+    })
 }
 
 /// Resolve a model's primary-key **column** names.
@@ -1083,6 +3498,33 @@ pub(crate) fn primary_key_columns(model: &Model) -> Vec<String> {
         .collect()
 }
 
+/// The name the schema gives `model`'s primary key constraint itself:
+/// `map:` on `@@id([...], map: "...")`, else on a field's `@id(map:
+/// "...")`; `None` when it leaves the name to the database.
+pub(crate) fn explicit_primary_key_name(model: &Model) -> Option<String> {
+    let mapped = |attr: &prax_schema::ast::Attribute| {
+        attr.get_arg("map")
+            .and_then(|v| v.as_string())
+            .map(str::to_string)
+    };
+    if let Some(attr) = model.get_attribute("id") {
+        return mapped(attr);
+    }
+    model
+        .fields
+        .values()
+        .filter_map(|f| f.get_attribute("id"))
+        .find_map(mapped)
+}
+
+/// The name of `model`'s primary key constraint: the schema's own
+/// ([`explicit_primary_key_name`]), else PostgreSQL's `<table>_pkey`
+/// (shortened as PostgreSQL shortens it to fit 63 bytes).
+pub(crate) fn primary_key_name(model: &Model) -> String {
+    explicit_primary_key_name(model)
+        .unwrap_or_else(|| pg_object_name(model.table_name(), None, "pkey"))
+}
+
 /// Map an `@@index`/`@@unique` field reference to its column name,
 /// respecting the field's `@map` attribute. Shared with the shadow-drift
 /// index signatures so both generate identical fallback index names.
@@ -1103,7 +3545,9 @@ pub(crate) fn index_column_name(model: &Model, field_name: &str) -> String {
 ///
 /// `@@unique` attributes are returned as `IndexDiff` with `unique: true`;
 /// callers that need constraint form (e.g. CREATE TABLE) split on that flag.
-fn extract_index_diffs(model: &Model) -> Vec<IndexDiff> {
+/// The index options are read too (see [`read_index_options`]); one that is
+/// malformed or does not apply is an error naming the model and the index.
+fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
     let mut indexes = Vec::new();
 
     for attr in &model.attributes {
@@ -1118,6 +3562,16 @@ fn extract_index_diffs(model: &Model) -> Vec<IndexDiff> {
                 prax_schema::ast::AttributeValue::FieldRef(col) => vec![col.to_string()],
                 prax_schema::ast::AttributeValue::FieldRefList(cols) => {
                     cols.iter().map(|c| c.to_string()).collect()
+                }
+                // `[]`, as an unmanaged index is written.
+                prax_schema::ast::AttributeValue::Array(items)
+                    if items.is_empty()
+                        && matches!(
+                            attr.get_arg("unmanaged"),
+                            Some(prax_schema::ast::AttributeValue::Boolean(true))
+                        ) =>
+                {
+                    Vec::new()
                 }
                 _ => {
                     eprintln!(
@@ -1154,32 +3608,598 @@ fn extract_index_diffs(model: &Model) -> Vec<IndexDiff> {
             )
         });
 
-        indexes.push(IndexDiff {
-            name: index_name,
-            table_name: model.table_name().to_string(),
-            columns: column_names,
-            unique: attr_name == "unique",
-            index_type: None,
-            vector_ops: None,
-            hnsw_m: None,
-            hnsw_ef_construction: None,
-            ivfflat_lists: None,
-        });
+        let mut index = IndexDiff::new(index_name, model.table_name(), column_names);
+        index.unique = attr_name == "unique";
+        index.explicit_name = custom_name.is_some();
+        read_index_options(attr, &mut index)
+            .and_then(|()| check_opclass_types(model, &index))
+            .map_err(|problem| {
+                MigrationError::InvalidMigration(format!(
+                    "@@{attr_name} \"{}\" on model {}: {problem}",
+                    index.name,
+                    model.name()
+                ))
+            })?;
+        indexes.push(index);
     }
 
+    Ok(indexes)
+}
+
+/// Read the options of an `@@index`/`@@unique` attribute into `index`:
+///
+/// - `type:` the method (`BTree`, `Hash`, `Gin`, `Gist`, `SpGist`, `Brin`,
+///   `Hnsw`, `IvfFlat`; `FullText` for MySQL);
+/// - `ops:` the operator classes: one for every column, or a list of one
+///   per column (`ops: [int4_ops, gin_trgm_ops]`); a pgvector distance
+///   (`Cosine`, `L2`, `InnerProduct`) for an HNSW or IVFFlat index, or any
+///   operator class name (`jsonb_path_ops`, `gin_trgm_ops`); a vector index
+///   without one uses `Cosine`, as the generator does. A well-known
+///   operator class on a column of another type is an error (see
+///   [`check_opclass_types`]);
+/// - `where:` a partial index's predicate (SQL, a string);
+/// - `nulls:` `NotDistinct` (or `Distinct`, the default), `@@unique` only;
+/// - `m:` and `ef_construction:` (HNSW) and `lists:` (IVFFlat);
+/// - `defaultOps:` the default operator classes an introspected index uses,
+///   one or one per column (written by introspection, not by schemas);
+/// - `constraint: true` on `@@unique`: the index is a UNIQUE constraint's
+///   (written by introspection, not by schemas);
+/// - `unmanaged: true`: an index a schema cannot declare (written by
+///   introspection, not by schemas; see [`IndexDiff::unmanaged`]).
+fn read_index_options(
+    attr: &prax_schema::ast::Attribute,
+    index: &mut IndexDiff,
+) -> Result<(), String> {
+    use prax_schema::ast::AttributeValue;
+    let word = |name: &str| -> Result<Option<String>, String> {
+        match attr.get_arg(name) {
+            None => Ok(None),
+            Some(AttributeValue::Ident(s)) => Ok(Some(s.to_string())),
+            Some(AttributeValue::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("`{name}:` must be a name")),
+        }
+    };
+    let number = |name: &str| -> Result<Option<u32>, String> {
+        match attr.get_arg(name) {
+            None => Ok(None),
+            Some(AttributeValue::Int(n)) if *n > 0 => u32::try_from(*n)
+                .map(Some)
+                .map_err(|_| format!("`{name}:` is too large")),
+            Some(_) => Err(format!("`{name}:` must be a positive integer")),
+        }
+    };
+
+    if let Some(method) = word("type")? {
+        index.index_type = Some(IndexType::from_str(&method).ok_or_else(|| {
+            format!(
+                "unknown index type `{method}` (expected BTree, Hash, Gin, Gist, SpGist, Brin, \
+                 Hnsw, IvfFlat or FullText)"
+            )
+        })?);
+    }
+    // `ops:` and `defaultOps:`: one name, or a list of one per column.
+    let names = |name: &str| -> Result<Vec<String>, String> {
+        let items: Vec<String> = match attr.get_arg(name) {
+            None => return Ok(Vec::new()),
+            Some(AttributeValue::Ident(s)) => vec![s.to_string()],
+            Some(AttributeValue::String(s)) => vec![s.clone()],
+            Some(AttributeValue::FieldRefList(items)) => {
+                items.iter().map(|i| i.to_string()).collect()
+            }
+            Some(AttributeValue::Array(items)) => items
+                .iter()
+                .map(|item| match item {
+                    AttributeValue::Ident(s) | AttributeValue::FieldRef(s) => Ok(s.to_string()),
+                    AttributeValue::String(s) => Ok(s.clone()),
+                    _ => Err(format!("`{name}:` lists operator class names")),
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => {
+                return Err(format!(
+                    "`{name}:` must be an operator class name, or a list of one per column"
+                ));
+            }
+        };
+        if items.len() > 1 && items.len() != index.columns.len() {
+            return Err(format!(
+                "`{name}:` lists {} operator classes for {} columns: give one for every column, \
+                 or one per column",
+                items.len(),
+                index.columns.len()
+            ));
+        }
+        if items.iter().any(|i| i.trim().is_empty()) {
+            return Err(format!("`{name}:` has an empty operator class name"));
+        }
+        Ok(items)
+    };
+    let ops = names("ops")?;
+    if let [one] = ops.as_slice()
+        && let Some(distance) = VectorOps::from_str(one)
+        && !one.ends_with("_ops")
+    {
+        if !index.is_vector_index() {
+            return Err(format!(
+                "`ops: {one}` is a vector distance: it needs `type: Hnsw` or `type: IvfFlat`"
+            ));
+        }
+        index.vector_ops = Some(distance);
+    } else {
+        index.opclasses = ops
+            .into_iter()
+            .map(|op| match VectorOps::from_str(&op) {
+                Some(distance) if !op.ends_with("_ops") => distance.as_ops_class().to_string(),
+                _ => op,
+            })
+            .collect();
+    }
+    index.default_opclasses = names("defaultOps")?;
+    match attr.get_arg("where") {
+        None => {}
+        Some(AttributeValue::String(predicate)) if !predicate.trim().is_empty() => {
+            index.predicate = Some(predicate.trim().to_string());
+        }
+        Some(_) => return Err("`where:` must be a non-empty SQL string".to_string()),
+    }
+    if let Some(nulls) = word("nulls")? {
+        index.nulls_not_distinct = match nulls.to_ascii_lowercase().as_str() {
+            "notdistinct" => true,
+            "distinct" => false,
+            _ => {
+                return Err(format!(
+                    "unknown `nulls: {nulls}` (expected NotDistinct or Distinct)"
+                ));
+            }
+        };
+        if index.nulls_not_distinct && !index.unique {
+            return Err("`nulls: NotDistinct` applies to @@unique only".to_string());
+        }
+    }
+    match attr.get_arg("constraint") {
+        None | Some(AttributeValue::Boolean(false)) => {}
+        Some(AttributeValue::Boolean(true)) if index.unique => index.constraint = true,
+        Some(AttributeValue::Boolean(true)) => {
+            return Err("`constraint: true` applies to @@unique only".to_string());
+        }
+        Some(_) => return Err("`constraint:` must be true or false".to_string()),
+    }
+    match attr.get_arg("unmanaged") {
+        None => {}
+        Some(AttributeValue::Boolean(b)) => index.unmanaged = *b,
+        Some(_) => return Err("`unmanaged:` must be true or false".to_string()),
+    }
+    let hnsw = index.index_type == Some(IndexType::Hnsw);
+    let ivfflat = index.index_type == Some(IndexType::IvfFlat);
+    for (name, applies, slot) in [
+        ("m", hnsw, &mut index.hnsw_m),
+        ("ef_construction", hnsw, &mut index.hnsw_ef_construction),
+        ("lists", ivfflat, &mut index.ivfflat_lists),
+    ] {
+        if let Some(value) = number(name)? {
+            if !applies {
+                let method = if name == "lists" { "IvfFlat" } else { "Hnsw" };
+                return Err(format!("`{name}:` needs `type: {method}`"));
+            }
+            *slot = Some(value);
+        }
+    }
+    // A vector index without an operator class is created with
+    // `vector_cosine_ops`; say so, so it compares as created. (An
+    // introspected one names its operator class, default or not.)
+    if index.is_vector_index()
+        && index.opclasses.is_empty()
+        && index.vector_ops.is_none()
+        && index.default_opclasses.is_empty()
+    {
+        index.vector_ops = Some(VectorOps::Cosine);
+    }
+    Ok(())
+}
+
+/// The column types (lowercased, without arguments) a well-known operator
+/// class indexes: `None` for one prax does not know, which PostgreSQL
+/// checks when the index is created.
+fn opclass_column_types(opclass: &str) -> Option<&'static [&'static str]> {
+    const TEXT: &[&str] = &[
+        "text",
+        "varchar",
+        "character varying",
+        "char",
+        "character",
+        "bpchar",
+        "citext",
+    ];
+    Some(match opclass {
+        "gin_trgm_ops"
+        | "gist_trgm_ops"
+        | "text_pattern_ops"
+        | "varchar_pattern_ops"
+        | "bpchar_pattern_ops" => TEXT,
+        "jsonb_ops" | "jsonb_path_ops" => &["jsonb"],
+        "tsvector_ops" => &["tsvector"],
+        "vector_l2_ops" | "vector_ip_ops" | "vector_cosine_ops" | "vector_l1_ops" => &["vector"],
+        _ => return None,
+    })
+}
+
+/// Check that each well-known operator class of `index` (see
+/// [`opclass_column_types`]) applies to its column's type, so `ops:
+/// gin_trgm_ops` on `[tenant, title]` (an `Int` and a `String`) is an
+/// error here, naming the column, rather than when the migration runs.
+fn check_opclass_types(model: &Model, index: &IndexDiff) -> Result<(), String> {
+    let opclasses = index.column_opclasses();
+    for (column, opclass) in index.columns.iter().zip(&opclasses) {
+        let Some(opclass) = opclass else {
+            continue;
+        };
+        let Some(accepted) = opclass_column_types(opclass) else {
+            continue;
+        };
+        let Some(field) = model
+            .fields
+            .values()
+            .find(|f| !f.is_relation() && field_column_name(f) == column)
+        else {
+            continue;
+        };
+        let ColumnType::Sql(sql_type) = column_type(field) else {
+            continue;
+        };
+        let base = sql_type
+            .split('(')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if !sql_type.ends_with("[]") && accepted.contains(&base.as_str()) {
+            continue;
+        }
+        let hint = if index.opclasses.len() == 1 && index.columns.len() > 1 {
+            format!(
+                ": `ops: {opclass}` applies to every column; give one per column instead, \
+                 e.g. `ops: [{}]`",
+                index
+                    .columns
+                    .iter()
+                    .zip(&opclasses)
+                    .map(|(c, o)| match o {
+                        Some(o) if c != column => o.clone(),
+                        _ => format!("<{c}'s>"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        } else {
+            String::new()
+        };
+        return Err(format!(
+            "operator class `{opclass}` does not apply to column \"{column}\" of type \
+             `{sql_type}`{hint}"
+        ));
+    }
+    Ok(())
+}
+
+/// Check that `backend` can create `index` of model `model` as declared:
+/// PostgreSQL honours every option but `type: FullText` (a MySQL index);
+/// MySQL only `type: FullText` (and B-tree); the other backends none. An
+/// option a backend cannot honour is an error naming the model and the
+/// index, never a silent fallback.
+fn check_index_support(backend: SqlBackend, model: &str, index: &IndexDiff) -> MigrateResult<()> {
+    let method = index.index_type.unwrap_or(IndexType::BTree);
+    let unsupported: Option<String> = match backend {
+        SqlBackend::Postgres => (method == IndexType::FullText).then(|| {
+            "`type: FullText` (PostgreSQL full-text search indexes a tsvector: use `type: Gin` \
+             on a `@db.TsVector` column, or `type: Gin, ops: gin_trgm_ops` with pg_trgm)"
+                .to_string()
+        }),
+        _ => {
+            let plain = IndexDiff {
+                index_type: None,
+                ..index.clone()
+            };
+            let method_ok = match backend {
+                SqlBackend::MySql => matches!(method, IndexType::BTree | IndexType::FullText),
+                _ => method == IndexType::BTree,
+            };
+            if !method_ok {
+                Some(format!("`type: {method:?}`"))
+            } else if plain.has_options() {
+                Some(
+                    "index options other than `type:` (`ops:`, `where:`, `nulls:`, `m:`, \
+                     `ef_construction:`, `lists:`)"
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        }
+    };
+    match unsupported {
+        None => Ok(()),
+        Some(what) => Err(MigrationError::InvalidMigration(format!(
+            "index \"{}\" on model {model}: {what} is not supported on {backend:?}",
+            index.name
+        ))),
+    }
+}
+
+/// The first column of `index` (on `model`'s table) whose type prax cannot
+/// manage, with that type.
+fn unmanaged_index_column(model: &Model, index: &IndexDiff) -> Option<(String, String)> {
+    index.columns.iter().find_map(|column| {
+        let field = model
+            .fields
+            .values()
+            .find(|f| !f.is_relation() && field_column_name(f) == column)?;
+        match column_type(field) {
+            ColumnType::Unsupported(sql_type) => Some((column.clone(), sql_type)),
+            ColumnType::Sql(_) => None,
+        }
+    })
+}
+
+/// Whether database index `source` is target index `target` (same shape)
+/// as declared: same method (none is B-tree), operator class (an explicit
+/// one matches the database's default one it names), predicate (compared in
+/// PostgreSQL's form when it was read, see [`crate::canonical`]),
+/// `NULLS NOT DISTINCT` and storage parameters (a pgvector parameter left
+/// out is pgvector's default, so `m: 16` matches none).
+fn index_matches(source: &IndexDiff, target: &IndexDiff, canonical: &CanonicalForms) -> bool {
+    let method = |i: &IndexDiff| i.index_type.unwrap_or(IndexType::BTree);
+    // Column by column: none wanted matches none set (a default one, as
+    // introspection reads it, is none); one wanted matches the same one,
+    // set or default.
+    let have = source.column_opclasses();
+    let defaults = source.column_default_opclasses();
+    let opclass = target.columns.len() == source.columns.len()
+        && target
+            .column_opclasses()
+            .iter()
+            .enumerate()
+            .all(|(i, wanted)| match wanted {
+                None => have.get(i).is_some_and(Option::is_none),
+                Some(wanted) => {
+                    have.get(i)
+                        .is_some_and(|h| h.as_deref() == Some(wanted.as_str()))
+                        || defaults
+                            .get(i)
+                            .is_some_and(|d| d.as_deref() == Some(wanted.as_str()))
+                }
+            });
+    let predicate = match (&source.predicate, &target.predicate) {
+        (None, None) => true,
+        (Some(have), Some(wanted)) => {
+            let wanted = canonical
+                .predicate_of(&target.table_name, wanted)
+                .unwrap_or(wanted);
+            have.trim() == wanted.trim()
+        }
+        _ => false,
+    };
+    source.table_name == target.table_name
+        && source.columns == target.columns
+        && source.unique == target.unique
+        && method(source) == method(target)
+        && opclass
+        && predicate
+        && source.nulls_not_distinct == target.nulls_not_distinct
+        && source.effective_hnsw_m() == target.effective_hnsw_m()
+        && source.effective_hnsw_ef_construction() == target.effective_hnsw_ef_construction()
+        && source.effective_ivfflat_lists() == target.effective_ivfflat_lists()
+}
+
+/// Whether `field`'s `@unique` is written into its column definition
+/// (`email TEXT UNIQUE`, which the database names `<table>_<column>_key`):
+/// one with no `map:`, on a field that is not `@id`. A named one, or one on
+/// an `@id` field (which a column's `PRIMARY KEY UNIQUE` would not create:
+/// PostgreSQL folds a unique that repeats the key into the key), is a
+/// table constraint of its own ([`field_unique_indexes`]).
+fn unique_is_inline(field: &Field) -> bool {
+    field
+        .get_attribute("unique")
+        .is_some_and(|u| u.get_arg("map").is_none())
+        && !field.has_attribute("id")
+}
+
+/// The UNIQUE constraint of each field-level `@unique` of `model` (not a
+/// relation, not of a type prax cannot manage, not on a column in `skip`),
+/// as a single-column unique index named `@unique(map: ...)` or, by
+/// default, as PostgreSQL names an inline one: `<table>_<column>_key`
+/// (shortened as PostgreSQL shortens it to fit 63 bytes). An `@id` field's
+/// `@unique` is one too, on both sides of a diff alike: introspection reads
+/// a unique on a primary key column as the column's `@unique`.
+fn field_unique_indexes(model: &Model, skip: &[String]) -> Vec<IndexDiff> {
+    let mut indexes: Vec<IndexDiff> = model
+        .fields
+        .values()
+        .filter(|f| !f.is_relation() && f.has_attribute("unique"))
+        .filter(|f| matches!(column_type(f), ColumnType::Sql(_)))
+        .map(|f| (f, field_column_name(f).to_string()))
+        .filter(|(_, column)| !skip.contains(column))
+        .map(|(f, column)| {
+            let explicit = f
+                .get_attribute("unique")
+                .and_then(|a| a.get_arg("map"))
+                .and_then(|v| v.as_string())
+                .map(str::to_string);
+            let name = explicit
+                .clone()
+                .unwrap_or_else(|| pg_object_name(model.table_name(), Some(&column), "key"));
+            let mut index = IndexDiff::new(name, model.table_name(), vec![column]).as_constraint();
+            index.explicit_name = explicit.is_some();
+            index
+        })
+        .collect();
+    indexes.sort_by(|a, b| a.name.cmp(&b.name));
     indexes
 }
 
-/// Structural equality for two index definitions keyed by the same name.
-fn index_def_eq(a: &IndexDiff, b: &IndexDiff) -> bool {
-    a.table_name == b.table_name
-        && a.columns == b.columns
-        && a.unique == b.unique
-        && a.index_type == b.index_type
-        && a.vector_ops == b.vector_ops
-        && a.hnsw_m == b.hnsw_m
-        && a.hnsw_ef_construction == b.hnsw_ef_construction
-        && a.ivfflat_lists == b.ivfflat_lists
+/// Pair the database's indexes (`source`) with the schema's (`target`), one
+/// to one: an index is never paired twice, so two indexes on the same
+/// columns (a B-tree and a partial one, two HNSW indexes with different
+/// distances) stay two. In order:
+///
+/// 1. identical definitions ([`index_matches`]: columns, uniqueness, method,
+///    operator classes, predicate, `NULLS NOT DISTINCT`, parameters),
+///    same-named ones first: nothing to do, unless the schema names the
+///    index explicitly (`map:`) and the database calls it something else:
+///    then it is renamed;
+/// 2. the same name: a changed definition, recreated;
+/// 3. the same columns and uniqueness: a changed definition, recreated;
+/// 4. the rest: the schema's are created, the database's dropped.
+///
+/// Returns `(add, drop, change, rename)`, each sorted by name.
+fn pair_indexes(
+    source: &[IndexDiff],
+    target: &[IndexDiff],
+    canonical: &CanonicalForms,
+) -> (
+    Vec<IndexDiff>,
+    Vec<IndexDiff>,
+    Vec<IndexChange>,
+    Vec<IndexChange>,
+) {
+    let by_name = |a: &&IndexDiff, b: &&IndexDiff| {
+        a.name.cmp(&b.name).then_with(|| a.columns.cmp(&b.columns))
+    };
+    let mut sources: Vec<Option<&IndexDiff>> = {
+        let mut v: Vec<&IndexDiff> = source.iter().collect();
+        v.sort_by(by_name);
+        v.into_iter().map(Some).collect()
+    };
+    let mut targets: Vec<Option<&IndexDiff>> = {
+        let mut v: Vec<&IndexDiff> = target.iter().collect();
+        v.sort_by(by_name);
+        v.into_iter().map(Some).collect()
+    };
+
+    // Pair each remaining target with the first remaining source `pairs`
+    // accepts, and return the pairs.
+    fn take<'a>(
+        sources: &mut [Option<&'a IndexDiff>],
+        targets: &mut [Option<&'a IndexDiff>],
+        pairs: impl Fn(&IndexDiff, &IndexDiff) -> bool,
+    ) -> Vec<(&'a IndexDiff, &'a IndexDiff)> {
+        let mut paired = Vec::new();
+        for slot in targets.iter_mut() {
+            let Some(target) = *slot else {
+                continue;
+            };
+            let found = sources
+                .iter_mut()
+                .find(|s| s.is_some_and(|source| pairs(source, target)));
+            if let Some(source_slot) = found
+                && let Some(source) = source_slot.take()
+            {
+                paired.push((source, target));
+                *slot = None;
+            }
+        }
+        paired
+    }
+
+    let same = |s: &IndexDiff, t: &IndexDiff| index_matches(s, t, canonical);
+    take(&mut sources, &mut targets, |s, t| {
+        s.name == t.name && same(s, t)
+    });
+    // Identical under another name: renamed when the schema names it,
+    // else kept under the database's name.
+    let (explicit, mut kept): (Vec<_>, Vec<_>) = take(&mut sources, &mut targets, same)
+        .into_iter()
+        .filter(|(old, new)| old.name != new.name)
+        .partition(|(_, new)| new.explicit_name);
+    let mut renames: Vec<IndexChange> = explicit
+        .into_iter()
+        .map(|(old, new)| IndexChange {
+            old: old.clone(),
+            new: new.clone(),
+        })
+        .collect();
+    let mut changes: Vec<IndexChange> = take(&mut sources, &mut targets, |s, t| s.name == t.name)
+        .into_iter()
+        .chain(take(&mut sources, &mut targets, |s, t| {
+            s.unique == t.unique && s.columns == t.columns
+        }))
+        .map(|(old, new)| IndexChange {
+            old: old.clone(),
+            new: new.clone(),
+        })
+        .collect();
+    changes.sort_by(|a, b| a.new.name.cmp(&b.new.name));
+
+    let adds: Vec<IndexDiff> = targets.into_iter().flatten().cloned().collect();
+    let drops: Vec<IndexDiff> = sources.into_iter().flatten().cloned().collect();
+
+    // A kept index holding a name another index takes (a rename's, a new
+    // or recreated one's) is renamed to the schema's name for it first,
+    // which may free a name in turn.
+    let mut wanted: HashSet<String> = renames
+        .iter()
+        .map(|r| r.new.name.clone())
+        .chain(adds.iter().map(|a| a.name.clone()))
+        .chain(
+            changes
+                .iter()
+                .filter(|c| c.old.name != c.new.name)
+                .map(|c| c.new.name.clone()),
+        )
+        .collect();
+    while let Some(i) = kept.iter().position(|(old, _)| wanted.contains(&old.name)) {
+        let (old, new) = kept.remove(i);
+        wanted.insert(new.name.clone());
+        renames.push(IndexChange {
+            old: old.clone(),
+            new: new.clone(),
+        });
+    }
+    renames.sort_by(|a, b| a.new.name.cmp(&b.new.name));
+    (adds, drops, changes, renames)
+}
+
+/// Fail when a unique index `changes` recreates is one a foreign key of
+/// `source` (the database) references: PostgreSQL cannot drop it while
+/// the foreign key depends on it, and dropping and re-adding the foreign
+/// key (revalidating every row, under a lock on the referencing table) is
+/// not something to do implicitly. The error names the foreign key.
+fn check_no_foreign_key_depends(changes: &[IndexChange], source: &Schema) -> MigrateResult<()> {
+    let referenced = |old: &IndexDiff| -> Option<(String, String)> {
+        if !old.unique || old.predicate.is_some() {
+            return None;
+        }
+        let mut columns = old.columns.clone();
+        columns.sort();
+        source.models.values().find_map(|model| {
+            extract_foreign_keys(model, source)
+                .into_iter()
+                .find_map(|fk| {
+                    let mut referenced = fk.referenced_columns.clone();
+                    referenced.sort();
+                    (fk.referenced_table == old.table_name && referenced == columns)
+                        .then(|| (fk.constraint_name, model.table_name().to_string()))
+                })
+        })
+    };
+    for change in changes {
+        if let Some((fk, table)) = referenced(&change.old) {
+            return Err(MigrationError::InvalidMigration(format!(
+                "unique index \"{}\" on \"{}\" changes, but foreign key \"{fk}\" on \"{table}\" \
+                 references it, so it cannot be dropped and created again: write this migration \
+                 by hand (drop \"{fk}\", recreate the index, add \"{fk}\" back), or change the \
+                 index and the relation in separate migrations",
+                change.old.name, change.old.table_name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The foreign keys of `model` (of `schema`): one per relation field that
+/// holds the foreign key columns (`@relation(fields: ..., references:
+/// ...)`), with the database's column names.
+#[must_use]
+pub fn foreign_keys_of(model: &Model, schema: &Schema) -> Vec<ForeignKeyDiff> {
+    extract_foreign_keys(model, schema)
 }
 
 /// Extract foreign key constraints from a model's relation fields.
@@ -1258,6 +4278,7 @@ fn extract_foreign_keys(model: &Model, schema: &Schema) -> Vec<ForeignKeyDiff> {
             referenced_columns,
             on_delete: rel.on_delete.map(|a| a.as_str().to_string()),
             on_update: rel.on_update.map(|a| a.as_str().to_string()),
+            deferrability: Deferrability::of_relation(field),
         });
     }
 
@@ -1292,7 +4313,17 @@ fn render_default_sql_ansi(value: &prax_schema::ast::AttributeValue) -> Option<S
         }
         AttributeValue::Function(name, args) => {
             // Map common functions to SQL builtins
-            if name == "now" && args.is_empty() {
+            if CLIENT_SIDE_DEFAULTS.contains(&name.as_str()) {
+                // Generated by the client (or, for `autoincrement()`, by the
+                // column's sequence): no SQL default.
+                None
+            } else if name == "dbgenerated" {
+                // The expression itself, verbatim.
+                match args.first() {
+                    Some(AttributeValue::String(expr)) => Some(expr.clone()),
+                    _ => None,
+                }
+            } else if name == "now" && args.is_empty() {
                 Some("CURRENT_TIMESTAMP".to_string())
             } else if name == "uuid" && args.is_empty() {
                 // UUID generation - Postgres form; non-Postgres generators
@@ -1305,9 +4336,13 @@ fn render_default_sql_ansi(value: &prax_schema::ast::AttributeValue) -> Option<S
                 Some(format!("{}({})", name, arg_strs.join(", ")))
             }
         }
-        AttributeValue::Array(_)
-        | AttributeValue::FieldRef(_)
-        | AttributeValue::FieldRefList(_) => {
+        // A list default: a PostgreSQL array literal (`'{a,"b c"}'`), in the
+        // form PostgreSQL reports it back in.
+        AttributeValue::Array(items) => {
+            let literal = postgres_array_literal(items)?;
+            Some(format!("'{}'", literal.replace('\'', "''")))
+        }
+        AttributeValue::FieldRef(_) | AttributeValue::FieldRefList(_) => {
             // Not valid in DEFAULT clauses
             eprintln!(
                 "Warning: unsupported default value type {:?} - skipping default",
@@ -1318,12 +4353,133 @@ fn render_default_sql_ansi(value: &prax_schema::ast::AttributeValue) -> Option<S
     }
 }
 
+/// `@default` functions with no SQL default: `cuid()`, `cuid2()`,
+/// `ulid()` and `nanoid()` values are generated by the client, and
+/// `autoincrement()` (and MongoDB's `auto()`) make the column
+/// auto-incrementing instead.
+const CLIENT_SIDE_DEFAULTS: &[&str] = &["cuid", "cuid2", "ulid", "nanoid", "autoincrement", "auto"];
+
+/// Whether the field auto-increments: `@auto`, or `@default(autoincrement())`.
+fn is_auto_increment(field: &Field) -> bool {
+    field.has_attribute("auto")
+        || field
+            .get_attribute("default")
+            .and_then(|attr| attr.first_arg())
+            .is_some_and(|v| {
+                matches!(v, prax_schema::ast::AttributeValue::Function(name, _)
+                    if name == "autoincrement" || name == "auto")
+            })
+}
+
+/// A rendered default in the form defaults are compared in: the casts
+/// PostgreSQL adds to string literals when it stores an expression
+/// (`nextval('s')` reads back as `nextval('s'::regclass)`, `lower('X')` as
+/// `lower('X'::text)`) are dropped.
+fn canonical_default(default: &str) -> String {
+    const LITERAL_CASTS: &[&str] = &["::regclass", "::text", "::character varying"];
+    let mut out = String::with_capacity(default.len());
+    let mut rest = default;
+    while let Some(start) = rest.find('\'') {
+        out.push_str(&rest[..start]);
+        // The literal, `''` escapes included.
+        let mut end = start + 1;
+        let bytes = rest.as_bytes();
+        while end < bytes.len() {
+            if bytes[end] == b'\'' {
+                if bytes.get(end + 1) == Some(&b'\'') {
+                    end += 2;
+                    continue;
+                }
+                break;
+            }
+            end += 1;
+        }
+        let literal_end = (end + 1).min(rest.len());
+        out.push_str(&rest[start..literal_end]);
+        rest = &rest[literal_end..];
+        if let Some(cast) = LITERAL_CASTS.iter().find(|c| rest.starts_with(*c)) {
+            rest = &rest[cast.len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The PostgreSQL array literal (without the SQL quotes) of `items`, as
+/// PostgreSQL prints it: elements are quoted only when they must be, booleans
+/// are `t`/`f`. `None` when an element cannot be a default.
+fn postgres_array_literal(items: &[prax_schema::ast::AttributeValue]) -> Option<String> {
+    use prax_schema::ast::AttributeValue;
+    let element = |value: &AttributeValue| -> Option<String> {
+        Some(match value {
+            AttributeValue::Int(i) => i.to_string(),
+            AttributeValue::Float(f) => f.to_string(),
+            AttributeValue::Boolean(b) => if *b { "t" } else { "f" }.to_string(),
+            AttributeValue::String(text) => quote_array_element(text),
+            AttributeValue::Ident(name) => quote_array_element(name),
+            AttributeValue::Array(inner) => postgres_array_literal(inner)?,
+            _ => return None,
+        })
+    };
+    let elements: Option<Vec<String>> = items.iter().map(element).collect();
+    Some(format!("{{{}}}", elements?.join(",")))
+}
+
+/// An array element as PostgreSQL prints it: double-quoted (with `"` and
+/// `\` escaped) when empty, `NULL`, or holding whitespace or `{}",\`.
+fn quote_array_element(text: &str) -> String {
+    let needs_quotes = text.is_empty()
+        || text.eq_ignore_ascii_case("null")
+        || text
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '{' | '}' | ',' | '"' | '\\'));
+    if needs_quotes {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        text.to_string()
+    }
+}
+
 /// Render a field's `@default` attribute to its ANSI SQL form, if any.
+///
+/// A list's `[A, B]` (bare identifiers, parsed as a field reference list) is
+/// an array of those values; a non-list `Json` field's array default is JSON
+/// text (`'[1, 2]'`), not a PostgreSQL array.
 fn field_default_sql(field: &Field) -> Option<String> {
-    field
-        .get_attribute("default")
-        .and_then(|attr| attr.first_arg())
-        .and_then(render_default_sql_ansi)
+    use prax_schema::ast::{AttributeValue, ScalarType};
+    let value = field.get_attribute("default")?.first_arg()?;
+    match value {
+        // `[A, B]` / `[true, false]` (bare words) parse as a field reference
+        // list: read them as values.
+        AttributeValue::FieldRefList(_) if field.is_list() => {
+            render_default_sql_ansi(&AttributeValue::Array(value.list_items()?))
+        }
+        AttributeValue::Array(_)
+            if !field.is_list()
+                && matches!(field.field_type, FieldType::Scalar(ScalarType::Json)) =>
+        {
+            let json = json_text(value)?;
+            Some(format!("'{}'", json.replace('\'', "''")))
+        }
+        other => render_default_sql_ansi(other),
+    }
+}
+
+/// `value` as JSON text, for a `Json` field's array default.
+fn json_text(value: &prax_schema::ast::AttributeValue) -> Option<String> {
+    use prax_schema::ast::AttributeValue;
+    Some(match value {
+        AttributeValue::Int(i) => i.to_string(),
+        AttributeValue::Float(f) => serde_json::Number::from_f64(*f)?.to_string(),
+        AttributeValue::Boolean(b) => b.to_string(),
+        AttributeValue::String(s) => serde_json::Value::String(s.clone()).to_string(),
+        AttributeValue::Array(items) => {
+            let items: Option<Vec<String>> = items.iter().map(json_text).collect();
+            // `jsonb`'s output spacing, which is how PostgreSQL reports it.
+            format!("[{}]", items?.join(", "))
+        }
+        _ => return None,
+    })
 }
 
 /// Convert a field to a diff.
@@ -1332,12 +4488,11 @@ fn field_to_diff(field: &Field) -> FieldDiff {
     // `String @db.Uuid` is a `uuid` column, not `TEXT`. Without this, every
     // `@db.Uuid` column diffs as TEXT-vs-uuid against the real database and
     // churns on every migration.
-    let sql_type =
-        native_type_to_sql(field).unwrap_or_else(|| field_type_to_sql(&field.field_type));
+    let sql_type = column_type_display(&column_type(field)).to_string();
     let nullable = field.is_optional();
     let is_primary_key = field.has_attribute("id");
-    let is_auto_increment = field.has_attribute("auto");
-    let is_unique = field.has_attribute("unique");
+    let is_auto_increment = is_auto_increment(field);
+    let is_unique = unique_is_inline(field);
 
     let default = field_default_sql(field);
 
@@ -1468,72 +4623,253 @@ fn parse_vector_index_kind(value: &str) -> Option<VectorIndexKind> {
     }
 }
 
-/// Convert a field type to SQL.
-/// Map a field's `@db.*` native-type attribute to its SQL type, when present.
+/// A field's database column type, as the differ compares and creates it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ColumnType {
+    /// A type prax creates as this SQL (PostgreSQL spelling).
+    Sql(String),
+    /// A type prax cannot create or alter: a column read from the database
+    /// whose type it has no mapping for (`interval`, `point`, a range,
+    /// PostGIS `geometry`, ...), or a `@db.*` native type it does not know.
+    /// Such a column is never added, altered or dropped.
+    Unsupported(String),
+}
+
+/// `@db.*` attributes that modify a column rather than name its type.
+const NATIVE_MODIFIERS: &[&str] = &["Charset", "Collation", "Identity", "ObjectId"];
+
+/// A `@db.*` native type: its SQL and whether PostgreSQL has it.
+struct NativeType {
+    sql: String,
+    postgres: bool,
+}
+
+/// The field's `@db.*` native type attribute: its name and SQL, or `Err`
+/// with the name when prax does not know it. `None` when the field has none.
 ///
-/// A native type overrides the scalar default (e.g. `String @db.Uuid` is a
-/// `uuid` column, not `TEXT`). The emitted strings match what the
-/// introspection source produces for the same column, so an unchanged
-/// `@db`-typed column diffs to nothing. Returns `None` when the field carries
-/// no native type, so the caller falls back to the scalar mapping.
-fn native_type_to_sql(field: &Field) -> Option<String> {
+/// The SQL matches what the PostgreSQL introspection source produces for the
+/// same column, so an unchanged `@db`-typed column diffs to nothing.
+fn native_type(field: &Field) -> Option<(String, Result<NativeType, ()>)> {
     // `@db.Uuid` / `@db.VarChar(255)` parse as an attribute whose *name* is
     // the dotted form `db.Uuid` (the grammar folds the namespace into the
-    // name), so `extract_attributes` — which matches a bare `"db"` — never
-    // captures them. Read the dotted attribute directly: find `db.<Type>` and
-    // take `<Type>` as the native type name, with any parens as args.
-    let attr = field
-        .attributes
-        .iter()
-        .find(|a| a.name().starts_with("db."))?;
-    let type_name = attr.name().strip_prefix("db.")?;
+    // name). Modifiers such as `@db.Charset("utf8mb4")` are skipped.
+    let attr = field.attributes.iter().find(|a| {
+        a.name()
+            .strip_prefix("db.")
+            .is_some_and(|n| !NATIVE_MODIFIERS.iter().any(|m| m.eq_ignore_ascii_case(n)))
+    })?;
+    let type_name = attr.name().strip_prefix("db.")?.to_string();
     let arg_i = |i: usize| -> Option<i64> {
         attr.args.get(i).and_then(|a| match &a.value {
             prax_schema::ast::AttributeValue::Int(n) => Some(*n),
             _ => None,
         })
     };
-    let sql = match type_name {
-        n if n.eq_ignore_ascii_case("Uuid") => "UUID".to_string(),
-        n if n.eq_ignore_ascii_case("Text") => "TEXT".to_string(),
-        n if n.eq_ignore_ascii_case("VarChar") || n.eq_ignore_ascii_case("VarChar2") => {
-            match arg_i(0) {
-                Some(len) => format!("VARCHAR({len})"),
-                None => "VARCHAR".to_string(),
-            }
-        }
-        n if n.eq_ignore_ascii_case("Char") => match arg_i(0) {
-            Some(len) => format!("CHAR({len})"),
-            None => "CHAR".to_string(),
-        },
-        n if n.eq_ignore_ascii_case("Boolean") || n.eq_ignore_ascii_case("Bool") => {
-            "BOOLEAN".to_string()
-        }
-        n if n.eq_ignore_ascii_case("SmallInt") => "SMALLINT".to_string(),
-        n if n.eq_ignore_ascii_case("Integer") || n.eq_ignore_ascii_case("Int") => {
-            "INTEGER".to_string()
-        }
-        n if n.eq_ignore_ascii_case("BigInt") => "BIGINT".to_string(),
-        n if n.eq_ignore_ascii_case("Real") => "REAL".to_string(),
-        n if n.eq_ignore_ascii_case("DoublePrecision") => "DOUBLE PRECISION".to_string(),
-        n if n.eq_ignore_ascii_case("Decimal") || n.eq_ignore_ascii_case("Numeric") => {
-            match (arg_i(0), arg_i(1)) {
-                (Some(p), Some(s)) => format!("DECIMAL({p}, {s})"),
-                _ => "DECIMAL".to_string(),
-            }
-        }
-        n if n.eq_ignore_ascii_case("Json") || n.eq_ignore_ascii_case("JsonB") => {
-            "JSONB".to_string()
-        }
-        n if n.eq_ignore_ascii_case("Date") => "DATE".to_string(),
-        n if n.eq_ignore_ascii_case("Time") => "TIME".to_string(),
-        n if n.eq_ignore_ascii_case("Timestamp") => "TIMESTAMP".to_string(),
-        n if n.eq_ignore_ascii_case("Timestamptz") => "TIMESTAMP WITH TIME ZONE".to_string(),
-        n if n.eq_ignore_ascii_case("Bytea") => "BYTEA".to_string(),
-        // Unknown native type: fall back to the scalar mapping.
-        _ => return None,
+    let with_len = |name: &str| match arg_i(0) {
+        Some(len) => format!("{name}({len})"),
+        None => name.to_string(),
     };
-    Some(sql)
+    let pg = |sql: String| {
+        Ok(NativeType {
+            sql,
+            postgres: true,
+        })
+    };
+    let other = |sql: String| {
+        Ok(NativeType {
+            sql,
+            postgres: false,
+        })
+    };
+    let is = |n: &str| type_name.eq_ignore_ascii_case(n);
+    let native = if is("Uuid") {
+        pg("UUID".into())
+    } else if is("Text") {
+        pg("TEXT".into())
+    } else if is("VarChar") || is("VarChar2") {
+        pg(with_len("VARCHAR"))
+    } else if is("Char") {
+        pg(with_len("CHAR"))
+    } else if is("Boolean") || is("Bool") {
+        pg("BOOLEAN".into())
+    } else if is("SmallInt") {
+        pg("SMALLINT".into())
+    } else if is("Integer") || is("Int") {
+        pg("INTEGER".into())
+    } else if is("BigInt") {
+        pg("BIGINT".into())
+    } else if is("Real") {
+        pg("REAL".into())
+    } else if is("DoublePrecision") {
+        pg("DOUBLE PRECISION".into())
+    } else if is("Decimal") || is("Numeric") {
+        pg(match (arg_i(0), arg_i(1)) {
+            (Some(p), Some(s)) => format!("DECIMAL({p}, {s})"),
+            (Some(p), None) => format!("DECIMAL({p})"),
+            _ => "DECIMAL".to_string(),
+        })
+    } else if is("Json") {
+        pg("JSON".into())
+    } else if is("JsonB") {
+        pg("JSONB".into())
+    } else if is("Date") {
+        pg("DATE".into())
+    } else if is("Time") {
+        pg(with_len("TIME"))
+    } else if is("Timetz") {
+        pg(format!("{} WITH TIME ZONE", with_len("TIME")))
+    } else if is("Timestamp") {
+        pg(with_len("TIMESTAMP"))
+    } else if is("Timestamptz") {
+        pg(format!("{} WITH TIME ZONE", with_len("TIMESTAMP")))
+    } else if is("Bytea") {
+        pg("BYTEA".into())
+    } else if is("Inet") {
+        pg("INET".into())
+    } else if is("Cidr") {
+        pg("CIDR".into())
+    } else if is("MacAddr") {
+        pg("MACADDR".into())
+    } else if is("MacAddr8") {
+        pg("MACADDR8".into())
+    } else if is("Xml") {
+        pg("XML".into())
+    } else if is("Money") {
+        pg("MONEY".into())
+    } else if is("TsVector") {
+        pg("TSVECTOR".into())
+    } else if is("Citext") {
+        pg("CITEXT".into())
+    } else if is("Bit") {
+        pg(with_len("BIT"))
+    // MySQL and SQL Server types, which PostgreSQL does not have.
+    } else if is("TinyText") {
+        other("TINYTEXT".into())
+    } else if is("MediumText") {
+        other("MEDIUMTEXT".into())
+    } else if is("LongText") {
+        other("LONGTEXT".into())
+    } else if is("TinyInt") {
+        other("TINYINT".into())
+    } else if is("MediumInt") {
+        other("MEDIUMINT".into())
+    } else if is("Year") {
+        other("YEAR".into())
+    } else if is("Binary") {
+        other(with_len("BINARY"))
+    } else if is("VarBinary") {
+        other(with_len("VARBINARY"))
+    } else if is("NVarChar") {
+        other(match arg_i(0) {
+            Some(len) => format!("NVARCHAR({len})"),
+            None => "NVARCHAR(MAX)".to_string(),
+        })
+    } else if is("DateTime2") {
+        other("DATETIME2".into())
+    } else {
+        Err(())
+    };
+    Some((type_name, native))
+}
+
+/// The column type of a field: its `@db.*` native type, else its scalar
+/// type's; a list (`String[]`) is an array of it (`TEXT[]`).
+pub(crate) fn column_type(field: &Field) -> ColumnType {
+    let base = match native_type(field) {
+        Some((_, Ok(native))) => ColumnType::Sql(native.sql),
+        Some((name, Err(()))) => ColumnType::Unsupported(name),
+        None => match &field.field_type {
+            FieldType::Unsupported(name) => ColumnType::Unsupported(name.to_string()),
+            // A vector type's dimensions: `Vector @dim(1536)` is `vector(1536)`.
+            FieldType::Scalar(scalar) if scalar.requires_vector_extension() => {
+                let dim = scalar.dimension().or_else(|| {
+                    field
+                        .get_attribute("dim")
+                        .and_then(|attr| attr.first_arg())
+                        .and_then(|v| v.as_int())
+                        .and_then(|i| u32::try_from(i).ok())
+                });
+                let scalar = prax_schema::ast::ScalarType::parse_with_param(scalar.as_str(), dim)
+                    .unwrap_or_else(|| scalar.clone());
+                ColumnType::Sql(field_type_to_sql(&FieldType::Scalar(scalar)))
+            }
+            other => ColumnType::Sql(field_type_to_sql(other)),
+        },
+    };
+    match base {
+        ColumnType::Sql(sql) if field.is_list() => ColumnType::Sql(format!("{sql}[]")),
+        // Introspection reads an array of a type prax cannot map as
+        // `Unsupported("interval[]")`: keep the list marker so
+        // `String[] @db.Interval` compares equal to it.
+        ColumnType::Unsupported(name) if field.is_list() => {
+            ColumnType::Unsupported(format!("{name}[]"))
+        }
+        other => other,
+    }
+}
+
+/// The SQL type of a field for display: its SQL, or the unsupported type's
+/// name.
+fn column_type_display(column: &ColumnType) -> &str {
+    match column {
+        ColumnType::Sql(s) | ColumnType::Unsupported(s) => s,
+    }
+}
+
+/// Fail unless prax can create the column of `field` (of model `model`):
+/// its type must be one prax knows and, for `backend`, one that backend has
+/// (and, for `@db.Citext` on PostgreSQL, the `citext` extension must be
+/// declared or installed).
+///
+/// Bundles what [`check_creatable`] needs for the differ's passes.
+struct CreateChecks<'a> {
+    backend: Option<SqlBackend>,
+    extensions: &'a HashSet<String>,
+}
+
+impl CreateChecks<'_> {
+    fn check(&self, model: &str, field: &Field) -> MigrateResult<()> {
+        check_creatable(model, field, self.backend, self.extensions)
+    }
+}
+
+fn check_creatable(
+    model: &str,
+    field: &Field,
+    backend: Option<SqlBackend>,
+    extensions: &HashSet<String>,
+) -> MigrateResult<()> {
+    let column = column_type(field);
+    if let ColumnType::Unsupported(name) = &column {
+        return Err(MigrationError::Schema(format!(
+            "{model}.{}: prax cannot create a column of type `{name}`; use a supported \
+             type, or create the column outside prax (an existing column of that type is \
+             left as is)",
+            field.name()
+        )));
+    }
+    if backend == Some(SqlBackend::Postgres) {
+        match native_type(field) {
+            Some((name, Ok(native))) if !native.postgres => {
+                return Err(MigrationError::Schema(format!(
+                    "{model}.{}: `@db.{name}` ({}) is not a PostgreSQL type",
+                    field.name(),
+                    native.sql
+                )));
+            }
+            Some((name, Ok(_)))
+                if name.eq_ignore_ascii_case("Citext") && !extensions.contains("citext") =>
+            {
+                return Err(MigrationError::Schema(format!(
+                    "{model}.{}: `@db.Citext` needs the citext extension; add `citext` to \
+                     the datasource's `extensions`",
+                    field.name()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn field_type_to_sql(field_type: &prax_schema::ast::FieldType) -> String {
@@ -1618,7 +4954,10 @@ fn diff_models(
     target: &Model,
     source_schema: &Schema,
     target_schema: &Schema,
-) -> Option<ModelAlterDiff> {
+    checks: &CreateChecks<'_>,
+    canonical: &CanonicalForms,
+    warnings: &mut Vec<String>,
+) -> MigrateResult<Option<ModelAlterDiff>> {
     // Fields are keyed by their mapped *column* name (respecting `@map`), not
     // the Rust field name, so a `@map`'d field and its introspected
     // column-named counterpart are recognized as the same column rather than a
@@ -1641,110 +4980,185 @@ fn diff_models(
     let mut drop_fields = Vec::new();
     let mut alter_fields = Vec::new();
 
+    // Each side's columns in its model's order (never a map's: the
+    // migration must come out the same every run).
+    fn ordered(model: &Model) -> Vec<(&str, &Field)> {
+        model
+            .fields
+            .values()
+            .filter(|f| !f.is_relation())
+            .map(|f| (field_column_name(f), f))
+            .collect()
+    }
+    let ordered_source = ordered(source);
+    let ordered_target = ordered(target);
+
     // Find fields to add
-    for (name, field) in &target_fields {
+    for (name, field) in &ordered_target {
         if !source_fields.contains_key(name) {
+            checks.check(target.name(), field)?;
             add_fields.push(field_to_diff(field));
         }
     }
 
-    // Find fields to drop
-    for name in source_fields.keys() {
-        if !target_fields.contains_key(name) {
+    // Find fields to drop. A column of a type prax cannot manage is never
+    // dropped: the schema cannot declare it to keep it.
+    for (name, field) in &ordered_source {
+        if !target_fields.contains_key(name)
+            && !matches!(column_type(field), ColumnType::Unsupported(_))
+        {
             drop_fields.push((*name).to_string());
         }
     }
 
     // Find fields to alter
-    for (name, target_field) in &target_fields {
+    for (name, target_field) in &ordered_target {
         if let Some(source_field) = source_fields.get(name)
-            && let Some(alter) = diff_fields(source_field, target_field)
+            && let Some(alter) = diff_fields(
+                target.table_name(),
+                (source_field, source_schema),
+                (target_field, target_schema),
+                canonical,
+                warnings,
+            )
         {
             alter_fields.push(alter);
         }
     }
 
-    // Diff model-level indexes (@@index / @@unique, keyed by index name).
-    // BTreeMap keeps iteration sorted by index name so add/drop ordering
-    // (and therefore generated SQL and checksums) is deterministic.
-    let source_indexes = extract_index_diffs(source);
-    let target_indexes = extract_index_diffs(target);
-
-    // Index identity is its shape — the ordered column list plus uniqueness —
-    // NOT its name. An introspected source names an index by its real
-    // database name (`bots_repository_idx`), while the target derives
-    // `idx_<table>_<cols>`; keying on the name alone would drop the former and
-    // add the latter for an index that already covers the same columns. Keying
-    // on the shape reconciles them: same columns + uniqueness ⇒ same index, no
-    // churn. A genuine definition change (e.g. uniqueness flip) still shows up
-    // because it changes the signature.
-    fn index_sig(i: &IndexDiff) -> (bool, Vec<String>) {
-        (i.unique, i.columns.clone())
-    }
-    let source_by_sig: std::collections::BTreeMap<(bool, Vec<String>), &IndexDiff> =
-        source_indexes.iter().map(|i| (index_sig(i), i)).collect();
-    let target_by_sig: std::collections::BTreeMap<(bool, Vec<String>), &IndexDiff> =
-        target_indexes.iter().map(|i| (index_sig(i), i)).collect();
-
-    let mut add_indexes = Vec::new();
-    let mut drop_indexes = Vec::new();
-
-    for (sig, target_index) in &target_by_sig {
-        match source_by_sig.get(sig) {
-            // No index of this shape exists in the database — create it.
-            None => add_indexes.push((*target_index).clone()),
-            // An index of the same shape already exists (any name). Recreate
-            // only when a non-shape property the differ tracks actually
-            // differs; a pure name difference is left alone.
-            Some(source_index) if !index_def_eq(source_index, target_index) => {
-                drop_indexes.push(source_index.name.clone());
-                add_indexes.push((*target_index).clone());
+    // Diff model-level indexes (@@index / @@unique), paired one to one (see
+    // [`pair_indexes`]); adds, drops and changes come out sorted by name so
+    // the generated SQL (and its checksum) is deterministic.
+    // An index covering a column of a type prax cannot manage is managed
+    // on neither side, as the column is not: introspection leaves the
+    // database's out, and the schema's is reported, not created.
+    let mut source_indexes = extract_index_diffs(source)?;
+    names_as_kept(&mut source_indexes, source_schema);
+    source_indexes.retain(|i| unmanaged_index_column(source, i).is_none());
+    // An index the database has that a schema cannot declare (see
+    // [`IndexDiff::unmanaged`]) is left alone, and a schema index of its
+    // name is taken to be it: comparing would misread it.
+    let unmanaged: HashSet<String> = source_indexes
+        .iter()
+        .filter(|i| i.unmanaged)
+        .map(|i| i.name.clone())
+        .collect();
+    source_indexes.retain(|i| !i.unmanaged);
+    let declared_unmanaged = |i: &IndexDiff, warnings: &mut Vec<String>| {
+        if !unmanaged.contains(&i.name) {
+            return false;
+        }
+        warnings.push(format!(
+            "index \"{}\" on \"{}\" is declared, but the database's has a definition a \
+             prax schema cannot express, so the two are not compared: the index is left as it is",
+            i.name,
+            target.table_name(),
+        ));
+        true
+    };
+    // A schema's `@@unique` that fits a constraint is created as one, as
+    // CREATE TABLE creates it (the database's form is read, not assumed).
+    let mut target_indexes = extract_index_diffs(target)?;
+    names_as_kept(&mut target_indexes, target_schema);
+    let mut target_indexes: Vec<IndexDiff> = target_indexes
+        .into_iter()
+        .map(|i| {
+            if i.fits_a_constraint() {
+                i.as_constraint()
+            } else {
+                i
             }
-            _ => {}
+        })
+        .collect();
+    target_indexes.retain(|i| match unmanaged_index_column(target, i) {
+        None => true,
+        Some((column, sql_type)) => {
+            warnings.push(format!(
+                "index \"{}\" on \"{}\" covers column \"{column}\" of type `{sql_type}`, \
+                 which prax cannot manage: the index is not created or changed (create it by \
+                 hand, in a migration of its own)",
+                i.name,
+                target.table_name(),
+            ));
+            false
         }
-    }
-    for (sig, source_index) in &source_by_sig {
-        if !target_by_sig.contains_key(sig) {
-            drop_indexes.push(source_index.name.clone());
-        }
-    }
+    });
 
-    // Diff foreign keys. Each side resolves against its own schema so the
-    // introspected source's PascalCase relation targets (`Users`) resolve
-    // there, while the target's (`User`) resolve in the target.
+    // A field-level `@unique` is an index too (a UNIQUE constraint): a
+    // `@@unique([email])` in the schema is the database's `email @unique`
+    // (introspection reads a single-column unique index as one), and adding
+    // or removing `@unique` on an existing column changes the table. A
+    // column added or dropped here carries its own (inline) constraint.
+    let added: Vec<String> = add_fields
+        .iter()
+        .filter(|f| f.is_unique)
+        .map(|f| f.column_name.clone())
+        .collect();
+    source_indexes.extend(field_unique_indexes(source, &drop_fields));
+    target_indexes.extend(field_unique_indexes(target, &added));
+    target_indexes.retain(|i| !declared_unmanaged(i, warnings));
+
+    let (add_indexes, drop_indexes, change_indexes, rename_indexes) =
+        pair_indexes(&source_indexes, &target_indexes, canonical);
+    check_no_foreign_key_depends(&change_indexes, source_schema)?;
+
+    // Diff foreign keys on their whole definition (see
+    // [`pair_foreign_keys`]). Each side resolves against its own schema so
+    // the introspected source's PascalCase relation targets (`Users`)
+    // resolve there, while the target's (`User`) resolve in the target.
     let source_fks = extract_foreign_keys(source, source_schema);
     let target_fks = extract_foreign_keys(target, target_schema);
+    let mysql = checks.backend == Some(SqlBackend::MySql)
+        || matches!(
+            target_schema.datasource.as_ref().map(|d| &d.provider),
+            Some(&prax_schema::ast::DatabaseProvider::MySQL)
+        );
+    let postgres = names_are_truncated(target_schema)
+        && checks.backend.is_none_or(|b| b == SqlBackend::Postgres);
+    let (add_foreign_keys, drop_foreign_keys, rename_foreign_keys, alter_foreign_keys) =
+        pair_foreign_keys(&source_fks, &target_fks, mysql, postgres);
 
-    let source_fk_names: std::collections::HashSet<&str> = source_fks
-        .iter()
-        .map(|fk| fk.constraint_name.as_str())
-        .collect();
-    let target_fk_names: std::collections::HashSet<&str> = target_fks
-        .iter()
-        .map(|fk| fk.constraint_name.as_str())
-        .collect();
-
-    let drop_foreign_keys: Vec<String> = source_fks
-        .iter()
-        .filter(|fk| !target_fk_names.contains(fk.constraint_name.as_str()))
-        .map(|fk| fk.constraint_name.clone())
-        .collect();
-    let add_foreign_keys: Vec<ForeignKeyDiff> = target_fks
-        .into_iter()
-        .filter(|fk| !source_fk_names.contains(fk.constraint_name.as_str()))
-        .collect();
+    // The primary key: its columns (in any order), and on PostgreSQL its
+    // name, as the database keeps it.
+    let primary_key_of = |model: &Model| {
+        let columns = primary_key_columns(model);
+        (!columns.is_empty()).then(|| PrimaryKeyDiff {
+            name: pg_identifier(&primary_key_name(model)),
+            columns,
+        })
+    };
+    let (old_key, new_key) = (primary_key_of(source), primary_key_of(target));
+    let key_columns = |key: &Option<PrimaryKeyDiff>| {
+        key.as_ref().map(|k| {
+            let mut columns = k.columns.clone();
+            columns.sort();
+            columns
+        })
+    };
+    let renamed =
+        postgres && matches!((&old_key, &new_key), (Some(old), Some(new)) if old.name != new.name);
+    let primary_key =
+        (key_columns(&old_key) != key_columns(&new_key) || renamed).then_some(PrimaryKeyChange {
+            old: old_key,
+            new: new_key,
+        });
 
     if add_fields.is_empty()
         && drop_fields.is_empty()
         && alter_fields.is_empty()
         && add_indexes.is_empty()
         && drop_indexes.is_empty()
+        && change_indexes.is_empty()
+        && rename_indexes.is_empty()
         && add_foreign_keys.is_empty()
         && drop_foreign_keys.is_empty()
+        && rename_foreign_keys.is_empty()
+        && alter_foreign_keys.is_empty()
+        && primary_key.is_none()
     {
-        None
+        Ok(None)
     } else {
-        Some(ModelAlterDiff {
+        Ok(Some(ModelAlterDiff {
             name: target.name().to_string(),
             table_name: target.table_name().to_string(),
             add_fields,
@@ -1752,10 +5166,166 @@ fn diff_models(
             alter_fields,
             add_indexes,
             drop_indexes,
+            change_indexes,
+            rename_indexes,
             add_foreign_keys,
             drop_foreign_keys,
-        })
+            rename_foreign_keys,
+            alter_foreign_keys,
+            primary_key,
+        }))
     }
+}
+
+/// A referential action as the database applies it: an unspecified one is
+/// `NO ACTION`, the default of every dialect; on MySQL (InnoDB) `RESTRICT`
+/// is `NO ACTION` too.
+fn effective_action(action: Option<&str>, mysql: bool) -> String {
+    let action = action.unwrap_or("NO ACTION").trim().to_ascii_uppercase();
+    if mysql && action == "RESTRICT" {
+        "NO ACTION".to_string()
+    } else {
+        action
+    }
+}
+
+/// Whether foreign keys `a` and `b` have the same definition: columns,
+/// referenced table and columns (in order), actions (see
+/// [`effective_action`]), and on PostgreSQL (`deferrable`) when they are
+/// checked ([`Deferrability`]). Their names are not compared.
+fn foreign_key_matches(
+    a: &ForeignKeyDiff,
+    b: &ForeignKeyDiff,
+    mysql: bool,
+    deferrable: bool,
+) -> bool {
+    (!deferrable || a.deferrability == b.deferrability)
+        && a.columns == b.columns
+        && a.referenced_table == b.referenced_table
+        && a.referenced_columns == b.referenced_columns
+        && effective_action(a.on_delete.as_deref(), mysql)
+            == effective_action(b.on_delete.as_deref(), mysql)
+        && effective_action(a.on_update.as_deref(), mysql)
+            == effective_action(b.on_update.as_deref(), mysql)
+}
+
+/// Pair the database's foreign keys (`source`) with the schema's
+/// (`target`), one to one, on their whole definition
+/// ([`foreign_key_matches`]):
+///
+/// 1. the same definition and name: nothing to do;
+/// 2. the same definition under another name: renamed to the schema's name
+///    (derived or explicit: a database built from raw SQL names its foreign
+///    keys `<table>_<column>_fkey`);
+/// 3. on PostgreSQL (`deferrable`), the same name and definition but for
+///    its deferrability: altered in place (`ALTER CONSTRAINT`);
+/// 4. the rest: the database's are dropped and the schema's added, so a
+///    foreign key whose definition changes (an action, the referenced
+///    table or columns) is dropped and added again, under its name.
+///
+/// Returns `(add, drop, rename, alter)`, each sorted by name.
+#[allow(clippy::type_complexity)]
+fn pair_foreign_keys(
+    source: &[ForeignKeyDiff],
+    target: &[ForeignKeyDiff],
+    mysql: bool,
+    deferrable: bool,
+) -> (
+    Vec<ForeignKeyDiff>,
+    Vec<ForeignKeyDiff>,
+    Vec<ForeignKeyRename>,
+    Vec<ForeignKeyRename>,
+) {
+    let mut sources: Vec<Option<&ForeignKeyDiff>> = {
+        let mut v: Vec<&ForeignKeyDiff> = source.iter().collect();
+        v.sort_by(|a, b| a.constraint_name.cmp(&b.constraint_name));
+        v.into_iter().map(Some).collect()
+    };
+    let mut targets: Vec<Option<&ForeignKeyDiff>> = {
+        let mut v: Vec<&ForeignKeyDiff> = target.iter().collect();
+        v.sort_by(|a, b| a.constraint_name.cmp(&b.constraint_name));
+        v.into_iter().map(Some).collect()
+    };
+    let mut renames = Vec::new();
+    for same_name in [true, false] {
+        for slot in &mut targets {
+            let Some(target) = *slot else {
+                continue;
+            };
+            let found = sources.iter_mut().find(|s| {
+                s.is_some_and(|source| {
+                    (!same_name || source.constraint_name == target.constraint_name)
+                        && foreign_key_matches(source, target, mysql, deferrable)
+                })
+            });
+            if let Some(source_slot) = found
+                && let Some(source) = source_slot.take()
+            {
+                if source.constraint_name != target.constraint_name {
+                    renames.push(ForeignKeyRename {
+                        old: source.clone(),
+                        new: target.clone(),
+                    });
+                }
+                *slot = None;
+            }
+        }
+    }
+    let mut alters = Vec::new();
+    if deferrable {
+        for slot in &mut targets {
+            let Some(target) = *slot else {
+                continue;
+            };
+            let found = sources.iter_mut().find(|s| {
+                s.is_some_and(|source| {
+                    source.constraint_name == target.constraint_name
+                        && foreign_key_matches(source, target, mysql, false)
+                })
+            });
+            if let Some(source_slot) = found
+                && let Some(source) = source_slot.take()
+            {
+                alters.push(ForeignKeyRename {
+                    old: source.clone(),
+                    new: target.clone(),
+                });
+                *slot = None;
+            }
+        }
+    }
+    let adds: Vec<ForeignKeyDiff> = targets.into_iter().flatten().cloned().collect();
+    let drops: Vec<ForeignKeyDiff> = sources.into_iter().flatten().cloned().collect();
+    renames.sort_by(|a, b| a.new.constraint_name.cmp(&b.new.constraint_name));
+    (adds, drops, renames, alters)
+}
+
+/// A materialized view's indexes: its `@@index` and `@@unique`, read as a
+/// model's (named, and their fields mapped to columns, the same way). None
+/// is a constraint's: a materialized view has no constraints, so its
+/// indexes are only ever created and dropped as indexes.
+fn view_indexes(view: &View) -> MigrateResult<Vec<IndexDiff>> {
+    let mut model = Model::new(view.name.clone(), view.span);
+    model.fields = view.fields.clone();
+    model.attributes = view
+        .attributes
+        .iter()
+        .filter(|a| a.is("map") || a.is("index") || a.is("unique"))
+        .cloned()
+        .collect();
+    let mut indexes = extract_index_diffs(&model).map_err(|e| match e {
+        MigrationError::InvalidMigration(message) => {
+            MigrationError::InvalidMigration(message.replace(
+                &format!(" on model {}", view.name()),
+                &format!(" on view {}", view.name()),
+            ))
+        }
+        other => other,
+    })?;
+    for index in &mut indexes {
+        index.constraint = false;
+    }
+    Ok(indexes)
 }
 
 /// Convert a view to a diff for creation.
@@ -1790,30 +5360,319 @@ fn view_to_diff(view: &View, schema: &Schema) -> Option<ViewDiff> {
         is_materialized: view.is_materialized(),
         refresh_interval: view.refresh_interval().map(|s| s.to_string()),
         fields,
+        ..Default::default()
     })
 }
 
+/// `sql_type` in one form per type, for comparing a source column's type
+/// with a target's: spellings of the same type (`NUMERIC` / `DECIMAL`,
+/// `DECIMAL(p)` / `DECIMAL(p, 0)`, `CHAR` / `CHAR(1)`, a time or timestamp
+/// with the default precision 6 written or not) compare equal.
+fn canonical_sql_type(sql_type: &str) -> String {
+    // An array is its element's canonical type plus `[]`.
+    if let Some(element) = sql_type.trim().strip_suffix("[]") {
+        return format!("{}[]", canonical_sql_type(element));
+    }
+    // A quoted type name (an enum) is exact.
+    if sql_type.trim().starts_with('"') {
+        return sql_type.trim().to_string();
+    }
+    let upper = sql_type
+        .trim()
+        .to_ascii_uppercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // `NAME(args) rest` as (NAME, args, rest).
+    let (name, args, rest) = match upper.split_once('(') {
+        Some((name, tail)) => match tail.split_once(')') {
+            Some((args, rest)) => (
+                name.trim().to_string(),
+                Some(
+                    args.split(',')
+                        .map(|a| a.trim().to_string())
+                        .collect::<Vec<_>>(),
+                ),
+                rest.trim().to_string(),
+            ),
+            None => return upper,
+        },
+        None => (upper.clone(), None, String::new()),
+    };
+    let (name, rest) = match name.as_str() {
+        "NUMERIC" => ("DECIMAL".to_string(), rest),
+        "TIMESTAMPTZ" => ("TIMESTAMP".to_string(), "WITH TIME ZONE".to_string()),
+        "TIMETZ" => ("TIME".to_string(), "WITH TIME ZONE".to_string()),
+        "CHARACTER" | "BPCHAR" => ("CHAR".to_string(), rest),
+        "CHARACTER VARYING" => ("VARCHAR".to_string(), rest),
+        _ => (name, rest),
+    };
+    let args = match (name.as_str(), args) {
+        ("DECIMAL", Some(a)) if a.len() == 1 => Some(vec![a[0].clone(), "0".to_string()]),
+        ("CHAR", None) => Some(vec!["1".to_string()]),
+        ("TIME" | "TIMESTAMP", Some(a)) if a == ["6"] => None,
+        (_, a) => a,
+    };
+    let mut out = name;
+    if let Some(args) = args {
+        out.push('(');
+        out.push_str(&args.join(", "));
+        out.push(')');
+    }
+    if !rest.is_empty() {
+        out.push(' ');
+        out.push_str(&rest);
+    }
+    out
+}
+
+/// The source's default as compared with `target`'s: a sequence default
+/// on the database side is the target's auto-increment (a serial column),
+/// not a default to drop.
+fn comparable_source_default(source: &Field, target: &Field) -> Option<String> {
+    field_default_sql(source)
+        .filter(|d| !(is_auto_increment(target) && d.trim_start().starts_with("nextval(")))
+}
+
+/// The default `target` renders when PostgreSQL prints its default as
+/// `pg`: `pg` read back the way introspection reads a database default,
+/// so the two compare canonical form to canonical form.
+fn reparsed_default(target: &Field, pg: &str) -> Option<String> {
+    use prax_schema::ast::{Attribute, AttributeArg, Ident, Span};
+    let value = crate::introspect::parse_postgres_default(pg)?;
+    let span = Span::new(0, 0);
+    let mut field = target.clone();
+    field.attributes.retain(|a| a.name() != "default");
+    field.attributes.push(Attribute::new(
+        Ident::new("default", span),
+        vec![AttributeArg::positional(value, span)],
+        span,
+    ));
+    field_default_sql(&field)
+}
+
+/// See [`crate::canonical_requests`].
+pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<CanonicalRequest> {
+    let source_models: HashMap<&str, &Model> = source
+        .models
+        .values()
+        .map(|m| (m.table_name(), m))
+        .collect();
+    let mut requests = Vec::new();
+    let mut targets: Vec<&Model> = target.models.values().collect();
+    targets.sort_by_key(|m| m.table_name());
+    for target_model in targets {
+        let Some(source_model) = source_models.get(target_model.table_name()) else {
+            continue;
+        };
+        let table = target_model.table_name();
+        for target_field in target_model.fields.values().filter(|f| !f.is_relation()) {
+            let column = field_column_name(target_field);
+            let Some(source_field) = source_model
+                .fields
+                .values()
+                .find(|f| !f.is_relation() && field_column_name(f) == column)
+            else {
+                continue;
+            };
+            if target_field.generated().is_some() || is_auto_increment(target_field) {
+                continue;
+            }
+            let (Some(target_default), Some(source_default)) = (
+                field_default_sql(target_field),
+                comparable_source_default(source_field, target_field),
+            ) else {
+                continue;
+            };
+            if canonical_default(&target_default) == canonical_default(&source_default) {
+                continue;
+            }
+            let sql_type = match enum_column_type(target_field, target)
+                .unwrap_or_else(|| column_type(target_field))
+            {
+                ColumnType::Sql(sql) => sql,
+                ColumnType::Unsupported(_) => continue,
+            };
+            requests.push(CanonicalRequest {
+                kind: CanonicalKind::Default {
+                    table: table.to_string(),
+                    column: column.to_string(),
+                    sql_type,
+                },
+                expression: target_default,
+            });
+        }
+        // Each partial index predicate that differs, as written, from the
+        // database's index of the same shape.
+        let source_indexes = extract_index_diffs(source_model).unwrap_or_default();
+        for index in extract_index_diffs(target_model).unwrap_or_default() {
+            let Some(predicate) = index.predicate else {
+                continue;
+            };
+            let unchanged = source_indexes.iter().any(|s| {
+                s.unique == index.unique
+                    && s.columns == index.columns
+                    && s.predicate.as_deref() == Some(predicate.as_str())
+            });
+            if !unchanged {
+                requests.push(CanonicalRequest {
+                    kind: CanonicalKind::Predicate {
+                        table: table.to_string(),
+                    },
+                    expression: predicate,
+                });
+            }
+        }
+    }
+    // The SQL of each view whose SQL differs, as written, from the
+    // database's (its record's, else PostgreSQL's definition).
+    let source_views: HashMap<&str, &View> =
+        source.views.values().map(|v| (v.view_name(), v)).collect();
+    let mut views: Vec<&View> = target.views.values().collect();
+    views.sort_by_key(|v| v.view_name());
+    for view in views.into_iter().filter(|v| !v.declares_timescale()) {
+        let (Some(existing), Some(sql)) = (
+            source_views.get(view.view_name()),
+            view.resolved_sql(target),
+        ) else {
+            continue;
+        };
+        let differs = existing.resolved_sql(source).is_none_or(|e| {
+            crate::timescale::normalize_sql(e) != crate::timescale::normalize_sql(sql)
+        });
+        if differs {
+            requests.push(CanonicalRequest {
+                kind: CanonicalKind::View {
+                    view: view.view_name().to_string(),
+                },
+                expression: sql.to_string(),
+            });
+        }
+    }
+    requests
+}
+
+/// The column type of an enum field: its enum's quoted database name
+/// (`"role"`, `"role"[]` for a list), or `None` for a field of another type.
+fn enum_column_type(field: &Field, schema: &Schema) -> Option<ColumnType> {
+    let name = match &field.field_type {
+        FieldType::Enum(name) | FieldType::Model(name) => name,
+        _ => return None,
+    };
+    let db_name = schema.enums.get(name.as_str())?.database_name();
+    let sql = format!("\"{}\"", db_name.replace('"', "\"\""));
+    Some(ColumnType::Sql(if field.is_list() {
+        format!("{sql}[]")
+    } else {
+        sql
+    }))
+}
+
+/// A database type name as a `@db.*` attribute name: `interval` is
+/// `Interval`, `tstzrange` `Tstzrange`, `geometry[]` `Geometry`.
+fn pascal_type_name(name: &str) -> String {
+    let base = name.trim_end_matches("[]");
+    let mut chars = base.chars();
+    match chars.next() {
+        Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
 /// Diff two fields and return alterations if any.
-fn diff_fields(source: &Field, target: &Field) -> Option<FieldAlterDiff> {
+///
+/// A column of a type prax cannot manage ([`ColumnType::Unsupported`] on
+/// either side) is never altered: when the target declares it with the same
+/// native type (`String @db.Interval` for an `interval` column) the two
+/// compare equal; otherwise a warning naming `table`, the column and both
+/// types is pushed to `warnings` and no alteration is returned.
+fn diff_fields(
+    table: &str,
+    (source, source_schema): (&Field, &Schema),
+    (target, target_schema): (&Field, &Schema),
+    canonical: &CanonicalForms,
+    warnings: &mut Vec<String>,
+) -> Option<FieldAlterDiff> {
     // Honor `@db.*` native types on both sides (e.g. `String @db.Uuid` is a
     // `uuid` column, not `TEXT`) so an unchanged native-typed column does not
     // churn. The introspected source expresses the type as a scalar
     // (`Scalar(Uuid)` → `UUID`); the hand-written target expresses it as
     // `String @db.Uuid` — both must resolve to the same SQL type here.
-    let source_type =
-        native_type_to_sql(source).unwrap_or_else(|| field_type_to_sql(&source.field_type));
-    let target_type =
-        native_type_to_sql(target).unwrap_or_else(|| field_type_to_sql(&target.field_type));
+    // An enum column's type is its enum's database type (`"role"`), from
+    // the schema that declares it, so retyping a column to or from an enum
+    // (or to another enum) is a type change.
+    let source_column =
+        enum_column_type(source, source_schema).unwrap_or_else(|| column_type(source));
+    let target_column =
+        enum_column_type(target, target_schema).unwrap_or_else(|| column_type(target));
+    let (source_type, target_type) = match (&source_column, &target_column) {
+        (ColumnType::Sql(s), ColumnType::Sql(t)) => (s.clone(), t.clone()),
+        (ColumnType::Unsupported(s), ColumnType::Unsupported(t)) if s.eq_ignore_ascii_case(t) => {
+            // The types agree, but prax cannot alter such a column: a
+            // nullability or default change is reported, not applied.
+            let mut changes = Vec::new();
+            if source.is_optional() != target.is_optional() {
+                changes.push(if target.is_optional() {
+                    "nullability (to nullable)"
+                } else {
+                    "nullability (to NOT NULL)"
+                });
+            }
+            if field_default_sql(source).as_deref().map(canonical_default)
+                != field_default_sql(target).as_deref().map(canonical_default)
+            {
+                changes.push("default");
+            }
+            if !changes.is_empty() {
+                warnings.push(format!(
+                    "column \"{table}\".\"{}\" is of type `{s}`, which prax cannot change: \
+                     its {} change is not applied (make it by hand, in a migration of its own)",
+                    field_column_name(target),
+                    changes.join(" and "),
+                ));
+            }
+            return None;
+        }
+        _ => {
+            warnings.push(format!(
+                "column \"{table}\".\"{}\" is {} in the database but the schema declares {}; \
+                 prax cannot change a column of type `{}`, so it is left as is (declare it \
+                 with that native type, e.g. `@db.{}`, to silence this warning)",
+                field_column_name(target),
+                column_type_display(&source_column),
+                column_type_display(&target_column),
+                match (&source_column, &target_column) {
+                    (ColumnType::Unsupported(u), _) | (_, ColumnType::Unsupported(u)) => u.as_str(),
+                    _ => "",
+                },
+                match &source_column {
+                    ColumnType::Unsupported(u) => pascal_type_name(u),
+                    ColumnType::Sql(s) => s.clone(),
+                },
+            ));
+            return None;
+        }
+    };
 
     let source_nullable = source.is_optional();
     let target_nullable = target.is_optional();
 
-    let source_default = field_default_sql(source);
+    // A sequence default on the database side is the target's
+    // auto-increment (a serial column), not a default to drop.
+    let source_default = comparable_source_default(source, target);
     let target_default = field_default_sql(target);
+    // The target's default in PostgreSQL's form, read back as introspection
+    // reads the database's, when it was rendered (see `crate::canonical`).
+    let target_compared = target_default
+        .as_deref()
+        .and_then(|d| canonical.default_of(table, field_column_name(target), d))
+        .and_then(|pg| reparsed_default(target, pg))
+        .or_else(|| target_default.clone());
 
-    let type_changed = source_type != target_type;
+    let type_changed = canonical_sql_type(&source_type) != canonical_sql_type(&target_type);
     let nullable_changed = source_nullable != target_nullable;
-    let default_changed = source_default != target_default;
+    let default_changed = source_default.as_deref().map(canonical_default)
+        != target_compared.as_deref().map(canonical_default);
 
     if !type_changed && !nullable_changed && !default_changed {
         return None;
@@ -1846,12 +5705,15 @@ fn diff_fields(source: &Field, target: &Field) -> Option<FieldAlterDiff> {
         } else {
             None
         },
-        old_default: if default_changed {
+        // A type change carries the default even when it is unchanged: the
+        // PostgreSQL generator drops it before the type change (it cannot
+        // be cast to the new type) and sets it again after.
+        old_default: if default_changed || type_changed {
             source_default
         } else {
             None
         },
-        new_default: if default_changed {
+        new_default: if default_changed || type_changed {
             target_default
         } else {
             None
@@ -1963,6 +5825,35 @@ fn ast_procedure_to_definition(p: &prax_schema::ast::Procedure) -> ProcedureDefi
 
 #[cfg(test)]
 mod tests {
+    /// Spellings of one type compare equal; different parameters do not.
+    #[test]
+    fn canonical_sql_types_identify_spellings_of_one_type() {
+        use super::canonical_sql_type as c;
+        for (a, b) in [
+            ("NUMERIC", "DECIMAL"),
+            ("DECIMAL(10)", "DECIMAL(10, 0)"),
+            ("numeric(10,2)", "DECIMAL(10, 2)"),
+            ("CHAR", "CHAR(1)"),
+            ("TIMESTAMP(6)", "TIMESTAMP"),
+            ("TIMESTAMP(6) WITH TIME ZONE", "TIMESTAMP WITH TIME ZONE"),
+            ("TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"),
+            ("TIME(6)", "TIME"),
+            ("character varying(20)", "VARCHAR(20)"),
+        ] {
+            assert_eq!(c(a), c(b), "{a} vs {b}");
+        }
+        for (a, b) in [
+            ("DECIMAL(10, 2)", "DECIMAL(10, 3)"),
+            ("TIMESTAMP(3)", "TIMESTAMP"),
+            ("TIMESTAMP", "TIMESTAMP WITH TIME ZONE"),
+            ("VARCHAR(20)", "VARCHAR"),
+            ("CHAR(2)", "CHAR"),
+            ("REAL", "DOUBLE PRECISION"),
+        ] {
+            assert_ne!(c(a), c(b), "{a} vs {b}");
+        }
+    }
+
     use super::*;
 
     mod strip_gated {
@@ -2030,8 +5921,13 @@ mod tests {
                 alter_fields: vec![],
                 add_indexes: vec![],
                 drop_indexes: vec![],
+                change_indexes: Vec::new(),
+                rename_indexes: Vec::new(),
                 add_foreign_keys: vec![],
                 drop_foreign_keys: vec![],
+                rename_foreign_keys: Vec::new(),
+                alter_foreign_keys: Vec::new(),
+                primary_key: None,
             }
         }
 
@@ -2056,6 +5952,7 @@ mod tests {
                 is_materialized: false,
                 refresh_interval: None,
                 fields: vec![],
+                ..Default::default()
             }
         }
 
@@ -2172,6 +6069,80 @@ mod tests {
     }
 
     #[test]
+    fn extensions_created_by_reads_create_extension_in_any_form() {
+        let sql = "-- CREATE EXTENSION commented_out;\n\
+                   /* create extension also_not */\n\
+                   SELECT 'CREATE EXTENSION in_a_string';\n\
+                   CREATE EXTENSION IF NOT EXISTS \"vector\" SCHEMA \"public\";\n\
+                   create extension Pg_Trgm;\n\
+                   Create Extension \"uuid-ossp\" VERSION '1.1';\n\
+                   CREATE TABLE t (id int);";
+        assert_eq!(
+            extensions_created_by(sql),
+            vec!["vector", "pg_trgm", "uuid-ossp"]
+        );
+    }
+
+    /// A dollar-quoted body (`$$...$$`, `$tag$...$tag$`) and an escape
+    /// string (`E'...\'...'`) are text, not statements: a CREATE EXTENSION
+    /// inside one is not created by the migration.
+    #[test]
+    fn extensions_created_by_skips_dollar_quoted_bodies_and_escape_strings() {
+        let sql = "CREATE FUNCTION f() RETURNS void AS $$\n\
+                   BEGIN EXECUTE 'x'; CREATE EXTENSION in_plain_dollars; END\n\
+                   $$ LANGUAGE plpgsql;\n\
+                   CREATE FUNCTION g() RETURNS void AS $body$\n\
+                   -- $$ is not the end here\n\
+                   CREATE EXTENSION in_tagged_dollars;\n\
+                   $body$ LANGUAGE plpgsql;\n\
+                   SELECT E'it\\'s CREATE EXTENSION in_an_escape_string';\n\
+                   SELECT e'\\\\'; CREATE EXTENSION after_a_backslash;\n\
+                   SELECT $1 FROM t; CREATE EXTENSION after_a_parameter;\n\
+                   CREATE EXTENSION \"real\";";
+        assert_eq!(
+            extensions_created_by(sql),
+            vec!["after_a_backslash", "after_a_parameter", "real"]
+        );
+    }
+
+    #[test]
+    fn migration_files_decide_which_extensions_to_create() {
+        // Installed in the database, but no migration file creates them:
+        // they are written into the migration all the same.
+        let diff = SchemaDiffer::new(ext_schema("pg_trgm, pgvector"))
+            .with_installed_extensions(vec!["vector".into(), "pg_trgm".into()])
+            .with_migrated_extensions(Vec::new())
+            .diff()
+            .unwrap();
+        assert_eq!(create_names(&diff), vec!["pg_trgm", "vector"]);
+
+        // An earlier migration creates `vector` (any case): only pg_trgm.
+        let diff = SchemaDiffer::new(ext_schema("pg_trgm, pgvector"))
+            .with_installed_extensions(vec!["vector".into(), "pg_trgm".into()])
+            .with_migrated_extensions(vec!["VECTOR".into()])
+            .diff()
+            .unwrap();
+        assert_eq!(create_names(&diff), vec!["pg_trgm"]);
+    }
+
+    #[test]
+    fn a_migrated_extension_keeps_its_schema_and_version() {
+        let target = prax_schema::parse_schema(
+            "datasource db {\n  provider = \"postgresql\"\n  url = \"postgres://x\"\n  \
+             extensions = [vector(schema: \"ext\", version: \"0.8.0\")]\n}\n",
+        )
+        .unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_installed_extensions(vec!["vector".into()])
+            .with_migrated_extensions(Vec::new())
+            .diff()
+            .unwrap();
+        assert_eq!(diff.create_extensions.len(), 1);
+        assert_eq!(diff.create_extensions[0].schema.as_deref(), Some("ext"));
+        assert_eq!(diff.create_extensions[0].version.as_deref(), Some("0.8.0"));
+    }
+
+    #[test]
     fn test_extension_diff_never_drops() {
         let target = prax_schema::parse_schema("model A { id Int @id }").unwrap();
         let diff = SchemaDiffer::new(target)
@@ -2212,6 +6183,231 @@ mod tests {
     fn test_schema_diff_empty() {
         let diff = SchemaDiff::default();
         assert!(diff.is_empty());
+    }
+
+    /// A unique on primary key columns is compared on both sides alike: the
+    /// database's `@unique` on a composite key's column (read as `@@id`) or
+    /// on an `@id` column matches the schema's, and one the schema adds is
+    /// added. A field's `@unique` its column cannot carry inline (named, or
+    /// on an `@id`) is a named constraint of the new table.
+    #[test]
+    fn uniques_on_primary_key_columns_compare_alike() {
+        let differ = |source: &str, target: &str| {
+            SchemaDiffer::new(prax_schema::parse_schema(target).unwrap())
+                .with_source(prax_schema::parse_schema(source).unwrap())
+                .diff()
+                .unwrap()
+        };
+        let composite = "model T {\n  a Int @unique\n  b Int\n  @@id([a, b])\n  @@map(\"T\")\n}\n";
+        assert!(differ(composite, composite).is_empty());
+        let single = "model T {\n  id Int @id @unique(map: \"uq_T_id\")\n  @@map(\"T\")\n}\n";
+        let declared = "model T {\n  id Int @id\n  @@unique([id])\n}\n";
+        assert!(
+            differ(single, declared).is_empty(),
+            "{:?}",
+            differ(single, declared)
+        );
+        let plain = "model T {\n  id Int @id\n}\n";
+        let added = differ(plain, "model T {\n  id Int @id @unique\n}\n");
+        assert_eq!(added.alter_models.len(), 1);
+        assert_eq!(added.alter_models[0].add_indexes[0].name, "T_id_key");
+
+        let created = differ(
+            "",
+            "model T {\n  id Int @id @unique\n  e Int @unique(map: \"t_e\")\n  f Int @unique\n}\n",
+        );
+        let model = &created.create_models[0];
+        let mut names: Vec<_> = model
+            .unique_constraints
+            .iter()
+            .map(|u| u.name.clone().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["T_id_key".to_string(), "t_e".to_string()]);
+        let inline: Vec<_> = model
+            .fields
+            .iter()
+            .filter(|f| f.is_unique)
+            .map(|f| f.column_name.as_str())
+            .collect();
+        assert_eq!(inline, vec!["f"]);
+    }
+
+    /// An enum field's default names a value; the database stores the
+    /// value's mapped name, so `@default(read_only)` on `read_only
+    /// @map("read only")` matches a stored `'read only'` (lists too).
+    #[test]
+    fn an_enum_default_is_compared_as_the_value_it_stores() {
+        use prax_schema::ast::AttributeValue;
+        let schema = |default: &str, list: &str| {
+            format!(
+                "enum Role {{\n  owner\n  read_only @map(\"read only\")\n}}\n\
+                 model U {{\n  id Int @id\n  role Role @default({default})\n  \
+                 roles Role[] @default({list})\n}}\n"
+            )
+        };
+        // The database's side, as introspection reads it: the stored
+        // strings.
+        let mut source = prax_schema::validate_schema(&schema("owner", "[owner]")).unwrap();
+        let model = source.models.get_mut("U").unwrap();
+        let stored = |field: &mut Field, value: AttributeValue| {
+            let default = field
+                .attributes
+                .iter_mut()
+                .find(|a| a.is("default"))
+                .unwrap();
+            default.args[0].value = value;
+        };
+        stored(
+            model.fields.get_mut("role").unwrap(),
+            AttributeValue::String("read only".into()),
+        );
+        stored(
+            model.fields.get_mut("roles").unwrap(),
+            AttributeValue::String("{owner,\"read only\"}".into()),
+        );
+        let target =
+            prax_schema::validate_schema(&schema("read_only", "[owner, read_only]")).unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.is_empty(), "{:#?}", diff.alter_models);
+    }
+
+    /// A foreign key's deferrability is the relation's `deferrable:`
+    /// (introspection writes the database's there): created with it,
+    /// compared, so a change drops and adds the foreign key (the down
+    /// restores the database's), and kept when another change rebuilds it.
+    #[test]
+    fn deferrability_is_declared_by_the_relation() {
+        let schema = |action: &str, extra: &str| {
+            prax_schema::parse_schema(&format!(
+                "model Org {{\n  id Int @id\n  members Member[]\n}}\n\
+                 model Member {{\n  id Int @id\n  orgId Int?\n  \
+                 org Org? @relation(fields: [orgId], references: [id], onDelete: {action}, \
+                 map: \"member_org_fk\"{extra})\n}}\n"
+            ))
+            .unwrap()
+        };
+        let deferred = ", deferrable: Deferred";
+
+        // A changed action keeps the declared deferral.
+        let diff = SchemaDiffer::new(schema("SetNull", deferred))
+            .with_source(schema("Cascade", deferred))
+            .diff()
+            .unwrap();
+        let member = &diff.alter_models[0];
+        assert_eq!(
+            member.drop_foreign_keys[0].deferrability,
+            Deferrability::Deferred
+        );
+        assert_eq!(
+            member.add_foreign_keys[0].deferrability,
+            Deferrability::Deferred
+        );
+        let sql = crate::sql::PostgresSqlGenerator.generate(&diff);
+        assert!(
+            sql.up
+                .contains("ON DELETE SET NULL DEFERRABLE INITIALLY DEFERRED;"),
+            "{}",
+            sql.up
+        );
+        assert!(
+            sql.down
+                .contains("ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;"),
+            "{}",
+            sql.down
+        );
+
+        // The same deferral: nothing to do.
+        let same = SchemaDiffer::new(schema("Cascade", deferred))
+            .with_source(schema("Cascade", deferred))
+            .diff()
+            .unwrap();
+        assert!(same.is_empty(), "{same:#?}");
+
+        // Only the deferral changes: altered in place (`ALTER CONSTRAINT`,
+        // which revalidates nothing), the down restores the database's.
+        let alter = |clause: &str| {
+            format!("ALTER TABLE \"Member\" ALTER CONSTRAINT \"member_org_fk\" {clause};")
+        };
+        for (from, to, up, down) in [
+            (
+                "",
+                deferred,
+                "DEFERRABLE INITIALLY DEFERRED",
+                "NOT DEFERRABLE",
+            ),
+            (
+                deferred,
+                ", deferrable: Immediate",
+                "DEFERRABLE INITIALLY IMMEDIATE",
+                "DEFERRABLE INITIALLY DEFERRED",
+            ),
+            (
+                deferred,
+                "",
+                "NOT DEFERRABLE",
+                "DEFERRABLE INITIALLY DEFERRED",
+            ),
+        ] {
+            let diff = SchemaDiffer::new(schema("Cascade", to))
+                .with_source(schema("Cascade", from))
+                .diff()
+                .unwrap();
+            let member = &diff.alter_models[0];
+            assert_eq!(
+                (
+                    member.drop_foreign_keys.len(),
+                    member.add_foreign_keys.len(),
+                    member.alter_foreign_keys.len()
+                ),
+                (0, 0, 1),
+                "{from} -> {to}"
+            );
+            let sql = crate::sql::PostgresSqlGenerator.generate(&diff);
+            assert_eq!(sql.up.trim(), alter(up), "{from} -> {to}");
+            assert_eq!(sql.down.trim(), alter(down), "{from} -> {to}");
+        }
+
+        // A deferral and an action changed together: dropped and added.
+        let diff = SchemaDiffer::new(schema("SetNull", ""))
+            .with_source(schema("Cascade", deferred))
+            .diff()
+            .unwrap();
+        let member = &diff.alter_models[0];
+        assert_eq!(
+            (
+                member.drop_foreign_keys.len(),
+                member.add_foreign_keys.len(),
+                member.alter_foreign_keys.len()
+            ),
+            (1, 1, 0)
+        );
+
+        // A new table's foreign key is created with it.
+        let created = SchemaDiffer::new(schema("Cascade", ", deferrable: Immediate"))
+            .diff()
+            .unwrap();
+        assert!(
+            created
+                .create_models
+                .iter()
+                .flat_map(|m| &m.foreign_keys)
+                .all(|fk| fk.deferrability == Deferrability::Immediate)
+        );
+        let sql = crate::sql::PostgresSqlGenerator.generate(&created);
+        assert!(
+            sql.up
+                .contains("ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE;"),
+            "{}",
+            sql.up
+        );
+        assert_eq!(
+            Deferrability::from_flags(false, true),
+            Deferrability::NotDeferrable
+        );
     }
 
     #[test]
@@ -2262,6 +6458,8 @@ mod tests {
             udt_name: "text".to_string(),
             character_maximum_length: None,
             numeric_precision: None,
+            numeric_scale: None,
+            datetime_precision: None,
             is_nullable: false,
             column_default: None,
             ordinal_position: 0,
@@ -2282,6 +6480,7 @@ mod tests {
             referenced_columns: None,
             on_delete: None,
             on_update: None,
+            deferrability: Default::default(),
         };
 
         let source = SchemaBuilder::new(IntrospectionConfig::default())
@@ -2305,6 +6504,7 @@ mod tests {
                         referenced_columns: Some(vec!["id".to_string()]),
                         on_delete: Some("CASCADE".to_string()),
                         on_update: None,
+                        deferrability: Default::default(),
                     },
                 ],
             )
@@ -2451,6 +6651,7 @@ mod tests {
             table_name: "users".to_string(),
             fields: Vec::new(),
             primary_key: Vec::new(),
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
@@ -2470,6 +6671,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         });
 
         assert!(!diff.is_empty());
@@ -2487,6 +6689,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         });
         diff.drop_views.push("old_view".to_string());
         diff.alter_views.push(ViewDiff {
@@ -2496,6 +6699,7 @@ mod tests {
             is_materialized: true,
             refresh_interval: Some("1h".to_string()),
             fields: vec![],
+            ..Default::default()
         });
 
         let summary = diff.summary();
@@ -2526,6 +6730,7 @@ mod tests {
                     nullable: true,
                 },
             ],
+            ..Default::default()
         };
 
         assert_eq!(view_diff.fields.len(), 2);
@@ -2594,6 +6799,7 @@ mod tests {
             table_name: name.to_string(),
             fields: Vec::new(),
             primary_key: vec!["id".to_string()],
+            primary_key_name: None,
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: refs
@@ -2606,6 +6812,7 @@ mod tests {
                     referenced_columns: vec!["id".to_string()],
                     on_delete: None,
                     on_update: None,
+                    deferrability: Default::default(),
                 })
                 .collect(),
         }
@@ -2717,6 +6924,213 @@ mod tests {
         assert!(diff.drop_enums.is_empty());
     }
 
+    /// An enum's values are the values the database stores: a variant's
+    /// `@map`, else its name. The type is created with them, a default
+    /// names one, and a database whose labels are those values (as
+    /// introspection reads them) has nothing to change.
+    #[test]
+    fn enum_values_are_created_and_compared_as_stored() {
+        let schema = "enum Status {\n  ACTIVE @map(\"active\")\n  INACTIVE @map(\"inactive\")\n}\n\
+                      model Task {\n  id Int @id\n  status Status @default(ACTIVE)\n}\n";
+        let target = prax_schema::validate_schema(schema).unwrap();
+        let created = SchemaDiffer::new(target.clone()).diff().unwrap();
+        assert_eq!(created.create_enums[0].values, vec!["active", "inactive"]);
+        let sql = crate::sql::PostgresSqlGenerator.generate(&created);
+        assert!(
+            sql.up
+                .contains("CREATE TYPE \"Status\" AS ENUM ('active', 'inactive');"),
+            "{}",
+            sql.up
+        );
+        assert!(sql.up.contains("DEFAULT 'active'"), "{}", sql.up);
+
+        // The database as introspection reads it: labels `active` and
+        // `inactive`, each a variant of its own name.
+        let source = prax_schema::validate_schema(
+            "enum Status {\n  active\n  inactive\n}\n\
+             model Task {\n  id Int @id\n  status Status @default(active)\n}\n",
+        )
+        .unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.alter_enums.is_empty(), "{:#?}", diff.alter_enums);
+        assert!(diff.is_empty(), "{diff:#?}");
+    }
+
+    /// A variant whose stored value changes (a `@map` added, changed or
+    /// removed) is the database label renamed, not a value added (which
+    /// PostgreSQL cannot remove again) and one left behind: paired with
+    /// the database's label of its name, or else of its place.
+    #[test]
+    fn a_variant_whose_stored_value_changes_is_renamed() {
+        let enum_schema = |variants: &str| {
+            prax_schema::validate_schema(&format!(
+                "enum Mood {{\n{variants}\n}}\nmodel M {{\n  id Int @id\n  mood Mood\n}}\n"
+            ))
+            .unwrap()
+        };
+        // Created by `dev` without `@map`: the labels are the names.
+        let diff = SchemaDiffer::new(enum_schema("  HAPPY @map(\"happy\")\n  SAD\n  OTHER"))
+            .with_source(enum_schema("  HAPPY\n  SAD\n  OTHER"))
+            .diff()
+            .unwrap();
+        assert_eq!(diff.alter_enums.len(), 1, "{:#?}", diff.alter_enums);
+        let alter = &diff.alter_enums[0];
+        assert_eq!(
+            alter.rename_values,
+            vec![("HAPPY".to_string(), "happy".to_string())]
+        );
+        assert!(alter.add_values.is_empty() && alter.remove_values.is_empty());
+        let sql = crate::sql::PostgresSqlGenerator.generate(&diff);
+        assert_eq!(
+            sql.up.trim(),
+            "ALTER TYPE \"Mood\" RENAME VALUE 'HAPPY' TO 'happy';",
+            "{}",
+            sql.up
+        );
+        assert_eq!(
+            sql.down.trim(),
+            "ALTER TYPE \"Mood\" RENAME VALUE 'happy' TO 'HAPPY';",
+            "{}",
+            sql.down
+        );
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+
+        // A changed `@map` on a variant whose name is unchanged: the
+        // database's label, introspected under a name derived from it
+        // (`active`), is the schema's `Active`.
+        let diff = SchemaDiffer::new(enum_schema(
+            "  Active @map(\"act\")\n  Inactive @map(\"inactive\")",
+        ))
+        .with_source(enum_schema("  active\n  inactive"))
+        .diff()
+        .unwrap();
+        assert_eq!(
+            diff.alter_enums[0].rename_values,
+            vec![("active".to_string(), "act".to_string())]
+        );
+        assert!(diff.alter_enums[0].add_values.is_empty());
+        assert!(diff.alter_enums[0].remove_values.is_empty());
+        // A value added at the end is still added.
+        let diff = SchemaDiffer::new(enum_schema("  Happy\n  Sad\n  Other @map(\"it's\")"))
+            .with_source(enum_schema("  Happy\n  Sad"))
+            .diff()
+            .unwrap();
+        assert_eq!(diff.alter_enums[0].add_values, vec!["it's"]);
+        assert!(diff.alter_enums[0].rename_values.is_empty());
+        let sql = crate::sql::PostgresSqlGenerator.generate(&diff);
+        assert!(
+            sql.up
+                .contains("ALTER TYPE \"Mood\" ADD VALUE IF NOT EXISTS 'it''s';"),
+            "{}",
+            sql.up
+        );
+    }
+
+    /// An enum is the database type it maps to (`@@map`): introspection
+    /// names the type `user_role` `UserRole`, the schema calls it `Role`,
+    /// and they are the same enum. Nothing changes; a variant added is an
+    /// `ALTER TYPE "user_role"`, and an enum the schema drops is dropped by
+    /// its database name.
+    #[test]
+    fn enums_are_matched_by_their_database_name() {
+        let introspected = prax_schema::validate_schema(
+            "enum UserRole {\n  USER\n  ADMIN\n  @@map(\"user_role\")\n}\n\
+             enum OrderStatusEnum {\n  PENDING\n  @@map(\"order_status_enum\")\n}\n\
+             model Account {\n  id Int @id\n  role UserRole @default(USER)\n  \
+             status OrderStatusEnum\n}\n",
+        )
+        .unwrap();
+        let schema = |roles: &str| {
+            prax_schema::validate_schema(&format!(
+                "enum Role {{\n{roles}\n  @@map(\"user_role\")\n}}\n\
+                 enum OrderStatus {{\n  PENDING\n  @@map(\"order_status_enum\")\n}}\n\
+                 model Account {{\n  id Int @id\n  role Role @default(USER)\n  \
+                 status OrderStatus\n}}\n"
+            ))
+            .unwrap()
+        };
+        let diff = SchemaDiffer::new(schema("  USER\n  ADMIN"))
+            .with_source(introspected.clone())
+            .diff()
+            .unwrap();
+        assert!(diff.is_empty(), "{diff:#?}");
+
+        let diff = SchemaDiffer::new(schema("  USER\n  ADMIN\n  MEMBER"))
+            .with_source(introspected.clone())
+            .diff()
+            .unwrap();
+        assert!(
+            diff.create_enums.is_empty() && diff.drop_enums.is_empty(),
+            "{diff:#?}"
+        );
+        assert_eq!(diff.alter_enums.len(), 1, "{diff:#?}");
+        assert_eq!(diff.alter_enums[0].name, "user_role");
+        assert_eq!(diff.alter_enums[0].add_values, vec!["MEMBER"]);
+
+        // The source's enum the schema no longer has is dropped by its
+        // database name.
+        let without_status = prax_schema::validate_schema(
+            "enum Role {\n  USER\n  ADMIN\n  @@map(\"user_role\")\n}\n\
+             model Account {\n  id Int @id\n  role Role @default(USER)\n}\n",
+        )
+        .unwrap();
+        let diff = SchemaDiffer::new(without_status)
+            .with_source(introspected)
+            .diff()
+            .unwrap();
+        assert_eq!(diff.drop_enums, vec!["order_status_enum".to_string()]);
+        assert!(diff.create_enums.is_empty() && diff.alter_enums.is_empty());
+    }
+
+    /// A variant replaced by a different one in the same place is a
+    /// value removed and one added, never a rename: renaming the label
+    /// would silently relabel every row holding the old value.
+    #[test]
+    fn a_replaced_variant_is_removed_and_added_not_renamed() {
+        let enum_schema = |variants: &str| {
+            prax_schema::validate_schema(&format!(
+                "enum Role {{\n{variants}\n}}\nmodel M {{\n  id Int @id\n  role Role\n}}\n"
+            ))
+            .unwrap()
+        };
+        let diff = SchemaDiffer::new(enum_schema("  USER\n  OWNER\n  GUEST"))
+            .with_source(enum_schema("  USER\n  ADMIN\n  GUEST"))
+            .diff()
+            .unwrap();
+        let alter = &diff.alter_enums[0];
+        assert!(alter.rename_values.is_empty(), "{alter:#?}");
+        assert_eq!(alter.add_values, vec!["OWNER"]);
+        assert_eq!(alter.remove_values, vec!["ADMIN"]);
+        let sql = crate::sql::PostgresSqlGenerator.generate(&diff);
+        assert!(!sql.up.contains("RENAME VALUE"), "{}", sql.up);
+
+        // A mapped variant replaced in the same place by another mapped
+        // one (the database's `Very_Sad`, the schema's `Sad`) is not paired
+        // by its place either.
+        let diff = SchemaDiffer::new(enum_schema("  Happy\n  Sad @map(\"very sad\")"))
+            .with_source(enum_schema("  Happy\n  Very_Sad @map(\"Very Sad\")"))
+            .diff()
+            .unwrap();
+        let alter = &diff.alter_enums[0];
+        assert!(alter.rename_values.is_empty(), "{alter:#?}");
+        assert_eq!(alter.add_values, vec!["very sad"]);
+        assert_eq!(alter.remove_values, vec!["Very Sad"]);
+
+        // A variant removed and a different one added at the same index,
+        // with another added at the end.
+        let diff = SchemaDiffer::new(enum_schema("  LOW\n  URGENT\n  HIGH\n  CRITICAL"))
+            .with_source(enum_schema("  LOW\n  MEDIUM\n  HIGH"))
+            .diff()
+            .unwrap();
+        let alter = &diff.alter_enums[0];
+        assert!(alter.rename_values.is_empty(), "{alter:#?}");
+        assert_eq!(alter.add_values, vec!["URGENT", "CRITICAL"]);
+        assert_eq!(alter.remove_values, vec!["MEDIUM"]);
+    }
+
     #[test]
     fn test_model_index_changes_produce_add_drop_indexes() {
         let source = prax_schema::validate_schema(
@@ -2761,7 +7175,8 @@ mod tests {
         assert_eq!(alter.add_indexes[0].name, "idx_posts_slug");
         assert_eq!(alter.add_indexes[0].columns, vec!["slug".to_string()]);
         assert!(!alter.add_indexes[0].unique);
-        assert_eq!(alter.drop_indexes, vec!["idx_posts_title".to_string()]);
+        let dropped: Vec<&str> = alter.drop_indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(dropped, vec!["idx_posts_title"]);
     }
 
     #[test]
@@ -2842,6 +7257,571 @@ mod tests {
             view.sql_query
         );
         assert_eq!(view.fields.len(), 2);
+    }
+
+    /// Views are matched by database name (a source read from the
+    /// database names them so), their SQL compared whitespace aside;
+    /// dropped ones are listed before the ones they read, and a kept view
+    /// reading an altered one is recreated with it.
+    #[test]
+    fn test_views_by_database_name_in_dependency_order() {
+        let view = |name: &str, map: &str, sql: &str| {
+            format!(
+                "view {name} {{\n  id Int @unique\n  @@map(\"{map}\")\n  @@sql(\"{sql}\")\n}}\n"
+            )
+        };
+        let source = prax_schema::parse_schema(&format!(
+            "{}{}{}{}{}",
+            view("a_view", "a_view", "SELECT id FROM t"),
+            view("b_view", "b_view", "SELECT id FROM a_view"),
+            view("kept", "kept", "SELECT  id\n FROM t"),
+            view("reads_kept", "reads_kept", "SELECT id FROM kept"),
+            view("changed", "changed", "SELECT id FROM t"),
+        ))
+        .unwrap();
+        let target = prax_schema::parse_schema(&format!(
+            "{}{}{}",
+            view("Kept", "kept", "SELECT id FROM t"),
+            view("ReadsChanged", "reads_kept", "SELECT id FROM kept"),
+            view("Changed", "changed", "SELECT id FROM t WHERE id > 1"),
+        ))
+        .unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.create_views.is_empty(), "{:?}", diff.create_views);
+        assert_eq!(diff.drop_views, ["b_view", "a_view"]);
+        let altered: Vec<&str> = diff
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        assert_eq!(altered, ["changed"]);
+
+        // A kept view reading an altered one is recreated too.
+        let source = prax_schema::parse_schema(&format!(
+            "{}{}",
+            view("base", "base", "SELECT id FROM t"),
+            view("top", "top", "SELECT id FROM base"),
+        ))
+        .unwrap();
+        let target = prax_schema::parse_schema(&format!(
+            "{}{}",
+            view("Top", "top", "SELECT id FROM base"),
+            view("Base", "base", "SELECT id FROM t WHERE id > 0"),
+        ))
+        .unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        let altered: Vec<&str> = diff
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        assert_eq!(altered, ["base", "top"]);
+    }
+
+    /// The database's dependencies (`pg_depend`) of the existing views,
+    /// as `(view, relation, column)`.
+    fn view_dependencies(deps: &[(&str, &str, Option<&str>)]) -> Vec<ViewDependency> {
+        deps.iter()
+            .map(|(view, relation, column)| ViewDependency {
+                view: (*view).to_string(),
+                relation: (*relation).to_string(),
+                column: column.map(str::to_string),
+            })
+            .collect()
+    }
+
+    /// A view on `people` (`@@map`), materialized or not.
+    fn people_view(name: &str, sql: &str, materialized: bool) -> String {
+        let kind = if materialized {
+            "  @@materialized\n"
+        } else {
+            ""
+        };
+        format!(
+            "view {name} {{\n  id Int @unique\n  @@map(\"{name}\")\n{kind}  @@sql(\"{sql}\")\n}}\n"
+        )
+    }
+
+    /// A view's drift is decided on PostgreSQL's definitions: the
+    /// schema's SQL rendered by PostgreSQL (a temporary view) against the
+    /// database's current one. prax's record in the view's comment is only
+    /// a cache: missing, replaced or stale (a major upgrade, an enum value
+    /// renamed, reprinting the definition), it never recreates the view
+    /// when the definitions match; the record is written again (its
+    /// comment text kept). A definition that differs recreates it, and
+    /// without PostgreSQL's form of the schema's SQL (offline) the SQL is
+    /// compared as written.
+    #[test]
+    fn test_view_drift_compares_postgres_definitions() {
+        let sql = "SELECT id FROM people";
+        let viewdef = " SELECT id\n   FROM app.people;";
+        let people = "model Person {\n  id Int @id\n  @@map(\"people\")\n}\n";
+        let target =
+            prax_schema::parse_schema(&format!("{people}{}", people_view("ids", sql, false)))
+                .unwrap();
+        // The database's view: its definition as read (the record's SQL
+        // when the record is current, else PostgreSQL's).
+        let source = |definition: &str| {
+            let mut schema =
+                prax_schema::parse_schema(&format!("{people}{}", people_view("ids", "x", false)))
+                    .unwrap();
+            let view = schema.views.values_mut().next().unwrap();
+            view.attributes.retain(|a| !a.is("sql"));
+            view.attributes.push(prax_schema::ast::Attribute::new(
+                prax_schema::ast::Ident::new("sql", view.span),
+                vec![prax_schema::ast::AttributeArg::positional(
+                    prax_schema::ast::AttributeValue::String(definition.to_string()),
+                    view.span,
+                )],
+                view.span,
+            ));
+            schema
+        };
+        let definition = ViewDefinition {
+            view: "ids".to_string(),
+            viewdef: viewdef.to_string(),
+        };
+        let request = CanonicalRequest {
+            kind: CanonicalKind::View {
+                view: "ids".to_string(),
+            },
+            expression: sql.to_string(),
+        };
+        let mut forms = CanonicalForms::new();
+        forms.insert(&request, viewdef);
+        let diff = |source: Schema, forms: &CanonicalForms| {
+            SchemaDiffer::new(target.clone())
+                .with_source(source)
+                .with_view_definitions(vec![definition.clone()])
+                .with_canonical_forms(forms.clone())
+                .diff()
+                .unwrap()
+        };
+        // The record missing (or replaced by someone's comment): the
+        // definitions match, so only the record is written.
+        let restored = diff(source(viewdef), &forms);
+        assert!(
+            restored.alter_views.is_empty(),
+            "{:?}",
+            restored.alter_views
+        );
+        let recorded: Vec<&str> = restored
+            .record_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        assert_eq!(recorded, ["ids"]);
+        assert!(!restored.is_empty());
+        // The SQL the same as written (the record current, or the schema's
+        // SQL PostgreSQL's definition, as pulled): nothing.
+        let current = diff(source(sql), &forms);
+        assert!(current.is_empty(), "{}", current.summary());
+        // PostgreSQL's definition changed (by hand): recreated.
+        let mut other = CanonicalForms::new();
+        other.insert(&request, " SELECT 1 AS id;");
+        let changed = diff(source(viewdef), &other);
+        assert_eq!(changed.alter_views.len(), 1);
+        assert!(changed.record_views.is_empty());
+        // Offline (no PostgreSQL form): compared as written, recreated.
+        let offline = diff(source(viewdef), &CanonicalForms::new());
+        assert_eq!(offline.alter_views.len(), 1);
+        // The schema asks for PostgreSQL's form of a view's SQL only when
+        // it differs, as written, from the database's.
+        let requests = canonical_requests(&source(viewdef), &target);
+        assert_eq!(requests, [request]);
+        assert!(canonical_requests(&source(sql), &target).is_empty());
+    }
+
+    /// With the database's view dependencies, a column retyped (or
+    /// dropped) recreates every existing view reading it, directly or
+    /// through another view, materialized ones too, and no other; one
+    /// the schema does not declare is dropped (as before).
+    #[test]
+    fn test_a_retyped_column_recreates_the_views_reading_it() {
+        let people = |age: &str| {
+            format!(
+                "model Person {{\n  id Int @id\n  age {age}\n  name String\n  @@map(\"people\")\n}}\n"
+            )
+        };
+        let views = format!(
+            "{}{}{}{}",
+            people_view("adults", "SELECT id FROM people WHERE age > 17", false),
+            people_view("names", "SELECT id FROM people WHERE name <> ''", false),
+            people_view("top", "SELECT id FROM adults", false),
+            people_view("stats", "SELECT max(age)::int AS id FROM people", true),
+        );
+        let source = prax_schema::parse_schema(&format!(
+            "{}{views}{}",
+            people("Int"),
+            people_view("hand", "SELECT id FROM people WHERE age < 5", false)
+        ))
+        .unwrap();
+        let target = prax_schema::parse_schema(&format!("{}{views}", people("BigInt"))).unwrap();
+        let deps = view_dependencies(&[
+            ("adults", "people", Some("id")),
+            ("adults", "people", Some("age")),
+            ("names", "people", Some("id")),
+            ("names", "people", Some("name")),
+            ("top", "adults", Some("id")),
+            ("stats", "people", Some("age")),
+            ("hand", "people", Some("age")),
+        ]);
+        let diff = SchemaDiffer::new(target.clone())
+            .with_source(source.clone())
+            .with_view_dependencies(deps.clone())
+            .diff()
+            .unwrap();
+        let mut altered: Vec<&str> = diff
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        altered.sort_unstable();
+        assert_eq!(altered, ["adults", "stats", "top"]);
+        // Each records what reaches it (it is recreated for nothing else).
+        let reached_by = |name: &str| {
+            diff.alter_views
+                .iter()
+                .find(|v| v.view_name == name)
+                .map(|v| v.reached_by.clone())
+                .unwrap()
+        };
+        let age = ViewReach::Column {
+            table: "people".to_string(),
+            column: "age".to_string(),
+        };
+        assert_eq!(reached_by("adults"), std::slice::from_ref(&age));
+        assert_eq!(reached_by("stats"), [age]);
+        assert_eq!(reached_by("top"), [ViewReach::View("adults".to_string())]);
+        // Its definition unchanged, each knows its previous form (the
+        // database's), which a down recreates.
+        for view in &diff.alter_views {
+            let previous = view.previous.as_deref().unwrap();
+            assert_eq!(previous.view_name, view.view_name);
+            assert_eq!(previous.sql_query, view.sql_query);
+            assert_eq!(previous.is_materialized, view.is_materialized);
+        }
+        assert_eq!(diff.drop_views, ["hand"]);
+        assert_eq!(diff.view_dependencies, deps);
+        // Without them, nothing is known of what reads the column.
+        let blind = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(blind.alter_views.is_empty(), "{:?}", blind.alter_views);
+        assert!(blind.view_dependencies.is_empty());
+    }
+
+    /// A view reading a table's whole row (`row_to_json(p)`: `pg_depend`
+    /// records the table, no column) reads every column of it: retyping or
+    /// dropping any recreates it (dropping one is no error: it reads no
+    /// column by name).
+    #[test]
+    fn test_a_whole_row_view_is_reached_by_every_column() {
+        let people = |age: &str, extra: &str| {
+            format!(
+                "model Person {{\n  id Int @id\n  age {age}\n{extra}  @@map(\"people\")\n}}\n\
+                 view Whole {{\n  j Json\n  @@map(\"whole\")\n  \
+                 @@sql(\"SELECT row_to_json(p) AS j FROM people p\")\n}}\n"
+            )
+        };
+        let source = prax_schema::parse_schema(&people("Int", "  name String\n")).unwrap();
+        let deps = view_dependencies(&[("whole", "people", None)]);
+        for target in [people("BigInt", "  name String\n"), people("Int", "")] {
+            let diff = SchemaDiffer::new(prax_schema::parse_schema(&target).unwrap())
+                .with_source(source.clone())
+                .with_view_dependencies(deps.clone())
+                .diff()
+                .unwrap();
+            let altered: Vec<(&str, &[ViewReach])> = diff
+                .alter_views
+                .iter()
+                .map(|v| (v.view_name.as_str(), v.reached_by.as_slice()))
+                .collect();
+            let column = if target.contains("BigInt") {
+                "age"
+            } else {
+                "name"
+            };
+            assert_eq!(
+                altered,
+                [(
+                    "whole",
+                    &[ViewReach::Column {
+                        table: "people".to_string(),
+                        column: column.to_string(),
+                    }][..]
+                )]
+            );
+        }
+    }
+
+    /// Removing a value from an enum recreates the type, so a view using
+    /// it (the database records the type among what the view reads) is
+    /// recreated around it; a view not using it is left alone.
+    #[test]
+    fn test_an_enum_value_removed_recreates_the_views_using_it() {
+        let schema = |values: &str| {
+            format!(
+                "enum Role {{\n  {values}\n}}\n\
+                 model Account {{\n  id Int @id\n  role Role\n  @@map(\"accounts\")\n}}\n\
+                 view Roles {{\n  id Int @unique\n  @@map(\"roles\")\n  \
+                 @@sql(\"SELECT id FROM accounts WHERE role <> 'GUEST'\")\n}}\n\
+                 view Ids {{\n  id Int @unique\n  @@map(\"ids\")\n  \
+                 @@sql(\"SELECT id FROM accounts\")\n}}\n"
+            )
+        };
+        let source = prax_schema::parse_schema(&schema("USER\n  ADMIN\n  GUEST")).unwrap();
+        let target = prax_schema::parse_schema(&schema("USER\n  GUEST")).unwrap();
+        let deps = view_dependencies(&[
+            ("roles", "accounts", Some("id")),
+            ("roles", "accounts", Some("role")),
+            ("roles", "Role", None),
+            ("ids", "accounts", Some("id")),
+        ]);
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .with_view_dependencies(deps)
+            .diff()
+            .unwrap();
+        assert_eq!(diff.alter_enums[0].remove_values, ["ADMIN"]);
+        let altered: Vec<(&str, &[ViewReach])> = diff
+            .alter_views
+            .iter()
+            .map(|v| (v.view_name.as_str(), v.reached_by.as_slice()))
+            .collect();
+        assert_eq!(
+            altered,
+            [("roles", &[ViewReach::Enum("Role".to_string())][..])]
+        );
+    }
+
+    /// A column dropped under a view that reads it: the view is recreated
+    /// from the schema's new SQL; with its SQL unchanged (it still reads
+    /// the column) the diff fails, naming the view and the column. A view
+    /// reading the table but not the column is left alone.
+    #[test]
+    fn test_a_dropped_column_under_a_view_reading_it() {
+        let people = |extra: &str| {
+            format!("model Person {{\n  id Int @id\n  age Int\n{extra}  @@map(\"people\")\n}}\n")
+        };
+        let source = prax_schema::parse_schema(&format!(
+            "{}{}{}",
+            people("  name String\n"),
+            people_view("names", "SELECT id FROM people WHERE name <> ''", false),
+            people_view("ages", "SELECT id FROM people WHERE age > 1", false),
+        ))
+        .unwrap();
+        let deps = view_dependencies(&[
+            ("names", "people", Some("id")),
+            ("names", "people", Some("name")),
+            ("ages", "people", Some("id")),
+            ("ages", "people", Some("age")),
+        ]);
+        let unchanged = prax_schema::parse_schema(&format!(
+            "{}{}{}",
+            people(""),
+            people_view("names", "SELECT id FROM people WHERE name <> ''", false),
+            people_view("ages", "SELECT id FROM people WHERE age > 1", false),
+        ))
+        .unwrap();
+        let error = SchemaDiffer::new(unchanged)
+            .with_source(source.clone())
+            .with_view_dependencies(deps.clone())
+            .diff()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "view \"names\" reads column \"name\" of table \"people\", which the schema drops"
+            ),
+            "{error}"
+        );
+        let rewritten = prax_schema::parse_schema(&format!(
+            "{}{}{}",
+            people(""),
+            people_view("names", "SELECT id FROM people", false),
+            people_view("ages", "SELECT id FROM people WHERE age > 1", false),
+        ))
+        .unwrap();
+        let diff = SchemaDiffer::new(rewritten)
+            .with_source(source)
+            .with_view_dependencies(deps)
+            .diff()
+            .unwrap();
+        let altered: Vec<&str> = diff
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        assert_eq!(altered, ["names"]);
+        assert_eq!(diff.alter_models[0].drop_fields, ["name"]);
+    }
+
+    /// The views dropped are ordered by what the database records them
+    /// reading when that is known (a reader first), not by their SQL.
+    #[test]
+    fn test_dropped_views_follow_the_database_dependencies() {
+        let source = prax_schema::parse_schema(&format!(
+            "{}{}",
+            people_view("x", "SELECT 1 AS id", false),
+            people_view("y", "SELECT 2 AS id", false),
+        ))
+        .unwrap();
+        let target = prax_schema::parse_schema("").unwrap();
+        let blind = SchemaDiffer::new(target.clone())
+            .with_source(source.clone())
+            .diff()
+            .unwrap();
+        assert_eq!(blind.drop_views, ["y", "x"]);
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .with_view_dependencies(view_dependencies(&[("x", "y", Some("id"))]))
+            .diff()
+            .unwrap();
+        assert_eq!(diff.drop_views, ["x", "y"]);
+    }
+
+    /// A table dropped under a view the schema still declares, unchanged,
+    /// is refused, naming both; a view reading one it reads (not the
+    /// table) is recreated with it when the reading view's SQL changes.
+    #[test]
+    fn test_a_dropped_table_under_a_declared_view() {
+        let people = "model Person {\n  id Int @id\n  @@map(\"people\")\n}\n";
+        let source = prax_schema::parse_schema(&format!(
+            "{people}{}{}",
+            people_view("everyone", "SELECT id FROM people", false),
+            people_view("top", "SELECT id FROM everyone", false),
+        ))
+        .unwrap();
+        let deps = view_dependencies(&[
+            ("everyone", "people", Some("id")),
+            ("top", "everyone", Some("id")),
+        ]);
+        let unchanged = prax_schema::parse_schema(&format!(
+            "{}{}",
+            people_view("everyone", "SELECT id FROM people", false),
+            people_view("top", "SELECT id FROM everyone", false),
+        ))
+        .unwrap();
+        let error = SchemaDiffer::new(unchanged)
+            .with_source(source.clone())
+            .with_view_dependencies(deps.clone())
+            .diff()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("view \"everyone\" reads table \"people\", which the schema drops"),
+            "{error}"
+        );
+        let rewritten = prax_schema::parse_schema(&format!(
+            "{}{}",
+            people_view("everyone", "SELECT 1 AS id", false),
+            people_view("top", "SELECT id FROM everyone", false),
+        ))
+        .unwrap();
+        let diff = SchemaDiffer::new(rewritten)
+            .with_source(source)
+            .with_view_dependencies(deps)
+            .diff()
+            .unwrap();
+        assert_eq!(diff.drop_models, ["people"]);
+        let mut altered: Vec<&str> = diff
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        altered.sort_unstable();
+        assert_eq!(altered, ["everyone", "top"]);
+    }
+
+    /// A materialized view `stats` defined by `sql` with the `extra`
+    /// attribute lines.
+    fn stats_view(sql: &str, extra: &str) -> String {
+        format!(
+            "view Stats {{\n  id Int @unique\n  total Int @map(\"sum_total\")\n  \
+             @@map(\"stats\")\n  @@materialized\n{extra}  @@sql(\"{sql}\")\n}}\n"
+        )
+    }
+
+    /// A materialized view's `@@index`/`@@unique` are its indexes: on one
+    /// kept as it is, those it gains are created and those it no longer
+    /// declares dropped; one created or recreated gets them all after it.
+    #[test]
+    fn test_materialized_view_indexes() {
+        let source = prax_schema::parse_schema(&stats_view(
+            "SELECT 1 AS id, 2 AS sum_total",
+            "  @@index([total], map: \"stats_hand\")\n  @@index([id], map: \"stats_by_id\")\n",
+        ))
+        .unwrap();
+        let declared = "  @@index([total])\n  @@unique([id], map: \"stats_by_id\")\n";
+        let kept =
+            prax_schema::parse_schema(&stats_view("SELECT 1 AS id, 2 AS sum_total", declared))
+                .unwrap();
+        let diff = SchemaDiffer::new(kept)
+            .with_source(source.clone())
+            .diff()
+            .unwrap();
+        assert!(diff.alter_views.is_empty(), "{:?}", diff.alter_views);
+        let created: Vec<(&str, &str, &[String], bool)> = diff
+            .create_indexes
+            .iter()
+            .map(|i| {
+                (
+                    i.name.as_str(),
+                    i.table_name.as_str(),
+                    i.columns.as_slice(),
+                    i.unique,
+                )
+            })
+            .collect();
+        assert_eq!(
+            created,
+            [
+                (
+                    "idx_stats_sum_total",
+                    "stats",
+                    &["sum_total".to_string()][..],
+                    false
+                ),
+                ("stats_by_id", "stats", &["id".to_string()][..], true),
+            ]
+        );
+        // A materialized view's indexes are dropped on their own (with
+        // DROP INDEX, never as a constraint), apart from tables'.
+        assert!(diff.drop_indexes.is_empty(), "{:?}", diff.drop_indexes);
+        let dropped: Vec<(&str, bool)> = diff
+            .drop_view_indexes
+            .iter()
+            .map(|i| (i.name.as_str(), i.constraint))
+            .collect();
+        assert_eq!(dropped, [("stats_hand", false), ("stats_by_id", false)]);
+        assert!(diff.create_indexes.iter().all(|i| !i.constraint));
+
+        // Recreated: the declared indexes come with it; the one it does
+        // not declare is lost.
+        let changed =
+            prax_schema::parse_schema(&stats_view("SELECT 1 AS id, 3 AS sum_total", declared))
+                .unwrap();
+        let diff = SchemaDiffer::new(changed)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(
+            diff.create_indexes.is_empty()
+                && diff.drop_indexes.is_empty()
+                && diff.drop_view_indexes.is_empty()
+        );
+        let view = &diff.alter_views[0];
+        let names: Vec<&str> = view.indexes.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["idx_stats_sum_total", "stats_by_id"]);
+        assert_eq!(view.lost_indexes, ["stats_hand"]);
     }
 
     #[test]
@@ -2979,12 +7959,15 @@ mod tests {
 
         assert_eq!(diff.alter_models.len(), 1);
         let alter = &diff.alter_models[0];
-        let added: Vec<&str> = alter.add_indexes.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(added, vec!["a_idx", "b_idx"]);
-        assert_eq!(
-            alter.drop_indexes,
-            vec!["a_idx".to_string(), "b_idx".to_string()]
-        );
+        // Same names, new columns: each is recreated (a change), in name
+        // order.
+        assert!(alter.add_indexes.is_empty() && alter.drop_indexes.is_empty());
+        let changed: Vec<(&str, &str)> = alter
+            .change_indexes
+            .iter()
+            .map(|c| (c.old.name.as_str(), c.new.name.as_str()))
+            .collect();
+        assert_eq!(changed, vec![("a_idx", "a_idx"), ("b_idx", "b_idx")]);
     }
 
     #[test]
@@ -3085,7 +8068,7 @@ mod tests {
 
     #[test]
     fn test_same_name_index_with_changed_definition_is_recreated() {
-        // Same index name but different columns: drop + re-add.
+        // Same index name but different columns: recreated (a change).
         let source = prax_schema::validate_schema(
             r#"
             model Post {
@@ -3118,12 +8101,2360 @@ mod tests {
 
         assert_eq!(diff.alter_models.len(), 1);
         let alter = &diff.alter_models[0];
-        assert_eq!(alter.drop_indexes, vec!["post_search".to_string()]);
-        assert_eq!(alter.add_indexes.len(), 1);
-        assert_eq!(alter.add_indexes[0].name, "post_search");
+        assert!(alter.drop_indexes.is_empty() && alter.add_indexes.is_empty());
+        assert_eq!(alter.change_indexes.len(), 1);
+        let change = &alter.change_indexes[0];
+        assert_eq!(change.old.name, "post_search");
+        assert_eq!(change.old.columns, vec!["title".to_string()]);
+        assert_eq!(change.new.name, "post_search");
         assert_eq!(
-            alter.add_indexes[0].columns,
+            change.new.columns,
             vec!["title".to_string(), "slug".to_string()]
         );
+    }
+
+    /// Indexes pair one to one: identical definitions first (same name
+    /// first), then by name, then by columns and uniqueness; two indexes on
+    /// the same columns are never collapsed into one.
+    mod index_names {
+        use super::*;
+
+        fn diff_err(schema: &str) -> String {
+            let target = prax_schema::parse_schema(schema).unwrap();
+            match SchemaDiffer::new(target).diff() {
+                Ok(_) => panic!("expected an error"),
+                Err(e) => e.to_string(),
+            }
+        }
+
+        /// Two `@@index` on `[name]` derive the same name: an error naming
+        /// both declarations, telling the user to set `map:`.
+        #[test]
+        fn two_derived_index_names_clash() {
+            let err = diff_err(
+                "model Tag {\n  id   Int    @id @auto\n  name String\n  \
+                 @@index([name])\n  @@index([name], type: Gin, ops: gin_trgm_ops)\n}\n",
+            );
+            assert!(err.contains("\"idx_Tag_name\""), "{err}");
+            assert!(err.contains("@@index([name])"), "{err}");
+            assert!(
+                err.contains("@@index([name], type: Gin, ops: gin_trgm_ops)"),
+                "{err}"
+            );
+            assert!(err.contains("map:"), "{err}");
+        }
+
+        /// `@@unique`, a field's `@unique` and explicit names clash too.
+        #[test]
+        fn uniques_and_explicit_names_clash() {
+            let err = diff_err(
+                "model T {\n  id Int @id @auto\n  a  String\n  \
+                 @@unique([a])\n  @@unique([a], where: \"a <> ''\")\n}\n",
+            );
+            assert!(err.contains("\"uq_T_a\""), "{err}");
+            let err = diff_err(
+                "model T {\n  id Int @id @auto\n  a  String @unique\n  b String\n  \
+                 @@index([b], map: \"T_a_key\")\n}\n",
+            );
+            assert!(err.contains("\"T_a_key\""), "{err}");
+            assert!(err.contains("@unique on a"), "{err}");
+            assert!(err.contains("@@index([b], map: \"T_a_key\")"), "{err}");
+        }
+
+        /// Two indexes on the same columns with their own names are fine.
+        #[test]
+        fn distinct_names_pass() {
+            let target = prax_schema::parse_schema(
+                "model A {\n  id Int @id @auto\n  name String\n  @@index([name])\n  \
+                 @@index([name], type: Gin, ops: gin_trgm_ops, map: \"a_name_trgm\")\n}\n",
+            )
+            .unwrap();
+            assert!(index_name_conflicts(&target).is_empty());
+            SchemaDiffer::new(target).diff().unwrap();
+        }
+
+        /// PostgreSQL index and constraint names share one namespace per
+        /// schema: two models cannot use one name, nor an index a table's
+        /// or a primary key's name.
+        #[test]
+        fn names_clash_across_models() {
+            let err = diff_err(
+                "model A {\n  id Int @id @auto\n  x Int\n  @@index([x], map: \"shared\")\n}\n\
+                 model B {\n  id Int @id @auto\n  y Int\n  @@index([y], map: \"shared\")\n}\n",
+            );
+            assert!(err.contains("\"shared\""), "{err}");
+            assert!(err.contains("model A"), "{err}");
+            assert!(err.contains("model B"), "{err}");
+            assert!(err.contains("namespace"), "{err}");
+            let err = diff_err(
+                "model A {\n  id Int @id @auto\n  x Int\n  @@index([x], map: \"B\")\n}\n\
+                 model B {\n  id Int @id @auto\n}\n",
+            );
+            assert!(err.contains("table of model B"), "{err}");
+            let err = diff_err(
+                "model A {\n  id Int @id @auto\n  x Int\n  @@index([x], map: \"B_pkey\")\n}\n\
+                 model B {\n  id Int @id @auto\n}\n",
+            );
+            assert!(err.contains("primary key of model B"), "{err}");
+        }
+
+        /// A primary key named with `map:` (on `@@id` or `@id`) holds that
+        /// name, not `<table>_pkey`: an index may take `<table>_pkey`, and
+        /// not the key's own name.
+        #[test]
+        fn a_mapped_primary_key_holds_its_own_name() {
+            for id in [
+                "id Int @id(map: \"t_pk\")\n  x Int",
+                "id Int\n  x Int\n  @@id([id], map: \"t_pk\")",
+            ] {
+                let free = prax_schema::parse_schema(&format!(
+                    "model T {{\n  {id}\n  @@index([x], map: \"T_pkey\")\n}}\n"
+                ))
+                .unwrap();
+                assert!(
+                    index_name_conflicts(&free).is_empty(),
+                    "{:?}",
+                    index_name_conflicts(&free)
+                );
+                let err = diff_err(&format!(
+                    "model T {{\n  {id}\n  @@index([x], map: \"t_pk\")\n}}\n"
+                ));
+                assert!(err.contains("\"t_pk\""), "{err}");
+                assert!(err.contains("the primary key of model T"), "{err}");
+            }
+        }
+
+        /// Names are compared as PostgreSQL keeps them: cut to 63 bytes
+        /// (never inside a character), explicit and derived alike.
+        #[test]
+        fn names_clash_once_truncated_to_63_bytes() {
+            let long = "a".repeat(63);
+            let err = diff_err(&format!(
+                "model T {{\n  id Int @id @auto\n  x Int\n  y Int\n  \
+                 @@index([x], map: \"{long}_x\")\n  @@index([y], map: \"{long}_y\")\n}}\n"
+            ));
+            assert!(err.contains(&format!("\"{long}\"")), "{err}");
+            assert!(err.contains("63 bytes"), "{err}");
+            // Derived: `idx_<table>_<column>` of a long table name.
+            let table = "t".repeat(60);
+            let err = diff_err(&format!(
+                "model T {{\n  id Int @id @auto\n  x Int\n  y Int\n  @@index([x])\n  \
+                 @@index([y])\n  @@map(\"{table}\")\n}}\n"
+            ));
+            assert!(err.contains("63 bytes"), "{err}");
+
+            assert_eq!(pg_identifier(&"é".repeat(40)).len(), 62);
+            assert_eq!(pg_identifier("short"), "short");
+            // PostgreSQL's own `<table>_<column>_key`: both parts are
+            // shortened so the label survives.
+            let name = pg_object_name(&"t".repeat(60), Some(&"c".repeat(30)), "key");
+            assert_eq!(name.len(), 63, "{name}");
+            assert!(name.ends_with("_key"), "{name}");
+            assert_eq!(pg_object_name("T", Some("a"), "key"), "T_a_key");
+            assert_eq!(pg_object_name("T", None, "pkey"), "T_pkey");
+        }
+
+        /// PostgreSQL's rules, schema-wide: tables, indexes and the
+        /// constraints an index backs (primary keys, uniques) share one
+        /// namespace per database schema, so two models' primary keys
+        /// cannot share a name, nor a key take a table's name (its own
+        /// table's included). Constraint names are per table otherwise:
+        /// two tables' foreign keys may share one, and a foreign key may
+        /// take another table's index name, but not a name its own table's
+        /// constraints use.
+        #[test]
+        fn names_follow_postgres_namespaces_schema_wide() {
+            let conflicts =
+                |src: &str| index_name_conflicts(&prax_schema::parse_schema(src).unwrap());
+            let two_keys = conflicts(
+                "model A {\n  id Int @id(map: \"pk\")\n}\nmodel B {\n  id Int @id(map: \"pk\")\n}\n",
+            );
+            assert_eq!(two_keys.len(), 1, "{two_keys:?}");
+            assert!(
+                two_keys[0].contains("the primary key of model A"),
+                "{two_keys:?}"
+            );
+            assert!(
+                two_keys[0].contains("the primary key of model B"),
+                "{two_keys:?}"
+            );
+            let key_named_as_a_table =
+                conflicts("model A {\n  id Int @id(map: \"B\")\n}\nmodel B {\n  id Int @id\n}\n");
+            assert_eq!(key_named_as_a_table.len(), 1, "{key_named_as_a_table:?}");
+            assert!(key_named_as_a_table[0].contains("the table of model B"));
+            let own_table = conflicts("model A {\n  id Int @id(map: \"A\")\n}\n");
+            assert_eq!(own_table.len(), 1, "{own_table:?}");
+            // A derived key name clashes with a table of that name.
+            let derived = conflicts(
+                "model A {\n  id Int @id\n}\nmodel APkey {\n  id Int @id\n  @@map(\"A_pkey\")\n}\n",
+            );
+            assert_eq!(derived.len(), 1, "{derived:?}");
+            // A unique on another model, cut to 63 bytes, clashes with a key.
+            let long = "k".repeat(63);
+            let truncated = conflicts(&format!(
+                "model A {{\n  id Int @id(map: \"{long}\")\n}}\n\
+                 model B {{\n  id Int @id\n  x Int @unique(map: \"{long}_x\")\n}}\n"
+            ));
+            assert_eq!(truncated.len(), 1, "{truncated:?}");
+            assert!(truncated[0].contains("63 bytes"), "{truncated:?}");
+            // Foreign keys: per table.
+            let fks = conflicts(
+                "model O {\n  id Int @id\n}\n\
+                 model A {\n  id Int @id\n  o Int\n  org O @relation(fields: [o], references: [id], map: \"fk\")\n}\n\
+                 model B {\n  id Int @id\n  o Int\n  org O @relation(fields: [o], references: [id], map: \"fk\")\n  \
+                 @@index([o], map: \"A_pkey_x\")\n}\n",
+            );
+            assert!(fks.is_empty(), "{fks:?}");
+            let fk_and_index = conflicts(
+                "model O {\n  id Int @id\n}\n\
+                 model A {\n  id Int @id\n  o Int\n  org O @relation(fields: [o], references: [id], map: \"O_pkey\")\n}\n",
+            );
+            assert!(fk_and_index.is_empty(), "{fk_and_index:?}");
+            let fk_and_own_key = conflicts(
+                "model O {\n  id Int @id\n}\n\
+                 model A {\n  id Int @id\n  o Int\n  org O @relation(fields: [o], references: [id], map: \"A_pkey\")\n}\n",
+            );
+            assert_eq!(fk_and_own_key.len(), 1, "{fk_and_own_key:?}");
+        }
+
+        /// MySQL names indexes per table: two tables may share one.
+        #[test]
+        fn mysql_index_names_are_per_table() {
+            let target = prax_schema::parse_schema(
+                "datasource db {\n  provider = \"mysql\"\n  url = \"mysql://x\"\n}\n\
+                 model A {\n  id Int @id @auto\n  x Int\n  @@index([x], map: \"shared\")\n}\n\
+                 model B {\n  id Int @id @auto\n  y Int\n  @@index([y], map: \"shared\")\n}\n",
+            )
+            .unwrap();
+            assert!(index_name_conflicts(&target).is_empty());
+        }
+    }
+
+    mod namespaces {
+        use super::*;
+
+        fn problems(src: &str) -> Vec<String> {
+            namespace_conflicts(&prax_schema::parse_schema(src).unwrap(), None)
+        }
+
+        fn with_provider(provider: &str, src: &str) -> String {
+            format!("datasource db {{\n  provider = \"{provider}\"\n  url = \"x://y\"\n}}\n{src}")
+        }
+
+        const TABLE_AND_VIEW: &str = "model A {\n  id Int @id\n  @@map(\"things\")\n}\n\
+                                      view B {\n  id Int @unique\n  @@map(\"things\")\n}\n";
+        const ENUM_AND_TABLE: &str = "enum Status {\n  a\n  @@map(\"account\")\n}\n\
+                                      model Account {\n  id Int @id\n  @@map(\"account\")\n}\n";
+        const TYPE_AND_TABLE: &str = "type Address {\n  street String\n}\n\
+                                      model Place {\n  id Int @id\n  @@map(\"Address\")\n}\n";
+        const TABLE_AND_SEQUENCE: &str = "model Seq {\n  id Int @id\n  @@map(\"user_id_seq\")\n}\n\
+                                          model User {\n  id Int @id @auto\n  @@map(\"user\")\n}\n";
+
+        /// On PostgreSQL tables, views, materialized views, sequences and
+        /// composite types share the relation namespace; enums, composite
+        /// types and the row type of each table and view the type
+        /// namespace. Each clash names both declarations.
+        #[test]
+        fn postgres_relations_and_types_share_a_namespace() {
+            let found = problems(TABLE_AND_VIEW);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].contains("model A")
+                    && found[0].contains("view B")
+                    && found[0].contains("\"things\""),
+                "{found:?}"
+            );
+            let materialized = TABLE_AND_VIEW.replace("@unique\n", "@unique\n  @@materialized\n");
+            assert_eq!(problems(&materialized).len(), 1, "{materialized}");
+
+            let found = problems(ENUM_AND_TABLE);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].contains("enum Status")
+                    && found[0].contains("model Account")
+                    && found[0].contains("row type"),
+                "{found:?}"
+            );
+            let found = problems(TYPE_AND_TABLE);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("type Address"), "{found:?}");
+            // A sequence's name is no error: PostgreSQL names a serial
+            // column's sequence otherwise when the name is taken
+            // (ChooseRelationName). A warning says what fails: creating the
+            // other relation after the sequence.
+            assert!(problems(TABLE_AND_SEQUENCE).is_empty());
+            let warned = sequence_name_warnings(
+                &prax_schema::parse_schema(TABLE_AND_SEQUENCE).unwrap(),
+                None,
+            );
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(
+                warned[0].contains("model User: the sequence of id")
+                    && warned[0].contains("model Seq")
+                    && warned[0].contains("\"user_id_seq\"")
+                    && warned[0].contains("picks another name")
+                    && warned[0].contains("created after the sequence fails"),
+                "{warned:?}"
+            );
+
+            // Compared as PostgreSQL keeps them: cut to 63 bytes.
+            let long = "A".repeat(63);
+            let found = problems(&format!(
+                "model {long}x {{\n  id Int @id\n}}\nmodel {long}y {{\n  id Int @id\n}}\n"
+            ));
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("63 bytes"), "{found:?}");
+
+            // Distinct names, or names in different namespaces (an enum and
+            // a sequence), are fine.
+            assert!(
+                problems(
+                    "enum user_id_seq {\n  a\n}\nmodel User {\n  id Int @id @auto\n  \
+                     @@map(\"user\")\n}\nview V {\n  id Int @unique\n}\n"
+                )
+                .is_empty()
+            );
+        }
+
+        /// Each column of a table needs a name of its own: two fields
+        /// mapped to one column, a field named as another's `@map`, and
+        /// (on PostgreSQL) names that are one once cut to 63 bytes.
+        #[test]
+        fn columns_of_a_table_need_names_of_their_own() {
+            let found = problems(
+                "model T {\n  id Int @id\n  a String @map(\"x\")\n  b String @map(\"x\")\n}\n",
+            );
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].contains("model T")
+                    && found[0].contains("a and b")
+                    && found[0].contains("\"x\"")
+                    && found[0].contains("@map"),
+                "{found:?}"
+            );
+            assert_eq!(
+                problems("model T {\n  id Int @id\n  a String\n  b String @map(\"a\")\n}\n").len(),
+                1
+            );
+            let long = "c".repeat(63);
+            let truncated =
+                format!("model T {{\n  id Int @id\n  {long}x String\n  {long}y String\n}}\n");
+            assert_eq!(problems(&truncated).len(), 1);
+            assert!(problems(&with_provider("mysql", &truncated)).is_empty());
+            assert_eq!(
+                problems(&with_provider(
+                    "mysql",
+                    "model T {\n  id Int @id\n  a String @map(\"x\")\n  b String @map(\"x\")\n}\n"
+                ))
+                .len(),
+                1
+            );
+        }
+
+        /// Every clash is listed, not only the first.
+        #[test]
+        fn each_conflict_is_listed() {
+            let src = format!("{TABLE_AND_VIEW}{ENUM_AND_TABLE}{TYPE_AND_TABLE}");
+            assert_eq!(problems(&src).len(), 3, "{:?}", problems(&src));
+        }
+
+        /// The other databases keep their own rules: tables and views share
+        /// a namespace everywhere, but enums, composite types and sequences
+        /// are PostgreSQL's; MongoDB has none of these.
+        #[test]
+        fn other_providers_apply_their_own_rules() {
+            for provider in ["mysql", "sqlite"] {
+                assert_eq!(
+                    problems(&with_provider(provider, TABLE_AND_VIEW)).len(),
+                    1,
+                    "{provider}"
+                );
+                for src in [ENUM_AND_TABLE, TYPE_AND_TABLE, TABLE_AND_SEQUENCE] {
+                    assert!(
+                        problems(&with_provider(provider, src)).is_empty(),
+                        "{provider}: {src}"
+                    );
+                }
+            }
+            assert!(problems(&with_provider("mongodb", TABLE_AND_VIEW)).is_empty());
+            // A backend the schema cannot name (SQL Server, DuckDB) is
+            // given.
+            for backend in [SqlBackend::Mssql, SqlBackend::DuckDb, SqlBackend::MySql] {
+                let of = |src: &str| {
+                    namespace_conflicts(&prax_schema::parse_schema(src).unwrap(), Some(backend))
+                };
+                assert_eq!(of(TABLE_AND_VIEW).len(), 1, "{backend:?}");
+                for src in [ENUM_AND_TABLE, TYPE_AND_TABLE, TABLE_AND_SEQUENCE] {
+                    assert!(of(src).is_empty(), "{backend:?}: {src}");
+                }
+            }
+            // SQL Server names indexes per table, and its primary keys
+            // `PK_<table>`.
+            let src = "model User {\n  id Int @id\n  a Int\n  @@index([a], map: \"User_pkey\")\n}\n\
+                       model Other {\n  id Int @id\n  b Int\n  @@index([b], map: \"User_pkey\")\n}\n";
+            let schema = prax_schema::parse_schema(src).unwrap();
+            assert!(name_conflicts(&schema, Some(SqlBackend::Mssql)).is_empty());
+            assert_eq!(name_conflicts(&schema, None).len(), 2);
+        }
+
+        /// On PostgreSQL an index cannot take a view's or a sequence's name
+        /// either.
+        #[test]
+        fn an_index_cannot_take_a_view_or_sequence_name() {
+            let view = "view V {\n  id Int @unique\n  @@map(\"by_a\")\n}\n\
+                        model T {\n  id Int @id\n  a Int\n  @@index([a], map: \"by_a\")\n}\n";
+            let found = index_name_conflicts(&prax_schema::parse_schema(view).unwrap());
+            assert_eq!(found.len(), 1, "{found:?}");
+            // A sequence's name: a warning, not an error (see
+            // `postgres_relations_and_types_share_a_namespace`).
+            let sequence = "model T {\n  id Int @id @auto\n  a Int\n  \
+                            @@index([a], map: \"T_id_seq\")\n}\n";
+            let sequence = prax_schema::parse_schema(sequence).unwrap();
+            assert!(index_name_conflicts(&sequence).is_empty());
+            let warned = sequence_name_warnings(&sequence, None);
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(warned[0].contains("\"T_id_seq\""), "{warned:?}");
+            assert!(sequence_name_warnings(&sequence, Some(SqlBackend::MySql)).is_empty());
+        }
+
+        /// SQLite has no named primary key object: an index may take the
+        /// name PostgreSQL would give the primary key.
+        #[test]
+        fn a_primary_key_name_is_no_sqlite_object() {
+            let src =
+                "model User {\n  id Int @id\n  a Int\n  @@index([a], map: \"User_pkey\")\n}\n";
+            let conflicts =
+                |src: &str| index_name_conflicts(&prax_schema::parse_schema(src).unwrap());
+            assert_eq!(conflicts(src).len(), 1);
+            assert!(conflicts(&with_provider("sqlite", src)).is_empty());
+        }
+
+        /// `diff` fails with them, as with clashing index names.
+        #[test]
+        fn the_differ_fails_with_them() {
+            let target = prax_schema::parse_schema(TABLE_AND_VIEW).unwrap();
+            let err = SchemaDiffer::new(target).diff().unwrap_err().to_string();
+            assert!(err.contains("\"things\""), "{err}");
+            let target = prax_schema::parse_schema(ENUM_AND_TABLE).unwrap();
+            assert!(
+                SchemaDiffer::new(target.clone())
+                    .with_backend(SqlBackend::MySql)
+                    .diff()
+                    .is_ok()
+            );
+            assert!(SchemaDiffer::new(target).diff().is_err());
+        }
+    }
+
+    mod relation_references {
+        use super::*;
+
+        fn problems(src: &str) -> Vec<String> {
+            relation_reference_problems(&prax_schema::parse_schema(src).unwrap())
+        }
+
+        fn org_member(org_attrs: &str, slug_attrs: &str, references: &str) -> String {
+            format!(
+                "model Org {{\n  id Int @id @auto\n  slug String {slug_attrs}\n  \
+                 members Member[]\n{org_attrs}}}\n\
+                 model Member {{\n  id Int @id @auto\n  orgId Int\n  orgSlug String\n  \
+                 org Org @relation(fields: [{fields}], references: [{references}])\n}}\n",
+                fields = if references.contains(',') {
+                    "orgId, orgSlug"
+                } else if references == "id" {
+                    "orgId"
+                } else {
+                    "orgSlug"
+                },
+            )
+        }
+
+        /// A relation must reference the primary key or a unique key of
+        /// its model: one that references neither (a `@unique` removed) is
+        /// an error naming the relation and the field.
+        #[test]
+        fn a_relation_must_reference_a_unique_key() {
+            let found = problems(&org_member("", "", "slug"));
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("Member.org"), "{found:?}");
+            assert!(found[0].contains("Org.slug"), "{found:?}");
+            assert!(found[0].contains("@unique"), "{found:?}");
+            let err =
+                SchemaDiffer::new(prax_schema::parse_schema(&org_member("", "", "slug")).unwrap())
+                    .diff()
+                    .unwrap_err()
+                    .to_string();
+            assert!(err.contains("Member.org"), "{err}");
+            // A partial unique cannot be referenced either.
+            let found = problems(&org_member(
+                "  @@unique([slug], where: \"slug <> ''\", map: \"org_slug_partial\")\n",
+                "",
+                "slug",
+            ));
+            assert_eq!(found.len(), 1, "{found:?}");
+        }
+
+        #[test]
+        fn a_primary_or_unique_key_can_be_referenced() {
+            assert!(problems(&org_member("", "", "id")).is_empty());
+            assert!(problems(&org_member("", "@unique", "slug")).is_empty());
+            assert!(problems(&org_member("  @@unique([slug])\n", "", "slug")).is_empty());
+            // A composite key, referenced in another column order.
+            assert!(problems(&org_member("  @@unique([slug, id])\n", "", "id, slug")).is_empty());
+            assert!(problems(&org_member("", "", "id, slug")).len() == 1);
+        }
+
+        fn with_provider(provider: &str, src: &str) -> String {
+            format!("datasource db {{\n  provider = \"{provider}\"\n  url = \"x://y\"\n}}\n{src}")
+        }
+
+        /// SQLite and SQL Server need a unique key, as PostgreSQL does.
+        #[test]
+        fn sqlite_and_mssql_need_a_unique_key() {
+            for provider in ["postgresql", "sqlite", "sqlserver"] {
+                let found = problems(&with_provider(provider, &org_member("", "", "slug")));
+                assert_eq!(found.len(), 1, "{provider}: {found:?}");
+                assert!(
+                    problems(&with_provider(provider, &org_member("", "@unique", "slug")))
+                        .is_empty(),
+                    "{provider}"
+                );
+                // A plain index is not enough.
+                let found = problems(&with_provider(
+                    provider,
+                    &org_member("  @@index([slug])\n", "", "slug"),
+                ));
+                assert_eq!(found.len(), 1, "{provider}: {found:?}");
+            }
+        }
+
+        /// MySQL (InnoDB) needs the referenced columns indexed, unique or
+        /// not: an index whose first columns are the referenced ones, in
+        /// order.
+        #[test]
+        fn mysql_needs_the_referenced_columns_indexed() {
+            let mysql = |src: String| problems(&with_provider("mysql", &src));
+            assert!(mysql(org_member("  @@index([slug])\n", "", "slug")).is_empty());
+            assert!(mysql(org_member("  @@index([slug, id])\n", "", "slug")).is_empty());
+            assert!(mysql(org_member("", "@unique", "slug")).is_empty());
+            assert!(mysql(org_member("", "", "id")).is_empty());
+            assert!(mysql(org_member("  @@index([slug, id])\n", "", "slug, id")).is_empty());
+            // Not indexed, or only as a later column.
+            let found = mysql(org_member("", "", "slug"));
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("Member.org"), "{found:?}");
+            assert!(found[0].contains("Org.slug"), "{found:?}");
+            assert!(found[0].contains("index"), "{found:?}");
+            assert!(found[0].contains("@@index([slug])"), "{found:?}");
+            assert_eq!(
+                mysql(org_member("  @@index([id, slug])\n", "", "slug")).len(),
+                1
+            );
+        }
+    }
+
+    mod identifier_lengths {
+        use super::*;
+
+        const MODEL: &str = "SubscriptionBillingEventLineItemDetail";
+        const COLUMN: &str = "subscriptionBillingEventCustomerReference";
+
+        fn reviewer_schema(fk_map: Option<&str>) -> String {
+            let map = fk_map.map_or_else(String::new, |m| format!(", map: \"{m}\""));
+            format!(
+                "model Customer {{\n  id Int @id @auto\n  details {MODEL}[]\n}}\n\
+                 model {MODEL} {{\n  id Int @id @auto\n  {COLUMN} Int\n  \
+                 customer Customer @relation(fields: [{COLUMN}], references: [id]{map})\n}}\n"
+            )
+        }
+
+        /// A derived foreign key name over 63 bytes is the name PostgreSQL
+        /// keeps (cut to 63 bytes): the database's foreign key of that name
+        /// is the schema's, and one created gets that name.
+        #[test]
+        fn a_long_derived_foreign_key_name_converges() {
+            let derived = format!("fk_{MODEL}_{COLUMN}");
+            assert!(derived.len() > 63);
+            let kept = pg_identifier(&derived);
+            let created =
+                SchemaDiffer::new(prax_schema::parse_schema(&reviewer_schema(None)).unwrap())
+                    .diff()
+                    .unwrap();
+            let model = created
+                .create_models
+                .iter()
+                .find(|m| m.table_name == MODEL)
+                .unwrap();
+            assert_eq!(model.foreign_keys[0].constraint_name, kept);
+            let diff =
+                SchemaDiffer::new(prax_schema::parse_schema(&reviewer_schema(None)).unwrap())
+                    .with_source(prax_schema::parse_schema(&reviewer_schema(Some(&kept))).unwrap())
+                    .diff()
+                    .unwrap();
+            assert!(diff.alter_models.is_empty(), "{diff:#?}");
+        }
+
+        /// Derived table, column, enum and index names over 63 bytes are
+        /// emitted as PostgreSQL keeps them.
+        #[test]
+        fn long_derived_names_are_emitted_as_kept() {
+            let model = format!("M{}", "a".repeat(70));
+            let field = format!("f{}", "b".repeat(70));
+            let enum_name = format!("E{}", "c".repeat(70));
+            let schema = format!(
+                "enum {enum_name} {{\n  A\n}}\n\
+                 model {model} {{\n  id Int @id @auto\n  {field} Int\n  kind {enum_name}\n  \
+                 @@index([{field}])\n}}\n"
+            );
+            let diff = SchemaDiffer::new(prax_schema::validate_schema(&schema).unwrap())
+                .diff()
+                .unwrap();
+            let created = &diff.create_models[0];
+            assert_eq!(created.table_name, pg_identifier(&model));
+            assert!(
+                created
+                    .fields
+                    .iter()
+                    .any(|f| f.column_name == pg_identifier(&field)),
+                "{created:#?}"
+            );
+            assert_eq!(diff.create_enums[0].name, pg_identifier(&enum_name));
+            assert!(
+                created
+                    .fields
+                    .iter()
+                    .any(|f| f.enum_name.as_deref() == Some(pg_identifier(&enum_name).as_str()))
+            );
+            assert!(
+                diff.create_indexes.iter().all(|i| i.name.len() <= 63),
+                "{:?}",
+                diff.create_indexes
+            );
+        }
+
+        /// An explicit name over 63 bytes is an error naming it and its
+        /// length, wherever it is given.
+        #[test]
+        fn an_explicit_name_over_63_bytes_is_an_error() {
+            let long = "n".repeat(64);
+            for schema in [
+                format!("model T {{\n  id Int @id @auto\n  @@map(\"{long}\")\n}}\n"),
+                format!("model T {{\n  id Int @id @auto @map(\"{long}\")\n}}\n"),
+                format!("model T {{\n  id Int @id(map: \"{long}\") @auto\n}}\n"),
+                format!("model T {{\n  id Int @auto\n  @@id([id], map: \"{long}\")\n}}\n"),
+                format!(
+                    "model T {{\n  id Int @id @auto\n  x Int\n  @@index([x], map: \"{long}\")\n}}\n"
+                ),
+                format!(
+                    "model T {{\n  id Int @id @auto\n  x Int\n  @@unique([x], name: \"{long}\")\n}}\n"
+                ),
+                format!("model T {{\n  id Int @id @auto\n  x Int @unique(map: \"{long}\")\n}}\n"),
+                format!("enum E {{\n  A\n  @@map(\"{long}\")\n}}\nmodel T {{\n  id Int @id\n}}\n"),
+                reviewer_schema(Some(&long)),
+            ] {
+                let parsed = prax_schema::parse_schema(&schema).unwrap();
+                let problems = identifier_length_problems(&parsed);
+                assert_eq!(problems.len(), 1, "{schema}: {problems:?}");
+                assert!(problems[0].contains(&format!("\"{long}\"")), "{problems:?}");
+                assert!(problems[0].contains("64 bytes"), "{problems:?}");
+                assert!(problems[0].contains("63"), "{problems:?}");
+                let err = SchemaDiffer::new(parsed).diff().unwrap_err().to_string();
+                assert!(err.contains("64 bytes"), "{err}");
+            }
+            // 63 bytes is fine; MySQL is not PostgreSQL.
+            let ok = format!(
+                "model T {{\n  id Int @id @auto\n  @@map(\"{}\")\n}}\n",
+                "n".repeat(63)
+            );
+            assert!(
+                identifier_length_problems(&prax_schema::parse_schema(&ok).unwrap()).is_empty()
+            );
+            let mysql = format!(
+                "datasource db {{\n  provider = \"mysql\"\n  url = \"x://y\"\n}}\n\
+                 model T {{\n  id Int @id @auto\n  @@map(\"{long}\")\n}}\n"
+            );
+            assert!(
+                identifier_length_problems(&prax_schema::parse_schema(&mysql).unwrap()).is_empty()
+            );
+        }
+
+        /// Foreign key and primary key names are in the clash check: a
+        /// table's constraints need names of their own (two relations, a
+        /// relation and a unique), and once cut to 63 bytes too.
+        #[test]
+        fn foreign_key_names_clash() {
+            let conflicts =
+                |schema: &str| index_name_conflicts(&prax_schema::parse_schema(schema).unwrap());
+            let two = "model Org {\n  id Int @id @auto\n  a Member[] @relation(\"a\")\n  \
+                       b Member[] @relation(\"b\")\n}\n\
+                       model Member {\n  id Int @id @auto\n  aId Int\n  bId Int\n  \
+                       a Org @relation(\"a\", fields: [aId], references: [id], map: \"m_fk\")\n  \
+                       b Org @relation(\"b\", fields: [bId], references: [id], map: \"m_fk\")\n}\n";
+            let found = conflicts(two);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("\"m_fk\""), "{found:?}");
+            assert!(found[0].contains("@relation on a"), "{found:?}");
+            let unique = "model Org {\n  id Int @id @auto\n  members Member[]\n}\n\
+                          model Member {\n  id Int @id @auto\n  orgId Int @unique(map: \"m_fk\")\n  \
+                          org Org @relation(fields: [orgId], references: [id], map: \"m_fk\")\n}\n";
+            assert_eq!(conflicts(unique).len(), 1, "{:?}", conflicts(unique));
+            // A plain index of the table, or a name in another table, does
+            // not clash with a foreign key (it is not a relation).
+            let fine = "model Org {\n  id Int @id @auto\n  x Int\n  members Member[]\n  \
+                        @@index([x], map: \"m_fk\")\n}\n\
+                        model Member {\n  id Int @id @auto\n  orgId Int\n  \
+                        org Org @relation(fields: [orgId], references: [id], map: \"m_fk\")\n}\n";
+            assert!(conflicts(fine).is_empty(), "{:?}", conflicts(fine));
+            // Two derived names that PostgreSQL cuts to one.
+            let long = "c".repeat(64);
+            let cut = format!(
+                "model Org {{\n  id Int @id @auto\n  a Member[] @relation(\"a\")\n  \
+                 b Member[] @relation(\"b\")\n}}\n\
+                 model Member {{\n  id Int @id @auto\n  {long}1 Int\n  {long}2 Int\n  \
+                 a Org @relation(\"a\", fields: [{long}1], references: [id])\n  \
+                 b Org @relation(\"b\", fields: [{long}2], references: [id])\n}}\n"
+            );
+            let found = conflicts(&cut);
+            assert!(found.iter().any(|c| c.contains("63 bytes")), "{found:?}");
+        }
+    }
+
+    mod primary_keys {
+        use super::*;
+
+        fn diff_of(source: &str, target: &str) -> SchemaDiff {
+            SchemaDiffer::new(prax_schema::parse_schema(target).unwrap())
+                .with_source(prax_schema::parse_schema(source).unwrap())
+                .diff()
+                .unwrap()
+        }
+
+        fn pk(name: &str, columns: &[&str]) -> Option<PrimaryKeyDiff> {
+            Some(PrimaryKeyDiff {
+                name: name.into(),
+                columns: columns.iter().map(|c| c.to_string()).collect(),
+            })
+        }
+
+        fn alter<'a>(diff: &'a SchemaDiff, table: &str) -> &'a ModelAlterDiff {
+            diff.alter_models
+                .iter()
+                .find(|a| a.table_name == table)
+                .unwrap_or_else(|| panic!("no alter of {table}: {diff:#?}"))
+        }
+
+        /// The key moves to another column: the old key is dropped and the
+        /// new one added (under PostgreSQL's `<table>_pkey`), and the new
+        /// `@id` column is added NOT NULL.
+        #[test]
+        fn a_moved_primary_key_is_dropped_and_added() {
+            let diff = diff_of(
+                "model T {\n  id Int @id @auto\n  name String\n}\n",
+                "model T {\n  uid String @id @default(uuid())\n  name String\n}\n",
+            );
+            let t = alter(&diff, "T");
+            assert_eq!(
+                t.primary_key,
+                Some(PrimaryKeyChange {
+                    old: pk("T_pkey", &["id"]),
+                    new: pk("T_pkey", &["uid"]),
+                })
+            );
+            let uid = t
+                .add_fields
+                .iter()
+                .find(|f| f.column_name == "uid")
+                .unwrap();
+            assert!(uid.is_primary_key && !uid.nullable);
+        }
+
+        /// The same columns under another name (`map:`) are renamed; the
+        /// same key in another column order, or written as `@@id` rather
+        /// than `@id`, is no change.
+        #[test]
+        fn a_renamed_primary_key_and_an_unchanged_one() {
+            let diff = diff_of(
+                "model T {\n  id Int @id\n}\n",
+                "model T {\n  id Int @id(map: \"t_pk\")\n}\n",
+            );
+            let change = alter(&diff, "T").primary_key.clone().unwrap();
+            assert!(change.is_rename(), "{change:?}");
+            assert_eq!(change.new, pk("t_pk", &["id"]));
+            let same = diff_of(
+                "model T {\n  a Int\n  b Int\n  @@id([a, b])\n}\n",
+                "model T {\n  a Int\n  b Int\n  @@id([b, a])\n}\n",
+            );
+            assert!(same.alter_models.is_empty(), "{same:#?}");
+            let same = diff_of(
+                "model T {\n  id Int @id\n}\n",
+                "model T {\n  id Int\n  @@id([id])\n}\n",
+            );
+            assert!(same.alter_models.is_empty(), "{same:#?}");
+        }
+
+        /// A foreign key referencing the old key's columns (here from
+        /// another table) is dropped before the key changes and added again
+        /// after, the column keeping a unique key.
+        #[test]
+        fn foreign_keys_on_the_old_key_are_dropped_and_added_again() {
+            let member = "model Member {\n  id Int @id @auto\n  orgId Int\n  \
+                          org Org @relation(fields: [orgId], references: [id], map: \"m_org\")\n}\n";
+            let diff = diff_of(
+                &format!("model Org {{\n  id Int @id @auto\n  members Member[]\n}}\n{member}"),
+                &format!(
+                    "model Org {{\n  id Int @unique @auto\n  uid String @id @default(uuid())\n  \
+                     members Member[]\n}}\n{member}"
+                ),
+            );
+            let org = alter(&diff, "Org");
+            assert_eq!(
+                org.primary_key,
+                Some(PrimaryKeyChange {
+                    old: pk("Org_pkey", &["id"]),
+                    new: pk("Org_pkey", &["uid"]),
+                })
+            );
+            let m = alter(&diff, "Member");
+            let names = |fks: &[ForeignKeyDiff]| {
+                fks.iter()
+                    .map(|f| f.constraint_name.clone())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(names(&m.drop_foreign_keys), ["m_org"]);
+            assert_eq!(names(&m.add_foreign_keys), ["m_org"]);
+        }
+    }
+
+    mod foreign_key_pairing {
+        use super::*;
+
+        fn member(relation: &str) -> String {
+            format!(
+                "model Org {{\n  id Int @id @auto\n  code String @unique\n  members Member[]\n}}\n\
+                 model Member {{\n  id Int @id @auto\n  orgId Int\n  orgCode String\n  \
+                 org Org @relation({relation})\n}}\n"
+            )
+        }
+
+        fn alter(source: &str, target: &str) -> Option<ModelAlterDiff> {
+            SchemaDiffer::new(prax_schema::parse_schema(&member(target)).unwrap())
+                .with_source(prax_schema::parse_schema(&member(source)).unwrap())
+                .diff()
+                .unwrap()
+                .alter_models
+                .into_iter()
+                .find(|a| a.table_name == "Member")
+        }
+
+        fn names(fks: &[ForeignKeyDiff]) -> Vec<&str> {
+            fks.iter().map(|f| f.constraint_name.as_str()).collect()
+        }
+
+        /// A changed action (or referenced table or columns) is dropped
+        /// and added again, under the same name.
+        #[test]
+        fn a_changed_definition_is_dropped_and_added() {
+            let base = "fields: [orgId], references: [id], map: \"member_org_fk\"";
+            for (source, target) in [
+                (
+                    format!("{base}, onDelete: Cascade"),
+                    format!("{base}, onDelete: SetNull"),
+                ),
+                (format!("{base}, onUpdate: Cascade"), base.to_string()),
+                (
+                    base.to_string(),
+                    "fields: [orgCode], references: [code], map: \"member_org_fk\"".to_string(),
+                ),
+            ] {
+                let alter = alter(&source, &target).expect("a change");
+                assert_eq!(
+                    names(&alter.drop_foreign_keys),
+                    ["member_org_fk"],
+                    "{target}"
+                );
+                assert_eq!(
+                    names(&alter.add_foreign_keys),
+                    ["member_org_fk"],
+                    "{target}"
+                );
+                assert!(alter.rename_foreign_keys.is_empty());
+            }
+            let alter = alter(
+                &format!("{base}, onDelete: Cascade"),
+                &format!("{base}, onDelete: SetNull"),
+            )
+            .unwrap();
+            assert_eq!(
+                alter.add_foreign_keys[0].on_delete.as_deref(),
+                Some("SET NULL")
+            );
+            assert_eq!(
+                alter.drop_foreign_keys[0].on_delete.as_deref(),
+                Some("CASCADE")
+            );
+        }
+
+        /// `NoAction` is what an unspecified action is.
+        #[test]
+        fn no_action_is_the_default() {
+            let base = "fields: [orgId], references: [id], map: \"member_org_fk\"";
+            assert!(
+                alter(
+                    base,
+                    &format!("{base}, onDelete: NoAction, onUpdate: NoAction")
+                )
+                .is_none()
+            );
+        }
+
+        /// The same definition under another name is renamed to the
+        /// schema's name, derived (`fk_<table>_<columns>`) or not.
+        #[test]
+        fn the_same_definition_under_another_name_is_renamed() {
+            let alter = alter(
+                "fields: [orgId], references: [id], map: \"Member_orgId_fkey\"",
+                "fields: [orgId], references: [id]",
+            )
+            .expect("a rename");
+            assert!(alter.drop_foreign_keys.is_empty());
+            assert!(alter.add_foreign_keys.is_empty());
+            let renames: Vec<(&str, &str)> = alter
+                .rename_foreign_keys
+                .iter()
+                .map(|r| {
+                    (
+                        r.old.constraint_name.as_str(),
+                        r.new.constraint_name.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(renames, [("Member_orgId_fkey", "fk_Member_orgId")]);
+        }
+    }
+
+    mod index_pairing {
+        use super::*;
+
+        fn pair(
+            source: &[IndexDiff],
+            target: &[IndexDiff],
+        ) -> (Vec<String>, Vec<String>, Vec<(String, String)>) {
+            let (add, drop, change, _) = pair_indexes(source, target, &CanonicalForms::new());
+            (
+                add.into_iter().map(|i| i.name).collect(),
+                drop.into_iter().map(|i| i.name).collect(),
+                change
+                    .into_iter()
+                    .map(|c| (c.old.name, c.new.name))
+                    .collect(),
+            )
+        }
+
+        fn title(name: &str) -> IndexDiff {
+            IndexDiff::new(name, "t", vec!["title".into()])
+        }
+
+        fn renames(source: &[IndexDiff], target: &[IndexDiff]) -> Vec<(String, String)> {
+            let (_, _, _, renames) = pair_indexes(source, target, &CanonicalForms::new());
+            renames
+                .into_iter()
+                .map(|r| (r.old.name, r.new.name))
+                .collect()
+        }
+
+        fn named(mut index: IndexDiff) -> IndexDiff {
+            index.explicit_name = true;
+            index
+        }
+
+        /// An explicit name that differs from the database's on an
+        /// identical index renames it; a derived one does not.
+        #[test]
+        fn an_explicit_new_name_renames_an_identical_index() {
+            assert_eq!(
+                renames(&[title("old_name")], &[named(title("new_name"))]),
+                vec![("old_name".to_string(), "new_name".to_string())]
+            );
+            assert_eq!(
+                pair(&[title("old_name")], &[named(title("new_name"))]),
+                (none(), none(), vec![])
+            );
+            assert!(renames(&[title("old_name")], &[title("idx_t_title")]).is_empty());
+        }
+
+        /// The database's `N(title)` renamed to `M` while a new `N(body)`
+        /// is added: one rename, one add, nothing dropped.
+        #[test]
+        fn a_freed_name_can_be_taken_by_a_new_index() {
+            let body = |name: &str| named(IndexDiff::new(name, "t", vec!["body".into()]));
+            let source = [title("N")];
+            let target = [named(title("M")), body("N")];
+            assert_eq!(
+                renames(&source, &target),
+                vec![("N".to_string(), "M".to_string())]
+            );
+            assert_eq!(pair(&source, &target), (vec!["N".into()], none(), vec![]));
+        }
+
+        /// The database has `foo(x)` and `bar(y)`; the schema names the
+        /// index on `x` `bar` and leaves the one on `y` its derived name.
+        /// `bar(y)` would keep its name, so `foo` could not take it: `bar`
+        /// is renamed to its derived name first. The same goes for a new
+        /// index that wants a name a kept one holds.
+        #[test]
+        fn a_name_a_kept_index_holds_is_freed_first() {
+            let on = |name: &str, column: &str| IndexDiff::new(name, "t", vec![column.into()]);
+            let source = [on("foo", "x"), on("bar", "y")];
+            let target = [named(on("bar", "x")), on("idx_t_y", "y")];
+            assert_eq!(
+                renames(&source, &target),
+                vec![
+                    ("foo".to_string(), "bar".to_string()),
+                    ("bar".to_string(), "idx_t_y".to_string()),
+                ]
+            );
+            assert_eq!(pair(&source, &target), (none(), none(), vec![]));
+
+            // A new index wants the name.
+            let source = [on("bar", "y")];
+            let target = [named(on("bar", "z")), on("idx_t_y", "y")];
+            assert_eq!(
+                renames(&source, &target),
+                vec![("bar".to_string(), "idx_t_y".to_string())]
+            );
+            assert_eq!(pair(&source, &target), (vec!["bar".into()], none(), vec![]));
+
+            // And the SQL renames `bar` out of the way before `foo` takes
+            // the name.
+            let source = [on("foo", "x"), on("bar", "y")];
+            let target = [named(on("bar", "x")), on("idx_t_y", "y")];
+            let (_, _, _, rename_indexes) = pair_indexes(&source, &target, &CanonicalForms::new());
+            let mut diff = SchemaDiff::default();
+            diff.alter_models.push(ModelAlterDiff {
+                name: "T".into(),
+                table_name: "t".into(),
+                rename_indexes,
+                ..Default::default()
+            });
+            assert_eq!(
+                crate::sql::PostgresSqlGenerator.generate(&diff).up,
+                "ALTER INDEX \"bar\" RENAME TO \"idx_t_y\";\n\n\
+                 ALTER INDEX \"foo\" RENAME TO \"bar\";"
+            );
+        }
+
+        fn none() -> Vec<String> {
+            Vec::new()
+        }
+
+        /// Stage 1: identical definitions pair whatever their names, so a
+        /// B-tree and a partial index on one column both match.
+        #[test]
+        fn identical_definitions_pair_first_even_on_the_same_columns() {
+            let source = [
+                title("doc_title_btree"),
+                title("doc_active_title").with_predicate("(active = true)"),
+            ];
+            let target = [
+                title("doc_active_title").with_predicate("(active = true)"),
+                title("idx_doc_title"),
+            ];
+            assert_eq!(pair(&source, &target), (none(), none(), vec![]));
+        }
+
+        /// Stage 1 prefers the same name among identical definitions:
+        /// duplicates pair with their namesakes, not crosswise.
+        #[test]
+        fn duplicate_definitions_pair_with_their_namesakes() {
+            let source = [title("a"), title("b")];
+            let target = [title("b"), title("a")];
+            assert_eq!(pair(&source, &target), (none(), none(), vec![]));
+            // A third identical index is created, not folded into one.
+            let target = [title("b"), title("a"), title("c")];
+            assert_eq!(pair(&source, &target), (vec!["c".into()], none(), vec![]));
+        }
+
+        /// Stage 2: a changed definition under the same name is a change,
+        /// even with another index on the same columns.
+        #[test]
+        fn a_same_name_change_leaves_the_other_index_on_the_column_alone() {
+            let source = [
+                title("idx_title"),
+                title("doc_active_title").with_predicate("(active = true)"),
+            ];
+            let target = [
+                title("idx_title"),
+                title("doc_active_title").with_predicate("(active = false)"),
+            ];
+            assert_eq!(
+                pair(&source, &target),
+                (
+                    none(),
+                    none(),
+                    vec![("doc_active_title".into(), "doc_active_title".into())]
+                )
+            );
+        }
+
+        /// Stage 3: an index of the same columns and uniqueness under
+        /// another name is a change (the introspected name differs from
+        /// the schema's derived one).
+        #[test]
+        fn a_renamed_index_of_the_same_shape_is_a_change() {
+            let source = [title("posts_title_idx").with_type(IndexType::Hash)];
+            let target = [title("idx_posts_title")];
+            assert_eq!(
+                pair(&source, &target),
+                (
+                    none(),
+                    none(),
+                    vec![("posts_title_idx".into(), "idx_posts_title".into())]
+                )
+            );
+        }
+
+        /// Stage 4: what is left is created or dropped; adding a B-tree
+        /// and a partial index on one column creates both.
+        #[test]
+        fn leftovers_are_added_and_dropped() {
+            let source = [IndexDiff::new("old", "t", vec!["slug".into()])];
+            let target = [
+                IndexDiff::new("idx_t_body", "t", vec!["body".into()]),
+                IndexDiff::new("t_active_body", "t", vec!["body".into()]).with_predicate("active"),
+            ];
+            assert_eq!(
+                pair(&source, &target),
+                (
+                    vec!["idx_t_body".into(), "t_active_body".into()],
+                    vec!["old".into()],
+                    vec![]
+                )
+            );
+        }
+
+        /// Two HNSW indexes on one vector column (cosine and inner
+        /// product) are two indexes.
+        #[test]
+        fn two_vector_indexes_on_one_column_stay_two() {
+            let emb = |name: &str, ops: VectorOps| {
+                IndexDiff::new(name, "t", vec!["embedding".into()])
+                    .with_type(IndexType::Hnsw)
+                    .with_vector_ops(ops)
+            };
+            let source = [
+                emb("t_embedding_idx", VectorOps::Cosine),
+                emb("ip_idx", VectorOps::InnerProduct),
+            ];
+            let target = [
+                emb("idx_t_embedding", VectorOps::Cosine),
+                emb("ip_idx", VectorOps::InnerProduct),
+            ];
+            assert_eq!(pair(&source, &target), (none(), none(), vec![]));
+        }
+
+        /// A pgvector parameter left out is pgvector's default: an index
+        /// created with `m = 16`, `ef_construction = 64` or `lists = 100`
+        /// matches one declared without them, and not one declaring
+        /// another value.
+        #[test]
+        fn pgvector_parameters_default_to_pgvectors_defaults() {
+            let hnsw = |name: &str| {
+                IndexDiff::new(name, "t", vec!["embedding".into()])
+                    .with_type(IndexType::Hnsw)
+                    .with_vector_ops(VectorOps::Cosine)
+            };
+            let ivf = |name: &str| {
+                IndexDiff::new(name, "t", vec!["embedding".into()])
+                    .with_type(IndexType::IvfFlat)
+                    .with_vector_ops(VectorOps::L2)
+            };
+            let explicit_defaults = [
+                hnsw("h").with_hnsw_m(16).with_hnsw_ef_construction(64),
+                ivf("i").with_ivfflat_lists(100),
+            ];
+            assert_eq!(
+                pair(&explicit_defaults, &[hnsw("h"), ivf("i")]),
+                (none(), none(), vec![])
+            );
+            assert_eq!(
+                pair(&[hnsw("h"), ivf("i")], &explicit_defaults),
+                (none(), none(), vec![])
+            );
+            let changed = pair(
+                &explicit_defaults,
+                &[hnsw("h").with_hnsw_m(32), ivf("i").with_ivfflat_lists(50)],
+            );
+            assert_eq!(changed.2.len(), 2, "{changed:?}");
+            let changed = pair(&[hnsw("h")], &[hnsw("h").with_hnsw_ef_construction(128)]);
+            assert_eq!(changed.2.len(), 1, "{changed:?}");
+        }
+
+        fn alter(source: &str, target: &str) -> Option<ModelAlterDiff> {
+            let schema = |attrs: &str| {
+                prax_schema::validate_schema(&format!(
+                    "model T {{\n id Int @id\n title String\n body String\n \
+                     active Boolean\n {attrs}\n}}\n"
+                ))
+                .unwrap()
+            };
+            SchemaDiffer::new(schema(target))
+                .with_source(schema(source))
+                .diff()
+                .unwrap()
+                .alter_models
+                .into_iter()
+                .next()
+        }
+
+        /// End to end through the differ: the docs' B-tree plus partial
+        /// index on one column converge, and adding both on another column
+        /// creates both.
+        #[test]
+        fn the_differ_keeps_same_column_indexes_apart() {
+            let both = "@@index([title])\n \
+                        @@index([title], where: \"active = true\", map: \"doc_active_title\")";
+            assert!(alter(both, both).is_none());
+            let more = format!(
+                "{both}\n @@index([body])\n \
+                 @@index([body], where: \"active\", map: \"doc_active_body\")"
+            );
+            let alter = alter(both, &more).expect("two indexes to add");
+            let added: Vec<&str> = alter.add_indexes.iter().map(|i| i.name.as_str()).collect();
+            assert_eq!(added, vec!["doc_active_body", "idx_T_body"]);
+            assert!(alter.drop_indexes.is_empty() && alter.change_indexes.is_empty());
+        }
+
+        /// Recreating a unique index a foreign key references is an error
+        /// at generation naming the foreign key; one nothing references is
+        /// recreated.
+        #[test]
+        fn a_unique_index_a_foreign_key_references_is_not_recreated() {
+            let schema = |unique: &str| {
+                prax_schema::validate_schema(&format!(
+                    "model Org {{\n id Int @id\n code String\n slug String\n {unique}\n \
+                     @@unique([slug], map: \"org_slug\")\n members Member[]\n}}\n\
+                     model Member {{\n id Int @id\n orgCode String\n \
+                     org Org @relation(fields: [orgCode], references: [code], map: \"member_org_fk\")\n}}\n"
+                ))
+                .unwrap()
+            };
+            let source = schema("@@unique([code], map: \"org_code\", constraint: true)");
+            let error = SchemaDiffer::new(schema(
+                "@@unique([code], map: \"org_code\", nulls: NotDistinct)",
+            ))
+            .with_source(source.clone())
+            .diff()
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("\"org_code\"")
+                    && error.contains("foreign key \"member_org_fk\" on \"Member\""),
+                "{error}"
+            );
+            // An unreferenced unique index changes as usual.
+            let diff = SchemaDiffer::new(schema(
+                "@@unique([code], map: \"org_code\", constraint: true)\n \
+                 @@index([slug], map: \"org_slug_idx\")",
+            ))
+            .with_source(source)
+            .diff()
+            .unwrap();
+            assert_eq!(diff.alter_models[0].add_indexes.len(), 1);
+        }
+
+        /// An index the database has that a schema cannot declare
+        /// (`unmanaged: true`) is never dropped, changed or recreated, and
+        /// a schema index of its name is taken to be it, with a warning.
+        #[test]
+        fn unmanaged_indexes_are_left_alone() {
+            let schema = |attrs: &str| {
+                prax_schema::validate_schema(&format!(
+                    "model T {{\n id Int @id\n tenant Int\n name String\n{attrs}}}\n"
+                ))
+                .unwrap()
+            };
+            let source = schema(
+                " @@index([], map: \"t_tenant_lower_name\", unmanaged: true)\n \
+                 @@index([tenant], map: \"t_tenant\")\n",
+            );
+            // Undeclared: not dropped (the plain index on tenant is).
+            let diff = SchemaDiffer::new(schema(""))
+                .with_source(source.clone())
+                .diff()
+                .unwrap();
+            let names: Vec<&str> = diff.alter_models[0]
+                .drop_indexes
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["t_tenant"]);
+            // Declared by name: nothing to do, with a warning.
+            let diff = SchemaDiffer::new(schema(
+                " @@index([tenant], map: \"t_tenant_lower_name\")\n \
+                 @@index([tenant], map: \"t_tenant\")\n",
+            ))
+            .with_source(source)
+            .diff()
+            .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert!(
+                diff.warnings
+                    .iter()
+                    .any(|w| w.contains("\"t_tenant_lower_name\"") && w.contains("not compared")),
+                "{:?}",
+                diff.warnings
+            );
+        }
+
+        /// A composite foreign key is matched on its full column set (in
+        /// any order) against the unique it references.
+        #[test]
+        fn a_unique_a_composite_foreign_key_references_is_not_recreated() {
+            let schema = |unique: &str| {
+                prax_schema::validate_schema(&format!(
+                    "model Org {{\n id Int @id\n slug String\n {unique}\n members Member[]\n}}\n\
+                     model Member {{\n id Int @id\n orgId Int\n orgSlug String\n \
+                     org Org @relation(fields: [orgSlug, orgId], references: [slug, id], \
+                     map: \"member_org_fk\")\n}}\n"
+                ))
+                .unwrap()
+            };
+            let error = SchemaDiffer::new(schema(
+                "@@unique([id, slug], map: \"org_key\", nulls: NotDistinct)",
+            ))
+            .with_source(schema(
+                "@@unique([id, slug], map: \"org_key\", constraint: true)",
+            ))
+            .diff()
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("foreign key \"member_org_fk\""), "{error}");
+        }
+
+        /// A field-level `@unique` and a single-column `@@unique` are the
+        /// same UNIQUE constraint; adding or removing `@unique` on an
+        /// existing column is a change of the table.
+        #[test]
+        fn field_level_unique_pairs_with_a_single_column_unique() {
+            let field = |unique: &str| {
+                prax_schema::validate_schema(&format!(
+                    "model T {{\n id Int @id\n email String {unique}\n code String\n}}\n"
+                ))
+                .unwrap()
+            };
+            let model = |attr: &str| {
+                prax_schema::validate_schema(&format!(
+                    "model T {{\n id Int @id\n email String\n code String\n {attr}\n}}\n"
+                ))
+                .unwrap()
+            };
+            let diff = |source: Schema, target: Schema| {
+                SchemaDiffer::new(target)
+                    .with_source(source)
+                    .diff()
+                    .unwrap()
+                    .alter_models
+                    .into_iter()
+                    .next()
+            };
+            // The database's `email @unique(map: "uq_T_email")` is the
+            // schema's `@@unique([email])`.
+            assert!(
+                diff(
+                    field("@unique(map: \"uq_T_email\")"),
+                    model("@@unique([email])")
+                )
+                .is_none()
+            );
+            assert!(diff(field("@unique"), field("@unique")).is_none());
+            let added = diff(field(""), field("@unique")).expect("a constraint to add");
+            assert_eq!(added.add_indexes.len(), 1);
+            assert_eq!(added.add_indexes[0].name, "T_email_key");
+            assert!(added.add_indexes[0].unique);
+            let dropped = diff(field("@unique"), field("")).expect("a constraint to drop");
+            assert_eq!(dropped.drop_indexes.len(), 1);
+            assert_eq!(dropped.drop_indexes[0].name, "T_email_key");
+            assert!(dropped.drop_indexes[0].constraint);
+        }
+    }
+
+    /// `@@index` / `@@unique` options: method, operator class, predicate,
+    /// `NULLS NOT DISTINCT`, storage parameters.
+    mod index_options {
+        use super::*;
+
+        fn schema(src: &str) -> Schema {
+            prax_schema::validate_schema(src).unwrap()
+        }
+
+        const COLUMNS: &str = "id Int @id\n tags String[]\n doc Json\n email String\n \
+                               active Boolean\n emb Vector @dim(3)\n";
+
+        fn model(attrs: &str) -> Schema {
+            schema(&format!("model T {{\n {COLUMNS} {attrs}\n}}\n"))
+        }
+
+        fn indexes(attrs: &str) -> Vec<IndexDiff> {
+            extract_index_diffs(model(attrs).models.get("T").unwrap()).unwrap()
+        }
+
+        fn error(attrs: &str) -> String {
+            let target =
+                prax_schema::parse_schema(&format!("model T {{\n {COLUMNS} {attrs}\n}}\n"))
+                    .unwrap();
+            extract_index_diffs(target.models.get("T").unwrap())
+                .unwrap_err()
+                .to_string()
+        }
+
+        /// `ops:` names one operator class for every column, or one per
+        /// column; a list of another length is an error.
+        #[test]
+        fn ops_is_one_for_every_column_or_one_per_column() {
+            let i = &indexes("@@index([id, email], type: Gin, ops: [int4_ops, gin_trgm_ops])")[0];
+            assert_eq!(
+                i.column_opclasses(),
+                vec![
+                    Some("int4_ops".to_string()),
+                    Some("gin_trgm_ops".to_string())
+                ]
+            );
+            let e = error("@@index([email, doc], ops: \"text_pattern_ops\")");
+            assert!(e.contains("column \"doc\""), "{e}");
+            let i = &indexes("@@index([email, active], ops: [\"text_pattern_ops\", bool_ops])")[0];
+            assert_eq!(
+                i.column_opclasses(),
+                vec![
+                    Some("text_pattern_ops".to_string()),
+                    Some("bool_ops".to_string())
+                ]
+            );
+            let e = error("@@index([id, email, active], ops: [int4_ops, text_ops])");
+            assert!(e.contains("lists 2 operator classes for 3 columns"), "{e}");
+        }
+
+        /// A well-known operator class on a column of another type is an
+        /// error at generation, naming the column and, for one operator
+        /// class on several columns, the per-column form.
+        #[test]
+        fn an_operator_class_for_another_type_is_an_error() {
+            let e = error("@@index([id, email], type: Gin, ops: gin_trgm_ops)");
+            assert!(
+                e.contains("model T")
+                    && e.contains("`gin_trgm_ops` does not apply to column \"id\"")
+                    && e.contains("ops: [<id's>, gin_trgm_ops]"),
+                "{e}"
+            );
+            let e = error("@@index([doc], type: Gin, ops: gin_trgm_ops)");
+            assert!(e.contains("column \"doc\" of type `JSONB`"), "{e}");
+            let e = error("@@index([email], type: Gin, ops: jsonb_path_ops)");
+            assert!(e.contains("`jsonb_path_ops` does not apply"), "{e}");
+            // One unknown to prax is left to PostgreSQL.
+            assert_eq!(indexes("@@index([id], ops: my_int_ops)").len(), 1);
+        }
+
+        /// Operator classes compare column by column: an introspected index
+        /// with per-column defaults matches none declared, or the same
+        /// ones named; a mixed one matches the same per-column list.
+        #[test]
+        fn operator_classes_compare_per_column() {
+            let matches = |db: &str, schema: &str| {
+                index_matches(&indexes(db)[0], &indexes(schema)[0], &CanonicalForms::new())
+            };
+            let defaults =
+                "@@index([email, id], map: \"i\", defaultOps: [\"text_ops\", \"int4_ops\"])";
+            assert!(matches(defaults, "@@index([email, id], map: \"i\")"));
+            assert!(matches(
+                defaults,
+                "@@index([email, id], map: \"i\", ops: [text_ops, int4_ops])"
+            ));
+            assert!(!matches(
+                defaults,
+                "@@index([email, id], map: \"i\", ops: [text_pattern_ops, int4_ops])"
+            ));
+            let mixed = "@@index([id, email], type: Gin, map: \"i\", ops: [\"int4_ops\", \"gin_trgm_ops\"])";
+            assert!(matches(
+                mixed,
+                "@@index([id, email], type: Gin, map: \"i\", ops: [int4_ops, gin_trgm_ops])"
+            ));
+            assert!(!matches(
+                mixed,
+                "@@index([id, email], type: Gin, map: \"i\")"
+            ));
+        }
+
+        #[test]
+        fn every_documented_option_is_read() {
+            let i = &indexes("@@index([email], type: Hash)")[0];
+            assert_eq!(i.index_type, Some(IndexType::Hash));
+            let i = &indexes("@@index([doc], type: Gin, ops: jsonb_path_ops)")[0];
+            assert_eq!(i.index_type, Some(IndexType::Gin));
+            assert_eq!(i.column_opclasses()[0].as_deref(), Some("jsonb_path_ops"));
+            let i = &indexes("@@index([tags], type: GIN)")[0];
+            assert_eq!(i.index_type, Some(IndexType::Gin));
+            assert_eq!(i.column_opclasses()[0], None);
+            let i = &indexes("@@index([emb], type: Hnsw, ops: L2, m: 32, ef_construction: 128)")[0];
+            assert_eq!(i.column_opclasses()[0].as_deref(), Some("vector_l2_ops"));
+            assert_eq!((i.hnsw_m, i.hnsw_ef_construction), (Some(32), Some(128)));
+            let i = &indexes("@@index([emb], type: IvfFlat, ops: InnerProduct, lists: 100)")[0];
+            assert_eq!(i.column_opclasses()[0].as_deref(), Some("vector_ip_ops"));
+            assert_eq!(i.ivfflat_lists, Some(100));
+            // A vector index without `ops:` is created with Cosine.
+            let i = &indexes("@@index([emb], type: Hnsw)")[0];
+            assert_eq!(
+                i.column_opclasses()[0].as_deref(),
+                Some("vector_cosine_ops")
+            );
+            let i = &indexes("@@index([email], where: \"active = true\")")[0];
+            assert_eq!(i.predicate.as_deref(), Some("active = true"));
+            let i = &indexes("@@unique([email], where: \"active\", nulls: NotDistinct)")[0];
+            assert!(i.unique && i.nulls_not_distinct);
+            assert_eq!(i.predicate.as_deref(), Some("active"));
+            let i = &indexes("@@index([email], type: SpGist)")[0];
+            assert_eq!(i.index_type, Some(IndexType::SpGist));
+        }
+
+        #[test]
+        fn a_malformed_or_misplaced_option_is_an_error_naming_model_and_index() {
+            for (attrs, problem) in [
+                (
+                    "@@index([email], type: Bogus)",
+                    "unknown index type `Bogus`",
+                ),
+                (
+                    "@@index([doc], type: Gin, ops: Cosine)",
+                    "needs `type: Hnsw`",
+                ),
+                ("@@index([email], m: 16)", "`m:` needs `type: Hnsw`"),
+                (
+                    "@@index([emb], type: Hnsw, lists: 10)",
+                    "`lists:` needs `type: IvfFlat`",
+                ),
+                ("@@index([email], nulls: NotDistinct)", "@@unique only"),
+                (
+                    "@@unique([email], nulls: Sometimes)",
+                    "unknown `nulls: Sometimes`",
+                ),
+                ("@@index([email], where: active)", "`where:` must be"),
+                ("@@index([email], where: \"\")", "`where:` must be"),
+            ] {
+                let err = error(attrs);
+                assert!(
+                    err.contains("model T") && (err.contains("idx_T_") || err.contains("uq_T_")),
+                    "{attrs}: {err}"
+                );
+                assert!(err.contains(problem), "{attrs}: {err}");
+            }
+        }
+
+        fn diff_for(backend: SqlBackend, attrs: &str) -> MigrateResult<SchemaDiff> {
+            SchemaDiffer::new(model(attrs)).with_backend(backend).diff()
+        }
+
+        #[test]
+        fn an_option_the_backend_cannot_honour_is_an_error() {
+            let err = diff_for(
+                SqlBackend::MySql,
+                "@@index([doc], type: Gin, map: \"t_doc\")",
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("\"t_doc\"") && err.contains("model T") && err.contains("Gin"),
+                "{err}"
+            );
+            for backend in [SqlBackend::Sqlite, SqlBackend::Mssql, SqlBackend::DuckDb] {
+                let err = diff_for(backend, "@@index([email], where: \"active\")")
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("`where:`"), "{backend:?}: {err}");
+            }
+            let err = diff_for(SqlBackend::Postgres, "@@index([email], type: FullText)")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("FullText") && err.contains("model T"), "{err}");
+            // What each backend honours passes.
+            diff_for(SqlBackend::MySql, "@@index([email], type: FullText)").unwrap();
+            diff_for(
+                SqlBackend::Postgres,
+                "@@index([emb], type: Hnsw, ops: Cosine)\n @@unique([email], where: \"active\")",
+            )
+            .unwrap();
+        }
+
+        /// A `@@unique` without `where:` (and without a method, operator
+        /// class or parameters) is a UNIQUE constraint whether its table
+        /// is created or altered, `NULLS NOT DISTINCT` included; a database
+        /// that has it either way (constraint or unique index) does not
+        /// change.
+        #[test]
+        fn a_plain_unique_is_a_constraint_when_created_and_when_added() {
+            use crate::sql::PostgresSqlGenerator;
+            let g = PostgresSqlGenerator;
+            for (attrs, nulls) in [
+                ("@@unique([email, active])", ""),
+                (
+                    "@@unique([email, active], nulls: NotDistinct)",
+                    " NULLS NOT DISTINCT",
+                ),
+            ] {
+                let diff = SchemaDiffer::new(model(attrs)).diff().unwrap();
+                assert!(diff.create_indexes.is_empty(), "{attrs}");
+                let sql = g.generate(&diff).up;
+                assert!(
+                    sql.contains(&format!(
+                        "CONSTRAINT \"uq_T_email_active\" UNIQUE{nulls} (\"email\", \"active\")"
+                    )),
+                    "{sql}"
+                );
+
+                let diff = SchemaDiffer::new(model(attrs))
+                    .with_source(model(""))
+                    .diff()
+                    .unwrap();
+                let add = &diff.alter_models[0].add_indexes;
+                assert!(add.len() == 1 && add[0].constraint, "{add:?}");
+                let sql = g.generate(&diff).up;
+                assert_eq!(
+                    sql,
+                    format!(
+                        "ALTER TABLE \"T\" ADD CONSTRAINT \"uq_T_email_active\" UNIQUE{nulls} \
+                         (\"email\", \"active\");"
+                    )
+                );
+
+                // Read back as a constraint, or as a unique index made by
+                // hand: nothing to do.
+                for source in [attrs.replace(')', ", constraint: true)"), attrs.to_string()] {
+                    let diff = SchemaDiffer::new(model(attrs))
+                        .with_source(model(&source))
+                        .diff()
+                        .unwrap();
+                    assert!(diff.alter_models.is_empty(), "{source}: {diff:?}");
+                }
+            }
+            // One with a method stays an index.
+            let diff = SchemaDiffer::new(model("@@unique([email], type: Hash)"))
+                .with_source(model(""))
+                .diff();
+            if let Ok(diff) = diff {
+                assert!(
+                    diff.alter_models[0]
+                        .add_indexes
+                        .iter()
+                        .all(|i| !i.constraint)
+                );
+            }
+        }
+
+        #[test]
+        fn a_partial_unique_is_created_as_an_index() {
+            let diff = SchemaDiffer::new(model("@@unique([email], where: \"active\")"))
+                .diff()
+                .unwrap();
+            assert!(diff.create_models[0].unique_constraints.is_empty());
+            assert_eq!(diff.create_indexes.len(), 1);
+            assert!(diff.create_indexes[0].unique);
+        }
+
+        /// The database's index (as introspection describes it) against the
+        /// schema's.
+        fn changes(source: &str, target: &str, forms: CanonicalForms) -> Vec<IndexChange> {
+            let source =
+                prax_schema::parse_schema(&format!("model T {{\n {COLUMNS} {source}\n}}\n"))
+                    .unwrap();
+            SchemaDiffer::new(model(target))
+                .with_source(source)
+                .with_canonical_forms(forms)
+                .diff()
+                .unwrap()
+                .alter_models
+                .into_iter()
+                .flat_map(|a| {
+                    assert!(
+                        a.add_indexes.is_empty() && a.drop_indexes.is_empty(),
+                        "{a:?}"
+                    );
+                    a.change_indexes
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_definition_change_is_a_recreate_and_no_change_is_none() {
+            let none = CanonicalForms::new;
+            // Method.
+            let c = changes(
+                "@@index([email], type: hash, map: \"t_email\")",
+                "@@index([email])",
+                none(),
+            );
+            assert_eq!(c.len(), 1);
+            assert_eq!(c[0].old.name, "t_email");
+            assert_eq!(c[0].old.index_type, Some(IndexType::Hash));
+            assert_eq!(c[0].new.index_type, None);
+            assert!(
+                changes("@@index([email], type: btree)", "@@index([email])", none()).is_empty()
+            );
+            assert!(
+                changes(
+                    "@@index([email], type: hash)",
+                    "@@index([email], type: Hash)",
+                    none()
+                )
+                .is_empty()
+            );
+            // Operator class: an explicit default one matches; another does not.
+            let introspected = "@@index([doc], type: gin, defaultOps: \"jsonb_ops\")";
+            assert!(changes(introspected, "@@index([doc], type: Gin)", none()).is_empty());
+            assert!(
+                changes(
+                    introspected,
+                    "@@index([doc], type: Gin, ops: jsonb_ops)",
+                    none()
+                )
+                .is_empty()
+            );
+            assert_eq!(
+                changes(
+                    introspected,
+                    "@@index([doc], type: Gin, ops: jsonb_path_ops)",
+                    none()
+                )
+                .len(),
+                1
+            );
+            assert!(
+                changes(
+                    "@@index([emb], type: hnsw, ops: \"vector_cosine_ops\")",
+                    "@@index([emb], type: Hnsw, ops: Cosine)",
+                    none()
+                )
+                .is_empty()
+            );
+            assert_eq!(
+                changes(
+                    "@@index([emb], type: hnsw, ops: \"vector_cosine_ops\")",
+                    "@@index([emb], type: Hnsw, ops: L2)",
+                    none()
+                )
+                .len(),
+                1
+            );
+            // Storage parameters and NULLS NOT DISTINCT.
+            assert_eq!(
+                changes(
+                    "@@index([emb], type: hnsw, ops: \"vector_cosine_ops\")",
+                    "@@index([emb], type: Hnsw, m: 32)",
+                    none()
+                )
+                .len(),
+                1
+            );
+            assert_eq!(
+                changes(
+                    "@@unique([email, active])",
+                    "@@unique([email, active], nulls: NotDistinct)",
+                    none()
+                )
+                .len(),
+                1
+            );
+        }
+
+        #[test]
+        fn predicates_compare_in_postgres_form() {
+            let source = "@@index([email], where: \"(active = true)\")";
+            let target = "@@index([email], where: \"active = true\")";
+            assert_eq!(changes(source, target, CanonicalForms::new()).len(), 1);
+            let request = CanonicalRequest {
+                kind: CanonicalKind::Predicate { table: "T".into() },
+                expression: "active = true".into(),
+            };
+            let source_schema =
+                prax_schema::parse_schema(&format!("model T {{\n {COLUMNS} {source}\n}}\n"))
+                    .unwrap();
+            assert_eq!(
+                canonical_requests(&source_schema, &model(target)),
+                vec![request.clone()]
+            );
+            let mut forms = CanonicalForms::new();
+            forms.insert(&request, "(active = true)");
+            assert!(changes(source, target, forms.clone()).is_empty());
+            // A real predicate change is a change.
+            let mut other = CanonicalForms::new();
+            let request = CanonicalRequest {
+                expression: "active = false".into(),
+                ..request
+            };
+            other.insert(&request, "(active = false)");
+            assert_eq!(
+                changes(source, "@@index([email], where: \"active = false\")", other).len(),
+                1
+            );
+            // Unchanged as written: nothing to render.
+            assert!(canonical_requests(&model(target), &model(target)).is_empty());
+        }
+    }
+
+    /// Column types: introspected types prax has no mapping for, native
+    /// `@db.*` types, scalar lists and the PostgreSQL-only checks.
+    mod column_types {
+        use super::*;
+        use prax_schema::ast::{Ident, Span, TypeModifier};
+
+        fn schema(src: &str) -> Schema {
+            prax_schema::validate_schema(src).unwrap()
+        }
+
+        /// `src` with a column of introspected type `udt` prax cannot map
+        /// added to model `model`.
+        fn with_unsupported(src: &str, model: &str, column: &str, udt: &str) -> Schema {
+            let mut s = schema(src);
+            let m = s.models.get_mut(model).unwrap();
+            let span = Span::new(0, 0);
+            m.add_field(Field::new(
+                Ident::new(column, span),
+                FieldType::Unsupported(udt.into()),
+                TypeModifier::Required,
+                vec![],
+                span,
+            ));
+            s
+        }
+
+        const BASE: &str = "model Doc {\n id Int @id\n}\n";
+
+        #[test]
+        fn an_unsupported_column_missing_from_the_target_is_never_dropped() {
+            let source = with_unsupported(BASE, "Doc", "span", "interval");
+            let diff = SchemaDiffer::new(schema(BASE))
+                .with_source(source)
+                .diff()
+                .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+        }
+
+        #[test]
+        fn an_unsupported_column_declared_with_its_native_type_compares_equal() {
+            let source = with_unsupported(BASE, "Doc", "span", "interval");
+            let target = schema("model Doc {\n id Int @id\n span String @db.Interval\n}\n");
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+        }
+
+        #[test]
+        fn an_unsupported_column_declared_with_another_type_warns_without_ddl() {
+            let source = with_unsupported(BASE, "Doc", "span", "interval");
+            let target = schema("model Doc {\n id Int @id\n span String\n}\n");
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert_eq!(diff.warnings.len(), 1, "{:?}", diff.warnings);
+            let w = &diff.warnings[0];
+            assert!(
+                w.contains("\"Doc\".\"span\"") && w.contains("interval"),
+                "{w}"
+            );
+            assert!(w.contains("TEXT"), "{w}");
+        }
+
+        /// An unsupported list (`String[] @db.Interval`) is the introspected
+        /// `interval[]`: equal, no warning.
+        #[test]
+        fn an_unsupported_list_declared_with_its_native_type_compares_equal() {
+            let source = with_unsupported(BASE, "Doc", "spans", "interval[]");
+            let target = schema("model Doc {\n id Int @id\n spans String[] @db.Interval\n}\n");
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+            // A list is not its element.
+            let source = with_unsupported(BASE, "Doc", "spans", "interval");
+            let target = schema("model Doc {\n id Int @id\n spans String[] @db.Interval\n}\n");
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert_eq!(diff.warnings.len(), 1, "{:?}", diff.warnings);
+        }
+
+        /// A nullability or default change on an unsupported column is not
+        /// applied, and says so.
+        #[test]
+        fn a_nullability_or_default_change_on_an_unsupported_column_warns_without_ddl() {
+            let source = with_unsupported(BASE, "Doc", "span", "interval");
+            for (target, what) in [
+                (
+                    "model Doc {\n id Int @id\n span String? @db.Interval\n}\n",
+                    "nullability",
+                ),
+                (
+                    "model Doc {\n id Int @id\n span String @db.Interval \
+                     @default(dbgenerated(\"'1 day'::interval\"))\n}\n",
+                    "default",
+                ),
+            ] {
+                let diff = SchemaDiffer::new(schema(target))
+                    .with_source(source.clone())
+                    .diff()
+                    .unwrap();
+                assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+                assert_eq!(diff.warnings.len(), 1, "{target}: {:?}", diff.warnings);
+                let w = &diff.warnings[0];
+                assert!(
+                    w.contains("\"Doc\".\"span\"") && w.contains("interval") && w.contains(what),
+                    "{w}"
+                );
+            }
+        }
+
+        /// An index covering an unsupported column is managed on neither
+        /// side: the schema's is not created (a warning says so), the
+        /// database's is not dropped.
+        #[test]
+        fn an_index_on_an_unsupported_column_is_left_alone_with_a_warning() {
+            let mut source = schema(
+                "model Doc {\n id Int @id\n span String\n n Int\n \
+                 @@index([span, n], map: \"doc_span_idx\")\n}\n",
+            );
+            source
+                .models
+                .get_mut("Doc")
+                .unwrap()
+                .fields
+                .get_mut("span")
+                .unwrap()
+                .field_type = FieldType::Unsupported("interval".into());
+            // The database's index is not dropped.
+            let diff = SchemaDiffer::new(schema(
+                "model Doc {\n id Int @id\n span String @db.Interval\n n Int\n}\n",
+            ))
+            .with_source(source.clone())
+            .diff()
+            .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+            // The schema's is not created, and the warning names it.
+            let diff = SchemaDiffer::new(schema(
+                "model Doc {\n id Int @id\n span String @db.Interval\n n Int\n \
+                 @@index([n, span], map: \"doc_n_span_idx\")\n}\n",
+            ))
+            .with_source(source)
+            .diff()
+            .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+            assert_eq!(diff.warnings.len(), 1, "{:?}", diff.warnings);
+            let w = &diff.warnings[0];
+            assert!(
+                w.contains("doc_n_span_idx") && w.contains("\"Doc\"") && w.contains("span"),
+                "{w}"
+            );
+        }
+
+        #[test]
+        fn creating_a_column_of_an_unknown_native_type_is_an_error() {
+            let target = schema("model Doc {\n id Int @id\n span String @db.Interval\n}\n");
+            let err = SchemaDiffer::new(target).diff().unwrap_err().to_string();
+            assert!(
+                err.contains("Doc.span") && err.contains("Interval"),
+                "{err}"
+            );
+
+            let source = schema(BASE);
+            let target = schema("model Doc {\n id Int @id\n span String @db.Interval\n}\n");
+            let err = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("Doc.span") && err.contains("Interval"),
+                "{err}"
+            );
+        }
+
+        fn created_type(src: &str, field: &str) -> String {
+            let diff = SchemaDiffer::new(schema(src)).diff().unwrap();
+            diff.create_models[0]
+                .fields
+                .iter()
+                .find(|f| f.name == field)
+                .unwrap()
+                .sql_type
+                .clone()
+        }
+
+        #[test]
+        fn postgres_native_types_render_natively() {
+            let src = "model T {
+ id  Int @id
+ a   String  @db.Inet
+ b   String  @db.Cidr
+ c   String  @db.MacAddr
+ d   String  @db.MacAddr8
+ e   String  @db.Xml
+ f   Decimal @db.Money
+ g   String  @db.TsVector
+ h   Json    @db.Json
+ i   Json    @db.JsonB
+ j   Json
+ k   DateTime @db.Timetz
+ l   DateTime @db.Timetz(3)
+ m   String  @db.Citext
+}
+datasource db {
+ provider = \"postgresql\"
+ extensions = [citext]
+}
+";
+            for (field, sql) in [
+                ("a", "INET"),
+                ("b", "CIDR"),
+                ("c", "MACADDR"),
+                ("d", "MACADDR8"),
+                ("e", "XML"),
+                ("f", "MONEY"),
+                ("g", "TSVECTOR"),
+                ("h", "JSON"),
+                ("i", "JSONB"),
+                ("j", "JSONB"),
+                ("k", "TIME WITH TIME ZONE"),
+                ("l", "TIME(3) WITH TIME ZONE"),
+                ("m", "CITEXT"),
+            ] {
+                assert_eq!(created_type(src, field), sql, "{field}");
+            }
+        }
+
+        #[test]
+        fn scalar_lists_render_as_arrays() {
+            let src = "enum Flag {\n A\n B\n}\nmodel T {
+ id Int @id
+ a  String[]
+ b  Int[]
+ c  BigInt[]
+ d  Boolean[]
+ e  String[] @db.VarChar(10)
+ f  Flag[]
+ g  DateTime[]
+}
+";
+            for (field, sql) in [
+                ("a", "TEXT[]"),
+                ("b", "INTEGER[]"),
+                ("c", "BIGINT[]"),
+                ("d", "BOOLEAN[]"),
+                ("e", "VARCHAR(10)[]"),
+                ("f", "TEXT[]"),
+                ("g", "TIMESTAMP WITH TIME ZONE[]"),
+            ] {
+                assert_eq!(created_type(src, field), sql, "{field}");
+            }
+        }
+
+        #[test]
+        fn json_and_jsonb_and_time_and_timetz_differ() {
+            for (a, b) in [
+                ("Json @db.Json", "Json"),
+                ("DateTime @db.Time", "DateTime @db.Timetz"),
+                ("String[]", "String"),
+            ] {
+                let source = schema(&format!("model T {{\n id Int @id\n x {a}\n}}\n"));
+                let target = schema(&format!("model T {{\n id Int @id\n x {b}\n}}\n"));
+                let diff = SchemaDiffer::new(target)
+                    .with_source(source)
+                    .diff()
+                    .unwrap();
+                assert_eq!(diff.alter_models.len(), 1, "{a} vs {b}");
+                assert!(diff.alter_models[0].alter_fields[0].new_type.is_some());
+            }
+        }
+
+        #[test]
+        fn a_postgres_diff_refuses_types_postgres_lacks() {
+            for ty in [
+                "String @db.TinyText",
+                "Int @db.MediumInt",
+                "String @db.NVarChar(20)",
+            ] {
+                let target = schema(&format!("model T {{\n id Int @id\n x {ty}\n}}\n"));
+                let err = SchemaDiffer::new(target)
+                    .with_backend(crate::dialect::SqlBackend::Postgres)
+                    .diff()
+                    .unwrap_err()
+                    .to_string();
+                assert!(err.contains("T.x"), "{ty}: {err}");
+            }
+            // Without a backend (or for MySQL) they are left to the generator.
+            let target = schema("model T {\n id Int @id\n x String @db.TinyText\n}\n");
+            let diff = SchemaDiffer::new(target)
+                .with_backend(crate::dialect::SqlBackend::MySql)
+                .diff()
+                .unwrap();
+            assert_eq!(diff.create_models[0].fields[1].sql_type, "TINYTEXT");
+        }
+
+        #[test]
+        fn citext_needs_the_extension() {
+            let target = schema("model T {\n id Int @id\n x String @db.Citext\n}\n");
+            let err = SchemaDiffer::new(target)
+                .with_backend(crate::dialect::SqlBackend::Postgres)
+                .diff()
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("T.x") && err.contains("citext"), "{err}");
+        }
+
+        #[test]
+        fn array_types_canonicalize_their_element() {
+            assert_eq!(
+                canonical_sql_type("CHAR[]"),
+                canonical_sql_type("character(1)[]")
+            );
+            assert_ne!(canonical_sql_type("TEXT[]"), canonical_sql_type("TEXT"));
+        }
+    }
+
+    /// Defaults: removal, client-side generators, `dbgenerated`, serial
+    /// sequences.
+    mod defaults {
+        use super::*;
+
+        fn schema(src: &str) -> Schema {
+            prax_schema::validate_schema(src).unwrap()
+        }
+
+        fn created_default(decl: &str) -> (Option<String>, bool) {
+            let diff =
+                SchemaDiffer::new(schema(&format!("model T {{\n id Int @id\n x {decl}\n}}\n")))
+                    .diff()
+                    .unwrap();
+            let f = &diff.create_models[0].fields[1];
+            (f.default.clone(), f.is_auto_increment)
+        }
+
+        #[test]
+        fn client_side_generators_emit_no_sql_default() {
+            for decl in [
+                "String @default(cuid())",
+                "String @default(cuid2())",
+                "String @default(ulid())",
+                "String @default(nanoid())",
+            ] {
+                assert_eq!(created_default(decl), (None, false), "{decl}");
+            }
+            assert_eq!(
+                created_default("Int @default(autoincrement())"),
+                (None, true)
+            );
+            assert_eq!(
+                created_default("String @default(uuid())").0.as_deref(),
+                Some("gen_random_uuid()")
+            );
+            assert_eq!(
+                created_default("String @default(dbgenerated(\"lower('X')\"))")
+                    .0
+                    .as_deref(),
+                Some("lower('X')")
+            );
+        }
+
+        fn alter_of(source: &str, target: &str) -> Vec<FieldAlterDiff> {
+            let diff = SchemaDiffer::new(schema(&format!(
+                "model T {{\n id Int @id\n x {target}\n}}\n"
+            )))
+            .with_source(schema(&format!(
+                "model T {{\n id Int @id\n x {source}\n}}\n"
+            )))
+            .diff()
+            .unwrap();
+            diff.alter_models
+                .into_iter()
+                .flat_map(|a| a.alter_fields)
+                .collect()
+        }
+
+        /// `[true, false]` parses as bare words; it is a Boolean list,
+        /// rendered as PostgreSQL prints it (`'{t,f}'`), so it matches the
+        /// database's default.
+        #[test]
+        fn boolean_list_defaults_render_as_postgres_prints_them() {
+            assert_eq!(
+                created_default("Boolean[] @default([true, false])")
+                    .0
+                    .as_deref(),
+                Some("'{t,f}'")
+            );
+            // Introspection reads `'{t,f}'::boolean[]` as the string `{t,f}`
+            // (not a valid schema default, so the source is not validated).
+            let source = prax_schema::parse_schema(
+                "model T {\n id Int @id\n x Boolean[] @default(\"{t,f}\")\n}\n",
+            )
+            .unwrap();
+            let diff = SchemaDiffer::new(schema(
+                "model T {\n id Int @id\n x Boolean[] @default([true, false])\n}\n",
+            ))
+            .with_source(source)
+            .diff()
+            .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+        }
+
+        /// A type change carries the column's default, changed or not:
+        /// PostgreSQL drops it before the type change and sets it after.
+        #[test]
+        fn a_type_change_carries_an_unchanged_default() {
+            let alters = alter_of("Int @default(1)", "BigInt @default(1)");
+            assert_eq!(alters.len(), 1);
+            assert_eq!(alters[0].old_default.as_deref(), Some("1"));
+            assert_eq!(alters[0].new_default.as_deref(), Some("1"));
+            let alters = alter_of("Int", "BigInt");
+            assert_eq!(
+                (
+                    alters[0].old_default.as_deref(),
+                    alters[0].new_default.as_deref()
+                ),
+                (None, None)
+            );
+        }
+
+        /// Expression defaults compare in PostgreSQL's form when it was
+        /// read: the request lists the expression with the column's type,
+        /// the answer makes it equal, and a real change is still one.
+        #[test]
+        fn expression_defaults_compare_in_postgres_form() {
+            let source = schema(
+                "model T {\n id Int @id\n x DateTime \
+                 @default(dbgenerated(\"(now() + '1 day'::interval)\"))\n}\n",
+            );
+            let written = "now() + interval '1 day'";
+            let target = schema(&format!(
+                "model T {{\n id Int @id\n x DateTime @default(dbgenerated(\"{written}\"))\n}}\n"
+            ));
+            let requests = canonical_requests(&source, &target);
+            assert_eq!(
+                requests,
+                vec![CanonicalRequest {
+                    kind: CanonicalKind::Default {
+                        table: "T".into(),
+                        column: "x".into(),
+                        sql_type: "TIMESTAMP WITH TIME ZONE".into(),
+                    },
+                    expression: written.into(),
+                }]
+            );
+            // As written, it differs.
+            let diff = SchemaDiffer::new(target.clone())
+                .with_source(source.clone())
+                .diff()
+                .unwrap();
+            assert_eq!(diff.alter_models.len(), 1);
+            // In PostgreSQL's form, it does not.
+            let forms =
+                CanonicalForms::from_rows(&requests, [(0, "(now() + '1 day'::interval)".into())]);
+            let diff = SchemaDiffer::new(target)
+                .with_source(source.clone())
+                .with_canonical_forms(forms)
+                .diff()
+                .unwrap();
+            assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
+
+            // A real change is still a change, and keeps the schema's text.
+            let changed = "now() + interval '2 days'";
+            let target = schema(&format!(
+                "model T {{\n id Int @id\n x DateTime @default(dbgenerated(\"{changed}\"))\n}}\n"
+            ));
+            let requests = canonical_requests(&source, &target);
+            let forms =
+                CanonicalForms::from_rows(&requests, [(0, "(now() + '2 days'::interval)".into())]);
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .with_canonical_forms(forms)
+                .diff()
+                .unwrap();
+            let alters: Vec<_> = diff
+                .alter_models
+                .into_iter()
+                .flat_map(|a| a.alter_fields)
+                .collect();
+            assert_eq!(alters.len(), 1);
+            assert_eq!(alters[0].new_default.as_deref(), Some(changed));
+        }
+
+        /// Equal defaults, and columns or tables the database lacks, need no
+        /// rendering; an enum column's type is its enum's.
+        #[test]
+        fn only_differing_defaults_of_existing_columns_are_requested() {
+            let source = schema(
+                "enum Role {\n a\n b\n}\nmodel T {\n id Int @id\n same Int @default(1)\n \
+                 role Role @default(a)\n}\n",
+            );
+            let target = schema(
+                "enum Role {\n a\n b\n}\nmodel T {\n id Int @id\n same Int @default(1)\n \
+                 role Role @default(b)\n fresh Int @default(2)\n}\n\
+                 model U {\n id Int @id\n y Int @default(3)\n}\n",
+            );
+            let requests = canonical_requests(&source, &target);
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert_eq!(
+                requests[0].kind,
+                CanonicalKind::Default {
+                    table: "T".into(),
+                    column: "role".into(),
+                    sql_type: "\"Role\"".into(),
+                }
+            );
+        }
+
+        #[test]
+        fn a_removed_default_is_a_change() {
+            let alters = alter_of("Float @default(1.5)", "Float");
+            assert_eq!(alters.len(), 1);
+            assert_eq!(alters[0].old_default.as_deref(), Some("1.5"));
+            assert_eq!(alters[0].new_default, None);
+        }
+
+        #[test]
+        fn equivalent_defaults_do_not_churn() {
+            // PostgreSQL reports `nextval('s')` as `nextval('s'::regclass)`.
+            assert!(
+                alter_of(
+                    "Int @default(dbgenerated(\"nextval('s'::regclass)\"))",
+                    "Int @default(dbgenerated(\"nextval('s')\"))",
+                )
+                .is_empty()
+            );
+            // A serial column's sequence default is its auto-increment.
+            assert!(
+                alter_of(
+                    "Int @default(dbgenerated(\"nextval('t_x_seq'::regclass)\"))",
+                    "Int @default(autoincrement())",
+                )
+                .is_empty()
+            );
+            assert!(alter_of("String", "String @default(cuid())").is_empty());
+            assert!(
+                alter_of(
+                    "String @default(dbgenerated(\"lower('X'::text)\"))",
+                    "String @default(dbgenerated(\"lower('X')\"))",
+                )
+                .is_empty()
+            );
+            // A literal's text is never rewritten.
+            assert!(
+                !alter_of("String @default(\"a::text\")", "String @default(\"a\")",).is_empty()
+            );
+        }
     }
 }

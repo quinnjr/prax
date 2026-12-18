@@ -160,19 +160,28 @@ pub struct MigrateArgs {
 /// Migrate subcommands
 #[derive(Subcommand, Debug)]
 pub enum MigrateSubcommand {
-    /// Create and apply migrations during development
+    /// Create and apply migrations during development. Pending migrations
+    /// are applied first, then the schema is diffed against
+    /// `[migrate].schema` (PostgreSQL)
     Dev(MigrateDevArgs),
 
     /// Deploy pending migrations to production
-    Deploy,
+    Deploy(MigrateDeployArgs),
 
-    /// Reset database and re-apply all migrations
+    /// Drop and recreate the `[migrate].schema` schema, then re-apply all
+    /// migrations
+    ///
+    /// `[migrate].schema` is the schema holding the `_prax_migrations` event
+    /// log; it is dropped with CASCADE, with everything in it. Migration SQL
+    /// runs under the connection's search_path, so objects migrations
+    /// created in other schemas are not dropped.
     Reset(MigrateResetArgs),
 
     /// Show migration status
     Status,
 
-    /// Resolve migration issues
+    /// Resolve migration issues: mark a migration applied or rolled back,
+    /// or accept a changed migration's checksum
     Resolve(MigrateResolveArgs),
 
     /// Generate migration diff without applying
@@ -192,7 +201,8 @@ pub struct MigrateDevArgs {
     #[arg(short, long)]
     pub name: Option<String>,
 
-    /// Create migration without applying
+    /// Create migration without applying. Refused while migrations are
+    /// pending: apply them first (`prax migrate deploy`)
     #[arg(long)]
     pub create_only: bool,
 
@@ -211,6 +221,14 @@ pub struct MigrateDevArgs {
     pub allow_destructive: bool,
 }
 
+/// Arguments for `migrate deploy`
+#[derive(Args, Debug)]
+pub struct MigrateDeployArgs {
+    /// Show what would be applied without changing the database
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
 /// Arguments for `migrate reset`
 #[derive(Args, Debug)]
 pub struct MigrateResetArgs {
@@ -225,12 +243,16 @@ pub struct MigrateResetArgs {
     /// Skip applying migrations (just reset)
     #[arg(long)]
     pub skip_migrations: bool,
+
+    /// Allow resetting a database that is not on localhost
+    #[arg(long)]
+    pub force_remote: bool,
 }
 
 /// Arguments for `migrate resolve`
 #[derive(Args, Debug)]
 pub struct MigrateResolveArgs {
-    /// Name of the migration to resolve
+    /// Migration to resolve: its id (timestamp) or directory name
     pub migration: String,
 
     /// Mark migration as applied
@@ -240,6 +262,23 @@ pub struct MigrateResolveArgs {
     /// Mark migration as rolled back
     #[arg(long)]
     pub rolled_back: bool,
+
+    /// Accept the current content of an applied migration whose file
+    /// changed (deploy fails with a checksum mismatch until then)
+    #[arg(long)]
+    pub checksum: bool,
+
+    /// Acknowledge that an applied migration's directory was removed on
+    /// purpose (squashed into a baseline): adds a `removed` entry to the
+    /// migrations directory's resolutions.toml, so status and deploy stop
+    /// reporting it as missing
+    #[arg(long)]
+    pub removed: bool,
+
+    /// Why, recorded in the migration's history (or, with --removed, in
+    /// resolutions.toml)
+    #[arg(long)]
+    pub reason: Option<String>,
 }
 
 /// Arguments for `migrate diff`
@@ -254,8 +293,13 @@ pub struct MigrateDiffArgs {
     pub output: Option<PathBuf>,
 
     /// Compare against a specific migration
-    #[arg(long)]
+    #[arg(long, conflicts_with = "from_empty")]
     pub from_migration: Option<String>,
+
+    /// Compare against an empty database: print the full DDL of the schema
+    /// without connecting to the configured one (e.g. to squash migrations)
+    #[arg(long)]
+    pub from_empty: bool,
 
     /// Emit destructive statements (DROP TABLE/COLUMN/TYPE). Default is
     /// additive-only: drops are omitted.
@@ -274,7 +318,8 @@ pub struct MigrateRollbackArgs {
     #[arg(long)]
     pub user: Option<String>,
 
-    /// Rollback to a specific migration
+    /// Roll back until this migration (id (timestamp) or directory name) is
+    /// the last applied one; it stays applied
     #[arg(long)]
     pub to: Option<String>,
 }
@@ -282,7 +327,7 @@ pub struct MigrateRollbackArgs {
 /// Arguments for `migrate history`
 #[derive(Args, Debug)]
 pub struct MigrateHistoryArgs {
-    /// Show history for a specific migration
+    /// Show history for one migration: its id (timestamp) or directory name
     #[arg(long)]
     pub migration: Option<String>,
 }
@@ -301,7 +346,8 @@ pub struct DbArgs {
 /// Db subcommands
 #[derive(Subcommand, Debug)]
 pub enum DbSubcommand {
-    /// Push schema to database without migrations
+    /// Push schema to database without migrations (not yet available; use
+    /// `prax migrate dev`)
     Push(DbPushArgs),
 
     /// Introspect database and generate schema
@@ -337,11 +383,13 @@ pub struct DbPushArgs {
 /// Arguments for `db pull`
 #[derive(Args, Debug)]
 pub struct DbPullArgs {
-    /// Output path for generated schema
+    /// Output path for the generated schema (default: the project's
+    /// prax/schema.prax; schema.json or schema.sql for those formats);
+    /// `-` prints it
     #[arg(short, long)]
     pub output: Option<PathBuf>,
 
-    /// Overwrite existing schema without prompting
+    /// Overwrite the output file if it exists (otherwise pull refuses)
     #[arg(short, long)]
     pub force: bool,
 

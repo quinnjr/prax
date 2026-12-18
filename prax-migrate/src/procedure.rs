@@ -674,22 +674,27 @@ impl ProcedureDiffer {
         let from_map: HashMap<_, _> = from.iter().map(|p| (p.qualified_name(), p)).collect();
         let to_map: HashMap<_, _> = to.iter().map(|p| (p.qualified_name(), p)).collect();
 
+        // Each side in its own order, one per name (the last, as the maps
+        // keep), so the migration comes out the same every run.
+        let to_ordered = in_order(to, &to_map, ProcedureDefinition::qualified_name);
+        let from_ordered = in_order(from, &from_map, ProcedureDefinition::qualified_name);
+
         // Find procedures to create
-        for (name, proc) in &to_map {
+        for (name, proc) in &to_ordered {
             if !from_map.contains_key(name) {
                 diff.create.push((*proc).clone());
             }
         }
 
         // Find procedures to drop
-        for name in from_map.keys() {
+        for (name, _) in &from_ordered {
             if !to_map.contains_key(name) {
                 diff.drop.push(name.clone());
             }
         }
 
         // Find procedures to alter
-        for (name, new_proc) in &to_map {
+        for (name, new_proc) in &to_ordered {
             if let Some(old_proc) = from_map.get(name)
                 && old_proc.has_changed(new_proc)
             {
@@ -712,22 +717,26 @@ impl ProcedureDiffer {
         let from_map: HashMap<_, _> = from.iter().map(|t| (t.qualified_name(), t)).collect();
         let to_map: HashMap<_, _> = to.iter().map(|t| (t.qualified_name(), t)).collect();
 
+        // Each side in its own order, as for procedures.
+        let to_ordered = in_order(to, &to_map, TriggerDefinition::qualified_name);
+        let from_ordered = in_order(from, &from_map, TriggerDefinition::qualified_name);
+
         // Find triggers to create
-        for (name, trigger) in &to_map {
+        for (name, trigger) in &to_ordered {
             if !from_map.contains_key(name) {
                 diff.create_triggers.push((*trigger).clone());
             }
         }
 
         // Find triggers to drop
-        for name in from_map.keys() {
+        for (name, _) in &from_ordered {
             if !to_map.contains_key(name) {
                 diff.drop_triggers.push(name.clone());
             }
         }
 
         // Find triggers to alter
-        for (name, new_trigger) in &to_map {
+        for (name, new_trigger) in &to_ordered {
             if let Some(old_trigger) = from_map.get(name)
                 && old_trigger != new_trigger
             {
@@ -740,6 +749,25 @@ impl ProcedureDiffer {
 
         diff
     }
+}
+
+/// `items` in their order with their names, each name once: the item
+/// `by_name` (built from `items`, so the last of a name) holds for it.
+fn in_order<'a, T>(
+    items: &'a [T],
+    by_name: &HashMap<String, &'a T>,
+    name: fn(&T) -> String,
+) -> Vec<(String, &'a T)> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let key = name(item);
+            by_name
+                .get(&key)
+                .is_some_and(|kept| std::ptr::eq(*kept, item))
+                .then_some((key, item))
+        })
+        .collect()
 }
 
 fn detect_procedure_changes(
@@ -1237,57 +1265,68 @@ impl ProcedureSqlGenerator {
     }
 
     /// Generate full migration SQL for a procedure diff.
+    ///
+    /// `down` undoes `up` in reverse order (triggers before the functions
+    /// they call). Dropped procedures and triggers cannot be recreated (only
+    /// their names are known), so their `down` entry is a comment.
     pub fn generate_migration(&self, diff: &ProcedureDiff) -> MigrationSql {
         let mut up = Vec::new();
-        let mut down = Vec::new();
+        // One group of down statements per up change, reversed as a whole
+        // at the end; each group's own statements stay in order.
+        let mut down: Vec<Vec<String>> = Vec::new();
 
         // Create procedures
         for proc in &diff.create {
             up.push(self.create_procedure(proc));
-            down.push(self.drop_procedure(proc));
+            down.push(vec![self.drop_procedure(proc)]);
         }
 
         // Drop procedures
         for name in &diff.drop {
-            // For down, we'd need the original definition
             up.push(format!("DROP FUNCTION IF EXISTS {};", name));
-            // down would need to recreate, but we don't have the original
-            down.push(format!("-- Recreate {} (original definition needed)", name));
+            // Recreating it would need the original definition.
+            down.push(vec![format!(
+                "-- Recreate {} (original definition needed)",
+                name
+            )]);
         }
 
         // Alter procedures
         for alter in &diff.alter {
             up.push(self.alter_procedure(alter));
             // Down would restore the old version
-            down.push(self.create_procedure(&alter.old));
+            down.push(vec![self.create_procedure(&alter.old)]);
         }
 
         // Create triggers
         for trigger in &diff.create_triggers {
             up.push(self.create_trigger(trigger));
-            down.push(self.drop_trigger(trigger));
+            down.push(vec![self.drop_trigger(trigger)]);
         }
 
         // Drop triggers
         for name in &diff.drop_triggers {
             up.push(format!("DROP TRIGGER IF EXISTS {};", name));
-            down.push(format!(
+            down.push(vec![format!(
                 "-- Recreate trigger {} (original definition needed)",
                 name
-            ));
+            )]);
         }
 
         // Alter triggers
         for alter in &diff.alter_triggers {
             up.push(self.drop_trigger(&alter.old));
             up.push(self.create_trigger(&alter.new));
-            down.push(self.drop_trigger(&alter.new));
-            down.push(self.create_trigger(&alter.old));
+            down.push(vec![
+                self.drop_trigger(&alter.new),
+                self.create_trigger(&alter.old),
+            ]);
         }
 
+        down.reverse();
         MigrationSql {
             up: up.join("\n\n"),
-            down: down.join("\n\n"),
+            down: down.concat().join("\n\n"),
         }
     }
 }
@@ -2346,6 +2385,61 @@ mod tests {
         assert_eq!(diff.alter.len(), 1); // fn1
     }
 
+    /// Procedures and triggers come out in their definitions' order, the
+    /// same every run (never a map's iteration order).
+    #[test]
+    fn procedure_and_trigger_diffs_keep_their_order() {
+        let names: Vec<String> = (0..24).map(|i| format!("fn{i:02}")).collect();
+        let old: Vec<ProcedureDefinition> = names
+            .iter()
+            .map(|n| ProcedureDefinition::function(n.as_str()).body("old"))
+            .chain(
+                names
+                    .iter()
+                    .map(|n| ProcedureDefinition::function(format!("gone_{n}").as_str()).body("x")),
+            )
+            .collect();
+        let new: Vec<ProcedureDefinition> = names
+            .iter()
+            .map(|n| ProcedureDefinition::function(n.as_str()).body("new"))
+            .chain(
+                names
+                    .iter()
+                    .map(|n| ProcedureDefinition::function(format!("new_{n}").as_str()).body("y")),
+            )
+            .collect();
+        let old_triggers: Vec<TriggerDefinition> = names
+            .iter()
+            .map(|n| TriggerDefinition::new(format!("gone_{n}"), "t").execute("f"))
+            .collect();
+        let new_triggers: Vec<TriggerDefinition> = names
+            .iter()
+            .map(|n| TriggerDefinition::new(format!("new_{n}"), "t").execute("f"))
+            .collect();
+        for _ in 0..20 {
+            let diff = ProcedureDiffer::diff(&old, &new);
+            let created: Vec<&str> = diff.create.iter().map(|p| p.name.as_str()).collect();
+            let expected: Vec<String> = names.iter().map(|n| format!("new_{n}")).collect();
+            assert_eq!(created, expected);
+            let altered: Vec<&str> = diff.alter.iter().map(|a| a.new.name.as_str()).collect();
+            assert_eq!(altered, names);
+            assert_eq!(diff.drop.len(), names.len());
+            assert!(diff.drop.windows(2).all(|w| w[0] < w[1]), "{:?}", diff.drop);
+            let triggers = ProcedureDiffer::diff_triggers(&old_triggers, &new_triggers);
+            let created: Vec<&str> = triggers
+                .create_triggers
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            assert_eq!(created, expected);
+            assert!(
+                triggers.drop_triggers.windows(2).all(|w| w[0] < w[1]),
+                "{:?}",
+                triggers.drop_triggers
+            );
+        }
+    }
+
     #[test]
     fn test_postgres_sql_generation() {
         let generator = ProcedureSqlGenerator::new(DatabaseType::PostgreSQL);
@@ -2378,6 +2472,26 @@ mod tests {
         assert!(sql.contains("CREATE OR REPLACE TRIGGER"));
         assert!(sql.contains("BEFORE UPDATE"));
         assert!(sql.contains("FOR EACH ROW"));
+    }
+
+    #[test]
+    fn migration_down_drops_triggers_before_the_functions_they_call() {
+        let generator = ProcedureSqlGenerator::new(DatabaseType::PostgreSQL);
+        let diff = ProcedureDiff {
+            create: vec![ProcedureDefinition::function("set_updated_at").body("BEGIN END;")],
+            create_triggers: vec![
+                TriggerDefinition::new("update_timestamp", "users")
+                    .before()
+                    .on(vec![TriggerEvent::Update])
+                    .for_each_row()
+                    .execute("set_updated_at"),
+            ],
+            ..Default::default()
+        };
+        let sql = generator.generate_migration(&diff);
+        let trigger = sql.down.find("DROP TRIGGER").expect("trigger drop");
+        let function = sql.down.find("DROP FUNCTION").expect("function drop");
+        assert!(trigger < function, "{}", sql.down);
     }
 
     #[test]

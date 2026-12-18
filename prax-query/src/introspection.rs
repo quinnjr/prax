@@ -94,6 +94,17 @@ pub struct ColumnInfo {
     pub precision: Option<i32>,
     /// Numeric scale.
     pub scale: Option<i32>,
+    /// Fractional-seconds precision of a time or timestamp column
+    /// (PostgreSQL's `information_schema.columns.datetime_precision`).
+    #[serde(default)]
+    pub datetime_precision: Option<i32>,
+    /// The column's type as PostgreSQL names it (`information_schema`'s
+    /// `udt_name`: `int4`, `jsonb`, `timetz`, `_text` for a `text[]`,
+    /// `citext`, an enum's name), when the introspector read one. It keeps
+    /// distinctions [`normalized_type`](Self::normalized_type) drops, such
+    /// as `json` and `jsonb`.
+    #[serde(default)]
+    pub udt_name: Option<String>,
     /// Enum type name (if applicable).
     pub enum_name: Option<String>,
 }
@@ -196,6 +207,13 @@ pub struct ForeignKeyInfo {
     pub on_delete: ReferentialAction,
     /// ON UPDATE action.
     pub on_update: ReferentialAction,
+    /// `DEFERRABLE` (PostgreSQL): the check can be deferred to commit.
+    #[serde(default)]
+    pub deferrable: bool,
+    /// `INITIALLY DEFERRED` (PostgreSQL): the check is deferred to commit
+    /// unless a transaction says otherwise. Only with `deferrable`.
+    #[serde(default)]
+    pub initially_deferred: bool,
 }
 
 /// Referential action for foreign keys.
@@ -249,6 +267,61 @@ pub struct IndexInfo {
     pub index_type: Option<String>,
     /// Filter condition (partial index).
     pub filter: Option<String>,
+    /// Whether NULLs compare equal (PostgreSQL 15+ `NULLS NOT DISTINCT`).
+    #[serde(default)]
+    pub nulls_not_distinct: bool,
+    /// Storage parameters (`WITH (...)`), as `name=value`.
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// Whether the index is a UNIQUE constraint's (PostgreSQL), which
+    /// `DROP INDEX` cannot drop.
+    #[serde(default)]
+    pub is_constraint: bool,
+    /// Whether any key of the index is an expression (`lower(name)`,
+    /// PostgreSQL), which `columns` does not list.
+    #[serde(default)]
+    pub has_expressions: bool,
+    /// The non-key columns the index carries (`INCLUDE (...)`, PostgreSQL),
+    /// not listed in `columns`.
+    #[serde(default)]
+    pub include: Vec<String>,
+}
+
+impl IndexInfo {
+    /// Why a Prax schema cannot declare this index as it is, when it
+    /// cannot: a key that is an expression, `INCLUDE` columns, a column
+    /// sorted other than ascending with NULLs last, a column with a
+    /// collation other than its own, or storage parameters other than
+    /// pgvector's (`m`, `ef_construction`, `lists`), such as `fillfactor`
+    /// or `fastupdate`. `None` when its columns, method and options say all
+    /// there is.
+    #[must_use]
+    pub fn unsupported_reason(&self) -> Option<&'static str> {
+        let declarable = |option: &String| {
+            let key = option.split('=').next().unwrap_or_default().trim();
+            matches!(
+                key.to_ascii_lowercase().as_str(),
+                "m" | "ef_construction" | "lists"
+            )
+        };
+        if self.has_expressions {
+            Some("a key that is an expression")
+        } else if !self.include.is_empty() {
+            Some("INCLUDE columns")
+        } else if self
+            .columns
+            .iter()
+            .any(|c| c.order == SortOrder::Desc || c.nulls == NullsOrder::First)
+        {
+            Some("a column sorted DESC or NULLS FIRST")
+        } else if self.columns.iter().any(|c| c.collation.is_some()) {
+            Some("a column with a non-default collation")
+        } else if !self.options.iter().all(declarable) {
+            Some("storage parameters other than `m`, `ef_construction` and `lists`")
+        } else {
+            None
+        }
+    }
 }
 
 /// A column in an index.
@@ -260,6 +333,17 @@ pub struct IndexColumn {
     pub order: SortOrder,
     /// Nulls position.
     pub nulls: NullsOrder,
+    /// Operator class (PostgreSQL), when read.
+    #[serde(default)]
+    pub opclass: Option<String>,
+    /// Whether `opclass` is the default for the column's type and the
+    /// index method.
+    #[serde(default)]
+    pub opclass_is_default: bool,
+    /// The collation the index uses for the column when it is not the
+    /// column's own (`COLLATE "C"`, PostgreSQL).
+    #[serde(default)]
+    pub collation: Option<String>,
 }
 
 /// Sort order for index columns.
@@ -309,6 +393,33 @@ pub struct ViewInfo {
     pub is_materialized: bool,
     /// Columns (inferred from definition).
     pub columns: Vec<ColumnInfo>,
+    /// Its comment. For a PostgreSQL view prax created, the text before
+    /// prax's record of it (the record itself is not part of it).
+    #[serde(default)]
+    pub comment: Option<String>,
+    /// The relations of its schema it reads, as the database records them
+    /// (PostgreSQL: `pg_depend`).
+    #[serde(default)]
+    pub dependencies: Vec<ViewDependencyInfo>,
+    /// Its indexes (a materialized view's).
+    #[serde(default)]
+    pub indexes: Vec<IndexInfo>,
+    /// The database's own definition of it (PostgreSQL: `pg_get_viewdef`,
+    /// read with only `pg_catalog` searched), whatever `definition` is.
+    #[serde(default)]
+    pub viewdef: Option<String>,
+}
+
+/// A relation a view reads, or an enum type it uses, as the database
+/// records it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewDependencyInfo {
+    /// The table or view it reads, or the enum type it uses (PostgreSQL:
+    /// a type never shares its name with a relation of its schema).
+    pub relation: String,
+    /// The column of it read; `None` for the relation as a whole, or a
+    /// type.
+    pub column: Option<String>,
 }
 
 /// Information about an enum type.
@@ -350,6 +461,19 @@ pub mod queries {
     use super::*;
 
     /// Get tables query.
+    /// A PostgreSQL condition that the object `oid` of catalog `catalog`
+    /// (`'pg_class'`, `'pg_type'`, ...) is no member of an extension
+    /// (`pg_depend` `deptype = 'e'`): what `CREATE EXTENSION` creates (the
+    /// views of `pg_stat_statements`, PostGIS's `spatial_ref_sys`) belongs
+    /// to the extension, not to the schema it was installed in.
+    pub fn not_extension_member(catalog: &str, oid: &str) -> String {
+        format!(
+            "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend ext_member \
+             WHERE ext_member.classid = {catalog}::regclass AND ext_member.objid = {oid} \
+             AND ext_member.deptype = 'e')"
+        )
+    }
+
     pub fn tables_query(db_type: DatabaseType, schema: Option<&str>) -> String {
         match db_type {
             DatabaseType::PostgreSQL => {
@@ -358,8 +482,13 @@ pub mod queries {
                     "SELECT table_name, obj_description((quote_ident(table_schema) || '.' || quote_ident(table_name))::regclass) as comment \
                      FROM information_schema.tables \
                      WHERE table_schema = '{}' AND table_type = 'BASE TABLE' \
+                     AND {} \
                      ORDER BY table_name",
-                    schema_filter
+                    schema_filter,
+                    not_extension_member(
+                        "'pg_class'",
+                        "(quote_ident(table_schema) || '.' || quote_ident(table_name))::regclass"
+                    )
                 )
             }
             DatabaseType::MySQL => {
@@ -670,9 +799,10 @@ pub mod queries {
              FROM pg_type t \
              JOIN pg_enum e ON t.oid = e.enumtypid \
              JOIN pg_namespace n ON n.oid = t.typnamespace \
-             WHERE n.nspname = '{}' \
+             WHERE n.nspname = '{}' AND {} \
              ORDER BY t.typname, e.enumsortorder",
-            schema_filter
+            schema_filter,
+            not_extension_member("'pg_type'", "t.oid")
         )
     }
 
@@ -684,13 +814,22 @@ pub mod queries {
                 format!(
                     "SELECT table_name as view_name, view_definition, false as is_materialized \
                      FROM information_schema.views \
-                     WHERE table_schema = '{}' \
+                     WHERE table_schema = '{}' AND {} \
                      UNION ALL \
                      SELECT matviewname as view_name, definition as view_definition, true as is_materialized \
                      FROM pg_matviews \
-                     WHERE schemaname = '{}' \
+                     WHERE schemaname = '{}' AND {} \
                      ORDER BY view_name",
-                    schema_filter, schema_filter
+                    schema_filter,
+                    not_extension_member(
+                        "'pg_class'",
+                        "(quote_ident(table_schema) || '.' || quote_ident(table_name))::regclass"
+                    ),
+                    schema_filter,
+                    not_extension_member(
+                        "'pg_class'",
+                        "(quote_ident(schemaname) || '.' || quote_ident(matviewname))::regclass"
+                    )
                 )
             }
             DatabaseType::MySQL => {
@@ -731,6 +870,18 @@ pub mod queries {
 // Type Mapping
 // ============================================================================
 
+/// The type name to pass to [`normalize_type`] for a PostgreSQL column read
+/// from `information_schema.columns`: its `udt_name`, except that an array
+/// column (`data_type = "ARRAY"`), whose udt name is the element type's
+/// prefixed with `_` (`_int4`, `_Role`), becomes `element[]` (`int4[]`,
+/// `Role[]`), which `normalize_type` reads as an array of the element.
+pub fn postgres_column_type(data_type: &str, udt_name: &str) -> String {
+    match udt_name.strip_prefix('_') {
+        Some(element) if data_type.eq_ignore_ascii_case("ARRAY") => format!("{element}[]"),
+        _ => udt_name.to_string(),
+    }
+}
+
 /// Map database types to normalized types.
 ///
 /// ⚠️ MySQL `enum(...)` columns are NOT resolved here: synthesizing the
@@ -754,7 +905,20 @@ pub fn normalize_type(
 
     match db_type {
         DatabaseType::PostgreSQL => {
-            normalize_postgres_type(&type_lower, max_length, precision, scale)
+            // `element[]`: see `postgres_column_type` for the `_element`
+            // udt names `information_schema` reports for arrays.
+            if let Some(element) = type_name.strip_suffix("[]") {
+                let element = normalize_type(db_type, element, None, None, None);
+                return NormalizedType::Array(Box::new(element));
+            }
+            match normalize_postgres_type(&type_lower, max_length, precision, scale) {
+                // A user-defined type (enum, domain, composite) is named as
+                // Postgres stores it: `"Role"` and `role` are different
+                // types, and enums are matched by exact name. Built-in
+                // names are matched case-insensitively.
+                NormalizedType::Unknown(_) => NormalizedType::Unknown(type_name.to_string()),
+                other => other,
+            }
         }
         DatabaseType::MySQL => normalize_mysql_type(&type_lower, max_length, precision, scale),
         DatabaseType::SQLite => normalize_sqlite_type(&type_lower),
@@ -792,10 +956,7 @@ fn normalize_postgres_type(
         }
         "json" | "jsonb" => NormalizedType::Json,
         "uuid" => NormalizedType::Uuid,
-        t if t.ends_with("[]") => {
-            let inner = normalize_postgres_type(&t[..t.len() - 2], None, None, None);
-            NormalizedType::Array(Box::new(inner))
-        }
+        // `element[]` is handled by `normalize_type` before this.
         t => NormalizedType::Unknown(t.to_string()),
     }
 }
@@ -1125,7 +1286,7 @@ fn generate_model_with(
     }
 
     // Model attributes
-    let attrs = generate_model_attributes(table);
+    let attrs = generate_model_attributes(table, all_tables);
     if !attrs.is_empty() {
         output.push('\n');
         output.push_str(&attrs);
@@ -1236,7 +1397,7 @@ fn generate_relation(fk: &ForeignKeyInfo, all_tables: &[TableInfo]) -> String {
     format!("    {} {} {}\n", field_name, ref_name, attrs.join(" "))
 }
 
-fn generate_model_attributes(table: &TableInfo) -> String {
+fn generate_model_attributes(table: &TableInfo, all_tables: &[TableInfo]) -> String {
     let mut output = String::new();
 
     // Pin the real table name whenever it differs *exactly* from the model
@@ -1257,8 +1418,49 @@ fn generate_model_attributes(table: &TableInfo) -> String {
         output.push_str(&format!("    @@id([{}])\n", fields.join(", ")));
     }
 
-    // Indexes
+    // Indexes. One a schema cannot declare (an expression key, INCLUDE
+    // columns, DESC) is left out with a comment, rather than written as a
+    // different index on its plain columns.
     for idx in &table.indexes {
+        if let Some(reason) = idx.unsupported_reason().filter(|_| !idx.is_primary) {
+            // A unique one a foreign key references is declared by its
+            // columns all the same (under its name, which migrations take
+            // to be it and leave alone), so the relation references a
+            // unique key and the pulled schema validates.
+            let sorted = |columns: Vec<String>| {
+                let mut columns = columns;
+                columns.sort_unstable();
+                columns
+            };
+            let key = sorted(idx.columns.iter().map(|c| c.name.clone()).collect());
+            let referenced = idx.is_unique
+                && !idx.has_expressions
+                && idx.filter.is_none()
+                && !key.is_empty()
+                && all_tables.iter().any(|t| {
+                    t.foreign_keys.iter().any(|fk| {
+                        fk.referenced_table == table.name
+                            && sorted(fk.referenced_columns.clone()) == key
+                    })
+                });
+            if referenced {
+                let cols: Vec<_> = idx.columns.iter().map(|c| camel_case(&c.name)).collect();
+                output.push_str(&format!(
+                    "    // index \"{}\" has {reason}, which a schema cannot declare: declared by \
+                     its columns, as a foreign key references it; migrations leave it as it is\n\
+                     \x20   @@unique([{}], map: \"{}\")\n",
+                    idx.name.replace(['\n', '\r'], " "),
+                    cols.join(", "),
+                    escape_map_value(&idx.name)
+                ));
+                continue;
+            }
+            output.push_str(&format!(
+                "    // index \"{}\" has {reason}, which a schema cannot declare: left out\n",
+                idx.name.replace(['\n', '\r'], " ")
+            ));
+            continue;
+        }
         if !idx.is_primary {
             let cols: Vec<_> = idx.columns.iter().map(|c| camel_case(&c.name)).collect();
             if idx.is_unique {
@@ -1272,29 +1474,39 @@ fn generate_model_attributes(table: &TableInfo) -> String {
     output
 }
 
+/// A view as a schema declares one: a `view` block (`@@materialized` for a
+/// materialized one), its columns as fields (`@map` when a field's name is
+/// not its column's), `@@map` when the block's name is not the view's, and
+/// its definition as `@@sql`.
 fn generate_view(view: &ViewInfo) -> String {
     let mut output = String::new();
-
-    let keyword = if view.is_materialized {
-        "materializedView"
-    } else {
-        "view"
-    };
-    output.push_str(&format!("{} {} {{\n", keyword, pascal_case(&view.name)));
+    let name = pascal_case(&view.name);
+    output.push_str(&format!("view {name} {{\n"));
 
     for col in &view.columns {
         let type_str = col.normalized_type.to_prax_type();
         let optional = if col.nullable { "?" } else { "" };
-        output.push_str(&format!(
-            "    {} {}{}\n",
-            camel_case(&col.name),
-            type_str,
-            optional
-        ));
+        let field = camel_case(&col.name);
+        let map = if field == col.name {
+            String::new()
+        } else {
+            format!(" @map(\"{}\")", escape_map_value(&col.name))
+        };
+        output.push_str(&format!("    {field} {type_str}{optional}{map}\n"));
     }
 
+    output.push('\n');
+    if name != view.name {
+        output.push_str(&format!(
+            "    @@map(\"{}\")\n",
+            escape_map_value(&view.name)
+        ));
+    }
+    if view.is_materialized {
+        output.push_str("    @@materialized\n");
+    }
     if let Some(ref def) = view.definition {
-        output.push_str(&format!("\n    @@sql(\"{}\")\n", escape_map_value(def)));
+        output.push_str(&format!("    @@sql(\"{}\")\n", escape_map_value(def)));
     }
 
     output.push_str("}\n");
@@ -1504,25 +1716,54 @@ pub mod mongodb {
 /// disambiguating a synthesized enum name against this same transform) can
 /// still round-trip it through here safely.
 pub fn pascal_case(s: &str) -> String {
-    s.split('_')
+    // Words are split on every character an identifier cannot hold (`_`,
+    // a space, `-`, ...), so `Order Line` is `OrderLine`; a name that would
+    // start with a digit gets a `V` (as `sanitize_identifier` does). The
+    // caller keeps the real name with `@@map`.
+    let joined: String = s
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
         .map(|part| {
             let mut chars = part.chars();
             match chars.next() {
                 None => String::new(),
-                Some(c) => c.to_uppercase().chain(chars).collect(),
+                Some(first) => first.to_uppercase().chain(chars).collect(),
             }
         })
-        .collect()
+        .collect();
+    match joined.chars().next() {
+        Some(c) if c.is_ascii_digit() => format!("V{joined}"),
+        _ => joined,
+    }
 }
 
 /// Convert a snake_case identifier to camelCase.
+///
+/// A leading run of capitals (an acronym) is lowercased as a whole: `ID`
+/// is `id`, `HTTP2Code` is `http2Code`, and `HTTPCode` is `httpCode` (the
+/// last capital, which starts the next word, is kept).
 pub fn camel_case(s: &str) -> String {
     let pascal = pascal_case(s);
-    let mut chars = pascal.chars();
-    match chars.next() {
-        None => String::new(),
-        Some(c) => c.to_lowercase().chain(chars).collect(),
-    }
+    let chars: Vec<char> = pascal.chars().collect();
+    let run = chars.iter().take_while(|c| c.is_uppercase()).count();
+    // The run's last capital starts the next word when a lowercase letter
+    // follows it (`HTTPCode`); a lone leading capital is just lowercased.
+    let lowered = if run > 1 && chars.get(run).is_some_and(|c| c.is_lowercase()) {
+        run - 1
+    } else {
+        run.max(1)
+    };
+    chars
+        .iter()
+        .enumerate()
+        .flat_map(|(i, c)| {
+            if i < lowered {
+                c.to_lowercase().collect::<Vec<_>>()
+            } else {
+                vec![*c]
+            }
+        })
+        .collect()
 }
 
 fn simplify_default(default: &str) -> String {
@@ -1579,6 +1820,166 @@ mod tests {
         }
     }
 
+    fn index(name: &str, columns: &[&str]) -> IndexInfo {
+        IndexInfo {
+            name: name.into(),
+            columns: columns
+                .iter()
+                .map(|c| IndexColumn {
+                    name: (*c).into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// A unique index a schema cannot declare as it is (here a DESC
+    /// column, or a storage parameter) that a foreign key references is
+    /// still declared by its columns (`@@unique(..., map:)`, under its
+    /// name, with a comment), so the pulled relation references a unique
+    /// key; one no foreign key references is left out.
+    #[test]
+    fn an_unmanaged_unique_a_foreign_key_references_is_declared() {
+        let mut desc = index("org_code_desc", &["code"]);
+        desc.is_unique = true;
+        desc.columns[0].order = SortOrder::Desc;
+        let mut filled = index("org_ab_fill", &["a", "b"]);
+        filled.is_unique = true;
+        filled.options = vec!["fillfactor=70".into()];
+        let mut lonely = index("org_c_fill", &["c"]);
+        lonely.is_unique = true;
+        lonely.options = vec!["fillfactor=70".into()];
+        let column = |name: &str| ColumnInfo {
+            name: name.into(),
+            normalized_type: NormalizedType::Int,
+            ..Default::default()
+        };
+        let fk = |name: &str, columns: &[&str], referenced: &[&str]| ForeignKeyInfo {
+            name: name.into(),
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            referenced_table: "org".into(),
+            referenced_schema: None,
+            referenced_columns: referenced.iter().map(|c| c.to_string()).collect(),
+            on_delete: ReferentialAction::NoAction,
+            on_update: ReferentialAction::NoAction,
+            ..Default::default()
+        };
+        let db = DatabaseSchema {
+            name: "db".into(),
+            tables: vec![
+                TableInfo {
+                    name: "org".into(),
+                    columns: ["id", "code", "a", "b", "c"]
+                        .into_iter()
+                        .map(column)
+                        .collect(),
+                    primary_key: vec!["id".into()],
+                    indexes: vec![desc, filled, lonely],
+                    ..Default::default()
+                },
+                TableInfo {
+                    name: "member".into(),
+                    columns: ["id", "org_code", "x", "y"]
+                        .into_iter()
+                        .map(column)
+                        .collect(),
+                    primary_key: vec!["id".into()],
+                    foreign_keys: vec![
+                        fk("member_code_fk", &["org_code"], &["code"]),
+                        fk("member_ab_fk", &["x", "y"], &["b", "a"]),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let pulled = generate_prax_schema(&db);
+        assert!(
+            pulled.contains("    @@unique([code], map: \"org_code_desc\")\n"),
+            "{pulled}"
+        );
+        assert!(
+            pulled.contains("    @@unique([a, b], map: \"org_ab_fill\")\n"),
+            "{pulled}"
+        );
+        assert!(
+            pulled.contains(
+                "// index \"org_code_desc\" has a column sorted DESC or NULLS FIRST, which a \
+                 schema cannot declare: declared by its columns, as a foreign key references it; \
+                 migrations leave it as it is"
+            ),
+            "{pulled}"
+        );
+        assert!(!pulled.contains("map: \"org_c_fill\""), "{pulled}");
+        assert!(
+            pulled.contains("// index \"org_c_fill\" has storage parameters"),
+            "{pulled}"
+        );
+    }
+
+    /// An expression key, INCLUDE columns and a DESC or NULLS FIRST column
+    /// are what a schema cannot declare; `db pull` leaves such an index
+    /// out with a comment instead of writing another index.
+    #[test]
+    fn indexes_a_schema_cannot_declare() {
+        assert_eq!(index("plain", &["a", "b"]).unsupported_reason(), None);
+        let mut expression = index("expr", &["tenant_id"]);
+        expression.has_expressions = true;
+        assert_eq!(
+            expression.unsupported_reason(),
+            Some("a key that is an expression")
+        );
+        let mut include = index("inc", &["a"]);
+        include.include = vec!["c".into()];
+        assert_eq!(include.unsupported_reason(), Some("INCLUDE columns"));
+        let mut desc = index("desc", &["a", "c"]);
+        desc.columns[0].order = SortOrder::Desc;
+        assert!(desc.unsupported_reason().is_some());
+        let mut nulls_first = index("nf", &["a"]);
+        nulls_first.columns[0].nulls = NullsOrder::First;
+        assert!(nulls_first.unsupported_reason().is_some());
+        // A column with a collation other than its own (`COLLATE "C"`).
+        let mut collated = index("coll", &["a"]);
+        collated.columns[0].collation = Some("C".into());
+        assert_eq!(
+            collated.unsupported_reason(),
+            Some("a column with a non-default collation")
+        );
+        // Storage parameters other than pgvector's (which a schema
+        // declares as `m:`, `ef_construction:` and `lists:`).
+        for option in ["fillfactor=70", "fastupdate=off", "deduplicate_items=off"] {
+            let mut stored = index("ff", &["a"]);
+            stored.options = vec!["m=16".into(), option.into()];
+            assert_eq!(
+                stored.unsupported_reason(),
+                Some("storage parameters other than `m`, `ef_construction` and `lists`"),
+                "{option}"
+            );
+        }
+        let mut vector = index("hnsw", &["a"]);
+        vector.options = vec![
+            "m=16".into(),
+            "ef_construction=64".into(),
+            "lists=10".into(),
+        ];
+        assert_eq!(vector.unsupported_reason(), None);
+
+        let mut db = extras_fixture();
+        db.tables[0].columns.push(ColumnInfo {
+            name: "tenant_id".into(),
+            db_type: "int4".into(),
+            ..Default::default()
+        });
+        db.tables[0].indexes = vec![expression, index("metrics_tenant", &["tenant_id"])];
+        let out = generate_prax_schema(&db);
+        assert!(
+            out.contains("// index \"expr\" has a key that is an expression"),
+            "{out}"
+        );
+        assert_eq!(out.matches("@@index([tenantId])").count(), 1, "{out}");
+    }
+
     #[test]
     fn test_generate_with_empty_extras_is_identical() {
         let db = extras_fixture();
@@ -1624,8 +2025,18 @@ mod tests {
     #[test]
     fn test_camel_case() {
         assert_eq!(camel_case("user_profile"), "userProfile");
-        assert_eq!(camel_case("ID"), "iD");
         assert_eq!(camel_case("created_at"), "createdAt");
+        assert_eq!(camel_case("createdAt"), "createdAt");
+        // A leading run of capitals (an acronym) is lowercased: all of it
+        // when the name is all capitals or a digit follows, else all but
+        // the capital that starts the next word.
+        assert_eq!(camel_case("ID"), "id");
+        assert_eq!(camel_case("URL"), "url");
+        assert_eq!(camel_case("HTTPCode"), "httpCode");
+        assert_eq!(camel_case("HTTP2Code"), "http2Code");
+        assert_eq!(camel_case("HTTP_code"), "httpCode");
+        assert_eq!(camel_case("UserID"), "userID");
+        assert_eq!(camel_case("Users"), "users");
     }
 
     #[test]
@@ -1653,6 +2064,73 @@ mod tests {
         assert_eq!(
             normalize_postgres_type("uuid", None, None, None),
             NormalizedType::Uuid
+        );
+    }
+
+    /// A user-defined Postgres type (enum, domain, composite) keeps the
+    /// case Postgres stores it in: `"Role"` and `role` are different types,
+    /// and introspected enums are matched by their exact name.
+    #[test]
+    fn test_normalize_postgres_type_keeps_user_defined_case() {
+        assert_eq!(
+            normalize_type(DatabaseType::PostgreSQL, "Role", None, None, None),
+            NormalizedType::Unknown("Role".to_string())
+        );
+        assert_eq!(
+            normalize_type(DatabaseType::PostgreSQL, "role", None, None, None),
+            NormalizedType::Unknown("role".to_string())
+        );
+        assert_eq!(
+            normalize_type(DatabaseType::PostgreSQL, "Role[]", None, None, None),
+            NormalizedType::Array(Box::new(NormalizedType::Unknown("Role".to_string())))
+        );
+        // Built-in names still match case-insensitively.
+        assert_eq!(
+            normalize_type(DatabaseType::PostgreSQL, "INT4", None, None, None),
+            NormalizedType::Int
+        );
+    }
+
+    /// PostgreSQL reports an array column as `data_type = "ARRAY"` with the
+    /// array type's udt name, the element's name prefixed by `_` (`_int4`,
+    /// `_Role`): it normalizes to an array of the element, user-defined
+    /// element names keeping their case. A user-defined type whose own name
+    /// starts with `_` is not an array.
+    #[test]
+    fn test_postgres_array_udt_names_normalize_to_arrays() {
+        let normalize = |data_type: &str, udt: &str| {
+            normalize_type(
+                DatabaseType::PostgreSQL,
+                &postgres_column_type(data_type, udt),
+                None,
+                None,
+                None,
+            )
+        };
+        assert_eq!(
+            normalize("ARRAY", "_int4"),
+            NormalizedType::Array(Box::new(NormalizedType::Int))
+        );
+        assert_eq!(
+            normalize("ARRAY", "_text"),
+            NormalizedType::Array(Box::new(NormalizedType::Text))
+        );
+        assert_eq!(
+            normalize("ARRAY", "_Role"),
+            NormalizedType::Array(Box::new(NormalizedType::Unknown("Role".to_string())))
+        );
+        assert_eq!(
+            normalize("ARRAY", "__status"),
+            NormalizedType::Array(Box::new(NormalizedType::Unknown("_status".to_string())))
+        );
+        assert_eq!(
+            normalize("USER-DEFINED", "_status"),
+            NormalizedType::Unknown("_status".to_string())
+        );
+        assert_eq!(normalize("integer", "int4"), NormalizedType::Int);
+        assert_eq!(
+            NormalizedType::Array(Box::new(NormalizedType::Int)).to_prax_type(),
+            "Int[]"
         );
     }
 
@@ -1871,6 +2349,35 @@ mod tests {
         assert_eq!(simplify_default("true"), "true");
     }
 
+    /// A view is written as the schema declares one: `view` (with
+    /// `@@materialized`), mapped fields, `@@map` and `@@sql`.
+    #[test]
+    fn test_generate_view_is_a_schema_view() {
+        let view = ViewInfo {
+            name: "order_totals".into(),
+            definition: Some("SELECT \"total_cents\" FROM orders".into()),
+            is_materialized: true,
+            columns: vec![ColumnInfo {
+                name: "total_cents".into(),
+                normalized_type: NormalizedType::Int,
+                nullable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let out = generate_view(&view);
+        assert!(!out.contains("materializedView"), "{out}");
+        for expected in [
+            "view OrderTotals {",
+            "totalCents Int? @map(\"total_cents\")",
+            "@@map(\"order_totals\")",
+            "@@materialized",
+            "@@sql(\"SELECT \\\"total_cents\\\" FROM orders\")",
+        ] {
+            assert!(out.contains(expected), "{expected}:\n{out}");
+        }
+    }
+
     #[test]
     fn test_queries_tables() {
         let pg = queries::tables_query(DatabaseType::PostgreSQL, Some("public"));
@@ -1882,6 +2389,27 @@ mod tests {
 
         let sqlite = queries::tables_query(DatabaseType::SQLite, None);
         assert!(sqlite.contains("sqlite_master"));
+    }
+
+    /// PostgreSQL's tables, views and enums leave out what an extension
+    /// created (`pg_depend` `deptype = 'e'`).
+    #[test]
+    fn postgres_queries_leave_out_extension_members() {
+        let member = "ext_member.deptype = 'e'";
+        let tables = queries::tables_query(DatabaseType::PostgreSQL, Some("app"));
+        assert!(
+            tables.contains(member) && tables.contains("'pg_class'"),
+            "{tables}"
+        );
+        let enums = queries::enums_query(Some("app"));
+        assert!(
+            enums.contains(member) && enums.contains("'pg_type'"),
+            "{enums}"
+        );
+        let views = queries::views_query(DatabaseType::PostgreSQL, Some("app"));
+        assert_eq!(views.matches(member).count(), 2, "{views}");
+        // The others have no extensions.
+        assert!(!queries::tables_query(DatabaseType::MySQL, None).contains(member));
     }
 
     #[test]

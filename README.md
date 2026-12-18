@@ -334,13 +334,17 @@ prax generate
 # Create a migration
 prax migrate dev --name add_users_table
 
-# Apply migrations
+# Apply migrations (PostgreSQL; PRAX_MIGRATE_LOCK_TIMEOUT_MS and
+# PRAX_MIGRATE_LOCK_RETRIES override [migrate].lock_timeout_ms / lock_retries)
 prax migrate deploy
 
-# Reset database
+# Accept an applied migration whose file changed
+prax migrate resolve <id> --checksum --reason "reformatted"
+
+# Drop and recreate [migrate].schema (the event log's schema), then redeploy
 prax migrate reset
 
-# Introspect existing database
+# Introspect existing database into prax/schema.prax (--force to replace it)
 prax db pull
 ```
 

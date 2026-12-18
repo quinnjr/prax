@@ -54,8 +54,8 @@ const modelAttrs = `model User {
     // Composite primary key
     @@id([tenantId, id])
 
-    // Full-text search index (PostgreSQL)
-    @@index([name, bio], type: GIN)
+    // Trigram index for LIKE/ILIKE search (PostgreSQL, needs the pg_trgm extension)
+    @@index([role], type: Gin, ops: gin_trgm_ops)
 }`;
 
 // Relation Attributes
@@ -369,8 +369,11 @@ const dbSpecific = `model Document {
     inet        String   @db.Inet            // INET type
     cidr        String   @db.Cidr            // CIDR type
     macaddr     String   @db.MacAddr         // MACADDR type
+    doc         Json     @db.Json            // JSON (not JSONB)
+    at          DateTime @db.Timetz(3)       // TIME(3) WITH TIME ZONE
+    tags        String[]                     // TEXT[]
 
-    // MySQL types
+    // MySQL types (an error on PostgreSQL)
     tinyText    String   @db.TinyText
     mediumText  String   @db.MediumText
     longText    String   @db.LongText
@@ -418,34 +421,49 @@ const docAttrs = `model User {
 }`;
 
 // Index Types
-const indexTypes = `model SearchDocument {
-    id       Int    @id @auto
-    title    String
-    content  String
-    tags     String[]
-    location Json
+const indexTypes = `datasource db {
+    provider   = "postgresql"
+    extensions = [pg_trgm]
+}
+
+model SearchDocument {
+    id        Int      @id @auto
+    title     String
+    slug      String
+    body      String
+    tags      String[]
+    meta      Json
+    email     String?
+    active    Boolean
+    createdAt DateTime
 
     // B-Tree index (default)
     @@index([title])
 
     // Hash index (equality only)
-    @@index([id], type: Hash)
+    @@index([slug], type: Hash)
 
-    // GIN index (arrays, JSONB, full-text)
-    @@index([tags], type: GIN)
-    @@index([content], type: GIN)  // Full-text search
+    // GIN index: arrays and JSONB (their default operator classes)
+    @@index([tags], type: Gin)
+    @@index([meta], type: Gin)
 
-    // GiST index (geometric, full-text)
-    @@index([location], type: GiST)
+    // GIN with an operator class: smaller JSONB index for @> only
+    @@index([meta], type: Gin, ops: jsonb_path_ops, map: "doc_meta_path")
 
-    // BRIN index (large sorted tables)
-    @@index([createdAt], type: BRIN)
+    // GIN on text needs an operator class, e.g. pg_trgm's for LIKE/ILIKE
+    @@index([body], type: Gin, ops: gin_trgm_ops)
 
-    // Partial index with condition
-    @@index([email], where: "active = true")
+    // BRIN index (large tables in insertion order)
+    @@index([createdAt], type: Brin)
 
-    // Unique index with nulls handling
-    @@unique([email], nulls: NotDistinct)
+    // Partial index: only rows matching the predicate (SQL)
+    @@index([title], where: "active = true", map: "doc_active_title")
+
+    // Partial unique: unique among active rows only
+    @@unique([slug], where: "active", map: "doc_active_slug")
+
+    // Unique where NULLs compare equal (PostgreSQL 15+)
+    @@unique([email, slug], nulls: NotDistinct)
 }`;
 
 // TimescaleDB
@@ -509,7 +527,7 @@ model Document {
     id        Int          @id @auto
     title     String
     content   String
-    embedding Vector(1536)  // OpenAI embedding dimension
+    embedding Vector @dim(1536)  // OpenAI embedding dimension
 
     // HNSW index - best recall, recommended for most use cases
     @@index([embedding], type: Hnsw, ops: Cosine)
@@ -517,7 +535,7 @@ model Document {
 
 model ImageSearch {
     id       Int        @id @auto
-    features Vector(512)
+    features Vector @dim(512)
 
     // IVFFlat index - faster builds for large datasets
     @@index([features], type: IvfFlat, ops: L2, lists: 100)
@@ -525,7 +543,7 @@ model ImageSearch {
 
 model AdvancedSearch {
     id        Int          @id @auto
-    embedding Vector(768)
+    embedding Vector @dim(768)
 
     // HNSW with custom parameters
     @@index([embedding], type: Hnsw, ops: Cosine, m: 32, ef_construction: 128)
@@ -544,10 +562,12 @@ model AdvancedSearch {
 // Index types reference table
 const indexTypesTable = [
   { type: 'BTree', use: 'Default, range queries, sorting', pg: '✅', mysql: '✅', sqlite: '✅' },
-  { type: 'Hash', use: 'Equality comparisons only', pg: '✅', mysql: '✅', sqlite: '❌' },
-  { type: 'GIN', use: 'Arrays, JSONB, full-text', pg: '✅', mysql: '❌', sqlite: '❌' },
-  { type: 'GiST', use: 'Geometric, full-text, ranges', pg: '✅', mysql: '❌', sqlite: '❌' },
-  { type: 'BRIN', use: 'Large sorted tables', pg: '✅', mysql: '❌', sqlite: '❌' },
+  { type: 'Hash', use: 'Equality comparisons only', pg: '✅', mysql: '❌', sqlite: '❌' },
+  { type: 'Gin', use: 'Arrays, JSONB, tsvector, trigram text (ops: gin_trgm_ops)', pg: '✅', mysql: '❌', sqlite: '❌' },
+  { type: 'Gist', use: 'tsvector, trigram text (ops: gist_trgm_ops, pg_trgm), scalars with btree_gist, ranges and geometry (needs a GiST operator class for the type)', pg: '✅', mysql: '❌', sqlite: '❌' },
+  { type: 'SpGist', use: 'Partitioned search trees: text prefixes, inet, points, ranges', pg: '✅', mysql: '❌', sqlite: '❌' },
+  { type: 'Brin', use: 'Large tables in insertion order', pg: '✅', mysql: '❌', sqlite: '❌' },
+  { type: 'FullText', use: 'MySQL full-text search', pg: '❌', mysql: '✅', sqlite: '❌' },
   { type: 'Hnsw', use: 'Vector similarity (best recall)', pg: '✅*', mysql: '❌', sqlite: '❌' },
   { type: 'IvfFlat', use: 'Vector similarity (fast build)', pg: '✅*', mysql: '❌', sqlite: '❌' },
 ];
@@ -1190,7 +1210,11 @@ const vectorOpsTable = [
               <li><code>&#64;db.Xml</code> - XML type</li>
               <li><code>&#64;db.Inet</code> - IP address</li>
               <li><code>&#64;db.Cidr</code> - Network address</li>
-              <li><code>&#64;db.MacAddr</code> - MAC address</li>
+              <li><code>&#64;db.MacAddr</code> / <code>&#64;db.MacAddr8</code> - MAC address</li>
+              <li><code>&#64;db.Json</code> - JSON (text); <code>&#64;db.JsonB</code> is binary</li>
+              <li><code>&#64;db.Time(p)</code> / <code>&#64;db.Timetz(p)</code> - Time without / with time zone</li>
+              <li><code>&#64;db.Money</code>, <code>&#64;db.TsVector</code>, <code>&#64;db.Bit(n)</code></li>
+              <li><code>&#64;db.Citext</code> - Case-insensitive text (needs the <code>citext</code> extension)</li>
               <li><code>&#64;db.Decimal(p, s)</code> - Precise decimal</li>
             </ul>
           </div>
@@ -1208,6 +1232,15 @@ const vectorOpsTable = [
             </ul>
           </div>
         </div>
+
+        <p class="text-muted mb-4">
+          <code>prax migrate dev</code> generates every PostgreSQL type above natively, and scalar
+          lists (<code>String[]</code>, <code>Int[]</code>, enum lists) as arrays. A type the target
+          database does not have (a MySQL type on PostgreSQL, an unknown <code>&#64;db</code> name)
+          is an error naming the field, and no migration is written. A column of a type prax cannot
+          create (<code>interval</code>, <code>point</code>, ...) is left as it is; declare it with
+          its native type (<code>String &#64;db.Interval</code>) to say so.
+        </p>
 
         <CodeBlock code={dbSpecific} lang="prax" filename="prax/schema.prax" />
       </section>
@@ -1278,6 +1311,63 @@ const vectorOpsTable = [
         </div>
 
         <p class="text-sm text-muted mb-4">* Requires pgvector extension</p>
+
+        <p class="text-muted mb-4">
+          Options of <code>@@index</code> (and <code>@@unique</code>), names case-insensitive:
+          <code>type:</code> the method above; <code>ops:</code> the operator class: one for every
+          column, or a list of one per column (<code>ops: [int4_ops, gin_trgm_ops]</code> on
+          <code>[tenantId, title]</code>, with the <code>btree_gin</code> extension), each a pgvector
+          distance for <code>Hnsw</code>/<code>IvfFlat</code> or any operator class name such as
+          <code>jsonb_path_ops</code> (a well-known one on a column of another type, such as
+          <code>gin_trgm_ops</code> on an <code>Int</code>, is an error naming the column);
+          <code>where:</code> a partial index's
+          predicate, in SQL; <code>nulls: NotDistinct</code> (<code>@@unique</code> only);
+          <code>m:</code>, <code>ef_construction:</code> and <code>lists:</code> for vector
+          indexes; <code>map:</code> the index name (a new <code>map:</code> on an otherwise unchanged
+          index, or <code>@unique(map:)</code>, renames it: <code>ALTER INDEX ... RENAME TO</code>, or
+          <code>RENAME CONSTRAINT</code> for a UNIQUE constraint, undone by the rollback; a name it
+          frees can be taken by another index in the same migration). <code>prax migrate dev</code> compares them
+          with the database (predicates in PostgreSQL's own form) and recreates an index whose
+          method, operator class, predicate or parameters changed, reversibly (a UNIQUE
+          constraint is dropped, and restored by the rollback, as a constraint; one a foreign
+          key references is not recreated: <code>dev</code> stops, naming the foreign key).
+          Removing an <code>@@index</code>, <code>@@unique</code> or <code>@unique</code> drops it
+          without <code>--allow-destructive</code> (an index holds no data), and the rollback
+          recreates it from the database's definition. An index the database has that a schema
+          cannot declare (a key that is an expression such as <code>lower(name)</code>,
+          <code>INCLUDE</code> columns, a <code>DESC</code> or <code>NULLS FIRST</code> column, a
+          column with a collation other than its own such as <code>COLLATE "C"</code>, storage
+          parameters other than pgvector's such as <code>fillfactor</code> or
+          <code>fastupdate</code>, a method prax does not know) is never compared: <code>dev</code> leaves it as it is and
+          warns, naming it; a schema index of the same name is taken to be it. <code>prax db
+          pull</code> leaves such an index out with a comment, except a unique one a foreign key
+          references: that one is written as <code>@@unique([columns], map: "its name")</code>,
+          with a comment, so the pulled relation references a unique key. Two
+          indexes on the same columns are two indexes, each with a name of its own: two
+          declarations whose names clash (<code>@@index([name])</code> and
+          <code>@@index([name], type: Gin, ops: gin_trgm_ops)</code> both derive
+          <code>idx_&lt;Model&gt;_name</code>; likewise <code>@@unique</code>, <code>@unique</code>
+          and explicit names) are a schema error (exit code 3) from <code>prax migrate dev</code>,
+          <code>prax migrate diff</code> and <code>prax validate</code> naming both, and nothing is
+          written: give one of them its own name with <code>map:</code>. On PostgreSQL, index,
+          UNIQUE constraint, primary key (<code>&lt;table&gt;_pkey</code>), table, view and
+          sequence (a serial column's <code>&lt;table&gt;_&lt;column&gt;_seq</code>) names share
+          one namespace per database schema, so names are checked across all models, and as
+          PostgreSQL keeps them: cut to 63 bytes (two long names that differ only after the 63rd
+          byte clash). The same checks catch every other clash prax can know, each listed: on
+          PostgreSQL tables, views, materialized views, sequences and composite types share the
+          relation namespace, and enums, composite types and each table's and view's row type the
+          type namespace (an enum <code>&#64;&#64;map</code>ped to a table's name is an error); on
+          every SQL database a table and a view cannot share a name, nor two columns of a table
+          (two fields <code>&#64;map</code>ped to one column). The project's database
+          (<code>prax.toml</code>'s <code>provider</code>) decides whose rules apply: MySQL and SQL
+          Server name indexes per table, and SQLite has no primary key name of its own. A pgvector
+          parameter left out is
+          pgvector's default (<code>m: 16</code>, <code>ef_construction: 64</code>,
+          <code>lists: 100</code>). Only PostgreSQL
+          honours them (MySQL: <code>type: FullText</code>); an option the database cannot honour
+          is an error naming the model and the index.
+        </p>
 
         <CodeBlock code={indexTypes} lang="prax" filename="prax/schema.prax" />
       </section>
