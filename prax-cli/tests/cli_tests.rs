@@ -6009,6 +6009,72 @@ model Thing {
         p.teardown().await;
     }
 
+    /// Whether view `name` exists in the project schema.
+    async fn view_exists(p: &Project, name: &str) -> bool {
+        p.client()
+            .await
+            .query_one(
+                "SELECT count(*) FROM pg_views WHERE schemaname = $1 AND viewname = $2",
+                &[&p.schema, &name],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+            == 1
+    }
+
+    /// `b_view` reads `a_view` but is declared first: `dev` creates
+    /// `a_view` first, and dropping both (with the column `a_view` reads)
+    /// drops `b_view` first, then `a_view`, then the column.
+    #[tokio::test]
+    async fn views_are_created_and_dropped_in_dependency_order() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let item = |col: &str| format!("model Item {{\n  id Int @id @auto\n{col}}}\n");
+        let views = "view BView {\n  id Int @unique\n\n  @@map(\"b_view\")\n  \
+                     @@sql(\"SELECT id FROM a_view WHERE id > 1\")\n}\n\n\
+                     view AView {\n  id Int @unique\n  label String\n\n  @@map(\"a_view\")\n  \
+                     @@sql(\"SELECT id, label FROM \\\"Item\\\"\")\n}\n";
+        p.schema_file(&format!("{}\n{views}", item("  label String\n")));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        assert!(view_exists(&p, "a_view").await && view_exists(&p, "b_view").await);
+        let up = latest_up(&p);
+        assert!(
+            up.find("VIEW \"a_view\"").unwrap() < up.find("VIEW \"b_view\"").unwrap(),
+            "{up}"
+        );
+        let down = fs::read_to_string(p.migration_dirs().last().unwrap().join("down.sql")).unwrap();
+        assert!(
+            down.find("VIEW IF EXISTS \"b_view\"").unwrap()
+                < down.find("VIEW IF EXISTS \"a_view\"").unwrap(),
+            "{down}"
+        );
+        dev_no_op(&p);
+
+        p.schema_file(&item(""));
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "drop_views",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        let up = latest_up(&p);
+        assert!(
+            up.find("VIEW IF EXISTS \"b_view\"").unwrap()
+                < up.find("VIEW IF EXISTS \"a_view\"").unwrap(),
+            "{up}"
+        );
+        assert!(!view_exists(&p, "a_view").await && !view_exists(&p, "b_view").await);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// The documented enum with mapped values and a default naming one:
     /// `dev` on an empty database creates the type with the mapped values
     /// (the default is one of them), and the next `dev` is a no-op.

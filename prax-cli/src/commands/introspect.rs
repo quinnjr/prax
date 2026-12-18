@@ -1387,6 +1387,29 @@ pub mod postgres {
                         columns: Vec::new(),
                     });
                 }
+
+                // A view prax created records its SQL as written in its
+                // comment: that is its definition (PostgreSQL's own is
+                // reformatted, so it would never match the schema's).
+                let record_rows = client
+                    .query(
+                        "SELECT c.relname::text, obj_description(c.oid, 'pg_class') \
+                         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                         WHERE n.nspname = $1 AND c.relkind IN ('v', 'm') \
+                         AND obj_description(c.oid, 'pg_class') IS NOT NULL",
+                        &[&schema_name],
+                    )
+                    .await
+                    .map_err(|e| db_err("view comments", e))?;
+                for row in record_rows {
+                    let name: String = row.get(0);
+                    let comment: String = row.get(1);
+                    if let Some(sql) = prax_migrate::sql::parse_view_record(&comment)
+                        && let Some(view) = db_schema.views.iter_mut().find(|v| v.name == name)
+                    {
+                        view.definition = Some(sql.to_string());
+                    }
+                }
             }
 
             Ok(db_schema)

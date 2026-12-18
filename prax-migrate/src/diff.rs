@@ -2647,48 +2647,63 @@ impl SchemaDiffer {
                         !target_aggregates.contains(name)
                             && !timescale_catalog.is_some_and(|c| c.aggregates.contains_key(name))
                     })
-                    .map(|v| (v.name(), v))
+                    .map(|v| (v.view_name(), v))
                     .collect()
             })
             .unwrap_or_default();
 
+        // Views are matched by their database name.
         let target_views: HashMap<&str, &View> = target
             .views
             .values()
             .filter(|v| !v.declares_timescale())
-            .map(|v| (v.name(), v))
+            .map(|v| (v.view_name(), v))
             .collect();
 
         // The target's views in the schema's order.
         let ordered_target_views: Vec<&View> = target
             .views
             .values()
-            .filter(|v| target_views.contains_key(v.name()))
+            .filter(|v| target_views.contains_key(v.view_name()))
             .collect();
 
         // Find views to create
         for view in &ordered_target_views {
-            if !source_views.contains_key(view.name())
+            if !source_views.contains_key(view.view_name())
                 && let Some(view_diff) = view_to_diff(view, target)
             {
                 result.create_views.push(view_diff);
             }
         }
 
-        // Find views to drop, by name.
-        let mut dropped: Vec<&str> = source_views
-            .keys()
-            .filter(|name| !target_views.contains_key(*name))
-            .copied()
+        // Find views to drop, by their database name: a view before the
+        // ones it reads (reverse dependency order), ties by name.
+        let mut dropped: Vec<&View> = source_views
+            .iter()
+            .filter(|(name, _)| !target_views.contains_key(*name))
+            .map(|(_, v)| *v)
             .collect();
-        dropped.sort_unstable();
+        dropped.sort_unstable_by(|a, b| a.view_name().cmp(b.view_name()));
+        let named: Vec<(&str, &str)> = dropped
+            .iter()
+            .map(|v| {
+                let sql = self
+                    .source
+                    .as_ref()
+                    .and_then(|s| v.resolved_sql(s))
+                    .unwrap_or_default();
+                (v.view_name(), sql)
+            })
+            .collect();
+        let mut order = crate::sql::view_dependency_order(&named);
+        order.reverse();
         result
             .drop_views
-            .extend(dropped.into_iter().map(str::to_string));
+            .extend(order.into_iter().map(|i| named[i].0.to_string()));
 
         // Find views to alter (if SQL changed)
         for target_view in &ordered_target_views {
-            if let Some(source_view) = source_views.get(target_view.name()) {
+            if let Some(source_view) = source_views.get(target_view.view_name()) {
                 // Views are altered by dropping and recreating
                 let source_sql = self
                     .source
@@ -2696,8 +2711,10 @@ impl SchemaDiffer {
                     .and_then(|s| source_view.resolved_sql(s));
                 let target_sql = target_view.resolved_sql(target);
 
-                // Check if SQL or materialized status changed
-                let sql_changed = source_sql != target_sql;
+                // Check if SQL (whitespace aside) or materialized status
+                // changed
+                let sql_changed = source_sql.map(crate::timescale::normalize_sql)
+                    != target_sql.map(crate::timescale::normalize_sql);
                 let materialized_changed =
                     source_view.is_materialized() != target_view.is_materialized();
 
@@ -2707,6 +2724,27 @@ impl SchemaDiffer {
                     result.alter_views.push(view_diff);
                 }
             }
+        }
+        // An altered view is dropped (with `CASCADE`) and recreated, so
+        // every kept view reading it, directly or not, is recreated too.
+        loop {
+            let dependant = ordered_target_views.iter().find(|v| {
+                source_views.contains_key(v.view_name())
+                    && !result
+                        .alter_views
+                        .iter()
+                        .any(|a| a.view_name == v.view_name())
+                    && v.resolved_sql(target).is_some_and(|sql| {
+                        result
+                            .alter_views
+                            .iter()
+                            .any(|a| crate::sql::sql_references(sql, &a.view_name))
+                    })
+            });
+            let Some(view_diff) = dependant.and_then(|v| view_to_diff(v, target)) else {
+                break;
+            };
+            result.alter_views.push(view_diff);
         }
 
         // Diff procedures
@@ -6665,6 +6703,71 @@ mod tests {
             view.sql_query
         );
         assert_eq!(view.fields.len(), 2);
+    }
+
+    /// Views are matched by database name (a source read from the
+    /// database names them so), their SQL compared whitespace aside;
+    /// dropped ones are listed before the ones they read, and a kept view
+    /// reading an altered one is recreated with it.
+    #[test]
+    fn test_views_by_database_name_in_dependency_order() {
+        let view = |name: &str, map: &str, sql: &str| {
+            format!(
+                "view {name} {{\n  id Int @unique\n  @@map(\"{map}\")\n  @@sql(\"{sql}\")\n}}\n"
+            )
+        };
+        let source = prax_schema::parse_schema(&format!(
+            "{}{}{}{}{}",
+            view("a_view", "a_view", "SELECT id FROM t"),
+            view("b_view", "b_view", "SELECT id FROM a_view"),
+            view("kept", "kept", "SELECT  id\n FROM t"),
+            view("reads_kept", "reads_kept", "SELECT id FROM kept"),
+            view("changed", "changed", "SELECT id FROM t"),
+        ))
+        .unwrap();
+        let target = prax_schema::parse_schema(&format!(
+            "{}{}{}",
+            view("Kept", "kept", "SELECT id FROM t"),
+            view("ReadsChanged", "reads_kept", "SELECT id FROM kept"),
+            view("Changed", "changed", "SELECT id FROM t WHERE id > 1"),
+        ))
+        .unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.create_views.is_empty(), "{:?}", diff.create_views);
+        assert_eq!(diff.drop_views, ["b_view", "a_view"]);
+        let altered: Vec<&str> = diff
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        assert_eq!(altered, ["changed"]);
+
+        // A kept view reading an altered one is recreated too.
+        let source = prax_schema::parse_schema(&format!(
+            "{}{}",
+            view("base", "base", "SELECT id FROM t"),
+            view("top", "top", "SELECT id FROM base"),
+        ))
+        .unwrap();
+        let target = prax_schema::parse_schema(&format!(
+            "{}{}",
+            view("Top", "top", "SELECT id FROM base"),
+            view("Base", "base", "SELECT id FROM t WHERE id > 0"),
+        ))
+        .unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        let altered: Vec<&str> = diff
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.as_str())
+            .collect();
+        assert_eq!(altered, ["base", "top"]);
     }
 
     #[test]

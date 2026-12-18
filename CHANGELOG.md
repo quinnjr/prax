@@ -646,6 +646,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   views before the tables and columns they read; tables before the new
   ones are created and dropped indexes before new ones (a name either
   frees can be taken); extensions last.
+- **migrate/cli**: views are created in dependency order (a view after the
+  views its SQL reads, else in schema order) and dropped in reverse, and a
+  kept view reading an altered one is recreated with it (the altered
+  view's drop takes it along). `migrate dev` reads the database's views:
+  a view the schema declares unchanged is left alone (it was recreated on
+  every run, so `dev` never reported "No changes"), one it no longer
+  declares is dropped (held back as destructive without
+  `--allow-destructive`), and views are matched by their database name
+  (`@@map`), their SQL compared whitespace aside. A PostgreSQL view prax
+  creates records its SQL as written in its `COMMENT` (`prax:view:v1`),
+  which `dev` and `db pull` read as its definition.
 - **cli**: `prax db pull` writes a table without a primary key commented
   out, with a warning, and lists it under the tables commented out (a
   model needs an `@id`; the pulled model had none, so `validate` and `dev`

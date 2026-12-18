@@ -1944,11 +1944,14 @@ async fn introspect_source_schema(
     {
         Ok((db_schema, catalog)) => {
             let introspection = dev_introspection_config(config);
-            let result = if is_postgres_provider(&config.database.provider) {
+            let mut result = if is_postgres_provider(&config.database.provider) {
                 postgres_schema_from_database(&db_schema, introspection)?
             } else {
                 schema_from_database(&db_schema, introspection)?
             };
+            if is_postgres_provider(&config.database.provider) {
+                add_database_views(&mut result.schema, &db_schema.views);
+            }
             for warning in &result.warnings {
                 output::warn(warning);
             }
@@ -1994,8 +1997,45 @@ fn dev_introspection_options(
         options.schema = mysql_database_from_url(database_url);
     } else if is_postgres_provider(&config.database.provider) {
         options.schema = Some(migrate_schema(config));
+        // The views, so a view the schema no longer declares is dropped
+        // and one it declares unchanged is left alone.
+        options.include_views = true;
+        options.include_materialized_views = true;
     }
     options
+}
+
+/// Add the database's `views` to `schema` (the diff source), by their
+/// database name, with their definition as `@@sql`: what prax recorded
+/// when it created the view (its SQL as written), else PostgreSQL's.
+fn add_database_views(
+    schema: &mut prax_schema::ast::Schema,
+    views: &[prax_query::introspection::ViewInfo],
+) {
+    use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Ident, Span, View};
+
+    let span = Span::new(0, 0);
+    for info in views {
+        let mut view = View::new(Ident::new(info.name.clone(), span), span);
+        if let Some(sql) = &info.definition {
+            view.attributes.push(Attribute::new(
+                Ident::new("sql", span),
+                vec![AttributeArg::positional(
+                    AttributeValue::String(sql.clone()),
+                    span,
+                )],
+                span,
+            ));
+        }
+        if info.is_materialized {
+            view.attributes.push(Attribute::new(
+                Ident::new("materialized", span),
+                vec![],
+                span,
+            ));
+        }
+        schema.add_view(view);
+    }
 }
 
 /// Which introspected tables `migrate dev` diffs against: everything but

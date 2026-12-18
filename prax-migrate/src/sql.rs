@@ -251,6 +251,146 @@ fn rename_steps<'a>(
     stmts
 }
 
+/// Marker on the first line of a view's definition record: the
+/// `COMMENT` a PostgreSQL view prax creates carries its SQL as written.
+pub const VIEW_RECORD_MARKER: &str = "prax:view:v1";
+
+/// The `COMMENT ON VIEW` text recording a view's SQL as written.
+#[must_use]
+pub fn view_record(sql: &str) -> String {
+    format!("{VIEW_RECORD_MARKER}\n{sql}")
+}
+
+/// The SQL a view comment records, if it carries [`VIEW_RECORD_MARKER`].
+#[must_use]
+pub fn parse_view_record(comment: &str) -> Option<&str> {
+    comment
+        .strip_prefix(VIEW_RECORD_MARKER)
+        .and_then(|rest| rest.strip_prefix('\n'))
+}
+
+/// Whether `sql` names relation `name` as an identifier: quoted
+/// (`"a_view"`, exact) or bare (`a_view`, folded to lower case, as
+/// PostgreSQL does), qualified or not. String literals, dollar-quoted
+/// strings and comments are skipped.
+pub(crate) fn sql_references(sql: &str, name: &str) -> bool {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            // A string literal; '' is a quote inside it.
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c == '-' && chars.get(i + 1) == Some(&'-') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            i += 2;
+            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            i += 2;
+        } else if c == '$' {
+            // A dollar-quoted string: `$tag$ ... $tag$`.
+            let mut j = i + 1;
+            while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            if chars.get(j) == Some(&'$') {
+                let tag: String = chars[i..=j].iter().collect();
+                let rest: String = chars[j + 1..].iter().collect();
+                match rest.find(&tag) {
+                    Some(end) => {
+                        i = j + 1 + rest[..end].chars().count() + tag.chars().count();
+                    }
+                    None => {
+                        i = chars.len();
+                    }
+                }
+            } else {
+                i = j;
+            }
+        } else if c == '"' {
+            let mut ident = String::new();
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '"' {
+                    if chars.get(i + 1) == Some(&'"') {
+                        ident.push('"');
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
+                ident.push(chars[i]);
+                i += 1;
+            }
+            i += 1;
+            if ident == name {
+                return true;
+            }
+        } else if c.is_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+            {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word.to_lowercase() == name {
+                return true;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// The indexes of `views` — `(name, SQL)` — in dependency order: a view
+/// after every other one of `views` its SQL names, ties (and cycles) in
+/// the given order.
+pub(crate) fn view_dependency_order(views: &[(&str, &str)]) -> Vec<usize> {
+    let depends: Vec<Vec<usize>> = views
+        .iter()
+        .enumerate()
+        .map(|(i, (_, sql))| {
+            views
+                .iter()
+                .enumerate()
+                .filter(|(j, (name, _))| *j != i && sql_references(sql, name))
+                .map(|(j, _)| j)
+                .collect()
+        })
+        .collect();
+    let mut placed = vec![false; views.len()];
+    let mut order = Vec::with_capacity(views.len());
+    while order.len() < views.len() {
+        let ready = (0..views.len())
+            .find(|&i| !placed[i] && depends[i].iter().all(|&d| placed[d]))
+            // A cycle: the first left, in the given order.
+            .or_else(|| (0..views.len()).find(|&i| !placed[i]));
+        let Some(i) = ready else {
+            break;
+        };
+        placed[i] = true;
+        order.push(i);
+    }
+    order
+}
+
 /// An enum label as a SQL string literal (`'it''s'`).
 fn enum_label(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
@@ -342,7 +482,19 @@ impl PostgresSqlGenerator {
             down.irreversible(&stmt);
             up.push(stmt);
         }
-        for view in &diff.alter_views {
+        // The views created and recreated, in dependency order: a view
+        // after the ones it reads. Dropped in reverse.
+        let new_views: Vec<&ViewDiff> = diff.create_views.iter().chain(&diff.alter_views).collect();
+        let named: Vec<(&str, &str)> = new_views
+            .iter()
+            .map(|v| (v.view_name.as_str(), v.sql_query.as_str()))
+            .collect();
+        let view_order = view_dependency_order(&named);
+        for &i in view_order.iter().rev() {
+            let view = new_views[i];
+            if i < diff.create_views.len() {
+                continue;
+            }
             let drop = self.drop_view(&view.view_name, view.is_materialized);
             down.irreversible(&drop);
             up.push(drop);
@@ -492,12 +644,12 @@ impl PostgresSqlGenerator {
         // Create views (after tables they depend on), and the new form of
         // altered views (their old one was dropped before the tables
         // changed).
-        for view in &diff.create_views {
+        for &i in &view_order {
+            let view = new_views[i];
             up.push(self.create_view(view));
-            down.undo(self.drop_view_restrict(&view.view_name, view.is_materialized));
-        }
-        for view in &diff.alter_views {
-            up.push(self.create_view(view));
+            if i < diff.create_views.len() {
+                down.undo(self.drop_view_restrict(&view.view_name, view.is_materialized));
+            }
         }
 
         // Procedure changes
@@ -1647,19 +1799,21 @@ END
         format!("DROP INDEX IF EXISTS \"{}\";", name)
     }
 
-    /// Generate CREATE VIEW statement.
+    /// Generate CREATE VIEW statement, followed by the `COMMENT` recording
+    /// its SQL as written (see [`view_record`]), which `migrate dev`
+    /// compares the schema's with.
     fn create_view(&self, view: &ViewDiff) -> String {
-        if view.is_materialized {
-            format!(
-                "CREATE MATERIALIZED VIEW \"{}\" AS\n{};",
-                view.view_name, view.sql_query
-            )
+        let (kind, create) = if view.is_materialized {
+            ("MATERIALIZED VIEW", "CREATE MATERIALIZED VIEW")
         } else {
-            format!(
-                "CREATE OR REPLACE VIEW \"{}\" AS\n{};",
-                view.view_name, view.sql_query
-            )
-        }
+            ("VIEW", "CREATE OR REPLACE VIEW")
+        };
+        format!(
+            "{create} \"{name}\" AS\n{sql};\n\nCOMMENT ON {kind} \"{name}\" IS {record};",
+            name = view.view_name,
+            sql = view.sql_query,
+            record = crate::timescale::quote_literal(&view_record(&view.sql_query)),
+        )
     }
 
     /// Generate DROP VIEW statement.
@@ -6182,6 +6336,76 @@ mod tests {
         };
 
         assert!(sql.warnings.is_empty());
+    }
+
+    #[test]
+    fn test_sql_references_finds_identifiers_only() {
+        assert!(sql_references("SELECT id FROM a_view", "a_view"));
+        assert!(sql_references("SELECT id FROM A_VIEW", "a_view"));
+        assert!(sql_references("SELECT id FROM s.\"a_view\" x", "a_view"));
+        assert!(sql_references("SELECT * FROM \"AView\"", "AView"));
+        assert!(!sql_references("SELECT * FROM AView", "AView"));
+        assert!(!sql_references(
+            "SELECT 'a_view' -- a_view\n/* a_view */",
+            "a_view"
+        ));
+        assert!(!sql_references("SELECT $x$ a_view $x$, $1", "a_view"));
+        assert!(!sql_references("SELECT id FROM a_view2", "a_view"));
+    }
+
+    #[test]
+    fn test_view_dependency_order_puts_a_view_after_what_it_reads() {
+        let views = [
+            ("c", "SELECT * FROM b"),
+            ("b", "SELECT * FROM a"),
+            ("x", "SELECT 1"),
+            ("a", "SELECT 1"),
+        ];
+        assert_eq!(view_dependency_order(&views), [2, 3, 1, 0]);
+        // A cycle falls back to the given order.
+        let cycle = [("p", "SELECT * FROM q"), ("q", "SELECT * FROM p")];
+        assert_eq!(view_dependency_order(&cycle), [0, 1]);
+    }
+
+    /// New and recreated views are created in dependency order and the
+    /// altered ones dropped in reverse; each records its SQL in a comment.
+    #[test]
+    fn test_postgres_views_follow_their_dependencies() {
+        let view = |name: &str, sql: &str| ViewDiff {
+            name: name.to_string(),
+            view_name: name.to_string(),
+            sql_query: sql.to_string(),
+            is_materialized: false,
+            refresh_interval: None,
+            fields: Vec::new(),
+        };
+        let mut diff = SchemaDiff::default();
+        diff.create_views
+            .push(view("b_view", "SELECT id FROM a_view"));
+        diff.alter_views
+            .push(view("c_view", "SELECT id FROM d_view"));
+        diff.alter_views.push(view("d_view", "SELECT id FROM t"));
+        diff.create_views
+            .push(view("a_view", "SELECT id FROM c_view"));
+        let sql = PostgresSqlGenerator.generate(&diff);
+        let at = |needle: &str| sql.up.find(needle).unwrap();
+        assert!(at("DROP VIEW IF EXISTS \"c_view\"") < at("DROP VIEW IF EXISTS \"d_view\""));
+        let creates = [
+            at("VIEW \"d_view\" AS"),
+            at("VIEW \"c_view\" AS"),
+            at("VIEW \"a_view\" AS"),
+            at("VIEW \"b_view\" AS"),
+        ];
+        assert!(creates.windows(2).all(|w| w[0] < w[1]), "{}", sql.up);
+        assert!(
+            sql.up
+                .contains("COMMENT ON VIEW \"b_view\" IS 'prax:view:v1\nSELECT id FROM a_view';")
+        );
+        assert_eq!(
+            parse_view_record(&view_record("SELECT 1")),
+            Some("SELECT 1")
+        );
+        assert_eq!(parse_view_record("hand written"), None);
     }
 
     /// What a drop depends on goes first: views before the tables and
