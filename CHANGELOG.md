@@ -26,6 +26,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty words around leading and doubled underscores (`_id` in camel case
   would be `Id`), which prax still drops.
 
+### Fixed
+
+- **cli**: a view reading a table's whole row (`row_to_json(a)`) counts as
+  reading every column of that table only, not of every relation it reads:
+  retyping a column of a table it joins (`b`) but does not read no longer
+  recreates it.
+
 ## [0.17.0] - 2026-12-18
 
 ### Breaking

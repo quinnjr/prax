@@ -7355,6 +7355,46 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A whole-row read counts for the relation whose row it is, not for
+    /// every relation the view reads: a view reading `row_to_json(a)`
+    /// joined with `b` is left alone when a column of `b` it does not read
+    /// is retyped, and recreated when a column of `a` is.
+    #[tokio::test]
+    async fn a_whole_row_read_reaches_only_its_relation() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |x: &str, score: &str| {
+            format!(
+                "model A {{\n  id Int @id @auto\n  x {x}\n\n  @@map(\"a\")\n}}\n\n\
+                 model B {{\n  id Int @id @auto\n  aId Int @map(\"a_id\")\n  score {score}\n\n  \
+                 @@map(\"b\")\n}}\n\n\
+                 view Joined {{\n  id Int @unique\n  j String\n\n  @@map(\"joined\")\n  \
+                 @@sql(\"SELECT a.id, row_to_json(a)::text AS j FROM a JOIN b ON b.a_id = a.id\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema("Int", "Int"));
+        dev_ok(&p, "init", false);
+        let oid = view_oid(&p, "joined").await;
+
+        p.schema_file(&schema("Int", "BigInt"));
+        dev_ok(&p, "score", false);
+        let up = latest_up(&p);
+        assert!(
+            up.contains("TYPE BIGINT") && !up.contains("\"joined\""),
+            "{up}"
+        );
+        assert_eq!(view_oid(&p, "joined").await, oid, "the view was recreated");
+        dev_no_op(&p);
+
+        p.schema_file(&schema("BigInt", "BigInt"));
+        dev_ok(&p, "x", false);
+        let up = latest_up(&p);
+        assert!(up.contains("VIEW \"joined\" AS"), "{up}");
+        assert_ne!(view_oid(&p, "joined").await, oid);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// Removing an enum value recreates the type: a declared view using it
     /// (its column's type, or a value in its SQL), materialized or not, is
     /// dropped before and recreated after (PostgreSQL refused the change
