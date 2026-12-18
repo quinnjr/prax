@@ -7873,7 +7873,7 @@ model Thing {
             .assert()
             .code(5)
             .stderr(predicate::str::contains(
-                "cannot fill materialized view \"m2\" again",
+                "cannot fill materialized view \"m2\"",
             ));
         assert_eq!(column_type(&p, "people", "age").await, "integer");
         c.batch_execute(&format!(
@@ -7893,6 +7893,77 @@ model Thing {
             one_text(&p, populated).await.as_deref(),
             Some("false,false")
         );
+        p.teardown().await;
+    }
+
+    /// Whether a recreated materialized view holds data is what each
+    /// database had, whatever its SQL ends with (its own `WITH NO DATA`, a
+    /// comment, a semicolon in a string); one new in the same migration may
+    /// read one that holds none.
+    #[tokio::test]
+    async fn a_recreated_materialized_views_data_is_the_databases() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let views = format!(
+            "{}{}{}{}",
+            view_block(
+                "filled",
+                "  @@materialized\n",
+                "SELECT id, age FROM people WITH NO DATA"
+            ),
+            view_block(
+                "hollow",
+                "  @@materialized\n",
+                "SELECT id, age FROM people -- tail"
+            ),
+            view_block(
+                "hollow_too",
+                "  @@materialized\n",
+                "SELECT id, age FROM hollow WHERE 'a;b' <> '';"
+            ),
+            view_block("plain", "", "SELECT id, age FROM people; -- tail"),
+        );
+        let s = &p.schema;
+        p.schema_file(&people_schema("Int", "", &views));
+        dev_ok(&p, "init", false);
+        dev_no_op(&p);
+        let c = p.client().await;
+        let populated = "SELECT string_agg(relname || ':' || relispopulated::text, ',' ORDER BY \
+                         relname) FROM pg_class WHERE relkind = 'm' \
+                         AND relnamespace = \
+                         (SELECT relnamespace FROM pg_class WHERE oid = 'people'::regclass)";
+        assert_eq!(
+            one_text(&p, populated).await.as_deref(),
+            Some("filled:false,hollow:true,hollow_too:true")
+        );
+        c.batch_execute(&format!(
+            "SET search_path = \"{s}\"; REFRESH MATERIALIZED VIEW filled;
+             REFRESH MATERIALIZED VIEW hollow WITH NO DATA;
+             REFRESH MATERIALIZED VIEW hollow_too WITH NO DATA;"
+        ))
+        .await
+        .unwrap();
+        let fresh = view_block("fresh", "  @@materialized\n", "SELECT id FROM hollow");
+        let late = view_block(
+            "late",
+            "  @@materialized\n",
+            "SELECT id FROM people WITH NO DATA",
+        );
+        p.schema_file(&people_schema(
+            "BigInt",
+            "",
+            &format!("{views}{fresh}{late}"),
+        ));
+        dev_ok(&p, "bigger", false);
+        let after = Some("filled:true,fresh:true,hollow:false,hollow_too:false,late:false");
+        assert_eq!(one_text(&p, populated).await.as_deref(), after);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        let before = Some("filled:true,hollow:false,hollow_too:false");
+        assert_eq!(one_text(&p, populated).await.as_deref(), before);
+        p.prax(&["migrate", "deploy"]).assert().success();
+        assert_eq!(one_text(&p, populated).await.as_deref(), after);
+        dev_no_op(&p);
+        drop(c);
         p.teardown().await;
     }
 

@@ -297,7 +297,10 @@ pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> S
                 ),
             ),
             CanonicalKind::View { .. } => (
-                vec![format!("CREATE TEMP VIEW {temp} AS {}", request.expression)],
+                vec![format!(
+                    "CREATE TEMP VIEW {temp} AS {}",
+                    crate::txscan::view_query(&request.expression).query
+                )],
                 format!("SELECT {n}, pg_get_viewdef('pg_temp.{temp}'::regclass)"),
             ),
         };

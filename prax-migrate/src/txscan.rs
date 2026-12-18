@@ -207,6 +207,45 @@ pub(crate) fn has_statement(sql: &str) -> bool {
     tokenize(sql).iter().any(|t| *t != Token::Semicolon)
 }
 
+/// A view's SQL, split from how it ends.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ViewQuery<'a> {
+    /// The query, without the semicolons and comments after it, nor its
+    /// `WITH [NO] DATA`.
+    pub(crate) query: &'a str,
+    /// `Some(true)` when it ended `WITH DATA`, `Some(false)` when it ended
+    /// `WITH NO DATA`.
+    pub(crate) with_data: Option<bool>,
+}
+
+/// Split view SQL `sql` from how it ends. Meant for PostgreSQL's SQL.
+pub(crate) fn view_query(sql: &str) -> ViewQuery<'_> {
+    let mut tokens = tokenize_spans(sql);
+    while matches!(tokens.last(), Some((Token::Semicolon, _))) {
+        tokens.pop();
+    }
+    let ends_with = |words: &[&str]| {
+        tokens.len() > words.len()
+            && tokens[tokens.len() - words.len()..]
+                .iter()
+                .zip(words)
+                .all(|((token, _), word)| matches!(token, Token::Word(w) if w == word))
+    };
+    let (with_data, suffix) = if ends_with(&["WITH", "NO", "DATA"]) {
+        (Some(false), 3)
+    } else if ends_with(&["WITH", "DATA"]) {
+        (Some(true), 2)
+    } else {
+        (None, 0)
+    };
+    tokens.truncate(tokens.len() - suffix);
+    let end = tokens.last().map_or(sql.len(), |(_, end)| *end);
+    ViewQuery {
+        query: &sql[..end],
+        with_data,
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Token {
     /// A bare word (keyword or unquoted identifier), upper-cased.
@@ -235,6 +274,11 @@ fn is_word_char(b: u8) -> bool {
 
 /// Split `sql` into tokens, dropping whitespace and comments.
 fn tokenize(sql: &str) -> Vec<Token> {
+    tokenize_spans(sql).into_iter().map(|(t, _)| t).collect()
+}
+
+/// [`tokenize`], each token with the index just past it.
+fn tokenize_spans(sql: &str) -> Vec<(Token, usize)> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -249,26 +293,26 @@ fn tokenize(sql: &str) -> Vec<Token> {
         } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i = skip_block_comment(bytes, i);
         } else if b == b';' {
-            tokens.push(Token::Semicolon);
+            tokens.push((Token::Semicolon, i + 1));
             i += 1;
         } else if b == b'.' {
-            tokens.push(Token::Dot);
+            tokens.push((Token::Dot, i + 1));
             i += 1;
         } else if b == b',' {
-            tokens.push(Token::Comma);
+            tokens.push((Token::Comma, i + 1));
             i += 1;
         } else if b == b'(' {
-            tokens.push(Token::LParen);
+            tokens.push((Token::LParen, i + 1));
             i += 1;
         } else if b == b')' {
-            tokens.push(Token::RParen);
+            tokens.push((Token::RParen, i + 1));
             i += 1;
         } else if b == b'\'' {
             i = skip_quoted(bytes, i, b'\'', false);
-            tokens.push(Token::Other);
+            tokens.push((Token::Other, i));
         } else if b == b'"' {
             i = skip_quoted(bytes, i, b'"', false);
-            tokens.push(Token::Other);
+            tokens.push((Token::Other, i));
         } else if b == b'$' {
             match dollar_tag_end(bytes, i) {
                 Some(tag_end) => {
@@ -278,7 +322,7 @@ fn tokenize(sql: &str) -> Vec<Token> {
                     i += 1;
                 }
             }
-            tokens.push(Token::Other);
+            tokens.push((Token::Other, i));
         } else if is_word_start(b) {
             let start = i;
             while i < bytes.len() && is_word_char(bytes[i]) {
@@ -288,13 +332,13 @@ fn tokenize(sql: &str) -> Vec<Token> {
             if bytes.get(i) == Some(&b'\'') && word.eq_ignore_ascii_case("e") {
                 // `E'...'`: an escape string, where `\'` does not end it.
                 i = skip_quoted(bytes, i, b'\'', true);
-                tokens.push(Token::Other);
+                tokens.push((Token::Other, i));
             } else {
-                tokens.push(Token::Word(word.to_ascii_uppercase()));
+                tokens.push((Token::Word(word.to_ascii_uppercase()), i));
             }
         } else {
             i += 1;
-            tokens.push(Token::Other);
+            tokens.push((Token::Other, i));
         }
     }
     tokens
@@ -376,6 +420,29 @@ fn skip_dollar_body(bytes: &[u8], start: usize, tag_end: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::transaction_control_statement as tc;
+    use super::{ViewQuery, view_query};
+
+    #[test]
+    fn a_view_query_is_split_from_how_it_ends() {
+        for (sql, query, with_data) in [
+            ("SELECT 1", "SELECT 1", None),
+            (" SELECT 1 ; ;\n", " SELECT 1", None),
+            ("SELECT 1 -- tail", "SELECT 1", None),
+            ("SELECT 1 /* a; */; -- b", "SELECT 1", None),
+            ("SELECT 1 -- in\n + 1", "SELECT 1 -- in\n + 1", None),
+            ("SELECT 'a;b'", "SELECT 'a;b'", None),
+            ("SELECT ';--'", "SELECT ';--'", None),
+            ("SELECT \"é\"", "SELECT \"é\"", None),
+            ("SELECT 1 with data;", "SELECT 1", Some(true)),
+            ("SELECT 1 WITH /* x */ NO\nDATA", "SELECT 1", Some(false)),
+            ("SELECT 1 AS no, data", "SELECT 1 AS no, data", None),
+            ("SELECT 'WITH NO DATA'", "SELECT 'WITH NO DATA'", None),
+            ("", "", None),
+            ("-- only", "-- only", None),
+        ] {
+            assert_eq!(view_query(sql), ViewQuery { query, with_data }, "{sql}");
+        }
+    }
 
     #[test]
     fn plain_ddl_has_none() {

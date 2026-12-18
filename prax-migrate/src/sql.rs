@@ -7,6 +7,7 @@ use crate::diff::{
 };
 use crate::procedure::{DatabaseType as ProcedureDbType, ProcedureSqlGenerator};
 use crate::timescale::sql as timescale_sql;
+use crate::txscan::{ViewQuery, view_query};
 
 /// The `down` side of a generated migration: the inverse of each `up`
 /// statement, or the `up` statements that have no safe inverse.
@@ -650,19 +651,16 @@ fn execute_captured(relation: &str) -> String {
     )
 }
 
-/// The SQL creating materialized view `view` without data, filled after
-/// ([`PostgresSqlGenerator::fill_view`]). `None` for a plain view, and for
-/// SQL `WITH NO DATA` cannot simply follow (it ends with its own `WITH
-/// [NO] DATA`, or holds a semicolon): that is created as written.
-fn empty_view_sql(view: &ViewDiff) -> Option<String> {
-    let sql = view.sql_query.trim().trim_end_matches(';').trim_end();
-    let mut words = sql.split_whitespace().rev().map(str::to_ascii_uppercase);
-    let last = words.next();
-    let before = words.next();
-    let with_data =
-        last.as_deref() == Some("DATA") && matches!(before.as_deref(), Some("WITH" | "NO"));
-    (view.is_materialized && !with_data && !sql.contains(';'))
-        .then(|| format!("{sql}\nWITH NO DATA"))
+/// View SQL `sql` and the `;` ending its statement, on a line of its own
+/// when the last line may end in a comment.
+fn terminated(sql: &str) -> String {
+    let last = sql.lines().last().unwrap_or_default();
+    let end = if last.contains("--") || last.contains('#') {
+        "\n;"
+    } else {
+        ";"
+    };
+    format!("{sql}{end}")
 }
 
 /// The note a migration recreating views carries before it drops them.
@@ -977,7 +975,14 @@ impl PostgresSqlGenerator {
         for &i in &view_order {
             let view = new_views[i];
             if i < diff.create_views.len() {
-                up.push(self.create_view(view, false));
+                // One may read a view recreated without data: it is filled
+                // as they are.
+                if view.is_materialized && !recreated.is_empty() {
+                    up.push(self.create_view(view, false, true));
+                    up.push(self.fill_view(view));
+                } else {
+                    up.push(self.create_view(view, false, false));
+                }
                 for index in &view.indexes {
                     up.push(self.create_index(index));
                 }
@@ -2173,23 +2178,24 @@ END
     /// Generate CREATE VIEW statement, followed by the `COMMENT` recording
     /// its SQL as written and PostgreSQL's definition of it (see
     /// [`VIEW_RECORD_MARKER`]), after the comment text the view had when
-    /// `recreated` (see [`Self::record_view`]); a materialized one is then
-    /// created without data ([`empty_view_sql`]).
-    fn create_view(&self, view: &ViewDiff, recreated: bool) -> String {
+    /// `recreated` (see [`Self::record_view`]). A materialized one is
+    /// created without data when `empty`, to be filled after
+    /// ([`Self::fill_view`]).
+    fn create_view(&self, view: &ViewDiff, recreated: bool, empty: bool) -> String {
         let (kind, create) = if view.is_materialized {
             ("MATERIALIZED VIEW", "CREATE MATERIALIZED VIEW")
         } else {
             ("VIEW", "CREATE OR REPLACE VIEW")
         };
-        let empty = if recreated {
-            empty_view_sql(view)
+        let ViewQuery { query, with_data } = view_query(&view.sql_query);
+        let data = if view.is_materialized && (empty || with_data == Some(false)) {
+            "\nWITH NO DATA"
         } else {
-            None
+            ""
         };
         format!(
-            "{create} {name} AS\n{sql};\n\n{record}",
+            "{create} {name} AS\n{query}{data};\n\n{record}",
             name = crate::timescale::quote_ident(&view.view_name),
-            sql = empty.as_deref().unwrap_or(&view.sql_query),
             record = self.record_view(view, kind, recreated),
         )
     }
@@ -2251,9 +2257,9 @@ END
     /// database (captured before the drop by
     /// [`Self::capture_view_states`]).
     fn recreate_view(&self, view: &ViewDiff) -> String {
-        let mut stmts = vec![self.create_view(view, true)];
-        if empty_view_sql(view).is_some() {
-            stmts.push(self.fill_view(&view.view_name));
+        let mut stmts = vec![self.create_view(view, true, true)];
+        if view.is_materialized {
+            stmts.push(self.fill_view(view));
         }
         stmts.extend(view.indexes.iter().map(|i| self.create_index(i)));
         stmts.push(self.restore_view_state(&view.view_name));
@@ -2293,7 +2299,8 @@ END
     /// its owner, then its privileges (the owner's too; whether any was
     /// recorded is position 5) and its columns'; then its rules but its
     /// own, `_RETURN` (position 8), and, for a materialized view without
-    /// data, that it has none (9): [`Self::finish_recreated_views`]. Position 0 is its comment, as
+    /// data, that it has none (9), or that it has (10):
+    /// [`Self::finish_recreated_views`], [`Self::fill_view`]. Position 0 is its comment, as
     /// text ([`Self::record_view`]). A grant is made again by the owner
     /// (its first grantor is not kept).
     fn capture_view_state(&self, name: &str) -> String {
@@ -2347,6 +2354,9 @@ END
              UNION ALL SELECT 'm', 9, NULL, format('REFRESH MATERIALIZED VIEW %s WITH NO DATA', \
              {rel}) FROM pg_class c WHERE c.oid = to_regclass({rel}) AND c.relkind = 'm' \
              AND NOT c.relispopulated\n\
+             UNION ALL SELECT 'm', 10, NULL, format('REFRESH MATERIALIZED VIEW %s', {rel}) \
+             FROM pg_class c WHERE c.oid = to_regclass({rel}) AND c.relkind = 'm' \
+             AND c.relispopulated\n\
              ) s;"
         )
     }
@@ -2387,17 +2397,25 @@ END
         )
     }
 
-    /// Fill recreated materialized view `name`, unless it held no data.
-    /// One it reads that this migration recreated empty is filled for it
+    /// Fill materialized view `view`, just created, unless it held no data
+    /// in the database; one that was not there (as a materialized view) is
+    /// filled unless its SQL says `WITH NO DATA`. One it reads that this migration recreated empty is filled for it
     /// first (and emptied again by [`Self::finish_recreated_views`]); one
-    /// left alone without data is an error naming `name`.
-    fn fill_view(&self, name: &str) -> String {
+    /// left alone without data is an error naming `view`.
+    fn fill_view(&self, view: &ViewDiff) -> String {
         use crate::timescale::{quote_ident, quote_literal};
-        let rel = quote_literal(&quote_ident(name));
+        let rel = quote_literal(&quote_ident(&view.view_name));
+        // Whether it stays empty: what the database had (9 without data, 10
+        // with), then what the SQL says.
+        let (not, position) = if view_query(&view.sql_query).with_data == Some(false) {
+            ("NOT ", 10)
+        } else {
+            ("", 9)
+        };
         format!(
             "DO $prax_view_data$ DECLARE r record; BEGIN \
-             IF EXISTS (SELECT 1 FROM pg_temp.prax_view_state s WHERE s.relation = {rel} \
-             AND s.position = 9) THEN RETURN; END IF; \
+             IF {not}EXISTS (SELECT 1 FROM pg_temp.prax_view_state s WHERE s.relation = {rel} \
+             AND s.position = {position}) THEN RETURN; END IF; \
              BEGIN EXECUTE format('REFRESH MATERIALIZED VIEW %s', {rel}); RETURN; \
              EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END; \
              FOR r IN SELECT s.relation FROM pg_temp.prax_view_state s JOIN pg_class c \
@@ -2407,7 +2425,7 @@ END
              EXCEPTION WHEN object_not_in_prerequisite_state THEN NULL; END; END LOOP; \
              BEGIN EXECUTE format('REFRESH MATERIALIZED VIEW %s', {rel}); \
              EXCEPTION WHEN object_not_in_prerequisite_state THEN \
-             RAISE EXCEPTION 'cannot fill materialized view % again: %', {rel}, SQLERRM \
+             RAISE EXCEPTION 'cannot fill materialized view %: %', {rel}, SQLERRM \
              USING ERRCODE = SQLSTATE, HINT = 'Refresh the materialized view it reads first.'; \
              END; END $prax_view_data$;"
         )
@@ -2978,8 +2996,9 @@ impl MySqlGenerator {
         // MySQL doesn't support materialized views natively
         // but we can create a regular view
         format!(
-            "CREATE OR REPLACE VIEW `{}` AS\n{};",
-            view.view_name, view.sql_query
+            "CREATE OR REPLACE VIEW `{}` AS\n{}",
+            view.view_name,
+            terminated(&view.sql_query)
         )
     }
 
@@ -3442,8 +3461,9 @@ impl SqliteGenerator {
         // SQLite doesn't support materialized views
         // but we can create a regular view
         format!(
-            "CREATE VIEW IF NOT EXISTS \"{}\" AS\n{};",
-            view.view_name, view.sql_query
+            "CREATE VIEW IF NOT EXISTS \"{}\" AS\n{}",
+            view.view_name,
+            terminated(&view.sql_query)
         )
     }
 
@@ -3960,13 +3980,17 @@ impl MssqlGenerator {
             // Create an indexed view (MSSQL's equivalent of materialized views)
             // Note: This requires additional setup like creating a clustered index
             format!(
-                "CREATE VIEW [{}] WITH SCHEMABINDING AS\n{};\n\n-- Create unique clustered index for indexed view\n-- CREATE UNIQUE CLUSTERED INDEX [IX_{}_Clustered] ON [{}] ([id]);",
-                view.view_name, view.sql_query, view.view_name, view.view_name
+                "CREATE VIEW [{}] WITH SCHEMABINDING AS\n{}\n\n-- Create unique clustered index for indexed view\n-- CREATE UNIQUE CLUSTERED INDEX [IX_{}_Clustered] ON [{}] ([id]);",
+                view.view_name,
+                terminated(&view.sql_query),
+                view.view_name,
+                view.view_name
             )
         } else {
             format!(
-                "CREATE OR ALTER VIEW [{}] AS\n{};",
-                view.view_name, view.sql_query
+                "CREATE OR ALTER VIEW [{}] AS\n{}",
+                view.view_name,
+                terminated(&view.sql_query)
             )
         }
     }
@@ -4502,7 +4526,11 @@ impl DuckDbSqlGenerator {
     /// Generate CREATE VIEW statement.
     /// DuckDB does not support materialized views; always emits a regular view.
     fn create_view(&self, view: &ViewDiff) -> String {
-        format!("CREATE VIEW \"{}\" AS\n{};", view.view_name, view.sql_query)
+        format!(
+            "CREATE VIEW \"{}\" AS\n{}",
+            view.view_name,
+            terminated(&view.sql_query)
+        )
     }
 
     /// Generate DROP VIEW statement.
@@ -5780,7 +5808,7 @@ mod tests {
             ..Default::default()
         };
 
-        let sql = generator.create_view(&view, false);
+        let sql = generator.create_view(&view, false, false);
         assert!(sql.contains("CREATE OR REPLACE VIEW"));
         assert!(sql.contains("user_stats"));
         assert!(sql.contains("SELECT id"));
@@ -5800,7 +5828,7 @@ mod tests {
             ..Default::default()
         };
 
-        let sql = generator.create_view(&view, false);
+        let sql = generator.create_view(&view, false, false);
         assert!(sql.contains("CREATE MATERIALIZED VIEW"));
         assert!(sql.contains("user_stats"));
         assert!(!sql.contains("OR REPLACE")); // Materialized views don't support OR REPLACE
@@ -5853,6 +5881,28 @@ mod tests {
     }
 
     // ==================== MySQL Generator Tests ====================
+
+    /// The `;` ending a view's statement is never inside a comment its SQL
+    /// ends with, in any dialect.
+    #[test]
+    fn test_create_view_sql_ending_in_a_comment() {
+        let view = ViewDiff {
+            name: "V".to_string(),
+            view_name: "v".to_string(),
+            sql_query: "SELECT 1 AS id -- tail".to_string(),
+            ..Default::default()
+        };
+        let postgres = PostgresSqlGenerator.create_view(&view, false, false);
+        assert!(postgres.contains("SELECT 1 AS id;"), "{postgres}");
+        for sql in [
+            MySqlGenerator.create_view(&view),
+            SqliteGenerator.create_view(&view),
+            MssqlGenerator.create_view(&view),
+            DuckDbSqlGenerator.create_view(&view),
+        ] {
+            assert!(sql.contains("-- tail\n;"), "{sql}");
+        }
+    }
 
     #[test]
     fn test_mysql_create_view() {

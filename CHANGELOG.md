@@ -706,6 +706,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their privileges and settings, from the schema's SQL) when the change is
   reversible, instead of making the migration irreversible. A rollback no
   longer fails on a view whose name holds a quote.
+- **migrate**: view SQL ending in a `--` comment no longer makes the
+  migration creating the view a syntax error.
 - **migrate/cli**: a view reading a partition itself is recreated around a
   change of its partitioned table's column types, as one reading the table
   is.
