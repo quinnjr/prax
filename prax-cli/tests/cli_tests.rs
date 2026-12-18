@@ -620,6 +620,33 @@ fn clashing_object_names_are_an_error() {
         .stderr(predicate::str::contains("view Things (\"things\")"));
 }
 
+/// A table named as a serial column's sequence is no error (PostgreSQL
+/// names the sequence otherwise when the name is taken): `validate` passes
+/// and `dev` writes the migration, each warning that creating the other
+/// relation after the sequence fails.
+#[test]
+fn a_sequence_name_clash_is_a_warning() {
+    let dir = dev_project(None);
+    let schema = "model Seq {\n  id Int @id\n  @@map(\"user_id_seq\")\n}\n\n\
+                  model User {\n  id Int @id @auto\n  @@map(\"user\")\n}\n";
+    fs::write(dir.path().join("prax/schema.prax"), schema).unwrap();
+    let warns = || {
+        predicate::str::contains("\"user_id_seq\"")
+            .and(predicate::str::contains("created after the sequence fails"))
+    };
+    prax_cmd()
+        .current_dir(dir.path())
+        .args(["validate"])
+        .assert()
+        .success()
+        .stdout(warns());
+    dev_cmd(&dir, &["--name", "init", "--create-only"])
+        .assert()
+        .success()
+        .stdout(warns());
+    assert_eq!(dev_migration_dirs(&dir).len(), 1);
+}
+
 /// An explicit name PostgreSQL would cut (over 63 bytes) is a schema
 /// error (exit 3) from `migrate diff` and `validate`, naming it and its
 /// length.

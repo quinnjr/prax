@@ -42,7 +42,10 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
 
     // Check config
     output::step(3, 3, "Checking configuration...");
-    let config_warnings = check_config(schema);
+    let mut config_warnings = check_config(schema);
+    // A serial column's sequence sharing a relation's name: PostgreSQL
+    // works around it in one order only.
+    config_warnings.extend(prax_migrate::sequence_name_warnings(schema, backend));
 
     output::newline();
 

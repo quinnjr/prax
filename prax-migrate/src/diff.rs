@@ -1324,6 +1324,13 @@ impl NameRules {
 
 /// [`index_name_conflicts`] under `rules`.
 fn index_conflicts(schema: &Schema, rules: NameRules) -> Vec<String> {
+    index_checks(schema, rules, false)
+}
+
+/// [`index_conflicts`], or with `sequences` the clashes of a sequence with
+/// an index or index-backed constraint, as [`sequence_name_warnings`]
+/// reports them.
+fn index_checks(schema: &Schema, rules: NameRules, sequences: bool) -> Vec<String> {
     let truncate = rules == NameRules::Postgres;
     let shared = rules.indexes_shared();
     let mut models: Vec<&Model> = schema.models.values().collect();
@@ -1440,16 +1447,31 @@ fn index_conflicts(schema: &Schema, rules: NameRules) -> Vec<String> {
         }
     };
     let mut conflicts = Vec::new();
+    let is_sequence = |kind: NameKind| kind == NameKind::Sequence;
     for (i, first) in declared.iter().enumerate() {
         let Some(second) = declared[i + 1..].iter().find(|other| {
-            first
-                .kind
-                .clash(other.kind, other.model == first.model, shared)
+            (is_sequence(first.kind) || is_sequence(other.kind)) == sequences
+                && first
+                    .kind
+                    .clash(other.kind, other.model == first.model, shared)
                 && kept(&other.name) == kept(&first.name)
         }) else {
             continue;
         };
         let name = kept(&first.name);
+        if sequences {
+            let (sequence, other) = if is_sequence(first.kind) {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            conflicts.push(sequence_name_warning(
+                &format!("{}: {}", sequence.model, sequence.declaration),
+                &format!("{}: {}", other.model, other.declaration),
+                &name,
+            ));
+            continue;
+        }
         let truncated = if first.name != second.name {
             format!(
                 " (PostgreSQL cuts names to 63 bytes: \"{}\" and \"{}\" are both \"{name}\")",
@@ -1471,8 +1493,7 @@ fn index_conflicts(schema: &Schema, rules: NameRules) -> Vec<String> {
         } else {
             format!(
                 "{}: {} and {}: {} are both named \"{name}\"{truncated}, but index, \
-                 constraint, table, view and sequence names share one namespace per database \
-                 schema; \
+                 constraint, table and view names share one namespace per database schema; \
                  give one of them its own name with `map:` (e.g. `map: \"{}_2\"`)",
                 first.model,
                 first.declaration,
@@ -1523,8 +1544,44 @@ fn sequences_of(model: &Model) -> Vec<(String, String)> {
 ///
 /// `backend` says whose rules apply; `None` takes them from the schema's
 /// provider (PostgreSQL's when it names none).
+///
+/// A serial column's sequence sharing a relation's name is no conflict:
+/// PostgreSQL picks another name for the sequence when the name is taken.
+/// [`sequence_name_warnings`] reports those.
 #[must_use]
 pub fn namespace_conflicts(schema: &Schema, backend: Option<SqlBackend>) -> Vec<String> {
+    namespace_checks(schema, backend, false)
+}
+
+/// Every name a serial column's sequence (PostgreSQL's
+/// `<table>_<column>_seq`) shares with another relation (a table, view,
+/// composite type, index or index-backed constraint), as a warning naming
+/// both. PostgreSQL picks another name for the sequence when a relation
+/// already has its name as the column is created (`ChooseRelationName`),
+/// so that order works; creating the other relation after the sequence
+/// fails, as its name is taken. Empty unless PostgreSQL's rules apply
+/// (`backend`, else the schema's provider).
+#[must_use]
+pub fn sequence_name_warnings(schema: &Schema, backend: Option<SqlBackend>) -> Vec<String> {
+    let mut warnings = namespace_checks(schema, backend, true);
+    warnings.extend(index_checks(schema, NameRules::of(schema, backend), true));
+    warnings
+}
+
+/// The warning for a sequence (`sequence`) and another relation (`other`)
+/// both named `name`.
+fn sequence_name_warning(sequence: &str, other: &str, name: &str) -> String {
+    format!(
+        "{sequence} and {other} are both named \"{name}\": PostgreSQL picks another name for \
+         the sequence when the name is taken as the column is created, but the other relation \
+         created after the sequence fails, as its name is taken; give one of them its own name \
+         (`@@map`, or `map:` for an index)"
+    )
+}
+
+/// [`namespace_conflicts`], or with `sequences` the clashes of a sequence
+/// with another relation, as [`sequence_name_warnings`] reports them.
+fn namespace_checks(schema: &Schema, backend: Option<SqlBackend>, sequences: bool) -> Vec<String> {
     let rules = NameRules::of(schema, backend);
     if rules == NameRules::MongoDb {
         return Vec::new();
@@ -1629,17 +1686,29 @@ pub fn namespace_conflicts(schema: &Schema, backend: Option<SqlBackend>) -> Vec<
     }
     for (i, first) in objects.iter().enumerate() {
         let Some(second) = objects[i + 1..].iter().find(|other| {
-            !(first.sequence && other.sequence)
+            // Two sequences never clash (PostgreSQL picks another name),
+            // and a sequence and another relation are only a warning.
+            (first.sequence || other.sequence) == sequences
+                && !(first.sequence && other.sequence)
                 && kept(&other.name) == kept(&first.name)
                 && ((first.relation && other.relation) || (first.is_type && other.is_type))
         }) else {
             continue;
         };
         let name = kept(&first.name);
+        if sequences {
+            let (sequence, other) = if first.sequence {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            conflicts.push(sequence_name_warning(&sequence.owner, &other.owner, &name));
+            continue;
+        }
         let namespace = if first.relation && second.relation {
             if postgres {
-                "tables, views, materialized views, sequences and composite types share one \
-                 namespace per database schema"
+                "tables, views, materialized views and composite types share one namespace \
+                 per database schema"
             } else {
                 "tables and views share one namespace"
             }
@@ -1654,6 +1723,10 @@ pub fn namespace_conflicts(schema: &Schema, backend: Option<SqlBackend>) -> Vec<
             second.owner,
             truncated(&first.name, &second.name, &name)
         ));
+    }
+
+    if sequences {
+        return conflicts;
     }
 
     // Each table's columns.
@@ -7114,11 +7187,23 @@ mod tests {
             let found = problems(TYPE_AND_TABLE);
             assert_eq!(found.len(), 1, "{found:?}");
             assert!(found[0].contains("type Address"), "{found:?}");
-            let found = problems(TABLE_AND_SEQUENCE);
-            assert_eq!(found.len(), 1, "{found:?}");
+            // A sequence's name is no error: PostgreSQL names a serial
+            // column's sequence otherwise when the name is taken
+            // (ChooseRelationName). A warning says what fails: creating the
+            // other relation after the sequence.
+            assert!(problems(TABLE_AND_SEQUENCE).is_empty());
+            let warned = sequence_name_warnings(
+                &prax_schema::parse_schema(TABLE_AND_SEQUENCE).unwrap(),
+                None,
+            );
+            assert_eq!(warned.len(), 1, "{warned:?}");
             assert!(
-                found[0].contains("sequence") && found[0].contains("\"user_id_seq\""),
-                "{found:?}"
+                warned[0].contains("model User: the sequence of id")
+                    && warned[0].contains("model Seq")
+                    && warned[0].contains("\"user_id_seq\"")
+                    && warned[0].contains("picks another name")
+                    && warned[0].contains("created after the sequence fails"),
+                "{warned:?}"
             );
 
             // Compared as PostgreSQL keeps them: cut to 63 bytes.
@@ -7229,10 +7314,16 @@ mod tests {
                         model T {\n  id Int @id\n  a Int\n  @@index([a], map: \"by_a\")\n}\n";
             let found = index_name_conflicts(&prax_schema::parse_schema(view).unwrap());
             assert_eq!(found.len(), 1, "{found:?}");
+            // A sequence's name: a warning, not an error (see
+            // `postgres_relations_and_types_share_a_namespace`).
             let sequence = "model T {\n  id Int @id @auto\n  a Int\n  \
                             @@index([a], map: \"T_id_seq\")\n}\n";
-            let found = index_name_conflicts(&prax_schema::parse_schema(sequence).unwrap());
-            assert_eq!(found.len(), 1, "{found:?}");
+            let sequence = prax_schema::parse_schema(sequence).unwrap();
+            assert!(index_name_conflicts(&sequence).is_empty());
+            let warned = sequence_name_warnings(&sequence, None);
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            assert!(warned[0].contains("\"T_id_seq\""), "{warned:?}");
+            assert!(sequence_name_warnings(&sequence, Some(SqlBackend::MySql)).is_empty());
         }
 
         /// SQLite has no named primary key object: an index may take the

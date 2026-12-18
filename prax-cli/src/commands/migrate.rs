@@ -2126,7 +2126,9 @@ pub fn generate_migration_sql(
              with --allow-destructive to include them.\n"
         ));
     }
-    let warnings = one_line_safe(migration.warnings);
+    let mut warnings = prax_migrate::sequence_name_warnings(schema, Some(backend));
+    warnings.extend(migration.warnings);
+    let warnings = one_line_safe(warnings);
     let irreversible = one_line_safe(migration.irreversible);
     push_comment_lines(&mut out, "WARNING: ", &warnings);
     push_comment_lines(&mut out, "SKIPPED (needs --allow-destructive): ", &skipped);
