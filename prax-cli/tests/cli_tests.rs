@@ -4770,6 +4770,145 @@ model Doc {{
         assert_eq!(first.as_deref(), Some("Ada"));
     }
 
+    /// The output of a finished command, stdout then stderr.
+    fn all_output(out: &std::process::Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    /// Each index of `index`'s partition tree, with whether it is valid.
+    async fn partition_index_tree(c: &tokio_postgres::Client, index: &str) -> Vec<(String, bool)> {
+        c.query(
+            "SELECT t.relid::regclass::text, x.indisvalid \
+             FROM pg_partition_tree($1::text::regclass) t \
+             JOIN pg_index x ON x.indexrelid = t.relid ORDER BY t.level, 1",
+            &[&index],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect()
+    }
+
+    /// A range-partitioned table is one table: `db pull` writes one model
+    /// for it (none for its partitions), with its partial unique index
+    /// (none for the partitions' copies), and one relation for a foreign
+    /// key referencing it. The pulled schema validates, and
+    /// `migrate dev` (twice) finds nothing to do, never touching a
+    /// partition or its index. Removing an enum value the index names
+    /// (`dev --allow-destructive`) rebuilds the index on every partition,
+    /// all valid, and the next `dev` again finds nothing to do.
+    #[tokio::test]
+    async fn a_partitioned_table_is_one_model_through_pull_and_dev() {
+        let Some(url) = e2e_url() else { return };
+        let db = ScratchDb::create(&url).await;
+        let client = db.client().await;
+        client
+            .batch_execute(
+                "CREATE TYPE mood AS ENUM ('ok', 'meh', 'bad'); \
+                 CREATE TABLE ev (id int NOT NULL, at date NOT NULL, \
+                     status mood NOT NULL DEFAULT 'ok', PRIMARY KEY (id, at)) \
+                     PARTITION BY RANGE (at); \
+                 CREATE TABLE ev_2024 PARTITION OF ev \
+                     FOR VALUES FROM ('2024-01-01') TO ('2025-01-01'); \
+                 CREATE TABLE ev_2025 PARTITION OF ev \
+                     FOR VALUES FROM ('2025-01-01') TO ('2026-01-01'); \
+                 CREATE UNIQUE INDEX ev_one_ok ON ev (id, at) WHERE status = 'ok'; \
+                 INSERT INTO ev VALUES (1, '2024-05-01', 'ok'), (2, '2025-05-01', 'meh'); \
+                 CREATE TABLE note (id serial PRIMARY KEY, ev_id int NOT NULL, \
+                     ev_at date NOT NULL, CONSTRAINT note_ev_fkey FOREIGN KEY (ev_id, ev_at) \
+                     REFERENCES ev (id, at)); \
+                 INSERT INTO note (ev_id, ev_at) VALUES (1, '2024-05-01');",
+            )
+            .await
+            .unwrap();
+        let dir = public_project(&db);
+        let out = prax_in(dir.path(), &["db", "pull"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let pulled = fs::read_to_string(dir.path().join("prax/schema.prax")).unwrap();
+        assert!(pulled.contains("@@map(\"ev\")"), "{pulled}");
+        assert!(pulled.contains("ev_one_ok"), "{pulled}");
+        // The foreign key to the partitioned table is one relation (its
+        // clones, one per partition, are part of it).
+        assert_eq!(pulled.matches("note_ev_fkey").count(), 1, "{pulled}");
+        assert!(!pulled.contains("ev_2024"), "{pulled}");
+        assert!(!pulled.contains("ev_2025"), "{pulled}");
+        let text = all_output(&out);
+        assert!(!text.contains("ev_2024"), "{text}");
+
+        prax_in(dir.path(), &["validate"]).assert().success();
+        for _ in 0..2 {
+            prax_in(
+                dir.path(),
+                &["migrate", "dev", "--name", "again", "--skip-seed"],
+            )
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                "No changes: the database already matches the schema",
+            ));
+        }
+        assert_eq!(partition_index_tree(&client, "ev_one_ok").await.len(), 3);
+
+        // The pulled enum without `bad`.
+        let without_bad: String = pulled
+            .lines()
+            .filter(|l| l.trim() != "bad")
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_ne!(without_bad, pulled, "{pulled}");
+        fs::write(dir.path().join("prax/schema.prax"), &without_bad).unwrap();
+        prax_in(
+            dir.path(),
+            &[
+                "migrate",
+                "dev",
+                "--name",
+                "drop_bad",
+                "--skip-seed",
+                "--allow-destructive",
+            ],
+        )
+        .assert()
+        .success();
+        let labels: Vec<String> = client
+            .query(
+                "SELECT enumlabel::text FROM pg_enum WHERE enumtypid = 'mood'::regtype \
+                 ORDER BY enumsortorder",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(labels, ["ok", "meh"]);
+        let tree = partition_index_tree(&client, "ev_one_ok").await;
+        assert_eq!(tree.len(), 3, "{tree:?}");
+        assert!(tree.iter().all(|(_, valid)| *valid), "{tree:?}");
+        let dup = client
+            .batch_execute("INSERT INTO ev VALUES (1, '2024-05-01', 'ok')")
+            .await
+            .expect_err("the unique index still holds on the partition");
+        assert_eq!(dup.code().map(|s| s.code()), Some("23505"), "{dup}");
+        prax_in(
+            dir.path(),
+            &["migrate", "dev", "--name", "again", "--skip-seed"],
+        )
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "No changes: the database already matches the schema",
+        ));
+    }
+
     /// `db pull` declares the installed extensions the pulled objects use
     /// (a `vector` column, a `gin_trgm_ops` index), so `diff --from-empty`
     /// of the pulled schema creates them first and the pulled schema builds

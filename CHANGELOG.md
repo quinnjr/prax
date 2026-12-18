@@ -638,6 +638,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cli**: a partitioned table is one table to `prax db pull` and `prax
+  migrate dev`/`diff`: its partitions are no models of their own, a
+  partition's index attached to the table's is no index of its own, and a
+  foreign key's clones (one per partition it references) are part of it.
+  `dev` tried to drop a partition's index (`cannot drop index … because
+  index … requires it`) and pulled a model per partition.
 - **cli**: `prax db pull`'s summary says `tag (1 column)`, not `1 columns`.
 - **migrate**: removing a value from an enum that is a partition key (of a
   table or a sub-partitioned partition, a key column or expression) stops

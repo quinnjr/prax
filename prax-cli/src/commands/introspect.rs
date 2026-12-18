@@ -953,8 +953,29 @@ pub mod postgres {
                 .await
                 .map_err(|e| db_err("tables", e))?;
 
+            // A partitioned table is one table: its partitions (and their
+            // indexes, attached to its own) are part of it, never tables of
+            // their own, so neither pulled nor diffed (a migration never
+            // alters or drops one). TimescaleDB's chunks are inheritance
+            // children in their own schema, not partitions.
+            let partitions: std::collections::HashSet<String> = client
+                .query(
+                    "SELECT c.relname::text FROM pg_class c \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND c.relispartition AND c.relkind IN ('r', 'p')",
+                    &[&schema_name],
+                )
+                .await
+                .map_err(|e| db_err("partitions", e))?
+                .iter()
+                .map(|r| r.get(0))
+                .collect();
+
             for row in table_rows {
                 let table_name: String = row.get(0);
+                if partitions.contains(&table_name) {
+                    continue;
+                }
 
                 // Apply filters
                 if let Some(ref pattern) = options.table_filter
@@ -1044,7 +1065,8 @@ pub mod postgres {
             // `constraint_column_usage` has no column order, so joining it
             // to `key_column_usage` paired every column of a composite key
             // with every referenced one (and matched constraint names across
-            // schemas).
+            // schemas). A key's clones (`conparentid`: one per partition of
+            // a partitioned table it references or is on) are part of it.
             let fk_sql = "SELECT \
                     c.conname::text AS constraint_name, \
                     a.attname::text AS column_name, \
@@ -1069,7 +1091,7 @@ pub mod postgres {
                     WITH ORDINALITY AS k(attnum, refattnum, ord) \
                  JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum \
                  JOIN pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = k.refattnum \
-                 WHERE c.contype = 'f' AND n.nspname = $1 \
+                 WHERE c.contype = 'f' AND n.nspname = $1 AND c.conparentid = 0 \
                  ORDER BY t.relname, c.conname, k.ord";
             let fk_rows = client
                 .query(fk_sql, &[&schema_name])
@@ -1090,7 +1112,9 @@ pub mod postgres {
             // expression (an index of expressions only has one row, with no
             // column); whether each column is a key or an INCLUDE one;
             // its sort options (`indoption`: 1 DESC, 2 NULLS FIRST); and
-            // the collation it uses when that is not the column's own.
+            // the collation it uses when that is not the column's own. A
+            // partition's index attached to its table's (`relispartition`)
+            // is part of that one.
             let idx_sql = "SELECT \
                     i.relname as index_name, \
                     a.attname as column_name, \
@@ -1124,7 +1148,7 @@ pub mod postgres {
                     ON a.attrelid = t.oid AND a.attnum > 0 AND a.attnum = ANY(ix.indkey) \
                  LEFT JOIN pg_opclass oc \
                     ON oc.oid = ix.indclass[array_position(ix.indkey, a.attnum)] \
-                 WHERE n.nspname = $1 \
+                 WHERE n.nspname = $1 AND NOT i.relispartition \
                  ORDER BY t.relname, i.relname, array_position(ix.indkey, a.attnum)";
             let idx_rows = client
                 .query(idx_sql, &[&schema_name])
