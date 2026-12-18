@@ -514,8 +514,22 @@ impl SchemaBuilder {
         // (an `interval`, a range, PostGIS `geometry`, ...) is kept as an
         // `Unsupported` field, so the differ neither re-adds it (the
         // database has it) nor drops it (the schema cannot declare it).
+        // Columns whose names are one field name (`"id"` and `"ID"`) each
+        // get one of their own ([`column_field_names`]).
+        let field_names = column_field_names(&columns);
+        let field_of = |column: &str| {
+            field_names
+                .get(column)
+                .cloned()
+                .unwrap_or_else(|| field_name_for_column(column))
+        };
         for column in &columns {
-            model.add_field(self.build_field(column, &pk_columns, &unique_columns)?);
+            model.add_field(self.build_field(
+                column,
+                field_of(&column.name),
+                &pk_columns,
+                &unique_columns,
+            )?);
         }
 
         // A composite primary key is `@@id` over its columns, in key order
@@ -530,10 +544,7 @@ impl SchemaBuilder {
         {
             let mut args = vec![AttributeArg::positional(
                 AttributeValue::FieldRefList(
-                    key.columns
-                        .iter()
-                        .map(|c| field_name_for_column(c).into())
-                        .collect(),
+                    key.columns.iter().map(|c| field_of(c).into()).collect(),
                 ),
                 span,
             )];
@@ -555,7 +566,13 @@ impl SchemaBuilder {
                 && c.referenced_table.is_some()
                 && c.referenced_columns.is_some()
         }) {
-            let field = Self::build_relation_field(fk, &columns, &model);
+            let referenced = fk
+                .referenced_table
+                .as_deref()
+                .and_then(|t| self.columns.get(t))
+                .map(|c| column_field_names(c))
+                .unwrap_or_default();
+            let field = Self::build_relation_field(fk, &columns, &model, &field_of, &referenced);
             model.add_field(field);
         }
 
@@ -617,7 +634,7 @@ impl SchemaBuilder {
             // column is.
             if index.columns.iter().any(|c| {
                 model
-                    .get_field(&field_name_for_column(c))
+                    .get_field(&field_of(c))
                     .is_some_and(|f| matches!(f.field_type, FieldType::Unsupported(_)))
             }) {
                 continue;
@@ -625,7 +642,7 @@ impl SchemaBuilder {
             let field_names: Vec<String> = index
                 .columns
                 .iter()
-                .map(|c| field_name_for_column(c))
+                .map(|c| field_of(c))
                 .filter(|f| model.get_field(f).is_some())
                 .collect();
             if field_names.is_empty() {
@@ -735,8 +752,13 @@ impl SchemaBuilder {
 
         // Views carry no constraints, so pk/unique sets are empty.
         let columns = self.columns.get(&table.name).cloned().unwrap_or_default();
+        let field_names = column_field_names(&columns);
         for column in &columns {
-            let field = self.build_field(column, &[], &[])?;
+            let name = field_names
+                .get(&column.name)
+                .cloned()
+                .unwrap_or_else(|| field_name_for_column(&column.name));
+            let field = self.build_field(column, name, &[], &[])?;
             view.add_field(field);
         }
 
@@ -751,7 +773,16 @@ impl SchemaBuilder {
     /// reads back when diffing. The back-relation field on the parent model
     /// is intentionally not synthesized; the schema validator does not
     /// require it.
-    fn build_relation_field(fk: &ConstraintInfo, columns: &[ColumnInfo], model: &Model) -> Field {
+    ///
+    /// `field_of` names the field of one of the table's columns;
+    /// `referenced` maps the referenced table's columns to their fields.
+    fn build_relation_field(
+        fk: &ConstraintInfo,
+        columns: &[ColumnInfo],
+        model: &Model,
+        field_of: &dyn Fn(&str) -> String,
+        referenced: &HashMap<String, String>,
+    ) -> Field {
         let span = Span::new(0, 0);
         let referenced_table = fk.referenced_table.as_deref().unwrap_or_default();
         let referenced_columns = fk.referenced_columns.as_deref().unwrap_or_default();
@@ -831,10 +862,7 @@ impl SchemaBuilder {
                 AttributeArg::named(
                     Ident::new("fields", span),
                     AttributeValue::FieldRefList(
-                        fk.columns
-                            .iter()
-                            .map(|c| field_name_for_column(c).into())
-                            .collect(),
+                        fk.columns.iter().map(|c| field_of(c).into()).collect(),
                     ),
                     span,
                 ),
@@ -843,7 +871,13 @@ impl SchemaBuilder {
                     AttributeValue::FieldRefList(
                         referenced_columns
                             .iter()
-                            .map(|c| field_name_for_column(c).into())
+                            .map(|c| {
+                                referenced
+                                    .get(c)
+                                    .cloned()
+                                    .unwrap_or_else(|| field_name_for_column(c))
+                                    .into()
+                            })
                             .collect(),
                     ),
                     span,
@@ -879,13 +913,13 @@ impl SchemaBuilder {
     fn build_field(
         &self,
         column: &ColumnInfo,
+        field_name: String,
         pk_columns: &[&str],
         unique_columns: &[&str],
     ) -> MigrateResult<Field> {
         let span = Span::new(0, 0);
-        // Derive the Prax field name; oddly-named columns are sanitized and
-        // the original name preserved via @map below.
-        let field_name = field_name_for_column(&column.name);
+        // The Prax field name ([`column_field_names`]); a column named
+        // otherwise keeps its name with @map below.
         let needs_map = field_name != column.name;
         let name = Ident::new(field_name, span);
 
@@ -1555,6 +1589,31 @@ fn is_valid_field_identifier(name: &str) -> bool {
 /// characters collapsed to a single `_`, and a `col_` prefix when the
 /// result would start with a digit — and the original column name is
 /// preserved on the field via `@map`.
+/// The field name of each of a table's columns
+/// ([`field_name_for_column`]), keyed by column. Columns whose names are
+/// one field name (`"id"` and `"ID"`, or `"Name"` and `"name"`) are never
+/// one field: a later column's name takes a numeric suffix (`id_2`), one
+/// no other column's name gives, and keeps its column with `@map`.
+fn column_field_names(columns: &[ColumnInfo]) -> HashMap<String, String> {
+    let bases: Vec<String> = columns
+        .iter()
+        .map(|c| field_name_for_column(&c.name))
+        .collect();
+    let mut taken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut names = HashMap::with_capacity(columns.len());
+    for (column, base) in columns.iter().zip(&bases) {
+        let mut name = base.clone();
+        let mut suffix = 2;
+        while taken.contains(&name) || (name != *base && bases.contains(&name)) {
+            name = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        taken.insert(name.clone());
+        names.insert(column.name.clone(), name);
+    }
+    names
+}
+
 fn field_name_for_column(column_name: &str) -> String {
     if is_valid_field_identifier(column_name) {
         return column_name.to_string();

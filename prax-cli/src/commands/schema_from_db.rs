@@ -2041,6 +2041,60 @@ mod tests {
         assert!(diff.is_empty(), "{pulled}\n{}", diff.summary());
     }
 
+    /// Columns whose names differ only in case (`"id"` and `"ID"`, `"Name"`
+    /// and `"name"`) are each a field of their own: none is dropped, every
+    /// clashing one gets a suffixed name and keeps its column with `@map`.
+    /// The pulled schema validates and diffs empty against the database.
+    #[test]
+    fn columns_differing_only_in_case_are_each_pulled() {
+        use prax_migrate::SchemaDiffer;
+        use prax_query::introspection::RenderExtras;
+        let db = DatabaseSchema {
+            name: "db".to_string(),
+            schema: Some("public".to_string()),
+            tables: vec![TableInfo {
+                name: "thing".to_string(),
+                schema: Some("public".to_string()),
+                columns: vec![
+                    pg("int4").info("id"),
+                    pg("text").info("ID"),
+                    pg("text").info("Name"),
+                    pg("text").info("name"),
+                ],
+                primary_key: vec!["id".to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (pulled, _) = render_postgres_pull(&db, &RenderExtras::default()).unwrap();
+        let target =
+            prax_schema::validate_schema(&pulled).unwrap_or_else(|e| panic!("{e}\n{pulled}"));
+        let model = target.models.values().next().unwrap();
+        let mut columns: Vec<String> = model
+            .fields
+            .values()
+            .map(|f| {
+                f.get_attribute("map")
+                    .and_then(|a| a.first_arg())
+                    .and_then(|v| v.as_string())
+                    .unwrap_or(f.name())
+                    .to_string()
+            })
+            .collect();
+        columns.sort();
+        assert_eq!(columns, ["ID", "Name", "id", "name"], "{pulled}");
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("@map(\"ID\")"), "{pulled}");
+        let source = postgres_schema_from_database(&db, IntrospectionConfig::default())
+            .unwrap()
+            .schema;
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.is_empty(), "{pulled}\n{}", diff.summary());
+    }
+
     /// `db pull` of a database whose foreign key references a unique index
     /// a schema cannot declare as it is (DESC) writes a schema whose
     /// relation references a unique key: `relation_reference_problems`
