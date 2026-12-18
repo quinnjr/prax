@@ -333,6 +333,7 @@ fn example_warnings(generator: &DuckDbSqlGenerator) {
         }],
         drop_foreign_keys: vec![],
         rename_foreign_keys: Vec::new(),
+        alter_foreign_keys: Vec::new(),
         primary_key: None,
     });
 

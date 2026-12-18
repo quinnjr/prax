@@ -366,6 +366,11 @@ pub struct ModelAlterDiff {
     /// definition: renamed (`ALTER TABLE ... RENAME CONSTRAINT`),
     /// reversibly. `old` carries the database's name, `new` the schema's.
     pub rename_foreign_keys: Vec<ForeignKeyRename>,
+    /// Foreign keys (PostgreSQL) whose only change is when they are checked
+    /// ([`Deferrability`]): altered in place (`ALTER TABLE ... ALTER
+    /// CONSTRAINT`, which revalidates no rows), reversibly. `old` carries
+    /// the database's deferrability, `new` the schema's; their names match.
+    pub alter_foreign_keys: Vec<ForeignKeyRename>,
     /// The primary key, when its columns or its name change.
     pub primary_key: Option<PrimaryKeyChange>,
 }
@@ -402,7 +407,9 @@ impl PrimaryKeyChange {
     }
 }
 
-/// A foreign key renamed, its definition unchanged.
+/// A foreign key as the database has it and as the schema declares it:
+/// renamed, its definition unchanged (`rename_foreign_keys`), or under its
+/// name with another deferrability (`alter_foreign_keys`).
 #[derive(Debug, Clone)]
 pub struct ForeignKeyRename {
     /// The foreign key as the database has it.
@@ -434,6 +441,7 @@ impl ModelAlterDiff {
             && self.add_foreign_keys.is_empty()
             && self.drop_foreign_keys.is_empty()
             && self.rename_foreign_keys.is_empty()
+            && self.alter_foreign_keys.is_empty()
             && self.primary_key.is_none()
     }
 }
@@ -462,8 +470,9 @@ pub struct ForeignKeyDiff {
     pub on_update: Option<String>,
     /// When the constraint is checked (PostgreSQL's `DEFERRABLE`): the
     /// relation's `deferrable:` (introspection writes the database's
-    /// there). Compared on PostgreSQL, so a change drops and adds the
-    /// foreign key, and the down restores the database's.
+    /// there). Compared on PostgreSQL: a change alone alters the foreign
+    /// key in place (`ALTER CONSTRAINT`), and the down restores the
+    /// database's.
     pub deferrability: Deferrability,
 }
 
@@ -2457,6 +2466,16 @@ impl SchemaDiffer {
                             let rename = alter.rename_foreign_keys.remove(i);
                             alter.drop_foreign_keys.push(rename.old);
                             alter.add_foreign_keys.push(rename.new);
+                            continue;
+                        }
+                        if let Some(i) = alter
+                            .alter_foreign_keys
+                            .iter()
+                            .position(|r| r.old.constraint_name == fk.constraint_name)
+                        {
+                            let altered = alter.alter_foreign_keys.remove(i);
+                            alter.drop_foreign_keys.push(altered.old);
+                            alter.add_foreign_keys.push(altered.new);
                             continue;
                         }
                         alter.drop_foreign_keys.push(fk.clone());
@@ -4456,7 +4475,7 @@ fn diff_models(
         );
     let postgres = names_are_truncated(target_schema)
         && checks.backend.is_none_or(|b| b == SqlBackend::Postgres);
-    let (add_foreign_keys, drop_foreign_keys, rename_foreign_keys) =
+    let (add_foreign_keys, drop_foreign_keys, rename_foreign_keys, alter_foreign_keys) =
         pair_foreign_keys(&source_fks, &target_fks, mysql, postgres);
 
     // The primary key: its columns (in any order), and on PostgreSQL its
@@ -4494,6 +4513,7 @@ fn diff_models(
         && add_foreign_keys.is_empty()
         && drop_foreign_keys.is_empty()
         && rename_foreign_keys.is_empty()
+        && alter_foreign_keys.is_empty()
         && primary_key.is_none()
     {
         Ok(None)
@@ -4511,6 +4531,7 @@ fn diff_models(
             add_foreign_keys,
             drop_foreign_keys,
             rename_foreign_keys,
+            alter_foreign_keys,
             primary_key,
         }))
     }
@@ -4556,12 +4577,14 @@ fn foreign_key_matches(
 /// 2. the same definition under another name: renamed to the schema's name
 ///    (derived or explicit: a database built from raw SQL names its foreign
 ///    keys `<table>_<column>_fkey`);
-/// 3. the rest: the database's are dropped and the schema's added, so a
+/// 3. on PostgreSQL (`deferrable`), the same name and definition but for
+///    its deferrability: altered in place (`ALTER CONSTRAINT`);
+/// 4. the rest: the database's are dropped and the schema's added, so a
 ///    foreign key whose definition changes (an action, the referenced
-///    table or columns, its deferrability) is dropped and added again,
-///    under its name.
+///    table or columns) is dropped and added again, under its name.
 ///
-/// Returns `(add, drop, rename)`, each sorted by name.
+/// Returns `(add, drop, rename, alter)`, each sorted by name.
+#[allow(clippy::type_complexity)]
 fn pair_foreign_keys(
     source: &[ForeignKeyDiff],
     target: &[ForeignKeyDiff],
@@ -4570,6 +4593,7 @@ fn pair_foreign_keys(
 ) -> (
     Vec<ForeignKeyDiff>,
     Vec<ForeignKeyDiff>,
+    Vec<ForeignKeyRename>,
     Vec<ForeignKeyRename>,
 ) {
     let mut sources: Vec<Option<&ForeignKeyDiff>> = {
@@ -4607,10 +4631,33 @@ fn pair_foreign_keys(
             }
         }
     }
+    let mut alters = Vec::new();
+    if deferrable {
+        for slot in &mut targets {
+            let Some(target) = *slot else {
+                continue;
+            };
+            let found = sources.iter_mut().find(|s| {
+                s.is_some_and(|source| {
+                    source.constraint_name == target.constraint_name
+                        && foreign_key_matches(source, target, mysql, false)
+                })
+            });
+            if let Some(source_slot) = found
+                && let Some(source) = source_slot.take()
+            {
+                alters.push(ForeignKeyRename {
+                    old: source.clone(),
+                    new: target.clone(),
+                });
+                *slot = None;
+            }
+        }
+    }
     let adds: Vec<ForeignKeyDiff> = targets.into_iter().flatten().cloned().collect();
     let drops: Vec<ForeignKeyDiff> = sources.into_iter().flatten().cloned().collect();
     renames.sort_by(|a, b| a.new.constraint_name.cmp(&b.new.constraint_name));
-    (adds, drops, renames)
+    (adds, drops, renames, alters)
 }
 
 /// Convert a view to a diff for creation.
@@ -5185,6 +5232,7 @@ mod tests {
                 add_foreign_keys: vec![],
                 drop_foreign_keys: vec![],
                 rename_foreign_keys: Vec::new(),
+                alter_foreign_keys: Vec::new(),
                 primary_key: None,
             }
         }
@@ -5584,26 +5632,29 @@ mod tests {
             .unwrap();
         assert!(same.is_empty(), "{same:#?}");
 
-        // Only the deferral changes: dropped and added, the down restores
-        // the database's.
+        // Only the deferral changes: altered in place (`ALTER CONSTRAINT`,
+        // which revalidates nothing), the down restores the database's.
+        let alter = |clause: &str| {
+            format!("ALTER TABLE \"Member\" ALTER CONSTRAINT \"member_org_fk\" {clause};")
+        };
         for (from, to, up, down) in [
             (
                 "",
                 deferred,
-                " DEFERRABLE INITIALLY DEFERRED;",
-                "ON DELETE CASCADE;",
+                "DEFERRABLE INITIALLY DEFERRED",
+                "NOT DEFERRABLE",
             ),
             (
                 deferred,
                 ", deferrable: Immediate",
-                " DEFERRABLE INITIALLY IMMEDIATE;",
-                " DEFERRABLE INITIALLY DEFERRED;",
+                "DEFERRABLE INITIALLY IMMEDIATE",
+                "DEFERRABLE INITIALLY DEFERRED",
             ),
             (
                 deferred,
                 "",
-                "ON DELETE CASCADE;",
-                " DEFERRABLE INITIALLY DEFERRED;",
+                "NOT DEFERRABLE",
+                "DEFERRABLE INITIALLY DEFERRED",
             ),
         ] {
             let diff = SchemaDiffer::new(schema("Cascade", to))
@@ -5614,15 +5665,31 @@ mod tests {
             assert_eq!(
                 (
                     member.drop_foreign_keys.len(),
-                    member.add_foreign_keys.len()
+                    member.add_foreign_keys.len(),
+                    member.alter_foreign_keys.len()
                 ),
-                (1, 1),
+                (0, 0, 1),
                 "{from} -> {to}"
             );
             let sql = crate::sql::PostgresSqlGenerator.generate(&diff);
-            assert!(sql.up.contains(up), "{from} -> {to}: {}", sql.up);
-            assert!(sql.down.contains(down), "{from} -> {to}: {}", sql.down);
+            assert_eq!(sql.up.trim(), alter(up), "{from} -> {to}");
+            assert_eq!(sql.down.trim(), alter(down), "{from} -> {to}");
         }
+
+        // A deferral and an action changed together: dropped and added.
+        let diff = SchemaDiffer::new(schema("SetNull", ""))
+            .with_source(schema("Cascade", deferred))
+            .diff()
+            .unwrap();
+        let member = &diff.alter_models[0];
+        assert_eq!(
+            (
+                member.drop_foreign_keys.len(),
+                member.add_foreign_keys.len(),
+                member.alter_foreign_keys.len()
+            ),
+            (1, 1, 0)
+        );
 
         // A new table's foreign key is created with it.
         let created = SchemaDiffer::new(schema("Cascade", ", deferrable: Immediate"))

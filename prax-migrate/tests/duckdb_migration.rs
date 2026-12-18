@@ -125,6 +125,7 @@ fn test_duckdb_generate_drop_operations_with_warnings() {
         add_foreign_keys: vec![],
         drop_foreign_keys: vec![],
         rename_foreign_keys: Vec::new(),
+        alter_foreign_keys: Vec::new(),
         primary_key: None,
     });
 
@@ -407,6 +408,7 @@ fn test_duckdb_foreign_key_unenforced_warning() {
         }],
         drop_foreign_keys: vec![],
         rename_foreign_keys: Vec::new(),
+        alter_foreign_keys: Vec::new(),
         primary_key: None,
     });
 

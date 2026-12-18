@@ -3232,6 +3232,7 @@ mod tests {
                 add_foreign_keys: Vec::new(),
                 drop_foreign_keys: vec![foreign_key("fk_old")],
                 rename_foreign_keys: Vec::new(),
+                alter_foreign_keys: Vec::new(),
                 primary_key: None,
             }],
             ..Default::default()
@@ -3516,6 +3517,7 @@ mod tests {
                 add_foreign_keys: Vec::new(),
                 drop_foreign_keys: vec![foreign_key("fk")],
                 rename_foreign_keys: Vec::new(),
+                alter_foreign_keys: Vec::new(),
                 primary_key: None,
             }],
             procedures: Some(ProcedureDiff {

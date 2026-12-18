@@ -419,6 +419,9 @@ impl PostgresSqlGenerator {
         }
         steps.extend(self.rename_constraint_steps(&diff.alter_models));
         for alter in &diff.alter_models {
+            steps.extend(self.alter_foreign_key_deferral_steps(alter));
+        }
+        for alter in &diff.alter_models {
             steps.extend(self.alter_table_drop_indexes(alter));
         }
         steps.extend(self.rename_index_steps(&diff.alter_models));
@@ -803,6 +806,7 @@ impl PostgresSqlGenerator {
         let mut stmts = self.alter_table_drop_foreign_keys(alter, &SchemaDiff::default());
         stmts.extend(self.alter_table_drop_primary_key(alter));
         stmts.extend(self.rename_constraint_steps(std::slice::from_ref(alter)));
+        stmts.extend(self.alter_foreign_key_deferral_steps(alter));
         stmts.extend(self.alter_table_drop_indexes(alter));
         stmts.extend(self.rename_index_steps(std::slice::from_ref(alter)));
         stmts.extend(self.alter_table_columns(alter));
@@ -909,6 +913,34 @@ impl PostgresSqlGenerator {
             key.name,
             columns.join(", ")
         )
+    }
+
+    /// Change when the foreign keys of `alter` whose only change is their
+    /// deferrability are checked (`ALTER CONSTRAINT`, which revalidates no
+    /// rows), each changed back by the down.
+    fn alter_foreign_key_deferral_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let clause = |d: crate::diff::Deferrability| match d.as_sql().trim_start() {
+            "" => "NOT DEFERRABLE",
+            clause => clause,
+        };
+        alter
+            .alter_foreign_keys
+            .iter()
+            .map(|change| {
+                let stmt = |d| {
+                    format!(
+                        "ALTER TABLE \"{}\" ALTER CONSTRAINT \"{}\" {};",
+                        alter.table_name,
+                        change.new.constraint_name,
+                        clause(d)
+                    )
+                };
+                Paired::reversible(
+                    stmt(change.new.deferrability),
+                    stmt(change.old.deferrability),
+                )
+            })
+            .collect()
     }
 
     /// Rename the foreign keys and primary keys of `alters` the schema
@@ -3372,6 +3404,7 @@ mod tests {
                 add_foreign_keys: vec![],
                 drop_foreign_keys: vec![],
                 rename_foreign_keys: Vec::new(),
+                alter_foreign_keys: Vec::new(),
                 primary_key: None,
             });
             diff.timescale.changes.push(TimescaleChange::ungated(
@@ -3722,6 +3755,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         };
 
@@ -3794,6 +3828,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
         let sql = PostgresSqlGenerator.generate(&diff);
@@ -4140,6 +4175,7 @@ mod tests {
             name: "Member".into(),
             table_name: "Member".into(),
             rename_foreign_keys: vec![renamed("Member_orgId_fkey", "fk_Member_orgId")],
+            alter_foreign_keys: Vec::new(),
             ..Default::default()
         });
         let sql = PostgresSqlGenerator.generate(&diff);
@@ -4159,6 +4195,7 @@ mod tests {
             name: "Member".into(),
             table_name: "Member".into(),
             rename_foreign_keys: vec![renamed("a", "b"), renamed("b", "a")],
+            alter_foreign_keys: Vec::new(),
             ..Default::default()
         });
         let up = PostgresSqlGenerator.generate(&diff).up;
@@ -4175,6 +4212,7 @@ mod tests {
             name: "Member".into(),
             table_name: "Member".into(),
             rename_foreign_keys: vec![renamed("Member_orgId_fkey", "fk_Member_orgId")],
+            alter_foreign_keys: Vec::new(),
             ..Default::default()
         });
         let mysql = MySqlGenerator.generate(&diff);
@@ -4445,6 +4483,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
         let sql = g.generate(&diff);
@@ -4500,6 +4539,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
         let sql = PostgresSqlGenerator.generate(&diff);
@@ -4964,6 +5004,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -5014,6 +5055,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -5056,6 +5098,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -5085,6 +5128,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -5173,6 +5217,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -5633,6 +5678,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -5683,6 +5729,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -5726,6 +5773,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -5788,6 +5836,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -5838,6 +5887,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -5881,6 +5931,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -5931,6 +5982,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -5981,6 +6033,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -6024,6 +6077,7 @@ mod tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -6654,6 +6708,7 @@ mod duckdb_tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         };
 
@@ -6679,6 +6734,7 @@ mod duckdb_tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -6715,6 +6771,7 @@ mod duckdb_tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -6844,6 +6901,7 @@ mod duckdb_tests {
             }],
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         });
 
@@ -6883,6 +6941,7 @@ mod duckdb_tests {
             }],
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         };
 
@@ -7102,6 +7161,7 @@ mod down_inverse_tests {
             add_foreign_keys: Vec::new(),
             drop_foreign_keys: Vec::new(),
             rename_foreign_keys: Vec::new(),
+            alter_foreign_keys: Vec::new(),
             primary_key: None,
         }
     }

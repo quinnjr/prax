@@ -5417,9 +5417,10 @@ model Thing {
         p.teardown().await;
     }
 
-    /// Changing only a relation's `deferrable:` is a change: `dev` drops
-    /// and adds the foreign key with the new deferral (adding, changing and
-    /// removing it), and rollback restores the old one.
+    /// Changing only a relation's `deferrable:` is a change: `dev` alters
+    /// the foreign key in place (`ALTER CONSTRAINT`, no drop and add, so no
+    /// revalidation) to the new deferral (adding, changing and removing
+    /// it), and rollback restores the old one.
     #[tokio::test]
     async fn a_changed_deferral_is_applied_and_rolls_back() {
         let Some(url) = e2e_url() else { return };
@@ -5461,6 +5462,12 @@ model Thing {
             .assert()
             .success()
             .stdout(predicate::str::contains("No changes").not());
+            let up = latest_up(&p);
+            assert!(
+                up.contains("ALTER TABLE \"Member\" ALTER CONSTRAINT \"member_org_fk\"")
+                    && !up.contains("DROP CONSTRAINT"),
+                "{up}"
+            );
             assert_eq!(foreign_key_defs(&p).await, def(clause), "{extra}");
             dev_no_op(&p);
             p.prax(&["migrate", "rollback"]).assert().success();
