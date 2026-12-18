@@ -618,11 +618,18 @@ impl PostgresSqlGenerator {
     ///    constraints) is saved and dropped; anything else that depends on
     ///    the type (a view, a function, a domain, an index backing a
     ///    constraint, a generated column) stops it with an exception naming
-    ///    that object, before anything changed;
+    ///    that object, before anything changed. A saved one naming a
+    ///    removed value (`'GUEST'::"Role"`) could not be recreated, so it
+    ///    stops it too, naming the object and the value. A partitioned table's index is saved without `ON ONLY`, so it is
+    ///    recreated on every partition as well; an index on a TimescaleDB
+    ///    chunk is left to its hypertable's (TimescaleDB recreates it with
+    ///    it; one made on the chunk alone stops it), as is a chunk's
+    ///    default (its hypertable's is changed for its chunks too);
     /// 4. each column is changed to the new type (`USING col::text::new`);
     /// 5. the old type is dropped and the new one renamed to its name;
     /// 6. the saved defaults, indexes and constraints are recreated, now
-    ///    naming the new type.
+    ///    naming the new type; every recreated index, each partition's and
+    ///    chunk's copy included, must be valid, or it fails naming it.
     fn remove_enum_values(&self, alter: &EnumAlterDiff) -> String {
         let type_literal = enum_label(&format!("\"{}\"", alter.name.replace('"', "\"\"")));
         let removed: Vec<String> = alter.remove_values.iter().map(|v| enum_label(v)).collect();
@@ -645,9 +652,33 @@ DECLARE
     dep record;
     found_value text;
     saved text[] := '{{}}';
+    saved_what text[] := '{{}}';
     dropping text[] := '{{}}';
     changing text[] := '{{}}';
+    restored_indexes text[] := '{{}}';
+    chunk_indexes text[] := '{{}}';
+    on_chunk boolean;
+    is_hypertable boolean;
+    only_kw text;
+    timescale boolean := to_regclass('_timescaledb_catalog.hypertable') IS NOT NULL;
+    -- Whether table $1 is a TimescaleDB chunk (a child of a hypertable),
+    -- and whether it is a hypertable.
+    chunk_query text := 'SELECT EXISTS (SELECT 1 FROM pg_inherits i
+        JOIN pg_class p ON p.oid = i.inhparent
+        JOIN pg_namespace n ON n.oid = p.relnamespace
+        JOIN _timescaledb_catalog.hypertable h ON h.schema_name = n.nspname AND h.table_name = p.relname
+        WHERE i.inhrelid = $1)';
+    hypertable_query text := 'SELECT EXISTS (SELECT 1 FROM pg_class c
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        JOIN _timescaledb_catalog.hypertable h ON h.schema_name = n.nspname AND h.table_name = c.relname
+        WHERE c.oid = $1)';
+    type_display text := old_type::regtype::text;
     stmt text;
+    what text;
+    needle text;
+    rest text;
+    pos int;
+    i int;
 BEGIN
     SELECT t.typarray, n.nspname, t.typname INTO old_array, type_schema, type_name
         FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
@@ -705,11 +736,65 @@ BEGIN
             AND (SELECT c.relkind FROM pg_class c WHERE c.oid = dep.objid) IN ('i', 'I') THEN
             -- An index whose predicate or expression holds a value of the type.
             CONTINUE WHEN (SELECT c.relispartition FROM pg_class c WHERE c.oid = dep.objid);
+            -- An index on a TimescaleDB chunk (a child of a hypertable):
+            -- TimescaleDB drops and recreates it with the hypertable's
+            -- index. Checked below to be back, and valid.
+            on_chunk := false;
+            IF timescale THEN
+                EXECUTE chunk_query INTO on_chunk
+                    USING (SELECT x.indrelid FROM pg_index x WHERE x.indexrelid = dep.objid);
+            END IF;
+            IF on_chunk THEN
+                -- TimescaleDB names a chunk's copy of hypertable index `i`
+                -- `<chunk>_<i>`; an index made on the chunk alone is not
+                -- recreated, so refuse it.
+                IF NOT EXISTS (SELECT 1 FROM pg_index x
+                        JOIN pg_class ci ON ci.oid = x.indexrelid
+                        JOIN pg_class t ON t.oid = x.indrelid
+                        JOIN pg_inherits i ON i.inhrelid = t.oid
+                        JOIN pg_index px ON px.indrelid = i.inhparent
+                        JOIN pg_class pi ON pi.oid = px.indexrelid
+                        JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = pi.oid
+                            AND d.refclassid = 'pg_type'::regclass
+                            AND d.refobjid IN (old_type, old_array) AND d.deptype = 'n'
+                        WHERE x.indexrelid = dep.objid
+                          AND ci.relname = left(t.relname || '_' || pi.relname, 63)) THEN
+                    RAISE EXCEPTION 'cannot remove values from enum %: the index % of TimescaleDB chunk % uses it, and is no copy of a hypertable index TimescaleDB would recreate; drop it first',
+                        type_display, dep.objid::regclass,
+                        (SELECT x.indrelid::regclass FROM pg_index x WHERE x.indexrelid = dep.objid)
+                        USING HINT = 'Nothing was changed.';
+                END IF;
+                chunk_indexes := chunk_indexes
+                    || (SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c
+                        JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = dep.objid);
+                CONTINUE;
+            END IF;
             IF EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = dep.objid) THEN
                 RAISE EXCEPTION 'cannot remove values from enum %: the index % of a constraint uses it; drop or change it first',
                     old_type::regtype, dep.objid::regclass;
             END IF;
-            saved := saved || pg_get_indexdef(dep.objid);
+            stmt := pg_get_indexdef(dep.objid);
+            IF (SELECT c.relkind FROM pg_class c WHERE c.oid = dep.objid) = 'I' THEN
+                -- A partitioned table's index: its definition names the
+                -- table `ON ONLY`, which would recreate it alone, invalid,
+                -- with no index on any partition. Without `ONLY` it is
+                -- created on every partition too, each attached to it.
+                SELECT format('CREATE %sINDEX %s ON ', CASE WHEN x.indisunique THEN 'UNIQUE ' ELSE '' END,
+                           quote_ident(c.relname))
+                    INTO what
+                    FROM pg_class c JOIN pg_index x ON x.indexrelid = c.oid
+                    WHERE c.oid = dep.objid;
+                IF left(stmt, length(what || 'ONLY ')) <> what || 'ONLY ' THEN
+                    RAISE EXCEPTION 'cannot remove values from enum %: unexpected definition of partitioned index %: %',
+                        type_display, dep.objid::regclass, stmt;
+                END IF;
+                stmt := what || substr(stmt, length(what || 'ONLY ') + 1);
+            END IF;
+            saved := saved || stmt;
+            saved_what := saved_what || format('index %s', dep.objid::regclass);
+            restored_indexes := restored_indexes
+                || (SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c
+                    JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = dep.objid);
             dropping := dropping || format('DROP INDEX %s', dep.objid::regclass);
         ELSIF dep.classid = 'pg_constraint'::regclass
             AND (SELECT c.contype = 'c' AND c.conrelid <> 0 FROM pg_constraint c WHERE c.oid = dep.objid) THEN
@@ -721,25 +806,61 @@ BEGIN
                 INTO stmt, found_value
                 FROM pg_constraint c WHERE c.oid = dep.objid;
             saved := saved || stmt;
+            saved_what := saved_what || (SELECT format('check constraint %I of table %s', c.conname, c.conrelid::regclass)
+                FROM pg_constraint c WHERE c.oid = dep.objid);
             dropping := dropping || found_value;
             found_value := NULL;
         ELSIF dep.classid = 'pg_attrdef'::regclass
             AND (SELECT a.attgenerated = '' FROM pg_attrdef ad JOIN pg_attribute a
                     ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum WHERE ad.oid = dep.objid) THEN
-            -- A column default.
-            SELECT format('ALTER TABLE %s ALTER COLUMN %I SET DEFAULT %s', ad.adrelid::regclass,
+            -- A column default: each table's own (`ONLY`; a partition's
+            -- may differ from its parent's), but a hypertable's for its
+            -- chunks too, whose own TimescaleDB does not let change.
+            on_chunk := false;
+            is_hypertable := false;
+            IF timescale THEN
+                EXECUTE chunk_query INTO on_chunk
+                    USING (SELECT ad.adrelid FROM pg_attrdef ad WHERE ad.oid = dep.objid);
+                EXECUTE hypertable_query INTO is_hypertable
+                    USING (SELECT ad.adrelid FROM pg_attrdef ad WHERE ad.oid = dep.objid);
+            END IF;
+            CONTINUE WHEN on_chunk;
+            only_kw := CASE WHEN is_hypertable THEN '' ELSE 'ONLY ' END;
+            SELECT format('ALTER TABLE %s%s ALTER COLUMN %I SET DEFAULT %s', only_kw, ad.adrelid::regclass,
                        a.attname, pg_get_expr(ad.adbin, ad.adrelid)),
-                   format('ALTER TABLE %s ALTER COLUMN %I DROP DEFAULT', ad.adrelid::regclass, a.attname)
+                   format('ALTER TABLE %s%s ALTER COLUMN %I DROP DEFAULT', only_kw, ad.adrelid::regclass, a.attname)
                 INTO stmt, found_value
                 FROM pg_attrdef ad JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
                 WHERE ad.oid = dep.objid;
             saved := saved || stmt;
+            saved_what := saved_what || (SELECT format('the default of column %I of table %s', a.attname, ad.adrelid::regclass)
+                FROM pg_attrdef ad JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
+                WHERE ad.oid = dep.objid);
             dropping := dropping || found_value;
             found_value := NULL;
         ELSE
             RAISE EXCEPTION 'cannot remove values from enum %: % uses it; drop or change it first',
                 old_type::regtype, pg_describe_object(dep.classid, dep.objid, dep.objsubid);
         END IF;
+    END LOOP;
+    -- A saved default, index or check constraint naming a removed value
+    -- (`'GUEST'::"Role"`) could not be recreated: refuse, naming it, before
+    -- anything changed.
+    FOR i IN 1 .. coalesce(array_length(saved, 1), 0) LOOP
+        FOREACH found_value IN ARRAY removed LOOP
+            needle := '''' || replace(found_value, '''', '''''') || '''::' || type_display;
+            rest := saved[i];
+            LOOP
+                pos := strpos(rest, needle);
+                EXIT WHEN pos = 0;
+                IF substr(rest, pos + length(needle), 1) !~ '[A-Za-z0-9_$]' THEN
+                    RAISE EXCEPTION 'cannot remove value % from enum %: % uses it',
+                        quote_literal(found_value), type_display, saved_what[i]
+                        USING HINT = 'Nothing was changed. Change or drop it first, or keep the value in the schema.';
+                END IF;
+                rest := substr(rest, pos + 1);
+            END LOOP;
+        END LOOP;
     END LOOP;
     EXECUTE format('CREATE TYPE %I.%I AS ENUM (%s)', type_schema, new_type, labels);
     FOREACH stmt IN ARRAY dropping LOOP
@@ -750,8 +871,39 @@ BEGIN
     END LOOP;
     EXECUTE format('DROP TYPE %I.%I', type_schema, type_name);
     EXECUTE format('ALTER TYPE %I.%I RENAME TO %I', type_schema, new_type, type_name);
-    FOREACH stmt IN ARRAY saved LOOP
-        EXECUTE stmt;
+    FOR i IN 1 .. coalesce(array_length(saved, 1), 0) LOOP
+        BEGIN
+            EXECUTE saved[i];
+        EXCEPTION WHEN invalid_text_representation THEN
+            -- A removed value the check above could not see (inside an
+            -- array literal, `'{{GUEST}}'::"Role"[]`).
+            RAISE EXCEPTION 'cannot remove values from enum %: % uses a removed value (%)',
+                type_display, saved_what[i], SQLERRM
+                USING HINT = 'Nothing was changed. Change or drop it first, or keep the value in the schema.';
+        END;
+    END LOOP;
+    -- Every recreated index, and each of its partitions' indexes, must be
+    -- valid: an invalid one enforces nothing (a unique index lets
+    -- duplicates in).
+    FOREACH stmt IN ARRAY restored_indexes LOOP
+        SELECT s.r::text INTO found_value
+            FROM (SELECT stmt::regclass AS r
+                  UNION ALL SELECT t.relid FROM pg_partition_tree(stmt::regclass) t) s
+            JOIN pg_index x ON x.indexrelid = s.r
+            WHERE NOT x.indisvalid
+            LIMIT 1;
+        IF found_value IS NOT NULL THEN
+            RAISE EXCEPTION 'cannot remove values from enum %: the recreated index % is not valid',
+                type_display, found_value
+                USING HINT = 'Nothing was changed. Drop the index, or keep the value in the schema.';
+        END IF;
+    END LOOP;
+    FOREACH stmt IN ARRAY chunk_indexes LOOP
+        IF NOT coalesce((SELECT x.indisvalid FROM pg_index x WHERE x.indexrelid = to_regclass(stmt)), false) THEN
+            RAISE EXCEPTION 'cannot remove values from enum %: the TimescaleDB chunk index % was not recreated, valid, with its hypertable''s index',
+                type_display, stmt
+                USING HINT = 'Nothing was changed. Drop the index (or recreate it on the hypertable), or keep the value in the schema.';
+        END IF;
     END LOOP;
 END
 "#,

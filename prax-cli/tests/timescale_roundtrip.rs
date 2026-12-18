@@ -1785,3 +1785,101 @@ async fn probe_refresh_job_relation() {
     assert!(catalog.aggregates["DailyMetric"].policy.is_some());
     ts.finish().await;
 }
+
+/// Removing an enum value a hypertable uses (a column default and a partial
+/// unique index naming the enum) recreates the type; the hypertable's
+/// index is recreated, TimescaleDB creating it on every chunk again, each
+/// valid, so it still refuses a duplicate.
+#[tokio::test]
+#[ignore = "requires TimescaleDB via docker-compose"]
+async fn enum_value_removal_keeps_a_hypertable_index() {
+    let Some(ts) = Ts::connect("enum_value_removal").await else {
+        return;
+    };
+    ts.exec(
+        "CREATE TYPE mood AS ENUM ('ok', 'meh', 'bad', 'gone'); \
+         CREATE TABLE ev (at timestamptz NOT NULL, id int NOT NULL, \
+             status mood NOT NULL DEFAULT 'ok'); \
+         SELECT create_hypertable('ev', by_range('at', INTERVAL '1 day'), \
+             create_default_indexes => false); \
+         CREATE UNIQUE INDEX ev_one_ok ON ev (id, at) WHERE status = 'ok'; \
+         INSERT INTO ev (at, id) SELECT timestamptz '2024-01-01' + n * INTERVAL '1 day', n \
+             FROM generate_series(1, 3) n;",
+    )
+    .await;
+    let chunk_indexes = "SELECT count(*) FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid \
+         JOIN pg_class t ON t.oid = x.indrelid \
+         JOIN show_chunks('ev') c ON c = t.oid \
+         WHERE x.indisvalid AND pg_get_expr(x.indpred, x.indrelid) LIKE '%''ok''::%mood%'";
+    assert_eq!(ts.count(chunk_indexes).await, 3);
+
+    let removal = |value: &str| {
+        let diff = SchemaDiff {
+            alter_enums: vec![prax_migrate::diff::EnumAlterDiff {
+                name: "mood".to_string(),
+                remove_values: vec![value.to_string()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        prax_migrate::sql::PostgresSqlGenerator.generate(&diff).up
+    };
+    let labels = "SELECT enumlabel::text FROM pg_enum WHERE enumtypid = 'mood'::regtype \
+                  ORDER BY enumsortorder";
+    ts.exec(&removal("bad")).await;
+
+    assert_eq!(ts.strings(labels).await, ["ok", "meh", "gone"]);
+    assert_eq!(
+        ts.strings(
+            "SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'ev'::regclass"
+        )
+        .await,
+        ["'ok'::mood"]
+    );
+    assert_eq!(
+        ts.count(
+            "SELECT count(*) FROM pg_index WHERE indexrelid = 'ev_one_ok'::regclass AND indisvalid"
+        )
+        .await,
+        1
+    );
+    assert_eq!(ts.count(chunk_indexes).await, 3);
+    let dup = ts
+        .try_exec("INSERT INTO ev (at, id) VALUES (timestamptz '2024-01-02', 1)")
+        .await
+        .expect_err("the unique index still holds on the chunk");
+    assert!(dup.contains("23505"), "{dup}");
+    ts.exec("INSERT INTO ev (at, id) VALUES (timestamptz '2024-01-09', 9)")
+        .await;
+    assert_eq!(ts.count("SELECT count(*) FROM show_chunks('ev')").await, 4);
+    assert_eq!(ts.count(chunk_indexes).await, 4);
+
+    // An index made on one chunk alone is no hypertable index TimescaleDB
+    // recreates: the removal fails, naming the problem, and nothing changes.
+    let chunk: String = ts
+        .strings("SELECT c::text FROM show_chunks('ev') c ORDER BY 1 LIMIT 1")
+        .await
+        .remove(0);
+    ts.exec(&format!(
+        "CREATE INDEX chunk_meh ON {chunk} (id) WHERE status = 'meh'"
+    ))
+    .await;
+    let err = ts
+        .try_exec(&removal("gone"))
+        .await
+        .expect_err("a chunk's own index is not dropped silently");
+    assert!(
+        err.contains(&format!(
+            "cannot remove values from enum mood: the index _timescaledb_internal.chunk_meh of \
+             TimescaleDB chunk {chunk} uses it"
+        )),
+        "{err}"
+    );
+    assert_eq!(ts.strings(labels).await, ["ok", "meh", "gone"]);
+    assert_eq!(
+        ts.count("SELECT count(*) FROM pg_class WHERE relname = 'chunk_meh'")
+            .await,
+        1
+    );
+    ts.finish().await;
+}
