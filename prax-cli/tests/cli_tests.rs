@@ -547,6 +547,57 @@ fn clashing_index_names_are_an_error() {
         .stderr(names_both());
 }
 
+/// Objects sharing a PostgreSQL namespace (a table and a view, an enum and
+/// a table's row type, two fields mapped to one column) stop `validate`
+/// and `migrate dev` (exit 3, nothing written), each clash listed. With
+/// a MySQL project the PostgreSQL-only clash (the enum's) is none.
+#[test]
+fn clashing_object_names_are_an_error() {
+    let dir = dev_project(None);
+    let schema = "enum Status {\n  a\n  @@map(\"account\")\n}\n\n\
+                  model Account {\n  id   Int    @id @auto\n  name String @map(\"label\")\n  \
+                  label String\n  @@map(\"account\")\n}\n\n\
+                  model Thing {\n  id Int @id @auto\n  @@map(\"things\")\n}\n\n\
+                  view Things {\n  id Int @unique\n  @@map(\"things\")\n}\n";
+    fs::write(dir.path().join("prax/schema.prax"), schema).unwrap();
+    let lists_each = || {
+        predicate::str::contains("enum Status (type \"account\")")
+            .and(predicate::str::contains("row type"))
+            .and(predicate::str::contains("model Thing (table \"things\")"))
+            .and(predicate::str::contains("view Things (\"things\")"))
+            .and(predicate::str::contains(
+                "model Account: fields name and label are both column \"label\"",
+            ))
+    };
+    prax_cmd()
+        .current_dir(dir.path())
+        .args(["validate"])
+        .assert()
+        .failure()
+        .code(3)
+        .stderr(lists_each());
+    dev_cmd(&dir, &["--name", "init", "--create-only"])
+        .assert()
+        .failure()
+        .code(3)
+        .stderr(lists_each());
+    assert!(dev_migration_dirs(&dir).is_empty());
+
+    fs::write(
+        dir.path().join("prax.toml"),
+        "[database]\nprovider = \"mysql\"\n",
+    )
+    .unwrap();
+    prax_cmd()
+        .current_dir(dir.path())
+        .args(["validate"])
+        .assert()
+        .failure()
+        .code(3)
+        .stderr(predicate::str::contains("enum Status").not())
+        .stderr(predicate::str::contains("view Things (\"things\")"));
+}
+
 /// An explicit name PostgreSQL would cut (over 63 bytes) is a schema
 /// error (exit 3) from `migrate diff` and `validate`, naming it and its
 /// length.

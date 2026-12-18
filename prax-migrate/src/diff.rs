@@ -1171,17 +1171,6 @@ pub(crate) fn pg_object_name(name1: &str, name2: Option<&str>, label: &str) -> S
     name
 }
 
-/// Whether `schema`'s indexes and constraints are named across the whole
-/// database schema (PostgreSQL, where indexes, constraints' indexes and
-/// tables share one namespace; SQLite), rather than per table (MySQL).
-fn names_share_a_namespace(schema: &Schema) -> bool {
-    use prax_schema::ast::DatabaseProvider;
-    !matches!(
-        schema.datasource.as_ref().map(|d| &d.provider),
-        Some(&DatabaseProvider::MySQL | &DatabaseProvider::MongoDB)
-    )
-}
-
 /// Whether the database cuts names to 63 bytes (PostgreSQL; also assumed
 /// when the schema names no provider).
 fn names_are_truncated(schema: &Schema) -> bool {
@@ -1192,8 +1181,9 @@ fn names_are_truncated(schema: &Schema) -> bool {
     )
 }
 
-/// One name a schema gives the database: the model declaring it, the name
-/// as written or derived, and the declaration as written.
+/// One name a schema gives the database: what declares it (`model Tag`,
+/// `view Stats`), the name as written or derived, and the declaration as
+/// written.
 struct DeclaredName {
     model: String,
     name: String,
@@ -1208,6 +1198,10 @@ enum NameKind {
     /// another error); a table and an index (a primary key's or a
     /// unique's included) do, as on PostgreSQL both are relations.
     Table,
+    /// A view (materialized or not): a relation, as a table is.
+    View,
+    /// A serial column's sequence (PostgreSQL): a relation too.
+    Sequence,
     /// A primary key: a constraint of its table, and an index.
     PrimaryKey,
     /// A UNIQUE constraint: a constraint of its table, and an index.
@@ -1226,6 +1220,11 @@ impl NameKind {
         self != Self::ForeignKey
     }
 
+    /// Whether the name is a table's, a view's or a sequence's.
+    fn is_object(self) -> bool {
+        matches!(self, Self::Table | Self::View | Self::Sequence)
+    }
+
     /// Whether the name is a constraint's, which its table's other
     /// constraints cannot share.
     fn is_constraint(self) -> bool {
@@ -1238,7 +1237,9 @@ impl NameKind {
     /// constraints of one table (a foreign key's name need only be unique
     /// among its table's constraints).
     fn clash(self, other: Self, same_model: bool, shared: bool) -> bool {
-        if self == Self::Table && other == Self::Table {
+        // Tables, views and sequences among themselves are
+        // [`namespace_conflicts`]'s.
+        if self.is_object() && other.is_object() {
             return false;
         }
         (self.is_relation() && other.is_relation() && (shared || same_model))
@@ -1263,15 +1264,66 @@ impl NameKind {
 /// `diff` write nothing; `prax validate` reports them too.
 #[must_use]
 pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
-    let truncate = names_are_truncated(schema);
-    let shared = names_share_a_namespace(schema);
+    index_conflicts(schema, NameRules::of(schema, None))
+}
+
+/// Whose naming rules a schema's names follow: the backend's when it is
+/// known, else the schema's provider's (PostgreSQL's when it names none).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameRules {
+    /// Names cut to 63 bytes; tables, views, sequences, composite types,
+    /// indexes and index-backed constraints share a namespace per
+    /// database schema, and enums, composite types and row types another.
+    Postgres,
+    /// Tables, views and indexes share a namespace; a primary key has no
+    /// name of its own there.
+    Sqlite,
+    /// Indexes are named per table; tables and views share a namespace.
+    MySql,
+    /// Indexes are named per table; tables and views share a namespace.
+    Mssql,
+    /// DuckDB: tables, views and indexes share a namespace.
+    DuckDb,
+    /// MongoDB: indexes are named per collection, and nothing else here.
+    MongoDb,
+}
+
+impl NameRules {
+    fn of(schema: &Schema, backend: Option<SqlBackend>) -> Self {
+        use prax_schema::ast::DatabaseProvider;
+        match backend {
+            Some(SqlBackend::Postgres) => Self::Postgres,
+            Some(SqlBackend::MySql) => Self::MySql,
+            Some(SqlBackend::Sqlite) => Self::Sqlite,
+            Some(SqlBackend::Mssql) => Self::Mssql,
+            Some(SqlBackend::DuckDb) => Self::DuckDb,
+            None => match schema.datasource.as_ref().map(|d| &d.provider) {
+                None | Some(DatabaseProvider::PostgreSQL) => Self::Postgres,
+                Some(DatabaseProvider::MySQL) => Self::MySql,
+                Some(DatabaseProvider::SQLite) => Self::Sqlite,
+                Some(DatabaseProvider::MongoDB) => Self::MongoDb,
+            },
+        }
+    }
+
+    /// Whether indexes (and index-backed constraints) share the database
+    /// schema's namespace with tables, rather than being named per table.
+    fn indexes_shared(self) -> bool {
+        matches!(self, Self::Postgres | Self::Sqlite | Self::DuckDb)
+    }
+}
+
+/// [`index_name_conflicts`] under `rules`.
+fn index_conflicts(schema: &Schema, rules: NameRules) -> Vec<String> {
+    let truncate = rules == NameRules::Postgres;
+    let shared = rules.indexes_shared();
     let mut models: Vec<&Model> = schema.models.values().collect();
     models.sort_by_key(|m| m.name());
     let mut declared: Vec<DeclaredName> = Vec::new();
     for model in models {
         let mut push = |name: String, declaration: String, kind: NameKind| {
             declared.push(DeclaredName {
-                model: model.name().to_string(),
+                model: format!("model {}", model.name()),
                 name,
                 declaration,
                 kind,
@@ -1283,11 +1335,18 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
                 format!("the table of model {}", model.name()),
                 NameKind::Table,
             );
+        }
+        // A named primary key is PostgreSQL's (SQLite's has no name in the
+        // namespace; SQL Server names its own).
+        if truncate {
             push(
                 primary_key_name(model),
                 format!("the primary key of model {}", model.name()),
                 NameKind::PrimaryKey,
             );
+            for (name, declaration) in sequences_of(model) {
+                push(name, declaration, NameKind::Sequence);
+            }
         }
         for attr in &model.attributes {
             if attr.name() != "index" && attr.name() != "unique" {
@@ -1351,6 +1410,19 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
         }
     }
 
+    if shared {
+        let mut views: Vec<_> = schema.views.values().collect();
+        views.sort_by_key(|v| v.name());
+        for view in views {
+            declared.push(DeclaredName {
+                model: format!("view {}", view.name()),
+                name: view.view_name().to_string(),
+                declaration: format!("the view {}", view.name()),
+                kind: NameKind::View,
+            });
+        }
+    }
+
     let kept = |name: &str| {
         if truncate {
             pg_identifier(name)
@@ -1379,7 +1451,7 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
         };
         conflicts.push(if first.model == second.model {
             format!(
-                "model {}: {} and {} are both named \"{name}\"{truncated}, but a table's \
+                "{}: {} and {} are both named \"{name}\"{truncated}, but a table's \
                  indexes and constraints need names of their own; give one of them its own \
                  name with `map:` (e.g. `map: \"{}_2\"`)",
                 first.model,
@@ -1389,8 +1461,9 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
             )
         } else {
             format!(
-                "model {}: {} and model {}: {} are both named \"{name}\"{truncated}, but \
-                 index, constraint and table names share one namespace per database schema; \
+                "{}: {} and {}: {} are both named \"{name}\"{truncated}, but index, \
+                 constraint, table, view and sequence names share one namespace per database \
+                 schema; \
                  give one of them its own name with `map:` (e.g. `map: \"{}_2\"`)",
                 first.model,
                 first.declaration,
@@ -1400,6 +1473,213 @@ pub fn index_name_conflicts(schema: &Schema) -> Vec<String> {
             )
         });
     }
+    conflicts
+}
+
+/// The sequences a model's serial columns (`@auto`,
+/// `@default(autoincrement())`) get on PostgreSQL: `<table>_<column>_seq`
+/// (cut as PostgreSQL cuts it), with the declaration making each.
+fn sequences_of(model: &Model) -> Vec<(String, String)> {
+    model
+        .fields
+        .values()
+        .filter(|f| !f.is_relation() && is_auto_increment(f))
+        .map(|f| {
+            (
+                pg_object_name(model.table_name(), Some(field_column_name(f)), "seq"),
+                format!("the sequence of {}", f.name()),
+            )
+        })
+        .collect()
+}
+
+/// Every name two of `schema`'s database objects share in one namespace,
+/// as a message naming both declarations. Empty when every name is
+/// distinct.
+///
+/// - Tables and views (materialized or not) share one namespace per
+///   database schema on every SQL database. On PostgreSQL (and when the
+///   schema names no provider) so do serial columns' sequences and
+///   composite types (the relation namespace), and enums, composite types
+///   and the row type every table and view has share the type namespace.
+/// - A table's columns need names of their own (two fields `@map`ped to
+///   one column, or a field named as another's `@map`).
+///
+/// On PostgreSQL names are compared as the database keeps them, cut to 63
+/// bytes. MongoDB has none of these. [`index_name_conflicts`] covers
+/// indexes and constraints.
+///
+/// [`SchemaDiffer::diff`] fails with these, so `prax migrate dev` and
+/// `diff` write nothing; `prax validate` reports them too.
+///
+/// `backend` says whose rules apply; `None` takes them from the schema's
+/// provider (PostgreSQL's when it names none).
+#[must_use]
+pub fn namespace_conflicts(schema: &Schema, backend: Option<SqlBackend>) -> Vec<String> {
+    let rules = NameRules::of(schema, backend);
+    if rules == NameRules::MongoDb {
+        return Vec::new();
+    }
+    let postgres = rules == NameRules::Postgres;
+    let kept = |name: &str| {
+        if postgres {
+            pg_identifier(name)
+        } else {
+            name.to_string()
+        }
+    };
+    let truncated = |a: &str, b: &str, name: &str| {
+        if a != b {
+            format!(" (PostgreSQL cuts names to 63 bytes: \"{a}\" and \"{b}\" are both \"{name}\")")
+        } else {
+            String::new()
+        }
+    };
+    let mut conflicts = Vec::new();
+
+    // Database objects: what declares each, its name, whether it is in
+    // the relation and the type namespace, and whether it is a sequence
+    // (PostgreSQL picks another name for a serial column's sequence when
+    // another sequence has its name).
+    struct Object {
+        owner: String,
+        name: String,
+        relation: bool,
+        is_type: bool,
+        sequence: bool,
+    }
+    let mut objects: Vec<Object> = Vec::new();
+    let mut models: Vec<&Model> = schema.models.values().collect();
+    models.sort_by_key(|m| m.name());
+    for model in &models {
+        objects.push(Object {
+            owner: format!("model {} (table \"{}\")", model.name(), model.table_name()),
+            name: model.table_name().to_string(),
+            relation: true,
+            is_type: postgres,
+            sequence: false,
+        });
+        if postgres {
+            for (name, declaration) in sequences_of(model) {
+                objects.push(Object {
+                    owner: format!("model {}: {declaration} (\"{name}\")", model.name()),
+                    name,
+                    relation: true,
+                    is_type: false,
+                    sequence: true,
+                });
+            }
+        }
+    }
+    let mut views: Vec<&View> = schema.views.values().collect();
+    views.sort_by_key(|v| v.name());
+    for view in views {
+        let kind = if view.is_materialized() || view.declares_timescale() {
+            "materialized view"
+        } else {
+            "view"
+        };
+        objects.push(Object {
+            owner: format!("{kind} {} (\"{}\")", view.name(), view.view_name()),
+            name: view.view_name().to_string(),
+            relation: true,
+            is_type: postgres,
+            sequence: false,
+        });
+    }
+    if postgres {
+        let mut enums: Vec<_> = schema.enums.values().collect();
+        enums.sort_by_key(|e| e.name());
+        for enum_def in enums {
+            objects.push(Object {
+                owner: format!(
+                    "enum {} (type \"{}\")",
+                    enum_def.name(),
+                    enum_def.database_name()
+                ),
+                name: enum_def.database_name().to_string(),
+                relation: false,
+                is_type: true,
+                sequence: false,
+            });
+        }
+        let mut types: Vec<_> = schema.types.values().collect();
+        types.sort_by_key(|t| t.name.as_str().to_string());
+        for composite in types {
+            objects.push(Object {
+                owner: format!(
+                    "type {} (composite type \"{}\")",
+                    composite.name, composite.name
+                ),
+                name: composite.name.to_string(),
+                relation: true,
+                is_type: true,
+                sequence: false,
+            });
+        }
+    }
+    for (i, first) in objects.iter().enumerate() {
+        let Some(second) = objects[i + 1..].iter().find(|other| {
+            !(first.sequence && other.sequence)
+                && kept(&other.name) == kept(&first.name)
+                && ((first.relation && other.relation) || (first.is_type && other.is_type))
+        }) else {
+            continue;
+        };
+        let name = kept(&first.name);
+        let namespace = if first.relation && second.relation {
+            if postgres {
+                "tables, views, materialized views, sequences and composite types share one \
+                 namespace per database schema"
+            } else {
+                "tables and views share one namespace"
+            }
+        } else {
+            "enums, composite types and the row type of each table and view share one type \
+             namespace per database schema"
+        };
+        conflicts.push(format!(
+            "{} and {} are both named \"{name}\"{}, but {namespace}; give one of them its own \
+             name with `@@map`",
+            first.owner,
+            second.owner,
+            truncated(&first.name, &second.name, &name)
+        ));
+    }
+
+    // Each table's columns.
+    for model in &models {
+        let fields: Vec<&Field> = model.fields.values().filter(|f| !f.is_relation()).collect();
+        for (i, first) in fields.iter().enumerate() {
+            let column = field_column_name(first);
+            let Some(second) = fields[i + 1..]
+                .iter()
+                .find(|other| kept(field_column_name(other)) == kept(column))
+            else {
+                continue;
+            };
+            let name = kept(column);
+            conflicts.push(format!(
+                "model {}: fields {} and {} are both column \"{name}\"{}, but a table's columns \
+                 need names of their own; give one of them its own column name with `@map`",
+                model.name(),
+                first.name(),
+                second.name(),
+                truncated(column, field_column_name(second), &name)
+            ));
+        }
+    }
+    conflicts
+}
+
+/// Every name clash in `schema` under `backend`'s rules (`None`: the
+/// schema's provider's): [`namespace_conflicts`], then
+/// [`index_name_conflicts`]. `prax validate`, `prax migrate dev` and
+/// [`SchemaDiffer::diff`] report these.
+#[must_use]
+pub fn name_conflicts(schema: &Schema, backend: Option<SqlBackend>) -> Vec<String> {
+    let mut conflicts = namespace_conflicts(schema, backend);
+    conflicts.extend(index_conflicts(schema, NameRules::of(schema, backend)));
     conflicts
 }
 
@@ -2033,9 +2313,9 @@ impl SchemaDiffer {
             extensions: &available_extensions,
         };
 
-        // Two indexes cannot share a name, and a relation must reference
-        // a unique key.
-        let mut problems = index_name_conflicts(target);
+        // Two objects (tables, views, types, indexes, columns of a table)
+        // cannot share a name, and a relation must reference a unique key.
+        let mut problems = name_conflicts(target, self.backend);
         problems.extend(relation_reference_problems(target));
         if !problems.is_empty() {
             return Err(MigrationError::InvalidMigration(problems.join("; ")));
@@ -6593,6 +6873,204 @@ mod tests {
             )
             .unwrap();
             assert!(index_name_conflicts(&target).is_empty());
+        }
+    }
+
+    mod namespaces {
+        use super::*;
+
+        fn problems(src: &str) -> Vec<String> {
+            namespace_conflicts(&prax_schema::parse_schema(src).unwrap(), None)
+        }
+
+        fn with_provider(provider: &str, src: &str) -> String {
+            format!("datasource db {{\n  provider = \"{provider}\"\n  url = \"x://y\"\n}}\n{src}")
+        }
+
+        const TABLE_AND_VIEW: &str = "model A {\n  id Int @id\n  @@map(\"things\")\n}\n\
+                                      view B {\n  id Int @unique\n  @@map(\"things\")\n}\n";
+        const ENUM_AND_TABLE: &str = "enum Status {\n  a\n  @@map(\"account\")\n}\n\
+                                      model Account {\n  id Int @id\n  @@map(\"account\")\n}\n";
+        const TYPE_AND_TABLE: &str = "type Address {\n  street String\n}\n\
+                                      model Place {\n  id Int @id\n  @@map(\"Address\")\n}\n";
+        const TABLE_AND_SEQUENCE: &str = "model Seq {\n  id Int @id\n  @@map(\"user_id_seq\")\n}\n\
+                                          model User {\n  id Int @id @auto\n  @@map(\"user\")\n}\n";
+
+        /// On PostgreSQL tables, views, materialized views, sequences and
+        /// composite types share the relation namespace; enums, composite
+        /// types and the row type of each table and view the type
+        /// namespace. Each clash names both declarations.
+        #[test]
+        fn postgres_relations_and_types_share_a_namespace() {
+            let found = problems(TABLE_AND_VIEW);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].contains("model A")
+                    && found[0].contains("view B")
+                    && found[0].contains("\"things\""),
+                "{found:?}"
+            );
+            let materialized = TABLE_AND_VIEW.replace("@unique\n", "@unique\n  @@materialized\n");
+            assert_eq!(problems(&materialized).len(), 1, "{materialized}");
+
+            let found = problems(ENUM_AND_TABLE);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].contains("enum Status")
+                    && found[0].contains("model Account")
+                    && found[0].contains("row type"),
+                "{found:?}"
+            );
+            let found = problems(TYPE_AND_TABLE);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("type Address"), "{found:?}");
+            let found = problems(TABLE_AND_SEQUENCE);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].contains("sequence") && found[0].contains("\"user_id_seq\""),
+                "{found:?}"
+            );
+
+            // Compared as PostgreSQL keeps them: cut to 63 bytes.
+            let long = "A".repeat(63);
+            let found = problems(&format!(
+                "model {long}x {{\n  id Int @id\n}}\nmodel {long}y {{\n  id Int @id\n}}\n"
+            ));
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("63 bytes"), "{found:?}");
+
+            // Distinct names, or names in different namespaces (an enum and
+            // a sequence), are fine.
+            assert!(
+                problems(
+                    "enum user_id_seq {\n  a\n}\nmodel User {\n  id Int @id @auto\n  \
+                     @@map(\"user\")\n}\nview V {\n  id Int @unique\n}\n"
+                )
+                .is_empty()
+            );
+        }
+
+        /// Each column of a table needs a name of its own: two fields
+        /// mapped to one column, a field named as another's `@map`, and
+        /// (on PostgreSQL) names that are one once cut to 63 bytes.
+        #[test]
+        fn columns_of_a_table_need_names_of_their_own() {
+            let found = problems(
+                "model T {\n  id Int @id\n  a String @map(\"x\")\n  b String @map(\"x\")\n}\n",
+            );
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(
+                found[0].contains("model T")
+                    && found[0].contains("a and b")
+                    && found[0].contains("\"x\"")
+                    && found[0].contains("@map"),
+                "{found:?}"
+            );
+            assert_eq!(
+                problems("model T {\n  id Int @id\n  a String\n  b String @map(\"a\")\n}\n").len(),
+                1
+            );
+            let long = "c".repeat(63);
+            let truncated =
+                format!("model T {{\n  id Int @id\n  {long}x String\n  {long}y String\n}}\n");
+            assert_eq!(problems(&truncated).len(), 1);
+            assert!(problems(&with_provider("mysql", &truncated)).is_empty());
+            assert_eq!(
+                problems(&with_provider(
+                    "mysql",
+                    "model T {\n  id Int @id\n  a String @map(\"x\")\n  b String @map(\"x\")\n}\n"
+                ))
+                .len(),
+                1
+            );
+        }
+
+        /// Every clash is listed, not only the first.
+        #[test]
+        fn each_conflict_is_listed() {
+            let src = format!("{TABLE_AND_VIEW}{ENUM_AND_TABLE}{TYPE_AND_TABLE}");
+            assert_eq!(problems(&src).len(), 3, "{:?}", problems(&src));
+        }
+
+        /// The other databases keep their own rules: tables and views share
+        /// a namespace everywhere, but enums, composite types and sequences
+        /// are PostgreSQL's; MongoDB has none of these.
+        #[test]
+        fn other_providers_apply_their_own_rules() {
+            for provider in ["mysql", "sqlite"] {
+                assert_eq!(
+                    problems(&with_provider(provider, TABLE_AND_VIEW)).len(),
+                    1,
+                    "{provider}"
+                );
+                for src in [ENUM_AND_TABLE, TYPE_AND_TABLE, TABLE_AND_SEQUENCE] {
+                    assert!(
+                        problems(&with_provider(provider, src)).is_empty(),
+                        "{provider}: {src}"
+                    );
+                }
+            }
+            assert!(problems(&with_provider("mongodb", TABLE_AND_VIEW)).is_empty());
+            // A backend the schema cannot name (SQL Server, DuckDB) is
+            // given.
+            for backend in [SqlBackend::Mssql, SqlBackend::DuckDb, SqlBackend::MySql] {
+                let of = |src: &str| {
+                    namespace_conflicts(&prax_schema::parse_schema(src).unwrap(), Some(backend))
+                };
+                assert_eq!(of(TABLE_AND_VIEW).len(), 1, "{backend:?}");
+                for src in [ENUM_AND_TABLE, TYPE_AND_TABLE, TABLE_AND_SEQUENCE] {
+                    assert!(of(src).is_empty(), "{backend:?}: {src}");
+                }
+            }
+            // SQL Server names indexes per table, and its primary keys
+            // `PK_<table>`.
+            let src = "model User {\n  id Int @id\n  a Int\n  @@index([a], map: \"User_pkey\")\n}\n\
+                       model Other {\n  id Int @id\n  b Int\n  @@index([b], map: \"User_pkey\")\n}\n";
+            let schema = prax_schema::parse_schema(src).unwrap();
+            assert!(name_conflicts(&schema, Some(SqlBackend::Mssql)).is_empty());
+            assert_eq!(name_conflicts(&schema, None).len(), 2);
+        }
+
+        /// On PostgreSQL an index cannot take a view's or a sequence's name
+        /// either.
+        #[test]
+        fn an_index_cannot_take_a_view_or_sequence_name() {
+            let view = "view V {\n  id Int @unique\n  @@map(\"by_a\")\n}\n\
+                        model T {\n  id Int @id\n  a Int\n  @@index([a], map: \"by_a\")\n}\n";
+            let found = index_name_conflicts(&prax_schema::parse_schema(view).unwrap());
+            assert_eq!(found.len(), 1, "{found:?}");
+            let sequence = "model T {\n  id Int @id @auto\n  a Int\n  \
+                            @@index([a], map: \"T_id_seq\")\n}\n";
+            let found = index_name_conflicts(&prax_schema::parse_schema(sequence).unwrap());
+            assert_eq!(found.len(), 1, "{found:?}");
+        }
+
+        /// SQLite has no named primary key object: an index may take the
+        /// name PostgreSQL would give the primary key.
+        #[test]
+        fn a_primary_key_name_is_no_sqlite_object() {
+            let src =
+                "model User {\n  id Int @id\n  a Int\n  @@index([a], map: \"User_pkey\")\n}\n";
+            let conflicts =
+                |src: &str| index_name_conflicts(&prax_schema::parse_schema(src).unwrap());
+            assert_eq!(conflicts(src).len(), 1);
+            assert!(conflicts(&with_provider("sqlite", src)).is_empty());
+        }
+
+        /// `diff` fails with them, as with clashing index names.
+        #[test]
+        fn the_differ_fails_with_them() {
+            let target = prax_schema::parse_schema(TABLE_AND_VIEW).unwrap();
+            let err = SchemaDiffer::new(target).diff().unwrap_err().to_string();
+            assert!(err.contains("\"things\""), "{err}");
+            let target = prax_schema::parse_schema(ENUM_AND_TABLE).unwrap();
+            assert!(
+                SchemaDiffer::new(target.clone())
+                    .with_backend(SqlBackend::MySql)
+                    .diff()
+                    .is_ok()
+            );
+            assert!(SchemaDiffer::new(target).diff().is_err());
         }
     }
 

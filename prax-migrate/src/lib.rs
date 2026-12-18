@@ -193,7 +193,7 @@ pub use diff::{
     ForeignKeyDiff, ForeignKeyRename, IndexChange, IndexDiff, ModelAlterDiff, ModelDiff,
     PrimaryKeyChange, PrimaryKeyDiff, SchemaDiff, SchemaDiffer, UniqueConstraint, ViewDiff,
     extensions_created_by, foreign_keys_of, identifier_length_problems, index_name_conflicts,
-    relation_reference_problems,
+    name_conflicts, namespace_conflicts, relation_reference_problems,
 };
 pub use engine::{
     DevResult, MigrationConfig, MigrationEngine, MigrationPlan, MigrationResult, MigrationStatus,

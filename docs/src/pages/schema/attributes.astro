@@ -1350,10 +1350,19 @@ const vectorOpsTable = [
           and explicit names) are a schema error (exit code 3) from <code>prax migrate dev</code>,
           <code>prax migrate diff</code> and <code>prax validate</code> naming both, and nothing is
           written: give one of them its own name with <code>map:</code>. On PostgreSQL, index,
-          UNIQUE constraint, primary key (<code>&lt;table&gt;_pkey</code>) and table names share
+          UNIQUE constraint, primary key (<code>&lt;table&gt;_pkey</code>), table, view and
+          sequence (a serial column's <code>&lt;table&gt;_&lt;column&gt;_seq</code>) names share
           one namespace per database schema, so names are checked across all models, and as
           PostgreSQL keeps them: cut to 63 bytes (two long names that differ only after the 63rd
-          byte clash). A pgvector parameter left out is
+          byte clash). The same checks catch every other clash prax can know, each listed: on
+          PostgreSQL tables, views, materialized views, sequences and composite types share the
+          relation namespace, and enums, composite types and each table's and view's row type the
+          type namespace (an enum <code>&#64;&#64;map</code>ped to a table's name is an error); on
+          every SQL database a table and a view cannot share a name, nor two columns of a table
+          (two fields <code>&#64;map</code>ped to one column). The project's database
+          (<code>prax.toml</code>'s <code>provider</code>) decides whose rules apply: MySQL and SQL
+          Server name indexes per table, and SQLite has no primary key name of its own. A pgvector
+          parameter left out is
           pgvector's default (<code>m: 16</code>, <code>ef_construction: 64</code>,
           <code>lists: 100</code>). Only PostgreSQL
           honours them (MySQL: <code>type: FullText</code>); an option the database cannot honour

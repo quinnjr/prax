@@ -27,7 +27,18 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
 
     // Validate schema
     output::step(2, 3, "Running validation checks...");
-    let validation_result = validate_schema(schema);
+    // The project's database (prax.toml's provider) decides whose naming
+    // rules apply, as it does for `migrate dev`; without a prax.toml, the
+    // schema's provider does.
+    let backend = std::env::current_dir()
+        .ok()
+        .map(|cwd| cwd.join(crate::config::CONFIG_FILE_NAME))
+        .filter(|path| path.exists())
+        .and_then(|path| crate::config::Config::load(&path).ok())
+        .and_then(|config| {
+            crate::commands::migrate::sql_backend_for_provider(&config.database.provider).ok()
+        });
+    let validation_result = validate_schema(schema, backend);
 
     // Check config
     output::step(3, 3, "Checking configuration...");
@@ -109,7 +120,10 @@ fn validation_message(errors: &[String]) -> String {
     message
 }
 
-fn validate_schema(schema: &prax_schema::ast::Schema) -> Result<(), Vec<String>> {
+fn validate_schema(
+    schema: &prax_schema::ast::Schema,
+    backend: Option<prax_migrate::SqlBackend>,
+) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
 
     // Check for models
@@ -174,8 +188,10 @@ fn validate_schema(schema: &prax_schema::ast::Schema) -> Result<(), Vec<String>>
         }
     }
 
-    // Two indexes of a table cannot share a name (a derived one included).
-    errors.extend(prax_migrate::index_name_conflicts(schema));
+    // Two objects cannot share a name in one namespace: tables, views,
+    // sequences and types, a table's columns, its indexes and constraints
+    // (derived names included).
+    errors.extend(prax_migrate::name_conflicts(schema, backend));
     // A relation must reference a primary or unique key.
     errors.extend(prax_migrate::relation_reference_problems(schema));
     // An explicit name PostgreSQL would cut (over 63 bytes).
@@ -322,10 +338,10 @@ mod key_tests {
              model AB {\n  aId Int\n  bId Int\n  @@id([aId, bId])\n}\n",
         )
         .unwrap();
-        assert_eq!(validate_schema(&schema), Ok(()));
+        assert_eq!(validate_schema(&schema, None), Ok(()));
 
         let schema = prax_schema::parse_schema("model C {\n  x Int\n}\n").unwrap();
-        let errors = validate_schema(&schema).unwrap_err();
+        let errors = validate_schema(&schema, None).unwrap_err();
         assert!(!errors.is_empty());
 
         // Two indexes deriving one name.
@@ -334,7 +350,7 @@ mod key_tests {
              @@index([name], type: Hash)\n}\n",
         )
         .unwrap();
-        let errors = validate_schema(&schema).unwrap_err();
+        let errors = validate_schema(&schema, None).unwrap_err();
         assert!(
             errors
                 .iter()
@@ -342,7 +358,7 @@ mod key_tests {
             "{errors:?}"
         );
         let schema = prax_schema::parse_schema("model C {\n  x Int\n}\n").unwrap();
-        let errors = validate_schema(&schema).unwrap_err();
+        let errors = validate_schema(&schema, None).unwrap_err();
         assert!(
             errors
                 .iter()

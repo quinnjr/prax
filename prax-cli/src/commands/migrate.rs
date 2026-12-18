@@ -1745,7 +1745,7 @@ fn mysql_database_from_url(url: &str) -> Option<String> {
 /// DuckDB is intentionally absent from both — it has no introspector yet — so
 /// `migrate dev` against DuckDB fails cleanly rather than diffing against an
 /// empty source.
-fn sql_backend_for_provider(provider: &str) -> CliResult<prax_migrate::SqlBackend> {
+pub(crate) fn sql_backend_for_provider(provider: &str) -> CliResult<prax_migrate::SqlBackend> {
     use prax_migrate::SqlBackend;
     match provider.to_lowercase().as_str() {
         "postgresql" | "postgres" | "pg" => Ok(SqlBackend::Postgres),
@@ -2029,10 +2029,10 @@ pub fn generate_migration_sql(
 
     let backend = sql_backend_for_provider(&config.database.provider)?;
 
-    // Problems with the schema itself (clashing index names, a relation
+    // Problems with the schema itself (clashing names, a relation
     // referencing no unique key) are schema errors, as `prax validate`
     // reports them, not migration errors.
-    let mut problems = prax_migrate::index_name_conflicts(schema);
+    let mut problems = prax_migrate::name_conflicts(schema, Some(backend));
     problems.extend(prax_migrate::relation_reference_problems(schema));
     problems.extend(prax_migrate::identifier_length_problems(schema));
     if !problems.is_empty() {
