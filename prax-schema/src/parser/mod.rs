@@ -62,8 +62,7 @@ fn unquote_string_literal(s: &str) -> String {
 /// Parse a schema from a string.
 pub fn parse_schema(input: &str) -> SchemaResult<Schema> {
     debug!(input_len = input.len(), "parse_schema() starting");
-    let pairs = PraxParser::parse(Rule::schema, input)
-        .map_err(|e| SchemaError::syntax(input.to_string(), 0, input.len(), e.to_string()))?;
+    let pairs = PraxParser::parse(Rule::schema, input).map_err(|e| syntax_error(input, &e))?;
 
     let mut schema = Schema::new();
     let mut current_doc: Option<Documentation> = None;
@@ -874,6 +873,33 @@ fn parse_datasource(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Datas
     }
 
     Ok(datasource)
+}
+
+/// A pest error as a [`SchemaError::SyntaxError`] whose message names the
+/// line and column (1-based) and what was expected there, with a hint for
+/// an extension name written with a `-` (`uuid-ossp` is `uuid_ossp`).
+fn syntax_error(input: &str, error: &pest::error::Error<Rule>) -> SchemaError {
+    use pest::error::{InputLocation, LineColLocation};
+
+    let (line, column) = match error.line_col {
+        LineColLocation::Pos(at) | LineColLocation::Span(at, _) => at,
+    };
+    let offset = match error.location {
+        InputLocation::Pos(at) | InputLocation::Span((at, _)) => at,
+    };
+    let text = error.line().trim();
+    let mut message = format!(
+        "line {line}, column {column}: {} (in `{text}`)",
+        error.variant.message()
+    );
+    if text.starts_with("extensions") && text.contains('-') {
+        message.push_str(
+            "; an extension name is an identifier: write `-` as `_` (e.g. `uuid_ossp` for \
+             uuid-ossp)",
+        );
+    }
+    let len = usize::from(offset < input.len());
+    SchemaError::syntax(input.to_string(), offset, len, message)
 }
 
 /// Parse an extension item from the extensions array.
@@ -3091,6 +3117,52 @@ model User {
             err.to_string().contains("extensions"),
             "error should mention `extensions`: {err}"
         );
+    }
+
+    /// A syntax error names its line and column; an extension name with a
+    /// `-` (`uuid-ossp`) is one, and the message says to write `uuid_ossp`.
+    /// The documented form parses.
+    #[test]
+    fn a_syntax_error_names_its_line_and_column() {
+        let err = parse_schema(
+            "datasource db {\n    provider   = \"postgresql\"\n    \
+             extensions = [pg_trgm, vector, uuid-ossp]\n}\n",
+        )
+        .expect_err("`uuid-ossp` is no identifier");
+        let message = err.to_string();
+        assert!(message.contains("line 3, column"), "{message}");
+        assert!(message.contains("uuid_ossp"), "{message}");
+
+        let err = parse_schema("model User {\n  id Int @id\n  name String @@\n}\n")
+            .expect_err("a syntax error");
+        assert!(err.to_string().contains("line 3, column"), "{err}");
+
+        let schema = parse_schema(
+            "datasource db {\n    provider   = \"postgresql\"\n    \
+             extensions = [pg_trgm, vector, uuid_ossp]\n}\n",
+        )
+        .unwrap();
+        let names: Vec<&str> = schema
+            .datasource
+            .as_ref()
+            .unwrap()
+            .extensions
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect();
+        assert_eq!(names, ["pg_trgm", "vector", "uuid_ossp"]);
+
+        // The docs' list (docs/src/pages/database/postgresql.astro).
+        let schema = parse_schema(
+            "datasource db {\n    provider   = \"postgresql\"\n    extensions = [\n        \
+             pg_trgm,      // Trigram similarity for fuzzy text search\n        \
+             vector,       // pgvector for AI/ML embeddings\n        \
+             uuid_ossp,    // uuid-ossp: UUID generation functions (write - as _)\n        \
+             pgcrypto,     // Cryptographic functions\n        \
+             fuzzystrmatch // Fuzzy string matching\n    ]\n}\n",
+        )
+        .unwrap();
+        assert_eq!(schema.datasource.as_ref().unwrap().extensions.len(), 5);
     }
 
     #[test]

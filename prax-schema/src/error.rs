@@ -22,7 +22,7 @@ pub enum SchemaError {
     },
 
     /// Syntax error in the schema file.
-    #[error("syntax error in schema")]
+    #[error("syntax error in schema: {message}")]
     #[diagnostic(code(prax::schema::syntax_error))]
     SyntaxError {
         #[source_code]

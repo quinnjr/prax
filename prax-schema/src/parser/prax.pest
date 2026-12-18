@@ -38,9 +38,12 @@ env_function = {
     "env" ~ "(" ~ string_literal ~ ")"
 }
 
-// Extension array: [vector, pg_trgm, postgis]
+// Extension array: [vector, pg_trgm, postgis], on one line or one item per
+// line (with comments and a trailing comma)
 extension_array = {
-    "[" ~ (extension_item ~ ("," ~ extension_item)*)? ~ "]"
+    "[" ~ NEWLINE* ~
+    (extension_item ~ NEWLINE* ~ ("," ~ NEWLINE* ~ extension_item ~ NEWLINE*)* ~ ("," ~ NEWLINE*)?)? ~
+    "]"
 }
 
 // Extension item: can be identifier or function call for schema/version

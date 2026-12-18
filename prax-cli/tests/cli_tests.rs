@@ -476,6 +476,27 @@ model User {
         .failure();
 }
 
+/// A syntax error names its line and column: `uuid-ossp` in `extensions`
+/// (once in the docs) points at line 3 and says to write `uuid_ossp`.
+#[test]
+fn a_syntax_error_names_its_line() {
+    let temp_dir = TempDir::new().unwrap();
+    let schema_path = temp_dir.path().join("schema.prax");
+    fs::write(
+        &schema_path,
+        "datasource db {\n    provider   = \"postgresql\"\n    \
+         extensions = [pg_trgm, vector, uuid-ossp]\n}\n",
+    )
+    .unwrap();
+    prax_cmd()
+        .args(["validate", "--schema", schema_path.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("line 3, column").and(predicate::str::contains("uuid_ossp")),
+        );
+}
+
 /// `validate` failing (exit 3) prints every error in its message (on
 /// stderr), with the count pluralised: "1 validation error", "2 validation
 /// errors". Two models' primary keys may not share a name.

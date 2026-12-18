@@ -101,7 +101,7 @@ const extensionsBasic = `// Enable PostgreSQL extensions in your datasource bloc
 // Note: Database URL is configured in prax.toml, not in the schema
 datasource db {
     provider   = "postgresql"
-    extensions = [pg_trgm, vector, uuid-ossp]
+    extensions = [pg_trgm, vector, uuid_ossp]  // uuid_ossp is uuid-ossp
 }`;
 
 const extensionsList = `// Common PostgreSQL extensions
@@ -110,7 +110,7 @@ datasource db {
     extensions = [
         pg_trgm,      // Trigram similarity for fuzzy text search
         vector,       // pgvector for AI/ML embeddings
-        uuid-ossp,    // UUID generation functions
+        uuid_ossp,    // uuid-ossp: UUID generation functions (write - as _)
         pgcrypto,     // Cryptographic functions
         postgis,      // Geographic objects and spatial queries
         hstore,       // Key-value store
