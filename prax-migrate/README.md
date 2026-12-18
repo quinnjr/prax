@@ -201,6 +201,8 @@ applied**: the steps before the failed one stay committed. It is still
 pending, and `MigrationStatus::partly_applied` lists it (with the step that
 failed; also when its directory is gone). The CLI's `prax migrate status`
 shows it as `◐ Partly applied (step N of M failed)` and exits non-zero.
+`deploy` refuses to run (applying nothing) while one's directory is gone:
+it cannot finish it, so restore the directory or resolve the migration.
 `rollback_last` and `rollback_to` refuse to run while one is partly applied,
 since they would undo an earlier migration its committed steps may use.
 Recover it in one of two ways:

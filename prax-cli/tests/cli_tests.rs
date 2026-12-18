@@ -4402,7 +4402,7 @@ model Doc {{
     }
 
     /// A partly applied migration whose directory is gone still has its
-    /// own row in `migrate status`.
+    /// own row in `migrate status`, and stops `migrate deploy` (exit 5).
     #[tokio::test]
     async fn status_lists_a_partly_applied_migration_without_its_directory() {
         let Some(url) = e2e_url() else { return };
@@ -4424,6 +4424,25 @@ model Doc {{
                  directory is missing",
             ))
             .stderr(predicate::str::contains("partly applied"));
+        // Deploy (and its dry run) cannot finish it: it fails, naming it,
+        // never "No pending migrations".
+        for args in [
+            &["migrate", "deploy"][..],
+            &["migrate", "deploy", "--dry-run"][..],
+        ] {
+            p.prax(args)
+                .assert()
+                .failure()
+                .code(5)
+                .stderr(predicate::str::contains(
+                    "Migration 20260102000000 is partly applied (step 2 failed), but its \
+                     migration directory is missing",
+                ))
+                .stderr(predicate::str::contains(
+                    "prax migrate resolve 20260102000000 --rolled-back",
+                ))
+                .stdout(predicate::str::contains("No pending migrations").not());
+        }
         p.teardown().await;
     }
 

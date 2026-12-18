@@ -517,6 +517,7 @@ impl PgMigrator {
 
     async fn deploy_locked(&self, lock: &PgLockSession) -> MigrateResult<MigrationResult> {
         let adopted = self.prepare_locked().await?;
+        self.refuse_partly_applied_without_files().await?;
         self.check_data_steps(&self.applied_checksums().await?)
             .await?;
         let mut result = self
@@ -557,6 +558,7 @@ impl PgMigrator {
     async fn dry_run_locked(&self) -> MigrateResult<MigrationResult> {
         let adoption = self.plan_adoption().await?;
         if matches!(adoption, AdoptionPlan::Nothing) && self.store.event_log_exists().await? {
+            self.refuse_partly_applied_without_files().await?;
             self.check_data_steps(&self.applied_checksums().await?)
                 .await?;
             // The engine is in dry-run mode: it only reads.
@@ -1127,6 +1129,28 @@ impl PgMigrator {
         Ok(completed)
     }
 
+    /// Refuse to deploy while a migration a failed run applied part of has
+    /// no directory on disk: deploy cannot finish it (it is no pending
+    /// migration it could see), and must not report that nothing is
+    /// pending. The error names it and how to recover. Reads the event
+    /// log, which must exist.
+    async fn refuse_partly_applied_without_files(&self) -> MigrateResult<()> {
+        let state = MigrationState::from_events(self.store.get_all_events().await?);
+        if state.partly_applied().is_empty() {
+            return Ok(());
+        }
+        let files = self.files.list_migrations().await?;
+        let missing: Vec<crate::engine::PartlyApplied> =
+            crate::engine::partly_applied_in(&state, &files, self.resolutions())
+                .into_iter()
+                .filter(|p| p.total_steps.is_none())
+                .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(partly_applied_without_files_error(&missing))
+    }
+
     /// Refuse to roll anything back while a migration is partly applied
     /// (a failed run committed some of its steps): the rollback would undo
     /// an earlier migration underneath it, whose objects its applied steps
@@ -1213,6 +1237,26 @@ impl PgMigrator {
 /// from the error's message.
 pub const RESOLVE_API_REFERENCE: &str = " (or `PgMigrator::resolve`)";
 
+/// The error refusing a deploy while `missing` (not empty), partly applied
+/// migrations, have no directory on disk.
+fn partly_applied_without_files_error(missing: &[crate::engine::PartlyApplied]) -> MigrationError {
+    let lines: Vec<String> = missing
+        .iter()
+        .map(|p| {
+            format!(
+                "Migration {id} is partly applied ({} failed), but its migration directory is \
+                 missing, so deploy cannot finish it and applied nothing. Restore its directory and run `prax migrate \
+                 deploy` to finish it, or revert the steps it applied by hand and mark it \
+                 rolled back with `prax migrate resolve {id} --rolled-back`\
+                 {RESOLVE_API_REFERENCE}.",
+                p.failed_step_label(),
+                id = p.id,
+            )
+        })
+        .collect();
+    MigrationError::Other(lines.join(" "))
+}
+
 /// The error refusing a rollback while `partly` (not empty) are partly
 /// applied, each named by its directory when it has one in `files`.
 fn partly_applied_rollback_error(
@@ -1252,6 +1296,29 @@ fn partly_applied_rollback_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deploy's refusal names each partly applied migration whose
+    /// directory is gone, its failed step (one-based) and the recovery.
+    #[test]
+    fn the_partly_applied_deploy_error_names_the_missing_migration() {
+        let missing = vec![crate::engine::PartlyApplied {
+            id: "20260102000000".to_string(),
+            steps_applied: vec![0],
+            total_steps: None,
+        }];
+        let msg = partly_applied_without_files_error(&missing).to_string();
+        assert!(
+            msg.contains(
+                "Migration 20260102000000 is partly applied (step 2 failed), but its migration \
+                 directory is missing, so deploy cannot finish it and applied nothing"
+            ),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("prax migrate resolve 20260102000000 --rolled-back"),
+            "{msg}"
+        );
+    }
 
     #[test]
     fn the_partly_applied_rollback_error_names_the_migration_and_recovery() {

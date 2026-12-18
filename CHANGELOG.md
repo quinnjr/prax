@@ -638,6 +638,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: `prax migrate deploy` (and its `--dry-run`, and `dev`)
+  fails with exit code 5, naming the migration and how to recover, while a
+  partly applied migration's directory is missing; it reported "No pending
+  migrations to apply" and exited 0.
 - **migrate/cli**: steps are numbered from 1 in every message: a failed
   step (`Migration '…' step 2 ('second.sql') failed`), a connection lost in
   a non-transactional step, a changed applied step, and `migrate history`'s

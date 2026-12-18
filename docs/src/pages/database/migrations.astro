@@ -289,7 +289,9 @@ sql = "up.sql"
         <p class="text-muted mb-4">
           A migration whose run failed at a step after its first is <strong>partly applied</strong>:
           the steps before the failed one stay committed. <code>prax migrate deploy</code> (and
-          <code>prax migrate dev</code>, which applies pending migrations first) fails saying so;
+          <code>prax migrate dev</code>, which applies pending migrations first) fails saying so,
+          with exit code 5 (and applies nothing while its directory is gone, since it cannot
+          finish it);
           <code>prax migrate status</code> lists it as <code>◐ Partly applied (step N of M
           failed)</code> (on a row of its own when its directory is gone) and exits 5; and
           <code>prax migrate rollback</code> refuses to run, since it would undo an earlier
