@@ -967,6 +967,9 @@ pub enum ViewReach {
     },
     /// The view it reads (its database name) is recreated or dropped.
     View(String),
+    /// The enum type it uses (its database name) is recreated: values are
+    /// removed from it.
+    Enum(String),
 }
 
 impl ViewReach {
@@ -987,6 +990,10 @@ impl ViewReach {
                 diff.alter_views.iter().any(|v| v.view_name == *name)
                     || diff.drop_views.iter().any(|v| v == name)
             }
+            Self::Enum(name) => diff
+                .alter_enums
+                .iter()
+                .any(|a| a.name == *name && !a.remove_values.is_empty()),
         }
     }
 }
@@ -998,10 +1005,11 @@ impl ViewReach {
 pub struct ViewDependency {
     /// The view's database name.
     pub view: String,
-    /// The table or view it reads (its database name).
+    /// The table or view it reads, or the enum type it uses (its database
+    /// name: a type never shares one with a relation of its schema).
     pub relation: String,
     /// The column of `relation` it reads; `None` for the relation as a
-    /// whole (no column of it in particular).
+    /// whole (no column of it in particular: every column), or a type.
     pub column: Option<String>,
 }
 
@@ -2514,6 +2522,12 @@ impl SchemaDiffer {
             // none of which it reads by name.
             let mut dropped: Option<String> = None;
             let mut columns: Vec<&str> = Vec::new();
+            // An enum it uses, recreated without the values removed.
+            let enum_recreated = dep.column.is_none()
+                && result
+                    .alter_enums
+                    .iter()
+                    .any(|a| a.name == dep.relation && !a.remove_values.is_empty());
             if result.drop_models.contains(&dep.relation) {
                 dropped = Some(format!("table \"{}\"", dep.relation));
             } else if let Some(alter) = result
@@ -2539,7 +2553,7 @@ impl SchemaDiffer {
                     }
                 }
             }
-            if dropped.is_none() && columns.is_empty() {
+            if dropped.is_none() && columns.is_empty() && !enum_recreated {
                 continue;
             }
             let entry = reached.entry(dep.view.as_str()).or_default();
@@ -2547,6 +2561,9 @@ impl SchemaDiffer {
                 *entry = dropped;
             }
             let list = reaches.entry(dep.view.as_str()).or_default();
+            if enum_recreated {
+                list.push(ViewReach::Enum(dep.relation.clone()));
+            }
             for column in columns {
                 let reach = ViewReach::Column {
                     table: dep.relation.clone(),
@@ -7266,6 +7283,46 @@ mod tests {
                 )]
             );
         }
+    }
+
+    /// Removing a value from an enum recreates the type, so a view using
+    /// it (the database records the type among what the view reads) is
+    /// recreated around it; a view not using it is left alone.
+    #[test]
+    fn test_an_enum_value_removed_recreates_the_views_using_it() {
+        let schema = |values: &str| {
+            format!(
+                "enum Role {{\n  {values}\n}}\n\
+                 model Account {{\n  id Int @id\n  role Role\n  @@map(\"accounts\")\n}}\n\
+                 view Roles {{\n  id Int @unique\n  @@map(\"roles\")\n  \
+                 @@sql(\"SELECT id FROM accounts WHERE role <> 'GUEST'\")\n}}\n\
+                 view Ids {{\n  id Int @unique\n  @@map(\"ids\")\n  \
+                 @@sql(\"SELECT id FROM accounts\")\n}}\n"
+            )
+        };
+        let source = prax_schema::parse_schema(&schema("USER\n  ADMIN\n  GUEST")).unwrap();
+        let target = prax_schema::parse_schema(&schema("USER\n  GUEST")).unwrap();
+        let deps = view_dependencies(&[
+            ("roles", "accounts", Some("id")),
+            ("roles", "accounts", Some("role")),
+            ("roles", "Role", None),
+            ("ids", "accounts", Some("id")),
+        ]);
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .with_view_dependencies(deps)
+            .diff()
+            .unwrap();
+        assert_eq!(diff.alter_enums[0].remove_values, ["ADMIN"]);
+        let altered: Vec<(&str, &[ViewReach])> = diff
+            .alter_views
+            .iter()
+            .map(|v| (v.view_name.as_str(), v.reached_by.as_slice()))
+            .collect();
+        assert_eq!(
+            altered,
+            [("roles", &[ViewReach::Enum("Role".to_string())][..])]
+        );
     }
 
     /// A column dropped under a view that reads it: the view is recreated

@@ -692,6 +692,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   dropping any recreates it around the change (it was left in place, its
   output keeping the old row type), and an undeclared one holds the
   retype back until `--allow-destructive`.
+- **migrate/cli**: removing an enum value under a view using the enum (a
+  column of the type, or a value of it in its SQL) no longer fails
+  (`cannot remove values from enum ...: column ... of view ... uses it`):
+  a declared view, materialized or not, is dropped before the type is
+  recreated and created again after; an undeclared one is dropped with
+  `--allow-destructive` (the removal is held back with it until then).
+  Introspection reads the enum types a view uses as dependencies
+  (`ViewDependencyInfo`/`ViewDependency` by the type's name); `ViewReach`
+  gains `Enum`.
 - **migrate**: removing a materialized view's `@@unique`, or changing its
   definition, emitted `ALTER TABLE ... DROP CONSTRAINT` on the view and
   failed (42809); a materialized view's indexes are now dropped with `DROP

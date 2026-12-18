@@ -406,12 +406,15 @@ pub struct ViewInfo {
     pub indexes: Vec<IndexInfo>,
 }
 
-/// A relation a view reads, as the database records it.
+/// A relation a view reads, or an enum type it uses, as the database
+/// records it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewDependencyInfo {
-    /// The table or view it reads.
+    /// The table or view it reads, or the enum type it uses (PostgreSQL:
+    /// a type never shares its name with a relation of its schema).
     pub relation: String,
-    /// The column of it read; `None` for the relation as a whole.
+    /// The column of it read; `None` for the relation as a whole, or a
+    /// type.
     pub column: Option<String>,
 }
 

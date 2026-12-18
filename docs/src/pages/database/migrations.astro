@@ -250,8 +250,8 @@ sql = "up.sql"
         <p class="text-muted mb-4">
           A view is recreated (dropped and created again from the schema) when its SQL changes,
           when it was changed by hand since <code>dev</code> created it, or when a change reaches
-          it: a column it reads is retyped or dropped, a table it reads dropped, or a view it
-          reads recreated. What reads what comes from the database (<code>pg_depend</code>), so a
+          it: a column it reads is retyped or dropped, a table it reads dropped, an enum it uses
+          recreated (a value removed from it), or a view it reads recreated. What reads what comes from the database (<code>pg_depend</code>), so a
           view reading a table but not the changed column is left alone; a view reading a whole
           row (<code>row_to_json(p)</code>), which PostgreSQL records no column for, counts as
           reading every column of the table. Views are dropped

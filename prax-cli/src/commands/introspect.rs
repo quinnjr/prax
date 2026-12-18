@@ -1566,7 +1566,11 @@ pub mod postgres {
                 // (`row_to_json(p)`, `SELECT p FROM people p`: a whole-row
                 // `Var`, attribute 0, in its rule) has no dependency
                 // recorded for it, so it is taken to read each relation it
-                // reads whole (no column): every column of it.
+                // reads whole (no column): every column of it. An enum type
+                // of the schema it uses (a column's type, or a value in its
+                // SQL; an array of it too) is one more, by the type's name.
+                // An enum never shares its name with a relation of its
+                // schema (each relation has a row type of its name).
                 let dependency_rows = client
                     .query(
                         "SELECT DISTINCT v.relname::text, t.relname::text, \
@@ -1598,6 +1602,20 @@ pub mod postgres {
                             AND a.attnum = d.refobjsubid AND d.refobjsubid > 0 \
                          WHERE vn.nspname = $1 AND tn.nspname = $1 \
                             AND v.relkind IN ('v', 'm') \
+                         UNION \
+                         SELECT DISTINCT v.relname::text, t.typname::text, NULL::text \
+                         FROM pg_class v \
+                         JOIN pg_namespace vn ON vn.oid = v.relnamespace \
+                         JOIN pg_depend d ON d.refclassid = 'pg_type'::regclass \
+                            AND ((d.classid = 'pg_class'::regclass AND d.objid = v.oid) \
+                                OR (d.classid = 'pg_rewrite'::regclass AND d.objid IN \
+                                    (SELECT r.oid FROM pg_rewrite r WHERE r.ev_class = v.oid))) \
+                         JOIN pg_type x ON x.oid = d.refobjid \
+                         JOIN pg_type t ON t.oid = \
+                            CASE WHEN x.typtype = 'e' THEN x.oid ELSE x.typelem END \
+                         JOIN pg_namespace tn ON tn.oid = t.typnamespace \
+                         WHERE vn.nspname = $1 AND tn.nspname = $1 \
+                            AND v.relkind IN ('v', 'm') AND t.typtype = 'e' \
                          ORDER BY 1, 2, 3",
                         &[&schema_name],
                     )

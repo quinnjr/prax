@@ -7213,6 +7213,90 @@ model Thing {
         p.teardown().await;
     }
 
+    /// Removing an enum value recreates the type: a declared view using it
+    /// (its column's type, or a value in its SQL), materialized or not, is
+    /// dropped before and recreated after (PostgreSQL refused the change
+    /// before); an undeclared one is dropped only with
+    /// `--allow-destructive`, the removal held back with it until then.
+    #[tokio::test]
+    async fn removing_an_enum_value_under_views() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |values: &str| {
+            format!(
+                "enum Role {{\n  {values}\n}}\n\n\
+                 model Account {{\n  id Int @id @auto\n  role Role\n  @@map(\"accounts\")\n}}\n\n\
+                 view Roles {{\n  id Int @unique\n  role Role\n\n  @@map(\"roles\")\n  \
+                 @@sql(\"SELECT id, role FROM accounts\")\n}}\n\n\
+                 view Users {{\n  id Int @unique\n\n  @@map(\"users\")\n  @@materialized\n  \
+                 @@sql(\"SELECT id FROM accounts WHERE role = 'USER'\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema("USER\n  ADMIN\n  GUEST\n  OWNER"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file(&schema("USER\n  GUEST\n  OWNER"));
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "no_admin",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        let up = latest_up(&p);
+        let at = |needle: &str| up.find(needle).unwrap_or_else(|| panic!("{needle}: {up}"));
+        assert!(at("DROP VIEW IF EXISTS \"roles\"") < at("_prax_new"));
+        assert!(at("DROP MATERIALIZED VIEW \"users\"") < at("_prax_new"));
+        assert!(at("_prax_new") < at("VIEW \"roles\" AS"));
+        assert!(at("_prax_new") < at("MATERIALIZED VIEW \"users\" AS"));
+        assert_eq!(enum_labels(&p, "Role").await, ["USER", "GUEST", "OWNER"]);
+        assert_eq!(view_count(&p).await, 2);
+        dev_no_op(&p);
+
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE VIEW \"{s}\".hand AS SELECT id FROM \"{s}\".accounts \
+                 WHERE role = 'GUEST'",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        p.schema_file(&schema("USER\n  GUEST"));
+        p.prax(&["migrate", "dev", "--name", "no_owner", "--skip-seed"])
+            .assert()
+            .code(5)
+            .stdout(predicate::str::contains("Drop view \"hand\""))
+            .stdout(predicate::str::contains(
+                "Remove value \"OWNER\" from enum \"Role\"",
+            ))
+            .stdout(predicate::str::contains(
+                "Recreate view \"roles\" (only changes held back reach it)",
+            ))
+            .stdout(predicate::str::contains(
+                "Recreate view \"users\" (only changes held back reach it)",
+            ));
+        assert_eq!(p.migration_dirs().len(), 2);
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "no_owner",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        assert_eq!(enum_labels(&p, "Role").await, ["USER", "GUEST"]);
+        assert_eq!(view_count(&p).await, 2);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// The number of views (plain and materialized) in the project schema.
     async fn view_count(p: &Project) -> i64 {
         p.client()
