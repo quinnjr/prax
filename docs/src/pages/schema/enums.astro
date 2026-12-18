@@ -305,7 +305,13 @@ enum Role {
           <code>ACTIVE</code>, <code>Active &#64;map("act")</code> the label <code>active</code>),
           never by its place: a variant replaced by another (<code>ADMIN</code> by
           <code>OWNER</code>) adds the new value, and removing the old one is destructive
-          (<code>--allow-destructive</code>), so no row is relabelled. A new value used in the same
+          (<code>--allow-destructive</code>), so no row is relabelled. With
+          <code>--allow-destructive</code>, a removed value recreates the PostgreSQL type without
+          it: every column of the type is rewritten, keeping its default, the partial indexes and
+          check constraints naming the enum; the migration has no down, and it fails, changing
+          nothing, while a row still holds the value (the error names the value, table and
+          column). A view, function or domain using the type stops it too: change those first.
+          A new value used in the same
           migration (a default, an index predicate) is committed first, as a step of its own.
           The enum itself is matched by its database name (<code>&#64;&#64;map</code>).
         </p>
@@ -403,9 +409,10 @@ enum Role {
           <div class="p-4 rounded-xl bg-surface border border-border">
             <h4 class="font-semibold mb-2 text-primary-400">Adding New Values</h4>
             <p class="text-muted text-sm">
-              When adding new enum values, always add them at the end. Removing or reordering values
-              may cause issues with existing data. Consider using soft-deprecation with documentation
-              instead of removing values.
+              When adding new enum values, always add them at the end. Reordering values changes
+              nothing in the database, and removing one needs <code>--allow-destructive</code> and
+              fails while rows hold it. Consider using soft-deprecation with documentation instead
+              of removing values.
             </p>
           </div>
           <div class="p-4 rounded-xl bg-surface border border-border">

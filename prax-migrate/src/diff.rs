@@ -637,12 +637,12 @@ pub struct EnumAlterDiff {
     pub rename_values: Vec<(String, String)>,
     /// Values to remove.
     ///
-    /// LIMITATION: the Postgres and DuckDB generators currently ignore
-    /// `remove_values` (enum value removal requires dropping and recreating
-    /// the type plus rewriting dependent columns, which they do not emit),
-    /// and `SchemaDiff` has no warnings channel to surface that gap. A
-    /// non-empty `remove_values` therefore requires a hand-written migration
-    /// to take effect on those dialects.
+    /// The PostgreSQL generator recreates the type without them (one `DO`
+    /// block: it fails, changing nothing, while a row holds a removed
+    /// value, and rewrites every column of the type, keeping their
+    /// defaults, index predicates and check constraints); the migration has
+    /// no down. LIMITATION: the DuckDB generator ignores `remove_values`, so
+    /// there a removal needs a hand-written migration.
     pub remove_values: Vec<String>,
 }
 

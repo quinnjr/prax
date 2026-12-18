@@ -3441,6 +3441,23 @@ mod tests {
         );
     }
 
+    /// With `--allow-destructive` a removed enum value is a migration (the
+    /// type recreated), never "no changes".
+    #[test]
+    fn allow_destructive_removes_enum_values() {
+        let schema = |variants: &str| {
+            format!("enum Role {{ {variants} }}\nmodel M {{\n  id Int @id\n  role Role\n}}\n")
+        };
+        let source = parse(&schema("USER ADMIN GUEST"));
+        let target = parse(&schema("USER GUEST"));
+        let generated =
+            generate_migration_sql(&target, Some(source.into()), &pg_config(), true).unwrap();
+        assert!(generated.has_statements, "{}", generated.sql);
+        assert!(generated.skipped.is_empty());
+        assert!(generated.sql.contains("DO $prax$"), "{}", generated.sql);
+        assert!(generated.down_sql.is_none());
+    }
+
     #[test]
     fn test_allow_destructive_emits_and_skips_nothing() {
         let source = parse(USERS_WITH_LEGACY);

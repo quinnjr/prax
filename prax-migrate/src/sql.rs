@@ -459,6 +459,31 @@ impl PostgresSqlGenerator {
             up.push(step.up);
         }
 
+        // Enum values removed: the type is recreated without them, after
+        // the tables changed (a default moved off a removed value, a
+        // column dropped) and before the views are created. Its rows'
+        // values are gone with the old type, so it has no down.
+        for alter in diff
+            .alter_enums
+            .iter()
+            .filter(|a| !a.remove_values.is_empty())
+        {
+            let removed: Vec<String> = alter.remove_values.iter().map(|v| enum_label(v)).collect();
+            down.irreversible(&format!(
+                "remove {} from enum \"{}\" (the type is recreated)",
+                removed.join(", "),
+                alter.name
+            ));
+            warnings.push(format!(
+                "Removing {} from enum '{}': the type is recreated and every column using it \
+                 rewritten; the migration fails, changing nothing, if a row still holds a \
+                 removed value",
+                removed.join(", "),
+                alter.name
+            ));
+            up.push(self.remove_enum_values(alter));
+        }
+
         // Create views (after tables they depend on)
         for view in &diff.create_views {
             up.push(self.create_view(view));
@@ -572,10 +597,179 @@ impl PostgresSqlGenerator {
             ));
         }
 
-        // Note: PostgreSQL doesn't support removing enum values directly
-        // This would require recreating the type
+        // Removed values are not an `ALTER TYPE`: PostgreSQL cannot drop
+        // an enum label, so `generate` recreates the type
+        // (`remove_enum_values`).
 
         stmts
+    }
+
+    /// Remove `alter.remove_values` from enum `alter.name` by recreating
+    /// the type, as one `DO` block (one statement, so it commits or fails
+    /// whole with its migration):
+    ///
+    /// 1. every column of the type (or an array of it) is checked for rows
+    ///    holding a removed value; one found raises an exception naming
+    ///    the value, the table and the column, and nothing changes;
+    /// 2. a new type with the remaining labels, in their order, is created
+    ///    next to it;
+    /// 3. what holds a value of the type and cannot follow a column's type
+    ///    change (column defaults, index predicates and expressions, check
+    ///    constraints) is saved and dropped; anything else that depends on
+    ///    the type (a view, a function, a domain, an index backing a
+    ///    constraint, a generated column) stops it with an exception naming
+    ///    that object, before anything changed;
+    /// 4. each column is changed to the new type (`USING col::text::new`);
+    /// 5. the old type is dropped and the new one renamed to its name;
+    /// 6. the saved defaults, indexes and constraints are recreated, now
+    ///    naming the new type.
+    fn remove_enum_values(&self, alter: &EnumAlterDiff) -> String {
+        let type_literal = enum_label(&format!("\"{}\"", alter.name.replace('"', "\"\"")));
+        let removed: Vec<String> = alter.remove_values.iter().map(|v| enum_label(v)).collect();
+        // A name next to the type for its replacement, within 63 bytes.
+        let mut base = alter.name.clone();
+        while base.len() + "_prax_new".len() > 63 {
+            base.pop();
+        }
+        let new_name = enum_label(&format!("{base}_prax_new"));
+        let body = format!(
+            r#"
+DECLARE
+    old_type oid := {type_literal}::regtype::oid;
+    old_array oid;
+    type_schema text;
+    type_name text;
+    new_type text := {new_name};
+    removed text[] := ARRAY[{removed}]::text[];
+    labels text;
+    dep record;
+    found_value text;
+    saved text[] := '{{}}';
+    dropping text[] := '{{}}';
+    changing text[] := '{{}}';
+    stmt text;
+BEGIN
+    SELECT t.typarray, n.nspname, t.typname INTO old_array, type_schema, type_name
+        FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+        WHERE t.oid = old_type;
+    SELECT string_agg(quote_literal(e.enumlabel::text), ', ' ORDER BY e.enumsortorder)
+        INTO labels
+        FROM pg_enum e
+        WHERE e.enumtypid = old_type AND NOT (e.enumlabel::text = ANY (removed));
+    IF labels IS NULL THEN
+        RAISE EXCEPTION 'cannot remove every value of enum %', old_type::regtype;
+    END IF;
+    FOR dep IN
+        SELECT DISTINCT d.classid, d.objid, d.objsubid, d.refobjid
+        FROM pg_depend d
+        WHERE d.refclassid = 'pg_type'::regclass
+          AND d.refobjid IN (old_type, old_array)
+          AND d.deptype = 'n'
+        ORDER BY d.classid, d.objid, d.objsubid
+    LOOP
+        IF dep.classid = 'pg_class'::regclass AND dep.objsubid > 0
+            AND (SELECT c.relkind FROM pg_class c WHERE c.oid = dep.objid) IN ('r', 'p') THEN
+            -- A table column: a partition's or child's follows its parent's.
+            CONTINUE WHEN (SELECT a.attinhcount > 0 FROM pg_attribute a
+                WHERE a.attrelid = dep.objid AND a.attnum = dep.objsubid);
+            IF dep.refobjid = old_type THEN
+                EXECUTE format('SELECT v FROM (SELECT %I::text AS v FROM %s) s WHERE v = ANY ($1) LIMIT 1',
+                    (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = dep.objid AND a.attnum = dep.objsubid),
+                    dep.objid::regclass) INTO found_value USING removed;
+                stmt := format('ALTER TABLE %s ALTER COLUMN %I TYPE %I.%I USING %I::text::%I.%I',
+                    dep.objid::regclass,
+                    (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = dep.objid AND a.attnum = dep.objsubid),
+                    type_schema, new_type,
+                    (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = dep.objid AND a.attnum = dep.objsubid),
+                    type_schema, new_type);
+            ELSE
+                EXECUTE format('SELECT v FROM (SELECT unnest(%I)::text AS v FROM %s) s WHERE v = ANY ($1) LIMIT 1',
+                    (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = dep.objid AND a.attnum = dep.objsubid),
+                    dep.objid::regclass) INTO found_value USING removed;
+                stmt := format('ALTER TABLE %s ALTER COLUMN %I TYPE %I.%I[] USING %I::text[]::%I.%I[]',
+                    dep.objid::regclass,
+                    (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = dep.objid AND a.attnum = dep.objsubid),
+                    type_schema, new_type,
+                    (SELECT a.attname FROM pg_attribute a WHERE a.attrelid = dep.objid AND a.attnum = dep.objsubid),
+                    type_schema, new_type);
+            END IF;
+            IF found_value IS NOT NULL THEN
+                RAISE EXCEPTION 'cannot remove value % from enum %: column % of table % still holds it',
+                    quote_literal(found_value), old_type::regtype,
+                    (SELECT quote_ident(a.attname) FROM pg_attribute a WHERE a.attrelid = dep.objid AND a.attnum = dep.objsubid),
+                    dep.objid::regclass
+                    USING HINT = 'Nothing was changed. Update or delete the rows holding it first, or keep the value in the schema.';
+            END IF;
+            changing := changing || stmt;
+        ELSIF dep.classid = 'pg_class'::regclass AND dep.objsubid = 0
+            AND (SELECT c.relkind FROM pg_class c WHERE c.oid = dep.objid) IN ('i', 'I') THEN
+            -- An index whose predicate or expression holds a value of the type.
+            CONTINUE WHEN (SELECT c.relispartition FROM pg_class c WHERE c.oid = dep.objid);
+            IF EXISTS (SELECT 1 FROM pg_constraint c WHERE c.conindid = dep.objid) THEN
+                RAISE EXCEPTION 'cannot remove values from enum %: the index % of a constraint uses it; drop or change it first',
+                    old_type::regtype, dep.objid::regclass;
+            END IF;
+            saved := saved || pg_get_indexdef(dep.objid);
+            dropping := dropping || format('DROP INDEX %s', dep.objid::regclass);
+        ELSIF dep.classid = 'pg_constraint'::regclass
+            AND (SELECT c.contype = 'c' AND c.conrelid <> 0 FROM pg_constraint c WHERE c.oid = dep.objid) THEN
+            -- A check constraint; an inherited one follows its parent's.
+            CONTINUE WHEN (SELECT NOT c.conislocal FROM pg_constraint c WHERE c.oid = dep.objid);
+            SELECT format('ALTER TABLE %s ADD CONSTRAINT %I %s', c.conrelid::regclass, c.conname,
+                       pg_get_constraintdef(c.oid)),
+                   format('ALTER TABLE %s DROP CONSTRAINT %I', c.conrelid::regclass, c.conname)
+                INTO stmt, found_value
+                FROM pg_constraint c WHERE c.oid = dep.objid;
+            saved := saved || stmt;
+            dropping := dropping || found_value;
+            found_value := NULL;
+        ELSIF dep.classid = 'pg_attrdef'::regclass
+            AND (SELECT a.attgenerated = '' FROM pg_attrdef ad JOIN pg_attribute a
+                    ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum WHERE ad.oid = dep.objid) THEN
+            -- A column default.
+            SELECT format('ALTER TABLE %s ALTER COLUMN %I SET DEFAULT %s', ad.adrelid::regclass,
+                       a.attname, pg_get_expr(ad.adbin, ad.adrelid)),
+                   format('ALTER TABLE %s ALTER COLUMN %I DROP DEFAULT', ad.adrelid::regclass, a.attname)
+                INTO stmt, found_value
+                FROM pg_attrdef ad JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum
+                WHERE ad.oid = dep.objid;
+            saved := saved || stmt;
+            dropping := dropping || found_value;
+            found_value := NULL;
+        ELSE
+            RAISE EXCEPTION 'cannot remove values from enum %: % uses it; drop or change it first',
+                old_type::regtype, pg_describe_object(dep.classid, dep.objid, dep.objsubid);
+        END IF;
+    END LOOP;
+    EXECUTE format('CREATE TYPE %I.%I AS ENUM (%s)', type_schema, new_type, labels);
+    FOREACH stmt IN ARRAY dropping LOOP
+        EXECUTE stmt;
+    END LOOP;
+    FOREACH stmt IN ARRAY changing LOOP
+        EXECUTE stmt;
+    END LOOP;
+    EXECUTE format('DROP TYPE %I.%I', type_schema, type_name);
+    EXECUTE format('ALTER TYPE %I.%I RENAME TO %I', type_schema, new_type, type_name);
+    FOREACH stmt IN ARRAY saved LOOP
+        EXECUTE stmt;
+    END LOOP;
+END
+"#,
+            removed = removed.join(", "),
+        );
+        let mut tag = "$prax$".to_string();
+        let mut n = 0;
+        while body.contains(&tag) {
+            n += 1;
+            tag = format!("$prax_{n}$");
+        }
+        let comment = crate::timescale::comment_safe(&format!(
+            "Remove {} from enum \"{}\": recreate the type without {}.",
+            removed.join(", "),
+            alter.name,
+            if removed.len() == 1 { "it" } else { "them" },
+        ));
+        format!("-- {comment}\nDO {tag}{body}{tag};")
     }
 
     /// `ALTER TYPE ... RENAME VALUE`: the label `from` of enum `name` is
@@ -6522,6 +6716,62 @@ mod duckdb_tests {
         // Check down migration
         assert!(migration.down.contains("DROP TYPE"));
         assert!(migration.down.contains("\"status\""));
+    }
+
+    /// Removing enum values recreates the type in one `DO` block: rows
+    /// still holding a removed value stop it, and it has no down.
+    #[test]
+    fn postgres_removing_enum_values_recreates_the_type() {
+        let mut diff = SchemaDiff::default();
+        diff.alter_enums.push(EnumAlterDiff {
+            name: "Role".to_string(),
+            remove_values: vec!["ADMIN".to_string(), "it's".to_string()],
+            ..Default::default()
+        });
+        let migration = PostgresSqlGenerator.generate(&diff);
+        let up = &migration.up;
+        assert!(
+            up.starts_with("-- Remove 'ADMIN', 'it''s' from enum \"Role\""),
+            "{up}"
+        );
+        assert!(up.contains("DO $prax$"), "{up}");
+        assert!(up.trim_end().ends_with("$prax$;"), "{up}");
+        assert!(up.contains("'\"Role\"'::regtype"), "{up}");
+        assert!(up.contains("ARRAY['ADMIN', 'it''s']::text[]"), "{up}");
+        assert!(up.contains("'Role_prax_new'"), "{up}");
+        assert!(up.contains("still holds it"), "{up}");
+        assert!(up.contains("RENAME TO"), "{up}");
+        assert!(!up.contains("ADD VALUE"), "{up}");
+        assert!(migration.down.is_empty());
+        assert_eq!(
+            migration.irreversible,
+            vec!["remove 'ADMIN', 'it''s' from enum \"Role\" (the type is recreated)"]
+        );
+        assert!(
+            migration.warnings.iter().any(|w| w.contains("enum 'Role'")),
+            "{:?}",
+            migration.warnings
+        );
+        // Only the migration's statement is in the block: no transaction
+        // control a migration step would refuse.
+        assert!(crate::txscan::transaction_control_statement(up).is_none());
+    }
+
+    /// The replacement type's name stays within PostgreSQL's 63 bytes.
+    #[test]
+    fn postgres_enum_replacement_name_fits_an_identifier() {
+        let name = "e".repeat(63);
+        let mut diff = SchemaDiff::default();
+        diff.alter_enums.push(EnumAlterDiff {
+            name: name.clone(),
+            remove_values: vec!["X".to_string()],
+            ..Default::default()
+        });
+        let up = PostgresSqlGenerator.generate(&diff).up;
+        assert!(
+            up.contains(&format!("'{}_prax_new'", "e".repeat(54))),
+            "{up}"
+        );
     }
 
     #[test]

@@ -5534,6 +5534,140 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A variant removed from an enum: plain `dev` holds the removal back
+    /// (and fails: the database does not match), `dev --allow-destructive`
+    /// recreates the type without it, keeping a default and a partial index
+    /// that name the enum, and the next `dev` is a no-op. With a row still
+    /// holding the value it fails, naming the value and the table, and
+    /// nothing changes.
+    #[tokio::test]
+    async fn removing_an_enum_value_recreates_the_type() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |variants: &str| {
+            format!(
+                "enum Role {{\n  {variants}\n}}\n\n\
+                 model Account {{\n  id   Int  @id @auto\n  role Role @default(USER)\n  \
+                 kind Role?\n  kinds Role[]\n\n  \
+                 @@index([role], where: \"role = 'GUEST'\", map: \"account_guests\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema("USER\n  ADMIN\n  GUEST"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let s = p.schema.clone();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO \"{s}\".\"Account\" (role, kind, kinds) \
+                 VALUES ('GUEST', 'ADMIN', '{{}}'), ('USER', NULL, '{{}}')"
+            ))
+            .await
+            .unwrap();
+
+        p.schema_file(&schema("USER\n  GUEST"));
+        p.prax(&["migrate", "dev", "--name", "plain", "--skip-seed"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains(
+                "Remove value \"ADMIN\" from enum \"Role\"",
+            ));
+        let dirs_before = p.migration_dirs().len();
+        // A row still holds ADMIN: refused, naming it, and nothing changes.
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "drop_admin",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "cannot remove value 'ADMIN' from enum \"Role\": column kind of table \"Account\" still holds it",
+        ));
+        assert_eq!(p.migration_dirs().len(), dirs_before);
+        assert_eq!(enum_labels(&p, "Role").await, ["USER", "ADMIN", "GUEST"]);
+
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "UPDATE \"{s}\".\"Account\" SET kind = NULL, kinds = ARRAY['USER', 'ADMIN']::\"{s}\".\"Role\"[]"
+            ))
+            .await
+            .unwrap();
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "drop_admin",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "cannot remove value 'ADMIN' from enum \"Role\": column kinds of table \"Account\" still holds it",
+        ));
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "UPDATE \"{s}\".\"Account\" SET kinds = ARRAY['GUEST']::\"{s}\".\"Role\"[]"
+            ))
+            .await
+            .unwrap();
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "drop_admin",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        assert_eq!(enum_labels(&p, "Role").await, ["USER", "GUEST"]);
+        let up = latest_up(&p);
+        assert!(up.contains("DO $prax$"), "{up}");
+        assert!(!p.migration_dirs().last().unwrap().join("down.sql").exists());
+        let indexes = index_defs(&p).await;
+        assert!(
+            indexes["account_guests"].contains("WHERE (role = 'GUEST'::")
+                && indexes["account_guests"].ends_with(".\"Role\")"),
+            "{indexes:?}"
+        );
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "INSERT INTO \"{s}\".\"Account\" (kinds) VALUES ('{{}}')"
+        ))
+        .await
+        .unwrap();
+        let roles: Vec<String> = c
+            .query(
+                &format!("SELECT role::text FROM \"{s}\".\"Account\" ORDER BY id"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect();
+        assert_eq!(roles, ["GUEST", "USER", "USER"]);
+        let kinds: String = c
+            .query_one(
+                &format!("SELECT kinds::text FROM \"{s}\".\"Account\" ORDER BY id LIMIT 1"),
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(kinds, "{GUEST}");
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// Replacing a variant (`ADMIN` with `OWNER`) never renames the label:
     /// `dev` adds `OWNER`, holds the removal of `ADMIN` back as destructive,
     /// and the `ADMIN` rows still read `ADMIN`.
