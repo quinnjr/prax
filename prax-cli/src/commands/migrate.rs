@@ -364,6 +364,12 @@ async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool
             },
         ));
     }
+    // A migration a failed run applied part of, whose directory is gone:
+    // deploy cannot finish it, so `dev` stops here, before anything is
+    // generated (not after writing a migration deploy then refuses).
+    if let Some(message) = partly_applied_without_directory_dev_error(&status) {
+        return Err(CliError::Migration(message));
+    }
     let pending = status.pending;
     if pending.is_empty() {
         // As status and deploy do (deploy, when it runs below, warns
@@ -399,6 +405,34 @@ async fn apply_pending_before_dev(cwd: &Path, config: &Config, create_only: bool
     }
     output::newline();
     Ok(())
+}
+
+/// The `migrate dev` error for the partly applied migrations of `status`
+/// whose directory is missing (`None` when there are none): each named,
+/// with its failed step and how to recover it.
+fn partly_applied_without_directory_dev_error(
+    status: &prax_migrate::MigrationStatus,
+) -> Option<String> {
+    let lines: Vec<String> = status
+        .partly_applied
+        .iter()
+        .filter(|p| !status.pending.contains(&p.id))
+        .map(|p| {
+            format!(
+                "Migration {id} is partly applied ({} failed), but its migration directory is \
+                 missing; nothing was written. Restore its directory and run `prax migrate \
+                 deploy` to finish it, or revert the steps it applied by hand and run `prax \
+                 migrate resolve {id} --rolled-back`; then run `prax migrate dev` again.",
+                p.failed_step_label(),
+                id = status.display_name(&p.id),
+            )
+        })
+        .collect();
+    if lines.is_empty() {
+        None
+    } else {
+        Some(lines.join(" "))
+    }
 }
 
 /// `migrate dev` with no migrations directory: fine for a database with no
@@ -2894,6 +2928,25 @@ mod tests {
             "{rows:?}"
         );
         assert_eq!(rows[1].0, "20260103000000_three");
+        // `dev` stops on it before generating anything.
+        let message = super::partly_applied_without_directory_dev_error(&status).unwrap();
+        assert!(
+            message.contains(
+                "Migration 20260102000000 is partly applied (step 2 failed), but its migration \
+                 directory is missing; nothing was written"
+            ) && !message.contains("20260103000000"),
+            "{message}"
+        );
+        // One partly applied with its directory (pending) is deploy's to
+        // finish.
+        let on_disk = prax_migrate::MigrationStatus {
+            pending: vec!["20260102000000".to_string()],
+            ..status
+        };
+        assert_eq!(
+            super::partly_applied_without_directory_dev_error(&on_disk),
+            None
+        );
     }
 
     /// Each migration is counted once: a partly applied one as partly

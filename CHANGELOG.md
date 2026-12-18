@@ -638,6 +638,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cli**: `migrate dev` with a partly applied migration whose directory
+  is missing stops at the pending-migrations check, naming it and its
+  recovery, before generating anything (it generated a migration, failed
+  to apply it and removed it).
 - **cli/query**: introspection (`migrate dev`/`diff`, `db pull`) leaves
   out what an extension created in the schema (`pg_depend` `deptype =
   'e'`): its tables, views, materialized views and enums. A schema with

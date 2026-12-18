@@ -4407,6 +4407,41 @@ model Doc {{
         p.teardown().await;
     }
 
+    /// `migrate dev` with a partly applied migration whose directory is
+    /// gone stops at the pending-migrations check, naming it and its
+    /// recovery, before anything is generated (no migration is written
+    /// and removed again).
+    #[tokio::test]
+    async fn dev_stops_before_generating_at_a_partly_applied_migration_without_its_directory() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let s = p.schema.clone();
+        p.migration(
+            "20260101000000_one",
+            &[("up.sql", &format!("CREATE TABLE \"{s}\".keep (id INT);"))],
+        );
+        half_failing_migration(&p, "20260102000000_two");
+        p.prax(&["migrate", "deploy"]).assert().failure();
+        fs::remove_dir_all(p.dir.path().join("prax/migrations/20260102000000_two")).unwrap();
+        p.schema_file("model Account {\n  id Int @id @auto\n}\n");
+        p.prax(&["migrate", "dev", "--name", "next", "--skip-seed"])
+            .assert()
+            .failure()
+            .stdout(predicate::str::contains("Generating migration").not())
+            .stdout(predicate::str::contains("Comparing schema").not())
+            .stderr(predicate::str::contains(
+                "Migration 20260102000000 is partly applied (step 2 failed), but its \
+                 migration directory is missing; nothing was written",
+            ))
+            .stderr(predicate::str::contains(
+                "prax migrate resolve 20260102000000 --rolled-back",
+            ))
+            .stderr(predicate::str::contains("removed").not());
+        assert_eq!(p.migration_dirs().len(), 1);
+        assert!(!p.table_exists("Account").await);
+        p.teardown().await;
+    }
+
     /// A partly applied migration whose directory is gone still has its
     /// own row in `migrate status`, and stops `migrate deploy` (exit 5).
     #[tokio::test]
