@@ -220,22 +220,55 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
         }
     }
 
+    // A PostgreSQL `.prax` pull writes a table with an unsupported name
+    // commented out: listed on its own, not as pulled.
+    let commented = matches!(args.format, OutputFormat::Prax)
+        && db_type == prax_query::sql::DatabaseType::PostgreSQL;
+    let (pulled, commented_out) = summary_tables(&db_schema, commented);
     output::newline();
     output::section("Summary");
-    output::kv("Tables", &db_schema.tables.len().to_string());
+    output::kv("Tables", &pulled.len().to_string());
+    if !commented_out.is_empty() {
+        output::kv("Tables commented out", &commented_out.len().to_string());
+    }
     output::kv("Enums", &db_schema.enums.len().to_string());
     output::kv("Views", &db_schema.views.len().to_string());
 
     // Show table names
-    if !db_schema.tables.is_empty() {
+    if !pulled.is_empty() {
         output::newline();
         output::section("Tables Introspected");
-        for table in &db_schema.tables {
+        for table in &pulled {
             output::list_item(&format!("{} ({} columns)", table.name, table.columns.len()));
+        }
+    }
+    if !commented_out.is_empty() {
+        output::newline();
+        output::section("Tables Commented Out (unsupported names; migrations leave them alone)");
+        for name in &commented_out {
+            output::list_item(name);
         }
     }
 
     Ok(())
+}
+
+/// The tables `db pull`'s summary lists as pulled, and, when the output
+/// writes tables with unsupported names commented out (`commented`), the
+/// names of those, which are not pulled.
+fn summary_tables(
+    db: &prax_query::introspection::DatabaseSchema,
+    commented: bool,
+) -> (Vec<&prax_query::introspection::TableInfo>, Vec<&str>) {
+    if !commented {
+        return (db.tables.iter().collect(), Vec::new());
+    }
+    let (supported, _) = crate::commands::schema_from_db::split_unsupported_names(db);
+    let (pulled, out): (Vec<_>, Vec<_>) = db
+        .tables
+        .iter()
+        .partition(|t| supported.tables.iter().any(|s| s.name == t.name));
+    (pulled, out.into_iter().map(|t| t.name.as_str()).collect())
 }
 
 /// How a datasource's `extensions` writes installed extension `name`: as
@@ -475,5 +508,28 @@ mod tests {
         );
         assert_eq!(extension_identifier("some-ext"), None);
         assert_eq!(extension_identifier("_x"), None);
+    }
+
+    /// A table written commented out (its name is unsupported) is not
+    /// counted as pulled: the summary lists it on its own. Without
+    /// commenting (JSON, SQL, other providers) every table is pulled.
+    #[test]
+    fn commented_out_tables_are_not_counted_as_pulled() {
+        use prax_query::introspection::{DatabaseSchema, TableInfo};
+        let table = |name: &str| TableInfo {
+            name: name.to_string(),
+            ..Default::default()
+        };
+        let db = DatabaseSchema {
+            tables: vec![table("customer"), table("Order Line"), table("item")],
+            ..Default::default()
+        };
+        let (pulled, commented) = summary_tables(&db, true);
+        let pulled: Vec<&str> = pulled.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(pulled, ["customer", "item"]);
+        assert_eq!(commented, ["Order Line"]);
+        let (pulled, commented) = summary_tables(&db, false);
+        assert_eq!(pulled.len(), 3);
+        assert!(commented.is_empty());
     }
 }

@@ -4569,6 +4569,14 @@ model Doc {{
             }
         };
         warned(&output(&out));
+        // The summary does not count the commented-out table as pulled.
+        let text = output(&out);
+        assert!(
+            text.contains("customer (3 columns)")
+                && !text.contains("Order Line (3 columns)")
+                && text.contains("Tables Commented Out"),
+            "{text}"
+        );
 
         prax_in(dir.path(), &["validate"]).assert().success();
 
