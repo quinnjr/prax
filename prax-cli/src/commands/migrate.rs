@@ -1288,13 +1288,20 @@ mod pg {
         let pg_config = prax_postgres::PgConfig::from_url(url).map_err(|e| {
             prax_migrate::MigrationError::Database(format!("invalid database url: {e}"))
         })?;
+        let policy = config
+            .migrate
+            .lock_retry_policy()
+            .map_err(|e| prax_migrate::MigrationError::other(e.to_string()))?;
         let pool = prax_postgres::PgPoolBuilder::new()
-            .config(pg_config)
+            .config(prax_migrate::postgres::with_lock_timeout_option(
+                pg_config, &policy,
+            ))
             .build()
             .await
             .map_err(|e| prax_migrate::MigrationError::Database(format!("connect: {e}")))?;
         let store = PgMigrationStore::new(prax_postgres::PgEngine::new(pool))
-            .with_schema(migrate_schema(config));
+            .with_schema(migrate_schema(config))
+            .with_lock_retry(policy);
         if !store.event_log_exists().await? {
             return Ok(Vec::new());
         }

@@ -46,4 +46,4 @@ pub use executor::DataStepFn;
 pub use lock::pg_advisory_lock;
 pub use migrator::{PgMigrator, PgMigratorBuilder, RollbackOptions, RollbackToError};
 pub use prax_query::traits::BoxFuture;
-pub use store::PgMigrationStore;
+pub use store::{PgMigrationStore, with_lock_timeout_option};

@@ -4229,6 +4229,68 @@ model Doc {{
         p.teardown().await;
     }
 
+    /// An `ACCESS EXCLUSIVE` lock held on `_prax_migrations` does not hang
+    /// `status` or `deploy`: their event-log statements wait only
+    /// `lock_timeout_ms` (2000 here), retry `lock_retries` (1) times, then
+    /// fail with an error naming the event log and the lock. Once the lock
+    /// is gone they run.
+    #[tokio::test]
+    async fn a_locked_event_log_fails_status_and_deploy_after_the_retry_policy() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let s = p.schema.clone();
+        p.migration(
+            "20260101000000_one",
+            &[("up.sql", &format!("CREATE TABLE \"{s}\".t1 (id INT);"))],
+        );
+        p.prax(&["migrate", "deploy"]).assert().success();
+        p.migration(
+            "20260102000000_two",
+            &[("up.sql", &format!("CREATE TABLE \"{s}\".t2 (id INT);"))],
+        );
+
+        let holder = p.client().await;
+        // The holder ends itself if this test stops before releasing it, so
+        // the schema can still be dropped.
+        holder
+            .batch_execute(&format!(
+                "SET idle_in_transaction_session_timeout = '90s'; BEGIN; \
+                 LOCK TABLE \"{s}\"._prax_migrations IN ACCESS EXCLUSIVE MODE"
+            ))
+            .await
+            .unwrap();
+        let mut runs = Vec::new();
+        for args in [&["migrate", "status"][..], &["migrate", "deploy"][..]] {
+            let started = std::time::Instant::now();
+            let output = p
+                .prax(args)
+                .timeout(std::time::Duration::from_secs(60))
+                .output()
+                .unwrap();
+            runs.push((output, started.elapsed()));
+        }
+        let t2_created = p.table_exists("t2").await;
+        holder.batch_execute("ROLLBACK").await.unwrap();
+        assert!(!t2_created);
+        for (output, elapsed) in runs {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{stderr}");
+            assert!(
+                stderr.contains(&format!(
+                    "the migration event log \"{s}\".\"_prax_migrations\" could not get its lock"
+                )) && stderr.contains("2 attempts")
+                    && stderr.contains("lock_timeout (2000 ms)"),
+                "{stderr}"
+            );
+            assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+        }
+
+        p.prax(&["migrate", "deploy"]).assert().success();
+        assert!(p.table_exists("t2").await);
+        p.prax(&["migrate", "status"]).assert().success();
+        p.teardown().await;
+    }
+
     /// `migrate dev` run again reports no changes.
     fn dev_no_op(p: &Project) {
         p.prax(&["migrate", "dev", "--name", "again", "--skip-seed"])

@@ -277,13 +277,22 @@ impl PgMigratorBuilder {
         // a connection is reused, so no step sees another step's settings.
         // The advisory lock lives on its own session, so the reset cannot
         // release it.
+        // The pool's sessions wait for a lock only as long as the policy's
+        // `lock_timeout` (steps set it again per transaction), so a lock
+        // held on the event log fails the store's statements, which the
+        // store retries as the policy says, instead of hanging them.
         let pool = PgPoolBuilder::new()
-            .config(config.clone())
+            .config(super::store::with_lock_timeout_option(
+                config.clone(),
+                &self.lock_retry,
+            ))
             .recycling(PgRecycling::Clean)
             .build()
             .await
             .map_err(|e| MigrationError::Database(format!("connect: {e}")))?;
-        let store = PgMigrationStore::new(PgEngine::new(pool)).with_schema(self.schema);
+        let store = PgMigrationStore::new(PgEngine::new(pool))
+            .with_schema(self.schema)
+            .with_lock_retry(self.lock_retry.clone());
         let data_steps = Arc::new(self.data_steps);
         let executor = Arc::new(PgExecutor::new(
             store.clone(),
