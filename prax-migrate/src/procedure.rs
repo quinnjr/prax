@@ -674,22 +674,27 @@ impl ProcedureDiffer {
         let from_map: HashMap<_, _> = from.iter().map(|p| (p.qualified_name(), p)).collect();
         let to_map: HashMap<_, _> = to.iter().map(|p| (p.qualified_name(), p)).collect();
 
+        // Each side in its own order, one per name (the last, as the maps
+        // keep), so the migration comes out the same every run.
+        let to_ordered = in_order(to, &to_map, ProcedureDefinition::qualified_name);
+        let from_ordered = in_order(from, &from_map, ProcedureDefinition::qualified_name);
+
         // Find procedures to create
-        for (name, proc) in &to_map {
+        for (name, proc) in &to_ordered {
             if !from_map.contains_key(name) {
                 diff.create.push((*proc).clone());
             }
         }
 
         // Find procedures to drop
-        for name in from_map.keys() {
+        for (name, _) in &from_ordered {
             if !to_map.contains_key(name) {
                 diff.drop.push(name.clone());
             }
         }
 
         // Find procedures to alter
-        for (name, new_proc) in &to_map {
+        for (name, new_proc) in &to_ordered {
             if let Some(old_proc) = from_map.get(name)
                 && old_proc.has_changed(new_proc)
             {
@@ -712,22 +717,26 @@ impl ProcedureDiffer {
         let from_map: HashMap<_, _> = from.iter().map(|t| (t.qualified_name(), t)).collect();
         let to_map: HashMap<_, _> = to.iter().map(|t| (t.qualified_name(), t)).collect();
 
+        // Each side in its own order, as for procedures.
+        let to_ordered = in_order(to, &to_map, TriggerDefinition::qualified_name);
+        let from_ordered = in_order(from, &from_map, TriggerDefinition::qualified_name);
+
         // Find triggers to create
-        for (name, trigger) in &to_map {
+        for (name, trigger) in &to_ordered {
             if !from_map.contains_key(name) {
                 diff.create_triggers.push((*trigger).clone());
             }
         }
 
         // Find triggers to drop
-        for name in from_map.keys() {
+        for (name, _) in &from_ordered {
             if !to_map.contains_key(name) {
                 diff.drop_triggers.push(name.clone());
             }
         }
 
         // Find triggers to alter
-        for (name, new_trigger) in &to_map {
+        for (name, new_trigger) in &to_ordered {
             if let Some(old_trigger) = from_map.get(name)
                 && old_trigger != new_trigger
             {
@@ -740,6 +749,25 @@ impl ProcedureDiffer {
 
         diff
     }
+}
+
+/// `items` in their order with their names, each name once: the item
+/// `by_name` (built from `items`, so the last of a name) holds for it.
+fn in_order<'a, T>(
+    items: &'a [T],
+    by_name: &HashMap<String, &'a T>,
+    name: fn(&T) -> String,
+) -> Vec<(String, &'a T)> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let key = name(item);
+            by_name
+                .get(&key)
+                .is_some_and(|kept| std::ptr::eq(*kept, item))
+                .then_some((key, item))
+        })
+        .collect()
 }
 
 fn detect_procedure_changes(
@@ -2355,6 +2383,61 @@ mod tests {
         assert_eq!(diff.create.len(), 1); // fn3
         assert_eq!(diff.drop.len(), 1); // fn2
         assert_eq!(diff.alter.len(), 1); // fn1
+    }
+
+    /// Procedures and triggers come out in their definitions' order, the
+    /// same every run (never a map's iteration order).
+    #[test]
+    fn procedure_and_trigger_diffs_keep_their_order() {
+        let names: Vec<String> = (0..24).map(|i| format!("fn{i:02}")).collect();
+        let old: Vec<ProcedureDefinition> = names
+            .iter()
+            .map(|n| ProcedureDefinition::function(n.as_str()).body("old"))
+            .chain(
+                names
+                    .iter()
+                    .map(|n| ProcedureDefinition::function(format!("gone_{n}").as_str()).body("x")),
+            )
+            .collect();
+        let new: Vec<ProcedureDefinition> = names
+            .iter()
+            .map(|n| ProcedureDefinition::function(n.as_str()).body("new"))
+            .chain(
+                names
+                    .iter()
+                    .map(|n| ProcedureDefinition::function(format!("new_{n}").as_str()).body("y")),
+            )
+            .collect();
+        let old_triggers: Vec<TriggerDefinition> = names
+            .iter()
+            .map(|n| TriggerDefinition::new(format!("gone_{n}"), "t").execute("f"))
+            .collect();
+        let new_triggers: Vec<TriggerDefinition> = names
+            .iter()
+            .map(|n| TriggerDefinition::new(format!("new_{n}"), "t").execute("f"))
+            .collect();
+        for _ in 0..20 {
+            let diff = ProcedureDiffer::diff(&old, &new);
+            let created: Vec<&str> = diff.create.iter().map(|p| p.name.as_str()).collect();
+            let expected: Vec<String> = names.iter().map(|n| format!("new_{n}")).collect();
+            assert_eq!(created, expected);
+            let altered: Vec<&str> = diff.alter.iter().map(|a| a.new.name.as_str()).collect();
+            assert_eq!(altered, names);
+            assert_eq!(diff.drop.len(), names.len());
+            assert!(diff.drop.windows(2).all(|w| w[0] < w[1]), "{:?}", diff.drop);
+            let triggers = ProcedureDiffer::diff_triggers(&old_triggers, &new_triggers);
+            let created: Vec<&str> = triggers
+                .create_triggers
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            assert_eq!(created, expected);
+            assert!(
+                triggers.drop_triggers.windows(2).all(|w| w[0] < w[1]),
+                "{:?}",
+                triggers.drop_triggers
+            );
+        }
     }
 
     #[test]

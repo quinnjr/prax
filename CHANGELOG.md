@@ -638,6 +638,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: `migrate diff` and `migrate dev` write the same
+  migration, byte for byte, every run over the same schema and database:
+  tables, enums, views and columns to create, alter and drop, and
+  procedures and triggers, come out in the schema's order (drops by name),
+  never a hash map's iteration order, which changed from run to run.
 - **migrate**: removing an enum value no longer loses a partitioned table's
   index: it was recreated `ON ONLY` the parent, invalid and without its
   partitions' indexes (a unique one enforced nothing) while the migration

@@ -1461,6 +1461,90 @@ fn diff_from_empty_prints_the_full_ddl_without_a_database() {
     assert!(dev_migration_dirs(&dir).is_empty());
 }
 
+/// A schema of `count` models with defaults, enum columns, indexes and
+/// relations, plus views; `variant` is a later version of it (columns,
+/// defaults, indexes and enum values changed, tables added and dropped).
+fn many_tables_schema(count: usize, variant: bool) -> String {
+    let mut text = String::new();
+    let values = if variant { "a b c" } else { "a b z" };
+    text.push_str(&format!("enum Status {{\n  {values}\n}}\n\n"));
+    for e in 0..6 {
+        let extra = if variant { " w" } else { "" };
+        text.push_str(&format!("enum Kind{e} {{\n  p q r{extra}\n}}\n\n"));
+    }
+    for i in 0..count {
+        text.push_str(&format!("model M{i} {{\n  id Int @id @auto\n"));
+        let default = if variant { "new" } else { "old" };
+        text.push_str(&format!("  name String @default(\"{default}{i}\")\n"));
+        if variant {
+            text.push_str(&format!(
+                "  count Int @default({i})\n  added String @default(\"x\")\n"
+            ));
+        } else {
+            text.push_str(&format!(
+                "  old String @default(\"gone\")\n  count Int @default({})\n",
+                i + 1
+            ));
+        }
+        text.push_str("  createdAt DateTime @default(now())\n  status Status @default(a)\n");
+        text.push_str(&format!("  kind Kind{} @default(p)\n", i % 6));
+        if i > 0 {
+            text.push_str(&format!(
+                "  parentId Int?\n  parent M{}? @relation(fields: [parentId], references: [id])\n",
+                i - 1
+            ));
+        }
+        if variant {
+            text.push_str("  @@index([name, count])\n");
+        } else {
+            text.push_str("  @@index([name])\n  @@index([old])\n");
+        }
+        text.push_str("  @@unique([name, createdAt])\n}\n\n");
+    }
+    if !variant {
+        for i in 0..10 {
+            text.push_str(&format!(
+                "model Dropped{i} {{\n  id Int @id @auto\n  note String @default(\"n\")\n  \
+                 @@index([note])\n}}\n\n"
+            ));
+        }
+    }
+    text
+}
+
+/// `migrate diff` writes the same migration, byte for byte, every run:
+/// no map's iteration order leaks into its statements or warnings.
+#[test]
+fn diff_from_empty_is_the_same_every_run() {
+    let dir = dev_project(None);
+    fs::write(
+        dir.path().join("prax/schema.prax"),
+        many_tables_schema(30, true),
+    )
+    .unwrap();
+    let run = |n: usize| {
+        let out = dir.path().join(format!("run{n}.sql"));
+        let output = prax_cmd()
+            .current_dir(dir.path())
+            .env_remove("DATABASE_URL")
+            .args(["migrate", "diff", "--from-empty", "--output"])
+            .arg(&out)
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        (
+            fs::read_to_string(&out).unwrap(),
+            String::from_utf8_lossy(&output.stderr).to_string(),
+        )
+    };
+    let first = run(0);
+    assert!(first.0.contains("CREATE TABLE \"M29\""), "{}", first.0);
+    for n in 1..6 {
+        assert_eq!(run(n), first, "run {n} differs");
+    }
+}
+
 /// A fresh project with no database URL still gets its first migration.
 #[test]
 fn dev_without_a_database_url_creates_the_first_migration() {
@@ -4229,6 +4313,41 @@ model Doc {{
             .success();
         p.prax(&["migrate", "rollback"]).assert().success();
         assert!(!p.table_exists("keep").await);
+        p.teardown().await;
+    }
+
+    /// `migrate diff` against a database of many tables writes the same
+    /// migration (creates, drops, column, default, index and enum changes),
+    /// byte for byte, every run.
+    #[tokio::test]
+    async fn diff_against_a_database_is_the_same_every_run() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(&super::many_tables_schema(20, false));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.schema_file(&super::many_tables_schema(25, true));
+        let run = |n: usize| {
+            let out = p.dir.path().join(format!("run{n}.sql"));
+            let output = p
+                .prax(&["migrate", "diff", "--allow-destructive", "--output"])
+                .arg(&out)
+                .assert()
+                .success()
+                .get_output()
+                .clone();
+            (
+                fs::read_to_string(&out).unwrap(),
+                String::from_utf8_lossy(&output.stderr).to_string(),
+            )
+        };
+        let first = run(0);
+        assert!(first.0.contains("DROP TABLE"), "{}", first.0);
+        assert!(first.0.contains("\"added\""), "{}", first.0);
+        for n in 1..4 {
+            assert_eq!(run(n), first, "run {n} differs");
+        }
         p.teardown().await;
     }
 

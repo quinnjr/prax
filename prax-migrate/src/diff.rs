@@ -2414,9 +2414,10 @@ impl SchemaDiffer {
             }
         }
 
-        // Find models to create
-        for (name, model) in &target_models {
-            if !source_models.contains_key(name) {
+        // Find models to create, in the schema's order (never a map's: the
+        // migration must come out the same every run).
+        for model in target.models.values() {
+            if !source_models.contains_key(model.table_name()) {
                 for field in model.fields.values().filter(|f| !f.is_relation()) {
                     checks.check(model.name(), field)?;
                 }
@@ -2427,12 +2428,16 @@ impl SchemaDiffer {
             }
         }
 
-        // Find models to drop
-        for name in source_models.keys() {
-            if !target_models.contains_key(name) {
-                result.drop_models.push((*name).to_string());
-            }
-        }
+        // Find models to drop, by table name.
+        let mut dropped: Vec<&str> = source_models
+            .keys()
+            .filter(|name| !target_models.contains_key(*name))
+            .copied()
+            .collect();
+        dropped.sort_unstable();
+        result
+            .drop_models
+            .extend(dropped.into_iter().map(str::to_string));
 
         // Find models to alter
         //
@@ -2574,8 +2579,9 @@ impl SchemaDiffer {
             .map(|e| (e.database_name(), e))
             .collect();
 
-        for (name, enum_def) in &target_enums {
-            if !source_enums.contains_key(name) {
+        // In the schema's order.
+        for enum_def in target.enums.values() {
+            if !source_enums.contains_key(enum_def.database_name()) {
                 result.create_enums.push(EnumDiff {
                     // Emit the enum's database name (`@@map`), so a schema enum
                     // `TeamRole @@map("team_role")` creates the `team_role`
@@ -2608,11 +2614,15 @@ impl SchemaDiffer {
         // generated migration SQL (and its checksum) is stable run-to-run.
         result.alter_enums.sort_by(|a, b| a.name.cmp(&b.name));
 
-        for name in source_enums.keys() {
-            if !target_enums.contains_key(name) {
-                result.drop_enums.push((*name).to_string());
-            }
-        }
+        let mut dropped: Vec<&str> = source_enums
+            .keys()
+            .filter(|name| !target_enums.contains_key(*name))
+            .copied()
+            .collect();
+        dropped.sort_unstable();
+        result
+            .drop_enums
+            .extend(dropped.into_iter().map(str::to_string));
 
         // Diff views. Continuous aggregates are left to `diff_timescale`: the
         // target's (views declaring `@@timescale.*`) on both sides, and the
@@ -2649,25 +2659,36 @@ impl SchemaDiffer {
             .map(|v| (v.name(), v))
             .collect();
 
+        // The target's views in the schema's order.
+        let ordered_target_views: Vec<&View> = target
+            .views
+            .values()
+            .filter(|v| target_views.contains_key(v.name()))
+            .collect();
+
         // Find views to create
-        for (name, view) in &target_views {
-            if !source_views.contains_key(name)
+        for view in &ordered_target_views {
+            if !source_views.contains_key(view.name())
                 && let Some(view_diff) = view_to_diff(view, target)
             {
                 result.create_views.push(view_diff);
             }
         }
 
-        // Find views to drop
-        for name in source_views.keys() {
-            if !target_views.contains_key(name) {
-                result.drop_views.push((*name).to_string());
-            }
-        }
+        // Find views to drop, by name.
+        let mut dropped: Vec<&str> = source_views
+            .keys()
+            .filter(|name| !target_views.contains_key(*name))
+            .copied()
+            .collect();
+        dropped.sort_unstable();
+        result
+            .drop_views
+            .extend(dropped.into_iter().map(str::to_string));
 
         // Find views to alter (if SQL changed)
-        for (name, target_view) in &target_views {
-            if let Some(source_view) = source_views.get(name) {
+        for target_view in &ordered_target_views {
+            if let Some(source_view) = source_views.get(target_view.name()) {
                 // Views are altered by dropping and recreating
                 let source_sql = self
                     .source
@@ -4426,8 +4447,21 @@ fn diff_models(
     let mut drop_fields = Vec::new();
     let mut alter_fields = Vec::new();
 
+    // Each side's columns in its model's order (never a map's: the
+    // migration must come out the same every run).
+    fn ordered(model: &Model) -> Vec<(&str, &Field)> {
+        model
+            .fields
+            .values()
+            .filter(|f| !f.is_relation())
+            .map(|f| (field_column_name(f), f))
+            .collect()
+    }
+    let ordered_source = ordered(source);
+    let ordered_target = ordered(target);
+
     // Find fields to add
-    for (name, field) in &target_fields {
+    for (name, field) in &ordered_target {
         if !source_fields.contains_key(name) {
             checks.check(target.name(), field)?;
             add_fields.push(field_to_diff(field));
@@ -4436,7 +4470,7 @@ fn diff_models(
 
     // Find fields to drop. A column of a type prax cannot manage is never
     // dropped: the schema cannot declare it to keep it.
-    for (name, field) in &source_fields {
+    for (name, field) in &ordered_source {
         if !target_fields.contains_key(name)
             && !matches!(column_type(field), ColumnType::Unsupported(_))
         {
@@ -4445,7 +4479,7 @@ fn diff_models(
     }
 
     // Find fields to alter
-    for (name, target_field) in &target_fields {
+    for (name, target_field) in &ordered_target {
         if let Some(source_field) = source_fields.get(name)
             && let Some(alter) = diff_fields(
                 target.table_name(),
