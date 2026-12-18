@@ -1132,7 +1132,8 @@ fn check_completed_steps(
             return Err(MigrationError::InvalidMigration(format!(
                 "migration '{}' is partially applied, but its applied step {} no longer exists; \
                  only steps that have not been applied may change",
-                migration.id, index
+                migration.id,
+                index + 1
             )));
         };
         let current = step.checksum();
@@ -1143,7 +1144,7 @@ fn check_completed_steps(
                  change. Restore the step, or revert it by hand and resolve the migration as \
                  rolled back",
                 migration.id,
-                index,
+                index + 1,
                 step.name(),
                 recorded,
                 current
@@ -1377,6 +1378,37 @@ pub(crate) fn refuse_rollback_of_unrun(events: &[MigrationEvent], id: &str) -> M
 
 #[cfg(test)]
 mod tests {
+    /// A partly applied migration whose applied step changed or is gone is
+    /// refused, naming the step one-based (as status and deploy do).
+    #[test]
+    fn a_changed_applied_step_is_named_one_based() {
+        use crate::step::MigrationStep;
+        let mut file =
+            crate::file::MigrationFile::new("m1", "two", crate::sql::MigrationSql::default());
+        file.steps = ["first.sql", "second.sql"]
+            .into_iter()
+            .map(|name| MigrationStep::Sql {
+                name: name.to_string(),
+                sql: format!("SELECT '{name}'"),
+                transactional: true,
+            })
+            .collect();
+        let changed = super::check_completed_steps(&file, &[(1, "old".to_string())])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            changed.contains("its applied step 2 ('second.sql') has changed"),
+            "{changed}"
+        );
+        let gone = super::check_completed_steps(&file, &[(2, "old".to_string())])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            gone.contains("its applied step 3 no longer exists"),
+            "{gone}"
+        );
+    }
+
     /// The refusal names the resolution without an article that would not
     /// fit both "baseline" and "adopted".
     #[test]

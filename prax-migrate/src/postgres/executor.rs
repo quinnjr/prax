@@ -484,6 +484,8 @@ mod tests {
             let msg = err.to_string();
             assert!(msg.contains("20260101000000"), "{msg}");
             assert!(msg.contains("'index'"), "{msg}");
+            // One-based: index 2 is the third step.
+            assert!(msg.contains("step 3 ('index')"), "{msg}");
             assert!(msg.contains("partly run"), "{msg}");
         }
         let other = non_transactional_failure(

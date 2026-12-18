@@ -62,18 +62,20 @@ pub enum MigrationError {
     /// not [recoverable](Self::is_recoverable) by retrying until its
     /// effects are checked.
     #[error(
-        "Lost the connection to the database while non-transactional step {step_index} \
+        "Lost the connection to the database while non-transactional step {} \
          ('{step_name}') of migration '{migration_id}' was running: {message}. The step was \
          not recorded and may have partly run (for example leaving an INVALID index from \
          CREATE INDEX CONCURRENTLY): check its effects, and undo them if needed, before \
-         deploying again"
+         deploying again",
+        .step_index + 1
     )]
     ConnectionLostInStep {
         /// The connection error.
         message: String,
         /// The migration whose step was running.
         migration_id: String,
-        /// The step's index in the migration.
+        /// The step's zero-based index in the migration (the message
+        /// numbers steps from 1).
         step_index: usize,
         /// The step's name.
         step_name: String,
@@ -205,11 +207,14 @@ pub enum MigrationError {
     },
 
     /// A migration step failed (after any lock-timeout retries).
-    #[error("Migration '{migration_id}' step {step_index} ('{step_name}') failed: {cause}")]
+    #[error(
+        "Migration '{migration_id}' step {} ('{step_name}') failed: {cause}",
+        .step_index + 1
+    )]
     StepFailed {
         /// Migration ID.
         migration_id: String,
-        /// Zero-based index of the step.
+        /// Zero-based index of the step (the message numbers steps from 1).
         step_index: usize,
         /// Step name.
         step_name: String,
@@ -453,6 +458,8 @@ mod tests {
         assert_eq!(step.sqlstate(), Some("55P03"));
         let text = step.to_string();
         assert!(text.contains("m1") && text.contains("up.sql"), "{text}");
+        // Step numbers are one-based in messages (the index stays zero-based).
+        assert!(text.contains("step 3 ('up.sql')"), "{text}");
         assert!(text.contains("lock timeout"), "{text}");
         assert!(std::error::Error::source(&step).is_none());
         assert_eq!(MigrationError::other("x").sqlstate(), None);

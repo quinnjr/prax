@@ -1332,7 +1332,8 @@ mod tests {
             );
             let msg = lost.to_string();
             assert!(msg.contains("transactional = false"), "{msg}");
-            assert!(msg.contains("step 1 ('index')"), "{msg}");
+            // One-based: the second step.
+            assert!(msg.contains("step 2 ('index')"), "{msg}");
             assert!(msg.contains(code), "{msg}");
             let refused = lost_after_connect(MigrationError::ConnectionRefused {
                 message: format!("FATAL {code}"),

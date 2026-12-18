@@ -1289,7 +1289,7 @@ fn describe_event(data: &prax_migrate::EventData) -> String {
             step_index,
             step_name,
             ..
-        } => format!(" step {step_index} '{step_name}'"),
+        } => format!(" step {} '{step_name}'", step_index + 1),
     }
 }
 

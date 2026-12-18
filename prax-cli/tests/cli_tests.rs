@@ -4255,14 +4255,23 @@ model Doc {{
                 ("down.sql", &format!("DROP TABLE IF EXISTS \"{s}\".half;")),
             ],
         );
+        // Steps are numbered from 1 in every message: the second failed.
         p.prax(&["migrate", "deploy"])
             .assert()
             .failure()
+            .code(5)
             .stderr(predicate::str::contains(
                 "20260102000000_two is partly applied",
             ))
+            .stderr(predicate::str::contains("step 2 ('second.sql') failed"))
             .stderr(predicate::str::contains("--rolled-back"));
         assert!(p.table_exists("half").await);
+        p.prax(&["migrate", "history"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("step 1 'first.sql'"))
+            .stdout(predicate::str::contains("step 2 ('second.sql') failed"))
+            .stdout(predicate::str::contains("step 0").not());
 
         p.prax(&["migrate", "status"])
             .assert()

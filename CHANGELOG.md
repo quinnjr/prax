@@ -638,6 +638,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: steps are numbered from 1 in every message: a failed
+  step (`Migration '…' step 2 ('second.sql') failed`), a connection lost in
+  a non-transactional step, a changed applied step, and `migrate history`'s
+  step events said `step 1` for the second step (as `status` and
+  `rollback` already counted). The event log still stores zero-based
+  indices.
 - **migrate/cli**: `migrate diff` and `migrate dev` write the same
   migration, byte for byte, every run over the same schema and database:
   tables, enums, views and columns to create, alter and drop, and
