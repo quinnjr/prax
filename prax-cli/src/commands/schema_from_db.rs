@@ -380,6 +380,7 @@ pub fn render_postgres_pull(
             }
         }
         model.attributes.extend(declared);
+        without_default_opclasses(&mut model.attributes);
         comments
             .entry(model_name.clone())
             .or_default()
@@ -442,7 +443,8 @@ pub fn render_postgres_pull(
             .find(|candidate| !taken.contains(candidate))
             .unwrap_or(base);
         taken.insert(name.clone());
-        let view = view_from_database(db, info, &name, true)?;
+        let mut view = view_from_database(db, info, &name, true)?;
+        without_default_opclasses(&mut view.attributes);
         crate::commands::format::format_view(&mut views, &view);
         views.push('\n');
     }
@@ -508,6 +510,19 @@ pub fn render_postgres_pull(
         .collect::<Vec<_>>();
     warnings.extend(result.warnings);
     Ok((output, warnings))
+}
+
+/// `attributes` without the default operator classes of their `@@index`
+/// and `@@unique` (`defaultOps:`): an index without `ops:` has them, so a
+/// pulled schema need not name them.
+fn without_default_opclasses(attributes: &mut [prax_schema::ast::Attribute]) {
+    for attr in attributes
+        .iter_mut()
+        .filter(|a| a.is("index") || a.is("unique"))
+    {
+        attr.args
+            .retain(|a| a.name.as_ref().is_none_or(|n| n.as_str() != "defaultOps"));
+    }
 }
 
 /// View `info` of database `db` as a schema's `view` named `name`: `@@map`
@@ -2446,6 +2461,81 @@ mod tests {
         let source = postgres_schema_from_database(&db, IntrospectionConfig::default())
             .unwrap()
             .schema;
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.is_empty(), "{pulled}\n{}", diff.summary());
+    }
+
+    /// `db pull` leaves an index's default operator classes out (on a
+    /// table's index and a materialized view's alike): `defaultOps:` is
+    /// what an index without `ops:` has. A non-default one is written as
+    /// `ops:`. The pulled schema still diffs empty against the database.
+    #[test]
+    fn pulled_indexes_leave_default_operator_classes_out() {
+        use prax_migrate::SchemaDiffer;
+        use prax_query::introspection::{IndexColumn, IndexInfo, RenderExtras, ViewInfo};
+        let column = |name: &str, opclass: &str, default: bool| IndexColumn {
+            name: name.to_string(),
+            opclass: Some(opclass.to_string()),
+            opclass_is_default: default,
+            ..Default::default()
+        };
+        let index = |name: &str, columns: Vec<IndexColumn>, unique: bool| IndexInfo {
+            name: name.to_string(),
+            columns,
+            is_unique: unique,
+            index_type: Some("btree".to_string()),
+            ..Default::default()
+        };
+        let db = DatabaseSchema {
+            name: "db".to_string(),
+            schema: Some("public".to_string()),
+            tables: vec![TableInfo {
+                name: "item".to_string(),
+                schema: Some("public".to_string()),
+                columns: vec![pg("int4").info("id"), pg("text").info("code")],
+                primary_key: vec!["id".to_string()],
+                indexes: vec![
+                    index(
+                        "item_code_idx",
+                        vec![column("code", "text_ops", true)],
+                        false,
+                    ),
+                    index(
+                        "item_code_pattern_idx",
+                        vec![column("code", "text_pattern_ops", false)],
+                        false,
+                    ),
+                ],
+                ..Default::default()
+            }],
+            views: vec![ViewInfo {
+                name: "codes".to_string(),
+                schema: Some("public".to_string()),
+                definition: Some("SELECT id, code FROM item".to_string()),
+                is_materialized: true,
+                columns: vec![pg("int4").info("id"), pg("text").info("code")],
+                indexes: vec![index(
+                    "codes_id_key",
+                    vec![column("id", "int4_ops", true)],
+                    true,
+                )],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (pulled, _) = render_postgres_pull(&db, &RenderExtras::default()).unwrap();
+        assert!(!pulled.contains("defaultOps"), "{pulled}");
+        assert!(pulled.contains("ops: \"text_pattern_ops\""), "{pulled}");
+        assert!(pulled.contains("map: \"item_code_idx\""), "{pulled}");
+        assert!(pulled.contains("map: \"codes_id_key\""), "{pulled}");
+        let target = prax_schema::validate_schema(&pulled).unwrap();
+        let mut source = postgres_schema_from_database(&db, IntrospectionConfig::default())
+            .unwrap()
+            .schema;
+        source.add_view(view_from_database(&db, &db.views[0], "codes", false).unwrap());
         let diff = SchemaDiffer::new(target)
             .with_source(source)
             .diff()
