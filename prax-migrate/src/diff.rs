@@ -903,7 +903,7 @@ pub struct UniqueConstraint {
 }
 
 /// Diff for creating or altering a view.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ViewDiff {
     /// View name.
     pub name: String,
@@ -917,6 +917,9 @@ pub struct ViewDiff {
     pub refresh_interval: Option<String>,
     /// Fields in the view (for documentation/validation).
     pub fields: Vec<ViewFieldDiff>,
+    /// The text of the view's comment that is not prax's record of it
+    /// (someone's `COMMENT ON VIEW`): kept when the view is recreated.
+    pub comment: Option<String>,
 }
 
 /// Field in a view diff (for documentation purposes).
@@ -2745,6 +2748,14 @@ impl SchemaDiffer {
                 break;
             };
             result.alter_views.push(view_diff);
+        }
+        // A recreated view keeps the text of its comment that is not
+        // prax's record.
+        for view in &mut result.alter_views {
+            view.comment = source_views
+                .get(view.view_name.as_str())
+                .and_then(|v| v.documentation.as_ref())
+                .map(|d| d.text.clone());
         }
 
         // Diff procedures
@@ -4837,6 +4848,7 @@ fn view_to_diff(view: &View, schema: &Schema) -> Option<ViewDiff> {
         is_materialized: view.is_materialized(),
         refresh_interval: view.refresh_interval().map(|s| s.to_string()),
         fields,
+        ..Default::default()
     })
 }
 
@@ -5403,6 +5415,7 @@ mod tests {
                 is_materialized: false,
                 refresh_interval: None,
                 fields: vec![],
+                ..Default::default()
             }
         }
 
@@ -6121,6 +6134,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         });
 
         assert!(!diff.is_empty());
@@ -6138,6 +6152,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         });
         diff.drop_views.push("old_view".to_string());
         diff.alter_views.push(ViewDiff {
@@ -6147,6 +6162,7 @@ mod tests {
             is_materialized: true,
             refresh_interval: Some("1h".to_string()),
             fields: vec![],
+            ..Default::default()
         });
 
         let summary = diff.summary();
@@ -6177,6 +6193,7 @@ mod tests {
                     nullable: true,
                 },
             ],
+            ..Default::default()
         };
 
         assert_eq!(view_diff.fields.len(), 2);

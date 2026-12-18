@@ -393,6 +393,10 @@ pub struct ViewInfo {
     pub is_materialized: bool,
     /// Columns (inferred from definition).
     pub columns: Vec<ColumnInfo>,
+    /// Its comment. For a PostgreSQL view prax created, the text before
+    /// prax's record of it (the record itself is not part of it).
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 /// Information about an enum type.

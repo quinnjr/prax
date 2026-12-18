@@ -342,6 +342,7 @@ fn test_duckdb_generate_view_with_materialized_warning() {
         is_materialized: false,
         refresh_interval: None,
         fields: vec![],
+        ..Default::default()
     });
 
     // Materialized view — should trigger a warning and fall back to regular VIEW
@@ -352,6 +353,7 @@ fn test_duckdb_generate_view_with_materialized_warning() {
         is_materialized: true,
         refresh_interval: None,
         fields: vec![],
+        ..Default::default()
     });
 
     let migration = generator.generate(&diff);

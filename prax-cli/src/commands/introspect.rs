@@ -929,6 +929,31 @@ pub mod postgres {
     }
 
     impl PostgresIntrospector {
+        /// Run `read` with only `pg_catalog` searched, the connection's
+        /// `search_path` restored after (whether `read` failed or not):
+        /// PostgreSQL's definition of a view then names every relation
+        /// qualified, as the record of a view prax created holds it.
+        async fn with_catalog_search_path<T>(
+            client: &Client,
+            read: impl std::future::Future<Output = CliResult<T>>,
+        ) -> CliResult<T> {
+            let path: String = client
+                .query_one("SELECT current_setting('search_path')", &[])
+                .await
+                .map_err(|e| db_err("the search path", e))?
+                .get(0);
+            client
+                .execute("SELECT set_config('search_path', 'pg_catalog', false)", &[])
+                .await
+                .map_err(|e| db_err("the search path", e))?;
+            let result = read.await;
+            client
+                .execute("SELECT set_config('search_path', $1, false)", &[&path])
+                .await
+                .map_err(|e| db_err("the search path", e))?;
+            result
+        }
+
         /// Introspect the tables, enums and views of `options.schema`
         /// (default `public`) over an open connection.
         async fn introspect_schema(
@@ -1396,18 +1421,30 @@ pub mod postgres {
             db_schema.enums = enum_map.into_values().collect();
             db_schema.enums.sort_by(|a, b| a.name.cmp(&b.name));
 
-            // Get views
+            // Get views: every view and materialized view of the schema
+            // but an extension's, with PostgreSQL's definition and comment.
             if options.include_views || options.include_materialized_views {
-                let views_sql = queries::views_query(DatabaseType::PostgreSQL, Some(schema_name));
-                let view_rows = client
-                    .query(&views_sql, &[])
-                    .await
-                    .map_err(|e| db_err("views", e))?;
+                let views_sql = format!(
+                    "SELECT c.relname::text, c.relkind = 'm', pg_get_viewdef(c.oid), \
+                     obj_description(c.oid, 'pg_class') \
+                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND c.relkind IN ('v', 'm') AND {} \
+                     ORDER BY 1",
+                    queries::not_extension_member("'pg_class'", "c.oid")
+                );
+                let view_rows = Self::with_catalog_search_path(client, async {
+                    client
+                        .query(&views_sql, &[&schema_name])
+                        .await
+                        .map_err(|e| db_err("views", e))
+                })
+                .await?;
 
                 for view_row in view_rows {
                     let view_name: String = view_row.get(0);
-                    let definition: Option<String> = view_row.try_get(1).ok();
-                    let is_materialized: bool = view_row.get(2);
+                    let is_materialized: bool = view_row.get(1);
+                    let viewdef: Option<String> = view_row.get(2);
+                    let comment: Option<String> = view_row.get(3);
 
                     if is_materialized && !options.include_materialized_views {
                         continue;
@@ -1416,36 +1453,32 @@ pub mod postgres {
                         continue;
                     }
 
+                    // A view prax created records its SQL as written in its
+                    // comment: that is its definition (PostgreSQL's own is
+                    // reformatted, so it would never match the schema's),
+                    // unless PostgreSQL's definition is no longer the one
+                    // recorded with it (it was changed by hand): then
+                    // PostgreSQL's, so the schema's view replaces it.
+                    let read = comment
+                        .as_deref()
+                        .map(prax_migrate::sql::parse_view_comment)
+                        .unwrap_or_default();
+                    let definition = match (read.sql, read.viewdef) {
+                        (Some(sql), Some(recorded)) if Some(&recorded) == viewdef.as_ref() => {
+                            Some(sql)
+                        }
+                        (Some(sql), None) => Some(sql),
+                        _ => viewdef,
+                    };
+
                     db_schema.views.push(ViewInfo {
                         name: view_name,
                         schema: Some(schema_name.to_string()),
                         definition,
                         is_materialized,
                         columns: Vec::new(),
+                        comment: read.text,
                     });
-                }
-
-                // A view prax created records its SQL as written in its
-                // comment: that is its definition (PostgreSQL's own is
-                // reformatted, so it would never match the schema's).
-                let record_rows = client
-                    .query(
-                        "SELECT c.relname::text, obj_description(c.oid, 'pg_class') \
-                         FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                         WHERE n.nspname = $1 AND c.relkind IN ('v', 'm') \
-                         AND obj_description(c.oid, 'pg_class') IS NOT NULL",
-                        &[&schema_name],
-                    )
-                    .await
-                    .map_err(|e| db_err("view comments", e))?;
-                for row in record_rows {
-                    let name: String = row.get(0);
-                    let comment: String = row.get(1);
-                    if let Some(sql) = prax_migrate::sql::parse_view_record(&comment)
-                        && let Some(view) = db_schema.views.iter_mut().find(|v| v.name == name)
-                    {
-                        view.definition = Some(sql.to_string());
-                    }
                 }
             }
 

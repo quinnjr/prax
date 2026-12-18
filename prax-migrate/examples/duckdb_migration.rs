@@ -261,6 +261,7 @@ fn example_enums_and_views(generator: &DuckDbSqlGenerator) {
         is_materialized: false,
         refresh_interval: None,
         fields: vec![],
+        ..Default::default()
     });
 
     // Materialized view — DuckDB does not support these; will be created as a
@@ -272,6 +273,7 @@ fn example_enums_and_views(generator: &DuckDbSqlGenerator) {
         is_materialized: true,
         refresh_interval: None,
         fields: vec![],
+        ..Default::default()
     });
 
     let migration = generator.generate(&diff);

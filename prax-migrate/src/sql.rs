@@ -251,22 +251,90 @@ fn rename_steps<'a>(
     stmts
 }
 
-/// Marker on the first line of a view's definition record: the
-/// `COMMENT` a PostgreSQL view prax creates carries its SQL as written.
-pub const VIEW_RECORD_MARKER: &str = "prax:view:v1";
+/// The marker line of prax's record of a PostgreSQL view it created, in
+/// the view's `COMMENT`. What follows the line is a JSON object: the
+/// view's SQL as written (`sql`), which `migrate dev` compares the
+/// schema's with, and PostgreSQL's definition of the view when it was
+/// created (`viewdef`, [`pg_get_viewdef`]): a view whose definition no
+/// longer matches it was changed by hand, and is recreated. Text before
+/// the marker line is not prax's (someone's `COMMENT ON VIEW`), and is
+/// kept when the view is recreated.
+///
+/// [`pg_get_viewdef`]: https://www.postgresql.org/docs/current/functions-info.html
+pub const VIEW_RECORD_MARKER: &str = "prax:view:v2";
 
-/// The `COMMENT ON VIEW` text recording a view's SQL as written.
-#[must_use]
-pub fn view_record(sql: &str) -> String {
-    format!("{VIEW_RECORD_MARKER}\n{sql}")
+/// The marker of the record's first form: the SQL as written, alone.
+const VIEW_RECORD_MARKER_V1: &str = "prax:view:v1";
+
+/// A view's `COMMENT`, read ([`parse_view_comment`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewComment {
+    /// The text that is not prax's record, if any.
+    pub text: Option<String>,
+    /// The view's SQL as written, as prax recorded it.
+    pub sql: Option<String>,
+    /// PostgreSQL's definition of the view when prax created it.
+    pub viewdef: Option<String>,
 }
 
-/// The SQL a view comment records, if it carries [`VIEW_RECORD_MARKER`].
+/// The `COMMENT` of a view prax created: `text` (someone else's comment,
+/// if any), then the record ([`VIEW_RECORD_MARKER`]) of `sql` and
+/// `viewdef`. A migration builds it in the database, which knows the
+/// definition; this is that text.
 #[must_use]
-pub fn parse_view_record(comment: &str) -> Option<&str> {
-    comment
-        .strip_prefix(VIEW_RECORD_MARKER)
+pub fn view_comment(text: Option<&str>, sql: &str, viewdef: &str) -> String {
+    format!(
+        "{}{}",
+        view_comment_prefix(text),
+        serde_json::json!({ "sql": sql, "viewdef": viewdef })
+    )
+}
+
+/// What a view comment holds before its JSON record: `text` and a line
+/// break, if any, then the marker line.
+fn view_comment_prefix(text: Option<&str>) -> String {
+    match text.filter(|t| !t.is_empty()) {
+        Some(text) => format!("{text}\n{VIEW_RECORD_MARKER}\n"),
+        None => format!("{VIEW_RECORD_MARKER}\n"),
+    }
+}
+
+/// Read a view's `COMMENT`: the text before prax's record and the record.
+/// A comment without a record is all text; a record without the JSON it
+/// should hold is ignored (the text before it is kept).
+#[must_use]
+pub fn parse_view_comment(comment: &str) -> ViewComment {
+    if let Some(sql) = comment
+        .strip_prefix(VIEW_RECORD_MARKER_V1)
         .and_then(|rest| rest.strip_prefix('\n'))
+    {
+        return ViewComment {
+            text: None,
+            sql: Some(sql.to_string()),
+            viewdef: None,
+        };
+    }
+    let line = format!("{VIEW_RECORD_MARKER}\n");
+    let (text, record) = if let Some(record) = comment.strip_prefix(&line) {
+        (None, Some(record))
+    } else if let Some(at) = comment.rfind(&format!("\n{line}")) {
+        (Some(&comment[..at]), Some(&comment[at + 1 + line.len()..]))
+    } else {
+        (Some(comment), None)
+    };
+    let record: Option<serde_json::Value> = record.and_then(|r| serde_json::from_str(r).ok());
+    let field = |name: &str| {
+        record
+            .as_ref()
+            .and_then(|r| r.get(name))
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    ViewComment {
+        text: text.filter(|t| !t.is_empty()).map(str::to_string),
+        sql: field("sql"),
+        viewdef: field("viewdef"),
+    }
 }
 
 /// A token of SQL text, as [`sql_references`] reads it.
@@ -1930,8 +1998,9 @@ END
     }
 
     /// Generate CREATE VIEW statement, followed by the `COMMENT` recording
-    /// its SQL as written (see [`view_record`]), which `migrate dev`
-    /// compares the schema's with.
+    /// its SQL as written and PostgreSQL's definition of it (see
+    /// [`VIEW_RECORD_MARKER`]) after the view's comment text that is not
+    /// prax's ([`ViewDiff::comment`]), if any.
     fn create_view(&self, view: &ViewDiff) -> String {
         let (kind, create) = if view.is_materialized {
             ("MATERIALIZED VIEW", "CREATE MATERIALIZED VIEW")
@@ -1939,10 +2008,32 @@ END
             ("VIEW", "CREATE OR REPLACE VIEW")
         };
         format!(
-            "{create} \"{name}\" AS\n{sql};\n\nCOMMENT ON {kind} \"{name}\" IS {record};",
-            name = view.view_name,
+            "{create} {name} AS\n{sql};\n\n{record}",
+            name = crate::timescale::quote_ident(&view.view_name),
             sql = view.sql_query,
-            record = crate::timescale::quote_literal(&view_record(&view.sql_query)),
+            record = self.record_view(view, kind),
+        )
+    }
+
+    /// The `COMMENT ON {kind}` of a view just created: its comment text
+    /// that is not prax's, then prax's record of its SQL and of
+    /// PostgreSQL's definition (read in the database, as the view now is,
+    /// with only `pg_catalog` searched: every other name qualified, so it
+    /// reads the same whatever the connection's `search_path`).
+    fn record_view(&self, view: &ViewDiff, kind: &str) -> String {
+        use crate::timescale::{quote_literal, regclass_literal};
+        format!(
+            "DO $prax_view$ DECLARE rel regclass := {name}::regclass; \
+             path text := current_setting('search_path'); viewdef text; BEGIN \
+             PERFORM set_config('search_path', 'pg_catalog', true); \
+             viewdef := pg_get_viewdef(rel); \
+             PERFORM set_config('search_path', path, true); \
+             EXECUTE format('COMMENT ON {kind} %s IS %L', rel, {prefix} \
+             || json_build_object('sql', {sql}::text, 'viewdef', viewdef)::text); \
+             END $prax_view$;",
+            name = regclass_literal(&view.view_name),
+            prefix = quote_literal(&view_comment_prefix(view.comment.as_deref())),
+            sql = quote_literal(&view.sql_query),
         )
     }
 
@@ -5304,6 +5395,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         };
 
         let sql = generator.create_view(&view);
@@ -5323,6 +5415,7 @@ mod tests {
             is_materialized: true,
             refresh_interval: Some("1h".to_string()),
             fields: vec![],
+            ..Default::default()
         };
 
         let sql = generator.create_view(&view);
@@ -5366,6 +5459,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         });
 
         let sql = generator.generate(&diff);
@@ -5387,6 +5481,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         };
 
         let sql = generator.create_view(&view);
@@ -5416,6 +5511,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         });
 
         let sql = generator.generate(&diff);
@@ -5565,6 +5661,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         };
 
         let sql = generator.create_view(&view);
@@ -5594,6 +5691,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         });
 
         let sql = generator.generate(&diff);
@@ -6105,6 +6203,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         };
 
         let sql = generator.create_view(&view);
@@ -6123,6 +6222,7 @@ mod tests {
             is_materialized: true,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         };
 
         let sql = generator.create_view(&view);
@@ -6153,6 +6253,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         });
 
         let sql = generator.generate(&diff);
@@ -6559,6 +6660,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: Vec::new(),
+            ..Default::default()
         };
         let mut diff = SchemaDiff::default();
         diff.create_views
@@ -6579,14 +6681,84 @@ mod tests {
         ];
         assert!(creates.windows(2).all(|w| w[0] < w[1]), "{}", sql.up);
         assert!(
+            sql.up.contains(
+                "DO $prax_view$ DECLARE rel regclass := '\"b_view\"'::regclass; path text := \
+                 current_setting('search_path'); viewdef text; BEGIN PERFORM \
+                 set_config('search_path', 'pg_catalog', true); viewdef := \
+                 pg_get_viewdef(rel); PERFORM set_config('search_path', path, true); EXECUTE \
+                 format('COMMENT ON VIEW %s IS %L', rel, 'prax:view:v2\n' || \
+                 json_build_object('sql', 'SELECT id FROM a_view'::text, 'viewdef', \
+                 viewdef)::text); END $prax_view$;"
+            ),
+            "{}",
             sql.up
-                .contains("COMMENT ON VIEW \"b_view\" IS 'prax:view:v1\nSELECT id FROM a_view';")
+        );
+    }
+
+    /// A view's comment holds someone's text, if any, then prax's record
+    /// after its marker line: the SQL as written and PostgreSQL's
+    /// definition. Recreated, the view gets its text back before a new
+    /// record.
+    #[test]
+    fn test_view_comments_keep_their_text_before_the_record() {
+        let comment = view_comment(
+            Some("Monthly\ntotals"),
+            "SELECT 'a\"b'",
+            "SELECT 'a\"b'::text;",
         );
         assert_eq!(
-            parse_view_record(&view_record("SELECT 1")),
-            Some("SELECT 1")
+            parse_view_comment(&comment),
+            ViewComment {
+                text: Some("Monthly\ntotals".to_string()),
+                sql: Some("SELECT 'a\"b'".to_string()),
+                viewdef: Some("SELECT 'a\"b'::text;".to_string()),
+            }
         );
-        assert_eq!(parse_view_record("hand written"), None);
+        let bare = view_comment(None, "SELECT 1", " SELECT 1;");
+        assert!(bare.starts_with("prax:view:v2\n{"), "{bare}");
+        assert_eq!(parse_view_comment(&bare).text, None);
+        assert_eq!(parse_view_comment(&bare).sql.as_deref(), Some("SELECT 1"));
+        // Someone's comment alone, and the first form of the record.
+        assert_eq!(
+            parse_view_comment("hand written"),
+            ViewComment {
+                text: Some("hand written".to_string()),
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            parse_view_comment("prax:view:v1\nSELECT 1"),
+            ViewComment {
+                sql: Some("SELECT 1".to_string()),
+                ..Default::default()
+            }
+        );
+        // A broken record: its text is kept, the record is not read.
+        assert_eq!(
+            parse_view_comment("note\nprax:view:v2\nnot json"),
+            ViewComment {
+                text: Some("note".to_string()),
+                ..Default::default()
+            }
+        );
+        // Recreated with its text: the text comes first, as a literal.
+        let mut diff = SchemaDiff::default();
+        diff.alter_views.push(ViewDiff {
+            name: "Totals".to_string(),
+            view_name: "totals".to_string(),
+            sql_query: "SELECT 1".to_string(),
+            is_materialized: true,
+            comment: Some("it's ours".to_string()),
+            ..Default::default()
+        });
+        let up = PostgresSqlGenerator.generate(&diff).up;
+        assert!(
+            up.contains(
+                "format('COMMENT ON MATERIALIZED VIEW %s IS %L', rel, \
+                 'it''s ours\nprax:view:v2\n' || json_build_object("
+            ),
+            "{up}"
+        );
     }
 
     /// What a drop depends on goes first: views before the tables and
@@ -6607,6 +6779,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: Vec::new(),
+            ..Default::default()
         });
         diff.alter_models.push(ModelAlterDiff {
             name: "User".to_string(),
@@ -7181,6 +7354,7 @@ mod tests {
             is_materialized: false,
             refresh_interval: None,
             fields: Vec::new(),
+            ..Default::default()
         });
         diff
     }
@@ -7753,6 +7927,7 @@ mod duckdb_tests {
             is_materialized: false,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         };
 
         let sql = generator.create_view(&view);
@@ -7773,6 +7948,7 @@ mod duckdb_tests {
             is_materialized: true,
             refresh_interval: None,
             fields: vec![],
+            ..Default::default()
         });
 
         let migration = generator.generate(&diff);
@@ -8291,6 +8467,7 @@ mod down_inverse_tests {
             is_materialized: false,
             refresh_interval: None,
             fields: Vec::new(),
+            ..Default::default()
         });
         cases.push(("DROP VIEW", d));
 

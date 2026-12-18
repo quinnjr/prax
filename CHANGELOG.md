@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
+- **migrate**: `ViewDiff` derives `Default` and gains `comment` (the
+  view's comment text kept when it is recreated);
+  `prax_migrate::sql::view_record`/`parse_view_record` are
+  `view_comment`/`parse_view_comment` (`ViewComment`), the record format
+  `prax:view:v2` (`prax:view:v1` records are still read).
+  `prax_query::introspection::ViewInfo` gains `comment`.
 - **migrate**: `EnumAlterDiff` gains `rename_values` (and `Default`);
   `EnumDiff` and `EnumAlterDiff` values are the values the database stores
   (a variant's `@map`, else its name), not the variants' names.
@@ -638,6 +644,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: the comment of a PostgreSQL view prax creates keeps
+  someone's comment text: prax's record follows it, after a
+  `prax:view:v2` marker line, and a recreated view gets the text back.
+  The record also holds PostgreSQL's definition of the view as created
+  (`pg_get_viewdef`, read with only `pg_catalog` searched): a view
+  changed by hand (`CREATE OR REPLACE VIEW`) no longer matches it, so
+  `migrate dev` recreates it from the schema instead of reporting no
+  changes. A view whose comment someone replaced is recreated once, with
+  that comment kept.
 - **migrate**: the order views are created in reads only the relations a
   view's SQL reads (after `FROM`, `JOIN` or a comma of a `FROM` list,
   quoted or qualified): a column, alias, function or `E'...'` string named

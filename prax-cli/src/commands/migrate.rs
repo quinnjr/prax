@@ -2103,16 +2103,24 @@ fn dev_introspection_options(
 
 /// Add the database's `views` to `schema` (the diff source), by their
 /// database name, with their definition as `@@sql`: what prax recorded
-/// when it created the view (its SQL as written), else PostgreSQL's.
+/// when it created the view (its SQL as written), else PostgreSQL's, and
+/// the text of their comment that is not prax's record as their
+/// documentation.
 fn add_database_views(
     schema: &mut prax_schema::ast::Schema,
     views: &[prax_query::introspection::ViewInfo],
 ) {
-    use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Ident, Span, View};
+    use prax_schema::ast::{
+        Attribute, AttributeArg, AttributeValue, Documentation, Ident, Span, View,
+    };
 
     let span = Span::new(0, 0);
     for info in views {
         let mut view = View::new(Ident::new(info.name.clone(), span), span);
+        // Its comment text that is not prax's, kept when it is recreated.
+        if let Some(text) = &info.comment {
+            view.documentation = Some(Documentation::new(text.clone(), span));
+        }
         if let Some(sql) = &info.definition {
             view.attributes.push(Attribute::new(
                 Ident::new("sql", span),

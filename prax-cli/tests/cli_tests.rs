@@ -6424,6 +6424,122 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The comment of view `name` in the project schema.
+    async fn view_comment(p: &Project, name: &str) -> Option<String> {
+        p.client()
+            .await
+            .query_one(
+                "SELECT obj_description(c.oid, 'pg_class') FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = $1 AND c.relname = $2",
+                &[&p.schema, &name],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    /// PostgreSQL's definition of view `name` in the project schema.
+    async fn view_definition(p: &Project, name: &str) -> String {
+        p.client()
+            .await
+            .query_one(
+                "SELECT pg_get_viewdef(format('%I.%I', $1::text, $2::text)::regclass)",
+                &[&p.schema, &name],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    /// Someone's `COMMENT ON VIEW` on a view prax created replaces prax's
+    /// record of it: `dev` recreates the view (its definition can no
+    /// longer be compared) and records it again after that text, which
+    /// stays through the next recreation (the schema's SQL changed).
+    #[tokio::test]
+    async fn a_views_comment_text_is_kept_when_it_is_recreated() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |filter: &str| {
+            format!(
+                "model Item {{\n  id Int @id @auto\n}}\n\nview Big {{\n  id Int @unique\n\n  \
+                 @@map(\"big\")\n  @@sql(\"SELECT id FROM \\\"Item\\\" WHERE id > {filter}\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema("1"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let recorded = view_comment(&p, "big").await.unwrap();
+        assert!(recorded.starts_with("prax:view:v2\n"), "{recorded}");
+        dev_no_op(&p);
+
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "COMMENT ON VIEW \"{}\".big IS 'Items past the first'",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        p.prax(&["migrate", "dev", "--name", "record", "--skip-seed"])
+            .assert()
+            .success();
+        assert!(latest_up(&p).contains("CREATE OR REPLACE VIEW \"big\""));
+        let kept = view_comment(&p, "big").await.unwrap();
+        assert!(
+            kept.starts_with("Items past the first\nprax:view:v2\n{"),
+            "{kept}"
+        );
+        dev_no_op(&p);
+
+        p.schema_file(&schema("2"));
+        p.prax(&["migrate", "dev", "--name", "filter", "--skip-seed"])
+            .assert()
+            .success();
+        let again = view_comment(&p, "big").await.unwrap();
+        assert!(
+            again.starts_with("Items past the first\nprax:view:v2\n{") && again.contains("id > 2"),
+            "{again}"
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A view prax created and someone then changed by hand (`CREATE OR
+    /// REPLACE VIEW`, its comment untouched) has drifted: PostgreSQL's
+    /// definition is no longer the one recorded with it, so `dev`
+    /// recreates it from the schema; then there is nothing to do.
+    #[tokio::test]
+    async fn a_view_changed_by_hand_is_recreated() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(
+            "model Item {\n  id Int @id @auto\n}\n\nview Big {\n  id Int @unique\n\n  \
+             @@map(\"big\")\n  @@sql(\"SELECT id FROM \\\"Item\\\" WHERE id > 1\")\n}\n",
+        );
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let created = view_definition(&p, "big").await;
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE OR REPLACE VIEW \"{}\".big AS SELECT id FROM \"{}\".\"Item\" WHERE id > 5",
+                p.schema, p.schema
+            ))
+            .await
+            .unwrap();
+        assert_ne!(view_definition(&p, "big").await, created);
+        p.prax(&["migrate", "dev", "--name", "restore", "--skip-seed"])
+            .assert()
+            .success();
+        assert!(latest_up(&p).contains("CREATE OR REPLACE VIEW \"big\""));
+        assert_eq!(view_definition(&p, "big").await, created);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// The number of views (plain and materialized) in the project schema.
     async fn view_count(p: &Project) -> i64 {
         p.client()
