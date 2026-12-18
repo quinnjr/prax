@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is listed as skipped (exit 5 when nothing else changed). `SchemaDiff`
   gains `drop_view_indexes` (a materialized view's indexes to drop, apart
   from `drop_indexes`).
+- **migrate**: `SchemaDiff` gains `record_views` (views whose record
+  alone is written again), `CanonicalKind` gains `View`, and
+  `SchemaDiffer::with_view_definitions` takes the database's definitions
+  (`ViewDefinition`); `prax_query::introspection::ViewInfo` gains `viewdef`.
 - **migrate**: `ViewDiff` gains `reached_by` (`ViewReach`: the changes
   reaching a view recreated only because of them) and `previous` (the
   view as the database has it, which the down recreates).
@@ -743,8 +747,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`pg_get_viewdef`, read with only `pg_catalog` searched): a view
   changed by hand (`CREATE OR REPLACE VIEW`) no longer matches it, so
   `migrate dev` recreates it from the schema instead of reporting no
-  changes. A view whose comment someone replaced is recreated once, with
-  that comment kept.
+  changes.
+- **migrate/cli**: whether a PostgreSQL view changed is decided on
+  PostgreSQL's definitions: the schema's SQL, rendered through a temporary
+  view (rolled back), against the view's current `pg_get_viewdef`. prax's
+  record in the view's comment is only a cache, so a comment removed or
+  replaced by hand, a definition a major PostgreSQL upgrade prints
+  otherwise, or a schema whose SQL is only reworded no longer recreates
+  the view: `migrate dev` writes the record again (`COMMENT ON`, any
+  comment text kept) and leaves the view in place. When the schema's SQL
+  cannot be rendered, it is compared as written.
 - **migrate**: the order views are created in reads only the relations a
   view's SQL reads (after `FROM`, `JOIN` or a comma of a `FROM` list,
   quoted or qualified): a column, alias, function or `E'...'` string named

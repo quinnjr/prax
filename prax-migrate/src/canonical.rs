@@ -9,7 +9,8 @@
 //!
 //! When a database is reachable, the differ compares those expressions in
 //! PostgreSQL's form instead: [`canonical_requests`] lists the schema's
-//! expressions that differ, as written, from the database's;
+//! expressions that differ, as written, from the database's (and the SQL
+//! of each view that does: see [`CanonicalKind::View`]);
 //! [`canonicalization_sql`] renders them all through PostgreSQL in one
 //! round trip (each as the default of a temporary column of the column's
 //! type, or the predicate of an index on a temporary copy of the table,
@@ -50,6 +51,13 @@ pub enum CanonicalKind {
         /// The table.
         table: String,
     },
+    /// The SQL (`@@sql`) of view `view` (its database name), rendered as
+    /// PostgreSQL defines it (`pg_get_viewdef` of a temporary view, read
+    /// with only `pg_catalog` searched, as introspection reads views).
+    View {
+        /// The view.
+        view: String,
+    },
 }
 
 impl CanonicalRequest {
@@ -66,6 +74,10 @@ impl CanonicalRequest {
                 table: table.clone(),
                 expression: self.expression.clone(),
             },
+            CanonicalKind::View { view } => Key::View {
+                view: view.clone(),
+                expression: self.expression.clone(),
+            },
         }
     }
 }
@@ -79,6 +91,10 @@ enum Key {
     },
     Predicate {
         table: String,
+        expression: String,
+    },
+    View {
+        view: String,
         expression: String,
     },
 }
@@ -135,6 +151,16 @@ impl CanonicalForms {
                 table: table.to_string(),
                 column: column.to_string(),
                 expression: expression.to_string(),
+            })
+            .map(String::as_str)
+    }
+
+    /// PostgreSQL's definition of view `view` defined by `sql`.
+    pub fn view_of(&self, view: &str, sql: &str) -> Option<&str> {
+        self.forms
+            .get(&Key::View {
+                view: view.to_string(),
+                expression: sql.to_string(),
             })
             .map(String::as_str)
     }
@@ -235,6 +261,13 @@ pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> S
     sql.push_str("CREATE TEMP TABLE _prax_canon_out (n integer, canonical text);\n");
     for (n, request) in requests.iter().enumerate() {
         let temp = format!("_prax_canon_{n}");
+        // A view's definition is printed with only `pg_catalog` searched,
+        // as introspection reads the database's; the rest under the
+        // session's own path.
+        let print_path = match &request.kind {
+            CanonicalKind::View { .. } => "'pg_catalog'",
+            _ => "current_setting('prax.canon_print_path')",
+        };
         let (create, read) = match &request.kind {
             CanonicalKind::Default { sql_type, .. } => (
                 vec![format!(
@@ -263,6 +296,10 @@ pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> S
                      WHERE i.indrelid = 'pg_temp.{temp}'::regclass"
                 ),
             ),
+            CanonicalKind::View { .. } => (
+                vec![format!("CREATE TEMP VIEW {temp} AS {}", request.expression)],
+                format!("SELECT {n}, pg_get_viewdef('pg_temp.{temp}'::regclass)"),
+            ),
         };
         let mut body = String::from("BEGIN\n");
         for statement in &create {
@@ -273,9 +310,9 @@ pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> S
         }
         // Printed under the session's own path; resolved under the
         // extended one again for the next request.
-        body.push_str(
-            "  PERFORM set_config('search_path', current_setting('prax.canon_print_path'), true);\n",
-        );
+        body.push_str(&format!(
+            "  PERFORM set_config('search_path', {print_path}, true);\n"
+        ));
         body.push_str(&format!("  INSERT INTO _prax_canon_out {read};\n"));
         body.push_str(
             "  PERFORM set_config('search_path', current_setting('prax.canon_resolve_path'), true);\n",
@@ -449,6 +486,39 @@ mod tests {
         );
         assert!(sql.contains("EXECUTE $prax_canon_expr_1$"), "{sql}");
         assert!(sql.contains("DO $prax_canon_do_1$"), "{sql}");
+    }
+
+    /// A view's SQL is rendered as a temporary view's definition, read
+    /// with only `pg_catalog` searched (every other name qualified), as
+    /// introspection reads the database's views.
+    #[test]
+    fn a_views_sql_renders_as_a_temporary_views_definition() {
+        let request = CanonicalRequest {
+            kind: CanonicalKind::View { view: "ids".into() },
+            expression: "SELECT id FROM people".into(),
+        };
+        let sql = canonicalization_sql("app", std::slice::from_ref(&request));
+        let create = sql
+            .find(
+                "EXECUTE $prax_canon_expr_0$CREATE TEMP VIEW _prax_canon_0 AS SELECT id FROM \
+                 people$prax_canon_expr_0$;",
+            )
+            .unwrap_or_else(|| panic!("{sql}"));
+        let path = sql
+            .find("PERFORM set_config('search_path', 'pg_catalog', true);")
+            .unwrap_or_else(|| panic!("{sql}"));
+        let read = sql
+            .find(
+                "INSERT INTO _prax_canon_out SELECT 0, pg_get_viewdef('pg_temp._prax_canon_0'::regclass);",
+            )
+            .unwrap_or_else(|| panic!("{sql}"));
+        assert!(create < path && path < read, "{sql}");
+        let forms = CanonicalForms::from_rows(&[request], [(0, " SELECT id;".to_string())]);
+        assert_eq!(
+            forms.view_of("ids", "SELECT id FROM people"),
+            Some(" SELECT id;")
+        );
+        assert_eq!(forms.view_of("ids", "SELECT 2"), None);
     }
 
     #[test]

@@ -1994,6 +1994,10 @@ pub struct DiffSource {
     /// a change reaching a view recreates it (see
     /// [`prax_migrate::SchemaDiffer::with_view_dependencies`]).
     pub view_dependencies: Option<Vec<prax_migrate::ViewDependency>>,
+    /// The database's definitions of its views (PostgreSQL; `None` when not
+    /// read): a view's drift is decided on them (see
+    /// [`prax_migrate::SchemaDiffer::with_view_definitions`]).
+    pub view_definitions: Option<Vec<prax_migrate::ViewDefinition>>,
 }
 
 impl From<prax_schema::ast::Schema> for DiffSource {
@@ -2004,6 +2008,7 @@ impl From<prax_schema::ast::Schema> for DiffSource {
             canonical: None,
             migrated_extensions: None,
             view_dependencies: None,
+            view_definitions: None,
         }
     }
 }
@@ -2050,12 +2055,16 @@ async fn introspect_source_schema(
             } else {
                 schema_from_database(&db_schema, introspection)?
             };
-            let view_dependencies = if is_postgres_provider(&config.database.provider) {
-                add_database_views(&mut result.schema, &db_schema)?;
-                Some(database_view_dependencies(&db_schema.views))
-            } else {
-                None
-            };
+            let (view_dependencies, view_definitions) =
+                if is_postgres_provider(&config.database.provider) {
+                    add_database_views(&mut result.schema, &db_schema)?;
+                    (
+                        Some(database_view_dependencies(&db_schema.views)),
+                        Some(database_view_definitions(&db_schema.views)),
+                    )
+                } else {
+                    (None, None)
+                };
             for warning in &result.warnings {
                 output::warn(warning);
             }
@@ -2065,6 +2074,7 @@ async fn introspect_source_schema(
                 canonical: None,
                 migrated_extensions: None,
                 view_dependencies,
+                view_definitions,
             }))
         }
         // Only "no database reachable", or a backend whose introspection
@@ -2131,6 +2141,21 @@ fn add_database_views(
         schema.add_view(view);
     }
     Ok(())
+}
+
+/// The database's definitions of its `views`, as the differ takes them.
+fn database_view_definitions(
+    views: &[prax_query::introspection::ViewInfo],
+) -> Vec<prax_migrate::ViewDefinition> {
+    views
+        .iter()
+        .filter_map(|view| {
+            Some(prax_migrate::ViewDefinition {
+                view: view.name.clone(),
+                viewdef: view.viewdef.clone()?,
+            })
+        })
+        .collect()
 }
 
 /// What the database's `views` read, as the differ takes it.
@@ -2544,6 +2569,9 @@ pub fn generate_migration_sql(
         }
         if let Some(dependencies) = src.view_dependencies {
             differ = differ.with_view_dependencies(dependencies);
+        }
+        if let Some(definitions) = src.view_definitions {
+            differ = differ.with_view_definitions(definitions);
         }
         if let Some(catalog) = src.catalog {
             differ = differ.with_installed_extensions(catalog.extensions);
@@ -3945,6 +3973,7 @@ mod tests {
             canonical: None,
             migrated_extensions: None,
             view_dependencies: None,
+            view_definitions: None,
         };
         let err = generate_migration_sql(&target, Some(source), &pg_config(), false).unwrap_err();
         let msg = err.to_string();
@@ -3976,6 +4005,7 @@ mod tests {
             canonical: None,
             migrated_extensions: None,
             view_dependencies: None,
+            view_definitions: None,
         };
         let msg = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_err()
@@ -3992,6 +4022,7 @@ mod tests {
             canonical: None,
             migrated_extensions: None,
             view_dependencies: None,
+            view_definitions: None,
         };
         let generated = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -4082,6 +4113,7 @@ mod tests {
             canonical: None,
             migrated_extensions: None,
             view_dependencies: None,
+            view_definitions: None,
         };
         let generated = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -4104,6 +4136,7 @@ mod tests {
             canonical: None,
             migrated_extensions: None,
             view_dependencies: None,
+            view_definitions: None,
         };
         let msg = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap_err()
@@ -4136,6 +4169,7 @@ mod tests {
             canonical: None,
             migrated_extensions: None,
             view_dependencies: None,
+            view_definitions: None,
         };
         let sql = generate_migration_sql(&target, Some(source), &pg_config(), false)
             .unwrap()
@@ -4562,6 +4596,7 @@ mod tests {
             canonical: None,
             migrated_extensions: None,
             view_dependencies: None,
+            view_definitions: None,
         };
         let generated =
             generate_migration_sql(&parse(target_prax), Some(source), &pg_config(), false).unwrap();
@@ -4741,6 +4776,7 @@ mod tests {
             canonical: None,
             migrated_extensions: None,
             view_dependencies: None,
+            view_definitions: None,
         };
         let generated = generate_migration_sql(&target, Some(source), &pg_config(), false).unwrap();
         assert!(!generated.has_statements, "sql: {}", generated.sql);

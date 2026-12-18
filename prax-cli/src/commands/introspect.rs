@@ -1476,7 +1476,7 @@ pub mod postgres {
                             Some(sql)
                         }
                         (Some(sql), None) => Some(sql),
-                        _ => viewdef,
+                        _ => viewdef.clone(),
                     };
 
                     db_schema.views.push(ViewInfo {
@@ -1485,6 +1485,7 @@ pub mod postgres {
                         definition,
                         is_materialized,
                         comment: read.text,
+                        viewdef,
                         ..Default::default()
                     });
                 }

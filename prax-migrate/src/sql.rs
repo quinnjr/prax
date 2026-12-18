@@ -959,6 +959,20 @@ impl PostgresSqlGenerator {
                 }
             }
         }
+        // A view whose definition is the schema's gets only its record
+        // written again. The down records it too: the definition is the
+        // same before and after, and a migration with nothing to undo
+        // would otherwise have no down, which rollback refuses.
+        for view in &diff.record_views {
+            let kind = if view.is_materialized {
+                "MATERIALIZED VIEW"
+            } else {
+                "VIEW"
+            };
+            let record = self.record_view(view, kind);
+            down.undo(record.clone());
+            up.push(record);
+        }
         for view in &diff.alter_views {
             for index in &view.lost_indexes {
                 warnings.push(format!(
@@ -6997,6 +7011,44 @@ mod tests {
             "{:?}",
             sql.warnings
         );
+    }
+
+    /// A view whose definition matches the schema's but whose record is
+    /// missing or stale gets its comment written again (its text kept,
+    /// then the record), and nothing else: it is not dropped or created.
+    #[test]
+    fn test_postgres_a_views_record_is_written_again_alone() {
+        let mut diff = SchemaDiff::default();
+        diff.record_views.push(ViewDiff {
+            name: "Ids".to_string(),
+            view_name: "ids".to_string(),
+            sql_query: "SELECT id FROM people".to_string(),
+            is_materialized: true,
+            comment: Some("hand written".to_string()),
+            ..Default::default()
+        });
+        let sql = PostgresSqlGenerator.generate(&diff);
+        assert!(
+            sql.up
+                .starts_with("DO $prax_view$ DECLARE rel regclass := '\"ids\"'::regclass;"),
+            "{}",
+            sql.up
+        );
+        assert!(
+            sql.up.contains(
+                "format('COMMENT ON MATERIALIZED VIEW %s IS %L', rel, 'hand written\nprax:view:v2\n'"
+            ),
+            "{}",
+            sql.up
+        );
+        assert!(
+            !sql.up.contains("DROP") && !sql.up.contains("CREATE"),
+            "{}",
+            sql.up
+        );
+        assert!(sql.irreversible.is_empty());
+        // Nothing to undo, but the migration can be rolled back.
+        assert!(sql.down.contains("COMMENT ON"), "{}", sql.down);
     }
 
     /// A retype `from` -> `to` of column `age` of `people`.

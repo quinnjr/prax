@@ -40,6 +40,11 @@ pub struct SchemaDiff {
     pub drop_views: Vec<String>,
     /// Views to alter (recreate with new definition).
     pub alter_views: Vec<ViewDiff>,
+    /// Existing views whose definition is the schema's though the SQL
+    /// differs as written (prax's record of it, in the view's comment, is
+    /// missing or stale, or the schema's SQL was reworded): only their
+    /// comment is written again (its text kept, then the record).
+    pub record_views: Vec<ViewDiff>,
     /// Indexes to create.
     pub create_indexes: Vec<IndexDiff>,
     /// Indexes to drop.
@@ -92,6 +97,7 @@ impl SchemaDiff {
             && self.create_views.is_empty()
             && self.drop_views.is_empty()
             && self.alter_views.is_empty()
+            && self.record_views.is_empty()
             && self.create_indexes.is_empty()
             && self.drop_indexes.is_empty()
             && self.drop_view_indexes.is_empty()
@@ -184,6 +190,9 @@ impl SchemaDiff {
         }
         if !self.alter_views.is_empty() {
             parts.push(format!("Alter {} views", self.alter_views.len()));
+        }
+        if !self.record_views.is_empty() {
+            parts.push(format!("Record {} views", self.record_views.len()));
         }
         if !self.create_indexes.is_empty() {
             parts.push(format!("Create {} indexes", self.create_indexes.len()));
@@ -1001,6 +1010,16 @@ impl ViewReach {
                 .any(|a| a.name == *name && !a.remove_values.is_empty()),
         }
     }
+}
+
+/// An existing view's definition as the database has it (PostgreSQL:
+/// `pg_get_viewdef`, read with only `pg_catalog` searched).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewDefinition {
+    /// The view's database name.
+    pub view: String,
+    /// PostgreSQL's definition of it.
+    pub viewdef: String,
 }
 
 /// A relation an existing view (or materialized view) reads, as the
@@ -2281,6 +2300,9 @@ pub struct SchemaDiffer {
     canonical: CanonicalForms,
     /// What the database's existing views read, when introspected.
     view_dependencies: Option<Vec<ViewDependency>>,
+    /// The database's definitions of its existing views (by name), when
+    /// read.
+    view_definitions: HashMap<String, String>,
 }
 
 impl SchemaDiffer {
@@ -2295,7 +2317,27 @@ impl SchemaDiffer {
             backend: None,
             canonical: CanonicalForms::new(),
             view_dependencies: None,
+            view_definitions: HashMap::new(),
         }
+    }
+
+    /// Set the database's definitions of its existing views (PostgreSQL:
+    /// `pg_get_viewdef`).
+    /// [`diff`](Self::diff) then decides whether a view changed on
+    /// PostgreSQL's definitions: one whose SQL differs, as written, from
+    /// the database's is recreated only when PostgreSQL's form of the
+    /// schema's SQL ([`CanonicalKind::View`], see
+    /// [`with_canonical_forms`](Self::with_canonical_forms)) is not its
+    /// definition; when it is, only prax's record of its SQL is written
+    /// again ([`SchemaDiff::record_views`]). A view
+    /// without PostgreSQL's form of its SQL is compared as written.
+    #[must_use]
+    pub fn with_view_definitions(mut self, definitions: Vec<ViewDefinition>) -> Self {
+        self.view_definitions = definitions
+            .into_iter()
+            .map(|d| (d.view, d.viewdef))
+            .collect();
+        self
     }
 
     /// Set what the database's existing views read (PostgreSQL: from
@@ -3053,10 +3095,25 @@ impl SchemaDiffer {
                 let materialized_changed =
                     source_view.is_materialized() != target_view.is_materialized();
 
-                if (sql_changed || materialized_changed)
-                    && let Some(view_diff) = view_to_diff(target_view, target)
-                {
+                // The SQL differs as written, but PostgreSQL's form of the
+                // schema's is the database's definition: the same view.
+                // Only its record (a cache of that SQL) is written again.
+                let same_definition = sql_changed
+                    && self
+                        .view_definitions
+                        .get(target_view.view_name())
+                        .is_some_and(|viewdef| {
+                            target_sql.and_then(|sql| {
+                                self.canonical.view_of(target_view.view_name(), sql)
+                            }) == Some(viewdef.as_str())
+                        });
+                let Some(view_diff) = view_to_diff(target_view, target) else {
+                    continue;
+                };
+                if materialized_changed || (sql_changed && !same_definition) {
                     result.alter_views.push(view_diff);
+                } else if same_definition {
+                    result.record_views.push(view_diff);
                 }
             }
         }
@@ -3101,8 +3158,21 @@ impl SchemaDiffer {
             },
         }
         // A recreated view keeps the text of its comment that is not
-        // prax's record.
-        for view in &mut result.alter_views {
+        // prax's record, as does one whose record is written again (none
+        // that is recreated anyway).
+        let recreated: HashSet<String> = result
+            .alter_views
+            .iter()
+            .map(|v| v.view_name.clone())
+            .collect();
+        result
+            .record_views
+            .retain(|v| !recreated.contains(&v.view_name));
+        for view in result
+            .alter_views
+            .iter_mut()
+            .chain(result.record_views.iter_mut())
+        {
             view.comment = existing_comment(&source_views, &view.view_name);
         }
         self.diff_view_indexes(&mut result, &source_views, &target_views)?;
@@ -5397,6 +5467,31 @@ pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<Canoni
             }
         }
     }
+    // The SQL of each view whose SQL differs, as written, from the
+    // database's (its record's, else PostgreSQL's definition).
+    let source_views: HashMap<&str, &View> =
+        source.views.values().map(|v| (v.view_name(), v)).collect();
+    let mut views: Vec<&View> = target.views.values().collect();
+    views.sort_by_key(|v| v.view_name());
+    for view in views.into_iter().filter(|v| !v.declares_timescale()) {
+        let (Some(existing), Some(sql)) = (
+            source_views.get(view.view_name()),
+            view.resolved_sql(target),
+        ) else {
+            continue;
+        };
+        let differs = existing.resolved_sql(source).is_none_or(|e| {
+            crate::timescale::normalize_sql(e) != crate::timescale::normalize_sql(sql)
+        });
+        if differs {
+            requests.push(CanonicalRequest {
+                kind: CanonicalKind::View {
+                    view: view.view_name().to_string(),
+                },
+                expression: sql.to_string(),
+            });
+        }
+    }
     requests
 }
 
@@ -7194,6 +7289,97 @@ mod tests {
         format!(
             "view {name} {{\n  id Int @unique\n  @@map(\"{name}\")\n{kind}  @@sql(\"{sql}\")\n}}\n"
         )
+    }
+
+    /// A view's drift is decided on PostgreSQL's definitions: the
+    /// schema's SQL rendered by PostgreSQL (a temporary view) against the
+    /// database's current one. prax's record in the view's comment is only
+    /// a cache: missing, replaced or stale (a major upgrade, an enum value
+    /// renamed, reprinting the definition), it never recreates the view
+    /// when the definitions match; the record is written again (its
+    /// comment text kept). A definition that differs recreates it, and
+    /// without PostgreSQL's form of the schema's SQL (offline) the SQL is
+    /// compared as written.
+    #[test]
+    fn test_view_drift_compares_postgres_definitions() {
+        let sql = "SELECT id FROM people";
+        let viewdef = " SELECT id\n   FROM app.people;";
+        let people = "model Person {\n  id Int @id\n  @@map(\"people\")\n}\n";
+        let target =
+            prax_schema::parse_schema(&format!("{people}{}", people_view("ids", sql, false)))
+                .unwrap();
+        // The database's view: its definition as read (the record's SQL
+        // when the record is current, else PostgreSQL's), its comment text.
+        let source = |definition: &str, text: Option<&str>| {
+            let mut schema =
+                prax_schema::parse_schema(&format!("{people}{}", people_view("ids", "x", false)))
+                    .unwrap();
+            let view = schema.views.values_mut().next().unwrap();
+            view.attributes.retain(|a| !a.is("sql"));
+            view.attributes.push(prax_schema::ast::Attribute::new(
+                prax_schema::ast::Ident::new("sql", view.span),
+                vec![prax_schema::ast::AttributeArg::positional(
+                    prax_schema::ast::AttributeValue::String(definition.to_string()),
+                    view.span,
+                )],
+                view.span,
+            ));
+            view.documentation = text.map(|t| prax_schema::ast::Documentation::new(t, view.span));
+            schema
+        };
+        let definition = ViewDefinition {
+            view: "ids".to_string(),
+            viewdef: viewdef.to_string(),
+        };
+        let request = CanonicalRequest {
+            kind: CanonicalKind::View {
+                view: "ids".to_string(),
+            },
+            expression: sql.to_string(),
+        };
+        let mut forms = CanonicalForms::new();
+        forms.insert(&request, viewdef);
+        let diff = |source: Schema, forms: &CanonicalForms| {
+            SchemaDiffer::new(target.clone())
+                .with_source(source)
+                .with_view_definitions(vec![definition.clone()])
+                .with_canonical_forms(forms.clone())
+                .diff()
+                .unwrap()
+        };
+        // The record missing (or replaced by someone's comment): the
+        // definitions match, so only the record is written, after the text.
+        let restored = diff(source(viewdef, Some("hand written")), &forms);
+        assert!(
+            restored.alter_views.is_empty(),
+            "{:?}",
+            restored.alter_views
+        );
+        let recorded: Vec<(&str, Option<&str>)> = restored
+            .record_views
+            .iter()
+            .map(|v| (v.view_name.as_str(), v.comment.as_deref()))
+            .collect();
+        assert_eq!(recorded, [("ids", Some("hand written"))]);
+        assert!(!restored.is_empty());
+        // The SQL the same as written (the record current, or the schema's
+        // SQL PostgreSQL's definition, as pulled): nothing.
+        let current = diff(source(sql, None), &forms);
+        assert!(current.is_empty(), "{}", current.summary());
+        // PostgreSQL's definition changed (by hand): recreated.
+        let mut other = CanonicalForms::new();
+        other.insert(&request, " SELECT 1 AS id;");
+        let changed = diff(source(viewdef, None), &other);
+        assert_eq!(changed.alter_views.len(), 1);
+        assert!(changed.record_views.is_empty());
+        // Offline (no PostgreSQL form): compared as written, recreated.
+        let offline = diff(source(viewdef, None), &CanonicalForms::new());
+        assert_eq!(offline.alter_views.len(), 1);
+        // The schema asks for PostgreSQL's form of a view's SQL only when
+        // it differs, as written, from the database's.
+        let requests = canonical_requests(&source(viewdef, None), &target);
+        assert_eq!(requests, [request]);
+        assert!(canonical_requests(&source(sql, None), &target).is_empty());
     }
 
     /// With the database's view dependencies, a column retyped (or

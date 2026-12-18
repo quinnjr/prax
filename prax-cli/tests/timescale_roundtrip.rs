@@ -299,6 +299,7 @@ impl Ts {
             canonical: None,
             migrated_extensions: None,
             view_dependencies: None,
+            view_definitions: None,
         };
         let config = Config::default_for_provider(PROVIDER);
         let migration = generate_migration_sql(&target, Some(source), &config, allow_destructive)

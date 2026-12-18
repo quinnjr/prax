@@ -285,7 +285,16 @@ sql = "up.sql"
           recreated.
         </p>
         <p class="text-muted mb-4">
-          SQL expressions (column defaults, partial index predicates) are compared in
+          Whether a view's SQL changed is decided on PostgreSQL's definitions: the schema's,
+          rendered through a temporary view, against the database's
+          (<code>pg_get_viewdef</code>). <code>dev</code> also records the SQL in the view's comment,
+          after any comment text of yours, but only as a cache: when that record is missing or out
+          of date (you ran <code>COMMENT ON VIEW</code>, or a major PostgreSQL upgrade prints the
+          definition differently) and the definitions match, <code>dev</code> writes a migration
+          that only records it again, and the view stays in place.
+        </p>
+        <p class="text-muted mb-4">
+          SQL expressions (column defaults, partial index predicates, views) are compared in
           PostgreSQL's own form: <code>dev</code> renders the schema's through the database in a
           transaction it rolls back, resolving unqualified names in <code>[migrate].schema</code>
           first. That transaction waits at most 5 seconds for a lock (a table locked by another

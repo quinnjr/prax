@@ -404,6 +404,10 @@ pub struct ViewInfo {
     /// Its indexes (a materialized view's).
     #[serde(default)]
     pub indexes: Vec<IndexInfo>,
+    /// The database's own definition of it (PostgreSQL: `pg_get_viewdef`,
+    /// read with only `pg_catalog` searched), whatever `definition` is.
+    #[serde(default)]
+    pub viewdef: Option<String>,
 }
 
 /// A relation a view reads, or an enum type it uses, as the database

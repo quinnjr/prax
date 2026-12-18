@@ -6452,10 +6452,31 @@ model Thing {
             .get(0)
     }
 
+    /// The oid of view `name` in the project schema: another one once the
+    /// view is dropped and created again.
+    async fn view_oid(p: &Project, name: &str) -> u32 {
+        p.client()
+            .await
+            .query_one(
+                "SELECT format('%I.%I', $1::text, $2::text)::regclass::oid",
+                &[&p.schema, &name],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    /// Migration `up` writes views' records again and does nothing else.
+    fn assert_only_records(up: &str) {
+        assert!(up.contains("COMMENT ON"), "{up}");
+        assert!(!up.contains("DROP") && !up.contains("CREATE"), "{up}");
+    }
+
     /// Someone's `COMMENT ON VIEW` on a view prax created replaces prax's
-    /// record of it: `dev` recreates the view (its definition can no
-    /// longer be compared) and records it again after that text, which
-    /// stays through the next recreation (the schema's SQL changed).
+    /// record of it, which is only a cache: PostgreSQL's definition still
+    /// is the schema's, so `dev` leaves the view in place and only records
+    /// it again after that text, which stays through the next recreation
+    /// (the schema's SQL changed).
     #[tokio::test]
     async fn a_views_comment_text_is_kept_when_it_is_recreated() {
         let Some(url) = e2e_url() else { return };
@@ -6473,6 +6494,7 @@ model Thing {
         let recorded = view_comment(&p, "big").await.unwrap();
         assert!(recorded.starts_with("prax:view:v2\n"), "{recorded}");
         dev_no_op(&p);
+        let oid = view_oid(&p, "big").await;
 
         p.client()
             .await
@@ -6485,7 +6507,8 @@ model Thing {
         p.prax(&["migrate", "dev", "--name", "record", "--skip-seed"])
             .assert()
             .success();
-        assert!(latest_up(&p).contains("CREATE OR REPLACE VIEW \"big\""));
+        assert_only_records(&latest_up(&p));
+        assert_eq!(view_oid(&p, "big").await, oid, "the view was recreated");
         let kept = view_comment(&p, "big").await.unwrap();
         assert!(
             kept.starts_with("Items past the first\nprax:view:v2\n{"),
@@ -6502,6 +6525,105 @@ model Thing {
             again.starts_with("Items past the first\nprax:view:v2\n{") && again.contains("id > 2"),
             "{again}"
         );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// prax's record of a view is only a cache: whether the view drifted is
+    /// decided on PostgreSQL's definitions. The record removed (`COMMENT ...
+    /// IS NULL`), gone stale (recorded with a definition PostgreSQL now
+    /// prints otherwise, as after a major upgrade) or the schema's SQL
+    /// merely reworded, `dev` leaves a view and a materialized view in
+    /// place and writes the record again alone; that migration rolls back
+    /// and deploys. A definition that does differ, its record removed too,
+    /// recreates the view.
+    #[tokio::test]
+    async fn a_views_record_is_only_a_cache() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |sql: &str| {
+            people_schema(
+                "Int",
+                "",
+                &format!(
+                    "{}{}",
+                    view_block("adults", "", sql),
+                    view_block("oldest", "  @@materialized\n", sql)
+                ),
+            )
+        };
+        let sql = "SELECT id FROM people WHERE age > 17";
+        p.schema_file(&schema(sql));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let oids = (view_oid(&p, "adults").await, view_oid(&p, "oldest").await);
+        let recorded = view_comment(&p, "adults").await.unwrap();
+        let comment = async |adults: &str, oldest: &str| {
+            let s = &p.schema;
+            p.client()
+                .await
+                .batch_execute(&format!(
+                    "COMMENT ON VIEW \"{s}\".adults IS {adults}; \
+                     COMMENT ON MATERIALIZED VIEW \"{s}\".oldest IS {oldest};"
+                ))
+                .await
+                .unwrap();
+        };
+        let dev = |name: &str| {
+            p.prax(&["migrate", "dev", "--name", name, "--skip-seed"])
+                .assert()
+                .success();
+        };
+
+        comment("NULL", "NULL").await;
+        dev("removed");
+        assert_only_records(&latest_up(&p));
+        assert_eq!(view_comment(&p, "adults").await.unwrap(), recorded);
+        dev_no_op(&p);
+
+        let stale = format!("'{}'", recorded.replace("SELECT id\\n", "SELECT  id\\n"));
+        assert!(stale.contains("SELECT  id"), "{stale}");
+        comment(&stale, &stale).await;
+        dev("stale");
+        assert_only_records(&latest_up(&p));
+        assert_eq!(view_comment(&p, "adults").await.unwrap(), recorded);
+        dev_no_op(&p);
+
+        p.schema_file(&schema("select id from people where (age > 17)"));
+        dev("reworded");
+        assert_only_records(&latest_up(&p));
+        assert!(
+            view_comment(&p, "adults")
+                .await
+                .unwrap()
+                .contains("select id from people")
+        );
+        dev_no_op(&p);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        p.prax(&["migrate", "deploy"]).assert().success();
+        assert_eq!(
+            (view_oid(&p, "adults").await, view_oid(&p, "oldest").await),
+            oids,
+            "a view was recreated"
+        );
+
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE OR REPLACE VIEW \"{0}\".adults AS \
+                 SELECT id FROM \"{0}\".people WHERE age > 20",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        comment("NULL", "NULL").await;
+        dev("drifted");
+        let up = latest_up(&p);
+        assert!(up.contains("VIEW \"adults\" AS"), "{up}");
+        assert!(!up.contains("VIEW \"oldest\" AS"), "{up}");
+        assert!(view_definition(&p, "adults").await.contains("17"));
         dev_no_op(&p);
         p.teardown().await;
     }
