@@ -665,6 +665,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   directory is gone was left out of the total), and for one whose
   directory is missing says to restore the directory before finishing it
   with `deploy`, or to resolve it with `--rolled-back`.
+- **migrate**: `shadow::detect_drift` reports drift in schema order (models,
+  then each model's fields and indexes as declared); it followed hash set
+  order, so the same drift read differently from run to run.
 - **cli**: `prax db pull` writes a table without a primary key commented
   out, with a warning, and lists it under the tables commented out (a
   model needs an `@id`; the pulled model had none, so `validate` and `dev`

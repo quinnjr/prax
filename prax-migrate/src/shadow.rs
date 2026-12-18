@@ -997,13 +997,14 @@ struct IndexSignature {
     fields: Vec<String>,
 }
 
-/// Extract normalized index signatures from a model's `@@index`/`@@unique` attributes.
+/// Extract normalized index signatures from a model's `@@index`/`@@unique`
+/// attributes, in declaration order.
 ///
 /// Field references are resolved to column names through each field's `@map`
 /// attribute via [`crate::diff::index_column_name`] — the same mapping the
 /// differ's `extract_index_diffs` uses — so a `@map`-renamed indexed field
 /// yields the same fallback index name on both paths.
-fn model_index_signatures(model: &prax_schema::Model) -> std::collections::HashSet<IndexSignature> {
+fn model_index_signatures(model: &prax_schema::Model) -> Vec<IndexSignature> {
     model
         .attributes
         .iter()
@@ -1047,7 +1048,13 @@ fn model_index_signatures(model: &prax_schema::Model) -> std::collections::HashS
                 fields: columns,
             })
         })
-        .collect()
+        // Declaration order, each signature once.
+        .fold(Vec::new(), |mut signatures, signature| {
+            if !signatures.contains(&signature) {
+                signatures.push(signature);
+            }
+            signatures
+        })
 }
 
 /// Compare two schemas and detect drift.
@@ -1055,42 +1062,35 @@ fn model_index_signatures(model: &prax_schema::Model) -> std::collections::HashS
 /// Compares model presence, field presence/types/modifiers, field defaults
 /// and unique constraints, and model-level `@@index`/`@@unique` attributes.
 pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema) -> SchemaDrift {
-    let mut drift = SchemaDrift::default();
-
-    // Collect model names (IndexMap returns (key, value) tuples)
-    let desired_models: std::collections::HashSet<&str> = desired
-        .models
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
-    let actual_models: std::collections::HashSet<&str> = actual
-        .models
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
-
-    // Find missing and extra models
-    drift.missing_models = desired_models
-        .difference(&actual_models)
-        .map(|s: &&str| s.to_string())
-        .collect();
-    drift.extra_models = actual_models
-        .difference(&desired_models)
-        .map(|s: &&str| s.to_string())
-        .collect();
+    // Missing and extra models, in each schema's order (the report is the
+    // same on every run).
+    let mut drift = SchemaDrift {
+        missing_models: desired
+            .models
+            .keys()
+            .filter(|name| !actual.models.contains_key(name.as_str()))
+            .map(|name| name.to_string())
+            .collect(),
+        extra_models: actual
+            .models
+            .keys()
+            .filter(|name| !desired.models.contains_key(name.as_str()))
+            .map(|name| name.to_string())
+            .collect(),
+        ..SchemaDrift::default()
+    };
 
     // Compare fields in common models
     for (model_name, desired_model) in &desired.models {
         let model_name_str = model_name.as_str();
         if let Some(actual_model) = actual.models.get(model_name_str) {
-            // Compare fields (fields is IndexMap<SmolStr, Field>)
-            let desired_field_names: std::collections::HashSet<&str> =
-                desired_model.fields.keys().map(|k| k.as_str()).collect();
-            let actual_field_names: std::collections::HashSet<&str> =
-                actual_model.fields.keys().map(|k| k.as_str()).collect();
-
-            // Check for missing and extra fields
-            for field_name in desired_field_names.difference(&actual_field_names) {
+            // Missing fields in the desired model's order, extra ones in
+            // the actual model's.
+            for field_name in desired_model
+                .fields
+                .keys()
+                .filter(|f| !actual_model.fields.contains_key(f.as_str()))
+            {
                 drift.field_differences.push(FieldDrift {
                     model: model_name_str.to_string(),
                     field: field_name.to_string(),
@@ -1098,7 +1098,11 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
                 });
             }
 
-            for field_name in actual_field_names.difference(&desired_field_names) {
+            for field_name in actual_model
+                .fields
+                .keys()
+                .filter(|f| !desired_model.fields.contains_key(f.as_str()))
+            {
                 drift.field_differences.push(FieldDrift {
                     model: model_name_str.to_string(),
                     field: field_name.to_string(),
@@ -1107,9 +1111,10 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
             }
 
             // Check for type/modifier differences in common fields
-            for field_name in desired_field_names.intersection(&actual_field_names) {
-                let desired_field = desired_model.fields.get(*field_name).unwrap();
-                let actual_field = actual_model.fields.get(*field_name).unwrap();
+            for (field_name, desired_field) in &desired_model.fields {
+                let Some(actual_field) = actual_model.fields.get(field_name.as_str()) else {
+                    continue;
+                };
 
                 if desired_field.field_type != actual_field.field_type {
                     drift.field_differences.push(FieldDrift {
@@ -1167,7 +1172,10 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
             let desired_indexes = model_index_signatures(desired_model);
             let actual_indexes = model_index_signatures(actual_model);
 
-            for sig in desired_indexes.difference(&actual_indexes) {
+            for sig in desired_indexes
+                .iter()
+                .filter(|s| !actual_indexes.contains(s))
+            {
                 drift.index_differences.push(IndexDrift {
                     model: model_name_str.to_string(),
                     index: sig.name.clone(),
@@ -1175,7 +1183,10 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
                 });
             }
 
-            for sig in actual_indexes.difference(&desired_indexes) {
+            for sig in actual_indexes
+                .iter()
+                .filter(|s| !desired_indexes.contains(s))
+            {
                 drift.index_differences.push(IndexDrift {
                     model: model_name_str.to_string(),
                     index: sig.name.clone(),
@@ -1191,6 +1202,79 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Drift is reported in schema order (models, then each model's fields
+    /// and indexes as declared), the same on every run.
+    #[test]
+    fn detect_drift_reports_in_schema_order() {
+        let models = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| format!("model {n} {{\n  id Int @id\n}}\n"))
+                .collect::<String>()
+        };
+        let fields = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| format!("  {n} Int\n"))
+                .collect::<String>()
+        };
+        let indexes = |names: &[&str]| {
+            names
+                .iter()
+                .map(|n| format!("  @@index([id], map: \"{n}\")\n"))
+                .collect::<String>()
+        };
+        let desired = prax_schema::parse_schema(&format!(
+            "{}model Common {{\n  id Int @id\n{}{}}}\n",
+            models(&["M5", "M1", "M4", "M2", "M3", "M8", "M6", "M7"]),
+            fields(&["f5", "f1", "f4", "f2", "f3", "f8", "f6", "f7"]),
+            indexes(&["i5", "i1", "i4", "i2", "i3", "i8", "i6", "i7"]),
+        ))
+        .unwrap();
+        let actual = prax_schema::parse_schema(&format!(
+            "{}model Common {{\n  id Int @id\n{}{}}}\n",
+            models(&["X3", "X1", "X2", "X8", "X5", "X7", "X4", "X6"]),
+            fields(&["g3", "g1", "g2", "g8", "g5", "g7", "g4", "g6"]),
+            indexes(&["j3", "j1", "j2", "j8", "j5", "j7", "j4", "j6"]),
+        ))
+        .unwrap();
+        for _ in 0..5 {
+            let drift = detect_drift(&desired, &actual);
+            assert_eq!(
+                drift.missing_models,
+                ["M5", "M1", "M4", "M2", "M3", "M8", "M6", "M7"]
+            );
+            assert_eq!(
+                drift.extra_models,
+                ["X3", "X1", "X2", "X8", "X5", "X7", "X4", "X6"]
+            );
+            let fields: Vec<&str> = drift
+                .field_differences
+                .iter()
+                .map(|f| f.field.as_str())
+                .collect();
+            assert_eq!(
+                fields,
+                [
+                    "f5", "f1", "f4", "f2", "f3", "f8", "f6", "f7", "g3", "g1", "g2", "g8", "g5",
+                    "g7", "g4", "g6"
+                ]
+            );
+            let indexes: Vec<&str> = drift
+                .index_differences
+                .iter()
+                .map(|i| i.index.as_str())
+                .collect();
+            assert_eq!(
+                indexes,
+                [
+                    "i5", "i1", "i4", "i2", "i3", "i8", "i6", "i7", "j3", "j1", "j2", "j8", "j5",
+                    "j7", "j4", "j6"
+                ]
+            );
+        }
+    }
 
     #[test]
     fn test_shadow_config_default() {
@@ -1590,7 +1674,7 @@ mod tests {
         let sigs = model_index_signatures(model);
 
         assert_eq!(sigs.len(), 1);
-        let sig = sigs.iter().next().unwrap();
+        let sig = sigs.first().unwrap();
         assert_eq!(sig.name, "idx_User_email_address");
         assert_eq!(sig.fields, vec!["email_address".to_string()]);
     }
