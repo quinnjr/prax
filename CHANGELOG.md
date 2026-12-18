@@ -694,7 +694,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: the order views are created in reads only the relations a
   view's SQL reads (after `FROM`, `JOIN` or a comma of a `FROM` list,
   quoted or qualified): a column, alias, function or `E'...'` string named
-  like another view no longer orders it after that view.
+  like another view no longer orders it after that view. A `FROM` inside a
+  function call (`EXTRACT(year FROM col)`, `TRIM(BOTH FROM col)`,
+  `SUBSTRING(s FROM 1)`, `OVERLAY(... FROM ...)`) or in `IS [NOT] DISTINCT
+  FROM` reads no relation.
 - **cli**: `migrate dev` with a partly applied migration whose directory
   is missing stops at the pending-migrations check, naming it and its
   recovery, before generating anything (it generated a migration, failed

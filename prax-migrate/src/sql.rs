@@ -459,6 +459,10 @@ fn sql_tokens(sql: &str) -> Vec<SqlToken> {
 /// quoted (`"a_view"`, exact) or bare (`a_view`, folded to lower case, as
 /// PostgreSQL does), qualified or not. A column, alias, qualifier, function
 /// or string sharing the name is not a read; nor is anything in a comment.
+/// A `FROM` counts only in a query (after its `SELECT`): one inside a
+/// function call's parentheses (`EXTRACT(x FROM col)`, `TRIM(BOTH FROM
+/// col)`, `SUBSTRING(s FROM 1)`) reads no relation, nor does `IS [NOT]
+/// DISTINCT FROM`.
 ///
 /// It reads SQL as written, so it orders the views a migration creates
 /// (whose SQL is all there is); an existing view's dependencies are read
@@ -466,8 +470,10 @@ fn sql_tokens(sql: &str) -> Vec<SqlToken> {
 pub(crate) fn sql_references(sql: &str, name: &str) -> bool {
     let tokens = sql_tokens(sql);
     let keyword = |i: usize, word: &str| matches!(tokens.get(i), Some(SqlToken::Word { text, quoted: false }) if text == word);
-    // Whether the `FROM` list of each open parenthesis level is being read.
+    // Whether the `FROM` list of each open parenthesis level is being read,
+    // and whether the level is a query (its `SELECT` was read).
     let mut in_from = vec![false];
+    let mut in_query = vec![false];
     let mut expect_relation = false;
     let mut i = 0;
     while i < tokens.len() {
@@ -475,12 +481,14 @@ pub(crate) fn sql_references(sql: &str, name: &str) -> bool {
         match &tokens[i] {
             SqlToken::Punct('(') => {
                 in_from.push(false);
+                in_query.push(false);
                 expect_relation = false;
                 i += 1;
             }
             SqlToken::Punct(')') => {
                 if in_from.len() > 1 {
                     in_from.pop();
+                    in_query.pop();
                 }
                 expect_relation = false;
                 i += 1;
@@ -494,6 +502,17 @@ pub(crate) fn sql_references(sql: &str, name: &str) -> bool {
                 i += 1;
             }
             SqlToken::Word { text, quoted } => {
+                // `IS [NOT] DISTINCT FROM` compares; a `FROM` outside a
+                // query is a function's argument syntax.
+                let distinct_from = text == "from"
+                    && i.checked_sub(1).is_some_and(|p| keyword(p, "distinct"))
+                    && i.checked_sub(2)
+                        .is_some_and(|p| keyword(p, "is") || keyword(p, "not"));
+                if !quoted && text == "from" && (!in_query[depth] || distinct_from) {
+                    expect_relation = false;
+                    i += 1;
+                    continue;
+                }
                 if !quoted && (text == "from" || text == "join") {
                     in_from[depth] = true;
                     expect_relation = true;
@@ -520,6 +539,9 @@ pub(crate) fn sql_references(sql: &str, name: &str) -> bool {
                     )
                 {
                     in_from[depth] = false;
+                    if text == "select" {
+                        in_query[depth] = true;
+                    }
                     expect_relation = false;
                     i += 1;
                     continue;
@@ -6664,6 +6686,37 @@ mod tests {
         // A comma after the `FROM` list is no relation list.
         assert!(!reads("SELECT (SELECT 1 FROM items), totals FROM other"));
         assert!(!reads("SELECT * FROM items ORDER BY a, totals"));
+    }
+
+    /// `FROM` inside a function call's parentheses (`EXTRACT(x FROM col)`,
+    /// `TRIM(BOTH FROM col)`, `SUBSTRING(s FROM 1)`, `OVERLAY(... FROM
+    /// ...)`) and `IS [NOT] DISTINCT FROM` read no relation; a subquery's
+    /// `FROM` still does.
+    #[test]
+    fn test_sql_references_ignores_from_in_function_calls() {
+        let reads = |sql: &str| sql_references(sql, "totals");
+        assert!(!reads("SELECT EXTRACT(year FROM totals) FROM items"));
+        assert!(!reads("SELECT extract(epoch FROM totals.at) FROM items"));
+        assert!(!reads("SELECT TRIM(BOTH FROM totals) FROM items"));
+        assert!(!reads("SELECT TRIM(LEADING 'x' FROM totals) FROM items"));
+        assert!(!reads("SELECT SUBSTRING(name FROM totals) FROM items"));
+        assert!(!reads(
+            "SELECT OVERLAY(name PLACING 'x' FROM totals FOR 2) FROM items"
+        ));
+        assert!(!reads("SELECT a IS DISTINCT FROM totals FROM items"));
+        assert!(!reads(
+            "SELECT * FROM items WHERE a IS NOT DISTINCT FROM totals"
+        ));
+        assert!(!reads(
+            "SELECT coalesce(EXTRACT(day FROM totals), 0) FROM items"
+        ));
+        // A subquery inside a call still reads its relation, as does the
+        // `FROM` after a call.
+        assert!(reads("SELECT coalesce((SELECT max(id) FROM totals), 0)"));
+        assert!(reads("SELECT EXTRACT(year FROM at) FROM totals"));
+        assert!(reads(
+            "SELECT * FROM items WHERE EXISTS (SELECT 1 FROM totals)"
+        ));
     }
 
     /// A dropped view's kind is not known: it is dropped as a materialized
