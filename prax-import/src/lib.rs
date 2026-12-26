@@ -143,6 +143,7 @@ pub mod diesel;
 #[cfg(feature = "seaorm")]
 pub mod seaorm;
 
+mod casing;
 mod converter;
 
 pub use error::{ImportError, ImportResult};

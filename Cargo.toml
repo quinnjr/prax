@@ -60,8 +60,8 @@ prax-pgvector = { path = "prax-pgvector", version = "0.17.0" }
 proc-macro2 = "1.0"
 quote = "1.0"
 syn = "2.0"
-convert_case = "0.6"
-pastey = "0.1"
+convert_case = "0.10"
+pastey = "0.2"
 
 # Async runtime
 tokio = { version = "1.40", features = ["macros", "rt-multi-thread", "io-util", "sync", "time"] }
@@ -124,7 +124,7 @@ redb = "5.0"
 sqlparser = { version = "0.64", default-features = false, features = ["std"] }
 
 # ScyllaDB (high-performance Cassandra-compatible)
-scylla = "0.14"
+scylla = "0.15"
 
 # Apache Cassandra driver (pure Rust)
 cdrs-tokio = "9.0"

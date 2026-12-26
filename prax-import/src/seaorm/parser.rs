@@ -1,9 +1,9 @@
 //! SeaORM entity parser and converter.
 
+use crate::casing::{Case, Casing};
 use crate::converter::{FieldBuilder, ModelBuilder, SchemaBuilder, table_name_to_model_name};
 use crate::error::ImportResult;
 use crate::seaorm::types::*;
-use convert_case::{Case, Casing};
 use prax_schema::ast::*;
 use smol_str::SmolStr;
 use std::fs;
