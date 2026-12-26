@@ -12,7 +12,7 @@
 
 #![allow(dead_code)]
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use prax_schema::{Model, Schema};
 use proc_macro2::Span;
 use syn::parse::ParseStream;

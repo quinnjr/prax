@@ -191,12 +191,11 @@ pub async fn connect(config: ScyllaConfig) -> ScyllaResult<ScyllaConnection> {
         builder = builder.pool_size(scylla::transport::session::PoolSize::PerHost(size));
     }
 
-    // scylla 0.14's `SessionBuilder` has no application-name option (newer driver
-    // versions do), so this config field cannot be honored.
+    // Report the application name to the cluster (visible in
+    // `system_views.clients`).
     if let Some(name) = config.application_name() {
-        tracing::warn!(
-            application_name = name,
-            "application_name is not supported by scylla 0.14 SessionBuilder and will not be applied"
+        builder = builder.custom_identity(
+            scylla::transport::SelfIdentity::new().with_application_name(name.to_owned()),
         );
     }
 

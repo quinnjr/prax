@@ -6,7 +6,7 @@
 // importers, so keep them around without tripping the dead_code lint.
 #![allow(dead_code)]
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use prax_schema::ast::*;
 use smol_str::SmolStr;
 

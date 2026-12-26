@@ -10,7 +10,7 @@
 // helper is only exercised by unit tests.
 #![allow(dead_code)]
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use prax_schema::{Model, Schema};
 use syn::parse::ParseStream;
 

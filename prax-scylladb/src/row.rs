@@ -1,10 +1,36 @@
 //! Row deserialization for `ScyllaDB` results.
 
+use scylla::QueryResult;
 use scylla::frame::response::result::{CqlValue, Row};
 use serde::de::DeserializeOwned;
 
 use crate::error::{ScyllaError, ScyllaResult};
 use crate::types::ScyllaValue;
+
+/// Collect the untyped rows of a query result.
+///
+/// scylla 0.15 no longer exposes `QueryResult::rows` as an
+/// `Option<Vec<Row>>`; rows are deserialized on demand. This deserializes
+/// every row as an untyped [`Row`]. A result that carries no rows (e.g. the
+/// response to an `INSERT`) yields an empty vector.
+pub fn into_rows(result: QueryResult) -> ScyllaResult<Vec<Row>> {
+    Ok(into_rows_with_column_names(result)?.1)
+}
+
+/// Like [`into_rows`], also returning the result's column names in order.
+pub fn into_rows_with_column_names(result: QueryResult) -> ScyllaResult<(Vec<String>, Vec<Row>)> {
+    if !result.is_rows() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let rows_result = result.into_rows_result()?;
+    let names = rows_result
+        .column_specs()
+        .iter()
+        .map(|spec| spec.name().to_owned())
+        .collect();
+    let rows = rows_result.rows::<Row>()?.collect::<Result<Vec<_>, _>>()?;
+    Ok((names, rows))
+}
 
 /// Trait for types that can be constructed from a `ScyllaDB` row.
 pub trait FromScyllaRow: Sized {
