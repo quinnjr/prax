@@ -1,6 +1,6 @@
 //! Zod schema generator.
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use prax_schema::{CompositeType, Enum, Field, FieldType, Model, Schema, TypeModifier, View};
 
 use crate::mapping::TypeMapper;

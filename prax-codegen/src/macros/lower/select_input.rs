@@ -26,7 +26,7 @@
 
 #![allow(dead_code)]
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 

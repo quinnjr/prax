@@ -1,6 +1,6 @@
 //! Type mapping from Prax schema types to Rust types.
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 
@@ -109,7 +109,7 @@ pub fn to_pascal_case(name: &str) -> String {
 /// Convert a name to SCREAMING_SNAKE_CASE for constants.
 #[allow(dead_code)]
 pub fn to_screaming_snake(name: &str) -> String {
-    name.to_case(Case::ScreamingSnake)
+    name.to_case(Case::UpperSnake)
 }
 
 /// Get the default value expression for a scalar type.
