@@ -1,6 +1,6 @@
 //! TypeScript interface generator.
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use prax_schema::{CompositeType, Enum, Field, FieldType, Model, Schema, View};
 
 use crate::mapping::TypeMapper;

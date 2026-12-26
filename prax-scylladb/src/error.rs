@@ -191,6 +191,18 @@ impl From<scylla::transport::errors::QueryError> for ScyllaError {
     }
 }
 
+impl From<scylla::transport::query_result::IntoRowsResultError> for ScyllaError {
+    fn from(err: scylla::transport::query_result::IntoRowsResultError) -> Self {
+        Self::Deserialization(err.to_string())
+    }
+}
+
+impl From<scylla::transport::query_result::RowsError> for ScyllaError {
+    fn from(err: scylla::transport::query_result::RowsError) -> Self {
+        Self::Deserialization(err.to_string())
+    }
+}
+
 impl From<scylla::serialize::SerializationError> for ScyllaError {
     fn from(err: scylla::serialize::SerializationError) -> Self {
         Self::Serialization(err.to_string())

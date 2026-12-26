@@ -20,6 +20,7 @@
 //! When `TYPESCRIPT_GENERATE` is set to `true`, `1`, or `yes` in the
 //! environment, `prax generate` will invoke this generator.
 
+mod casing;
 mod error;
 mod mapping;
 mod typescript;

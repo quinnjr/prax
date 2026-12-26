@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking
+
+- **scylladb**: prax-scylladb moves from `scylla` 0.14 to `scylla` 0.15.
+  `ScyllaPool::query` / `execute`, `ScyllaEngine::execute_raw` and
+  `ScyllaConnection::execute_raw` return scylla 0.15's `QueryResult`, which
+  has no `rows` field: use the new `prax_scylladb::into_rows` (or
+  `into_rows_with_column_names`) to collect untyped rows. The driver types
+  prax-scylladb exposes (`Session`, `PreparedStatement`, `Row`, `CqlValue`)
+  are scylla 0.15's.
+
+### Changed
+
+- **scylladb**: `ScyllaConfig::application_name` is reported to the cluster
+  instead of being ignored with a warning.
+- **deps**: `sha2` 0.11 (migration checksums), `convert_case` 0.10 and
+  `pastey` 0.2. Generated names are unchanged: convert_case 0.10 keeps the
+  empty words around leading and doubled underscores (`_id` in camel case
+  would be `Id`), which prax still drops.
+
 ## [0.17.0] - 2026-12-18
 
 ### Breaking

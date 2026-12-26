@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use once_cell::sync::Lazy;
 use regex_lite::Regex;
 use smol_str::SmolStr;

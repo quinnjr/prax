@@ -36,7 +36,7 @@
 //! pipeline, so an extra round of codegen would pay an upfront
 //! type-explosion cost for no caller benefit.
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use prax_schema::ast::{Field, FieldType};
 use prax_schema::{Model, ScalarType};
 use proc_macro2::{Span, TokenStream};

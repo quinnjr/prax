@@ -1,6 +1,6 @@
 //! `count!` proc-macro entry point.
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::Token;

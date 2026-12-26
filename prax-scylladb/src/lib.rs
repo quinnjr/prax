@@ -129,7 +129,7 @@ pub use connection::ScyllaConnection;
 pub use engine::{ScyllaBatch, ScyllaEngine};
 pub use error::{ScyllaError, ScyllaResult};
 pub use pool::ScyllaPool;
-pub use row::FromScyllaRow;
+pub use row::{FromScyllaRow, into_rows, into_rows_with_column_names};
 pub use types::{ScyllaValue, ToCqlValue};
 
 /// Prelude module for convenient imports.

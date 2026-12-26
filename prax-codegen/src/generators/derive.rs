@@ -1,6 +1,6 @@
 //! Implementation of the `#[derive(Model)]` macro.
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::spanned::Spanned;

@@ -15,7 +15,7 @@
 
 #![allow(dead_code)]
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use prax_schema::{Field, FieldType, ScalarType};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};

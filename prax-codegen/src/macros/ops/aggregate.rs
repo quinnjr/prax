@@ -5,7 +5,7 @@
 //! `<accessor>.aggregate().with_aggregate_args(<Model>AggregateArgs { ... })`
 //! token stream.
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::Token;

@@ -19,7 +19,7 @@
 //! derive `Clone`, compilation fails with a clear error instead of
 //! silently producing moved-out rows.
 
-use convert_case::{Case, Casing};
+use crate::casing::{Case, Casing};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use syn::Ident;

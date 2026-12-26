@@ -36,7 +36,7 @@ impl ScyllaEngine {
     ) -> ScyllaResult<Vec<T>> {
         let result = self.pool.execute(cql, values).await?;
 
-        let rows = result.rows.unwrap_or_default();
+        let rows = crate::row::into_rows(result)?;
         rows.into_iter().map(|row| T::from_row(&row)).collect()
     }
 
@@ -48,7 +48,7 @@ impl ScyllaEngine {
     ) -> ScyllaResult<Option<T>> {
         let result = self.pool.execute(cql, values).await?;
 
-        let rows = result.rows.unwrap_or_default();
+        let rows = crate::row::into_rows(result)?;
         match rows.len() {
             0 => Ok(None),
             1 => Ok(Some(T::from_row(&rows[0])?)),
@@ -161,13 +161,12 @@ impl ScyllaEngine {
         let result = self.pool.execute(&cql, values).await?;
 
         // Check if the operation was applied
-        if let Some(rows) = result.rows {
-            if let Some(first_row) = rows.first() {
-                // The [applied] column is the first column in LWT results
-                if let Some(applied) = first_row.columns.first() {
-                    if let Some(scylla::frame::response::result::CqlValue::Boolean(v)) = applied {
-                        return Ok(*v);
-                    }
+        let rows = crate::row::into_rows(result)?;
+        if let Some(first_row) = rows.first() {
+            // The [applied] column is the first column in LWT results
+            if let Some(applied) = first_row.columns.first() {
+                if let Some(scylla::frame::response::result::CqlValue::Boolean(v)) = applied {
+                    return Ok(*v);
                 }
             }
         }
@@ -191,12 +190,11 @@ impl ScyllaEngine {
         let result = self.pool.execute(&cql, values).await?;
 
         // Check if the operation was applied
-        if let Some(rows) = result.rows {
-            if let Some(first_row) = rows.first() {
-                if let Some(applied) = first_row.columns.first() {
-                    if let Some(scylla::frame::response::result::CqlValue::Boolean(v)) = applied {
-                        return Ok(*v);
-                    }
+        let rows = crate::row::into_rows(result)?;
+        if let Some(first_row) = rows.first() {
+            if let Some(applied) = first_row.columns.first() {
+                if let Some(scylla::frame::response::result::CqlValue::Boolean(v)) = applied {
+                    return Ok(*v);
                 }
             }
         }
@@ -220,15 +218,14 @@ impl ScyllaEngine {
 
         let result = self.pool.execute(&cql, values).await?;
 
-        if let Some(rows) = result.rows {
-            if let Some(first_row) = rows.first() {
-                if let Some(count) = first_row.columns.first() {
-                    if let Some(scylla::frame::response::result::CqlValue::BigInt(v)) = count {
-                        return Ok(*v);
-                    }
-                    if let Some(scylla::frame::response::result::CqlValue::Counter(v)) = count {
-                        return Ok(v.0);
-                    }
+        let rows = crate::row::into_rows(result)?;
+        if let Some(first_row) = rows.first() {
+            if let Some(count) = first_row.columns.first() {
+                if let Some(scylla::frame::response::result::CqlValue::BigInt(v)) = count {
+                    return Ok(*v);
+                }
+                if let Some(scylla::frame::response::result::CqlValue::Counter(v)) = count {
+                    return Ok(v.0);
                 }
             }
         }
@@ -249,7 +246,7 @@ impl ScyllaEngine {
         // aggregating every matching row with COUNT(*).
         let cql = format!("SELECT * FROM {table} WHERE {where_clause} LIMIT 1");
         let result = self.pool.execute(&cql, values).await?;
-        Ok(result.rows.is_some_and(|rows| !rows.is_empty()))
+        Ok(!crate::row::into_rows(result)?.is_empty())
     }
 
     /// Get a reference to the underlying pool.
@@ -283,8 +280,8 @@ impl ScyllaEngine {
             .execute(cql, cql_values)
             .await
             .map_err(|e| prax_query::QueryError::database(e.to_string()).with_source(e))?;
-        let col_names: Vec<String> = result.col_specs().iter().map(|c| c.name.clone()).collect();
-        let rows = result.rows.unwrap_or_default();
+        let (col_names, rows) = crate::row::into_rows_with_column_names(result)
+            .map_err(|e| prax_query::QueryError::deserialization(e.to_string()).with_source(e))?;
         rows.into_iter()
             .map(|row| {
                 let r =
@@ -497,7 +494,9 @@ impl prax_query::traits::QueryEngine for ScyllaEngine {
                 .execute(&sql, cql_values)
                 .await
                 .map_err(|e| prax_query::QueryError::database(e.to_string()).with_source(e))?;
-            let rows = result.rows.unwrap_or_default();
+            let rows = crate::row::into_rows(result).map_err(|e| {
+                prax_query::QueryError::deserialization(e.to_string()).with_source(e)
+            })?;
             let first = rows.into_iter().next().ok_or_else(|| {
                 prax_query::QueryError::deserialization("count returned no row".to_string())
             })?;
