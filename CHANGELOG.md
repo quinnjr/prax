@@ -32,22 +32,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `canonicalization_sql_with` and `canonicalize_with` (views rendered
   against the tables as a migration leaves them: the columns it adds),
   and `CanonicalForms::view_columns_of`/`insert_view_columns` (the
-  columns PostgreSQL gives a rendered view).
+  columns PostgreSQL gives a rendered view),
+  `current_view_columns_of`/`insert_current_view_columns` (the columns the
+  database's view has) and `view_columns_unknown`/
+  `insert_view_columns_unknown` (a view reading a changed table by a
+  schema-qualified name).
+- **migrate**: `canonical_comparison_needed`, whether reading PostgreSQL's
+  form of a schema's SQL can change the diff (`migrate dev` says it could
+  not read it only then).
 
 ### Fixed
 
 - **migrate/cli**: a PostgreSQL `SELECT *` view picks up a column added
-  to its table. `migrate dev` compares every declared view on
-  PostgreSQL's definitions on every run (it compared only views whose SQL
-  differed as written, and PostgreSQL expands `*` when it creates a
-  view), rendering it against the tables as the migration leaves them: a
-  view whose `*` now covers more columns is recreated (after the column
-  is added, with its privileges and settings kept); `dev` used to say "No
-  changes" and the generated client failed with 42703. A declared view
-  field the view's SQL does not produce is refused before anything is
-  written, naming the view and the field; a produced column no field
-  declares is a warning when the view is created or recreated.
-  `canonical_requests` lists every declared view's SQL.
+  to its table. `migrate dev` renders every declared view's SQL through
+  PostgreSQL on every run (it rendered only views whose SQL differed as
+  written, and PostgreSQL expands `*` when it creates a view). Whether the
+  view's SQL changed is decided on its definition over the tables as they
+  are; apart from that, the view is recreated when its columns over the
+  tables as the migration leaves them (the columns it adds) differ from
+  the ones it has (after the column is added, with its privileges and
+  settings kept). A view naming its columns, materialized or not, is left
+  alone by a column added to its table (it keeps its oid); `dev` used to
+  say "No changes" for a `SELECT *` view and the generated client failed
+  with 42703. A `SELECT *` naming its table's schema (`public.people`,
+  not found through the copy) is recreated when its table gains a column,
+  its fields unchecked. A declared view field the view's SQL does not
+  produce is refused before anything is written, naming the view and the
+  field; a produced column no field declares is a warning when the view
+  is created or recreated (not a column the same migration drops from a
+  table it reads). `canonical_requests` lists every declared view's SQL.
+- **migrate/cli**: dropping a column a declared `SELECT *` view reads,
+  the view no longer declaring it (and its SQL not naming it), is no
+  longer refused: with `--allow-destructive` the view is dropped before
+  the column and created again after it, keeping its privileges and
+  settings; without it the column drop and the view's recreation are held
+  back together, as other drops are. The migration is irreversible, as
+  any column drop.
+- **cli**: on a database without TEMP, `migrate dev` says it could not
+  read PostgreSQL's form of the schema's SQL only when that could change
+  the diff (a view whose SQL changed as written, a new view, a column
+  added to a table a view reads, a default or index predicate), once;
+  not on every run of a schema with views.
 - **cli**: a view reading a table's whole row (`row_to_json(a)`) counts as
   reading every column of that table only, not of every relation it reads:
   retyping a column of a table it joins (`b`) but does not read no longer

@@ -261,7 +261,11 @@ sql = "up.sql"
           reading every column of that table (not of the other relations it reads). Views are dropped
           without <code>CASCADE</code>, readers first. A declared view whose unchanged SQL reads a
           column or table the schema drops is refused before anything is written: change its
-          <code>&#64;&#64;sql</code>, or keep the column. A recreated view's down creates its
+          <code>&#64;&#64;sql</code>, or keep the column. A <code>SELECT *</code> view is the
+          exception when the schema no longer declares the column on it either (and its SQL does
+          not name it): with <code>--allow-destructive</code> it is dropped before the column and
+          created again after, without it, keeping what was set on it; without the flag the column
+          drop and the view's recreation are held back together. A recreated view's down creates its
           previous form again (a materialized one filled, with its indexes and what was set on
           it) when its previous SQL is known: prax's record of it, written when <code>dev</code>
           created it. A view whose record is missing or stale (made or changed by hand), or that
@@ -288,7 +292,10 @@ sql = "up.sql"
           (<code>REVOKE TEMP ON DATABASE … FROM PUBLIC</code>) a migration recreating a view fails
           (42501) with a message saying so; <code>GRANT TEMP ON DATABASE … TO</code> the migrating
           role. Without it <code>dev</code> also compares the schema's view SQL and expressions as
-          written (it warns that it does), as PostgreSQL renders them through temporary objects. An
+          written, as PostgreSQL renders them through temporary objects; it warns that it does
+          (once) when that could change the migration: a view whose SQL changed as written, a new
+          view, a column added to a table a view reads, a default or index predicate. A column
+          added by hand under a <code>SELECT *</code> view is then not noticed. An
           option, rule or trigger that no longer applies (the view became a
           materialized one) and the comment or privileges of a column the view no longer has are
           left out, while one that no longer fits (a rule using a column the view no longer has)
@@ -315,12 +322,16 @@ sql = "up.sql"
           after any comment text of yours, but only as a cache: when that record is missing or out
           of date (you ran <code>COMMENT ON VIEW</code>, or a major PostgreSQL upgrade prints the
           definition differently) and the definitions match, <code>dev</code> writes a migration
-          that only records it again, and the view stays in place. Every declared view is
-          compared this way on every run, its SQL changed or not: PostgreSQL expands a
-          <code>SELECT *</code> into the columns its table had when the view was created, so once
-          the table has more (a column the same migration adds counts: the view is rendered
-          against a temporary copy of the table with it), the definitions differ and the view is
-          recreated after the column is added, with it.
+          that only records it again, and the view stays in place. Every declared view's SQL is
+          rendered this way on every run, changed or not, and its columns compared too:
+          PostgreSQL expands a <code>SELECT *</code> into the columns its table had when the view
+          was created, so once the table has more (a column the same migration adds counts: the
+          view's columns are read again against a temporary copy of the table with it), the view's
+          columns differ and it is recreated after the column is added, with it. A view naming
+          its columns keeps them, and is left alone (its oid too). A <code>SELECT *</code> naming
+          its table's schema (<code>public.people</code>) reads the table, not the copy: when the
+          table gains a column, such a view is recreated, to be sure, and its fields are not
+          checked.
         </p>
         <p class="text-muted mb-4">
           A view's declared fields are checked against the columns PostgreSQL gives it (rendered
@@ -328,9 +339,11 @@ sql = "up.sql"
           (the generated client would fail reading it, 42703) stops <code>dev</code> before
           anything is written, naming the view and the field: change the
           <code>&#64;&#64;sql</code> or the fields. A column the view produces that no field
-          declares is a warning, when the migration creates or recreates the view. Neither is
-          checked offline, without <code>TEMP</code>, or for a view reading another view the same
-          migration recreates.
+          declares is a warning, when the migration creates or recreates the view (not a column
+          the same migration drops from a table the view reads). Neither is checked offline,
+          without <code>TEMP</code>, for a view reading another view the same migration
+          recreates, or for a schema-qualified <code>SELECT *</code> over a table gaining a
+          column.
         </p>
         <p class="text-muted mb-4">
           SQL expressions (column defaults, partial index predicates, views) are compared in
