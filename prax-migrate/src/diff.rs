@@ -2489,7 +2489,7 @@ impl SchemaDiffer {
     /// migration leaves them ([`CanonicalForms::view_columns_of`]) differ
     /// from the ones the view has in the database
     /// ([`CanonicalForms::current_view_columns_of`]), or they are not known
-    /// for a `sql` with a `*` reading a changed table by a
+    /// for a `sql` with a select-list `*` reading a changed table by a
     /// schema-qualified name (it is recreated, to be sure). Only with the
     /// database's definitions (the view introspected); never offline.
     fn view_columns_change(&self, name: &str, sql: &str) -> bool {
@@ -2509,8 +2509,9 @@ impl SchemaDiffer {
 
     /// Whether the columns view `name` defined by `sql` has after the
     /// migration are not known: it reads a changed table by a
-    /// schema-qualified name, not through its copy, and has a `*` (without
-    /// one, its columns do not follow its tables').
+    /// schema-qualified name, not through its copy, and has a select-list
+    /// `*` (without one, its columns do not follow its tables': a
+    /// `count(*)` or a multiplication does not count).
     fn view_columns_unknown(&self, name: &str, sql: &str) -> bool {
         self.canonical.view_columns_unknown(name, sql) && crate::sql::sql_has_star(sql)
     }

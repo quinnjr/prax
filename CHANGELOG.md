@@ -16,6 +16,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `into_rows_with_column_names`) to collect untyped rows. The driver types
   prax-scylladb exposes (`Session`, `PreparedStatement`, `Row`, `CqlValue`)
   are scylla 0.15's.
+- **migrate/cli**: a declared PostgreSQL view field that the view's SQL
+  does not produce is now refused (exit 5) by `migrate dev` and
+  `migrate diff`, before anything is written, including for a view
+  created together with its tables (the first `dev`). Such a schema
+  generated a client that failed reading the view (42703); a schema
+  declaring such a field must fix the view's `@@sql` or its fields when
+  upgrading.
 
 ### Changed
 
@@ -36,7 +43,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `current_view_columns_of`/`insert_current_view_columns` (the columns the
   database's view has) and `view_columns_unknown`/
   `insert_view_columns_unknown` (a view reading a changed table by a
-  schema-qualified name).
+  schema-qualified name). `TableChange::created` marks a table the
+  migration creates (listed with all its columns): views over it are
+  rendered over a temporary table with those columns.
 - **migrate**: `canonical_comparison_needed`, whether reading PostgreSQL's
   form of a schema's SQL can change the diff (`migrate dev` says it could
   not read it only then).
@@ -54,13 +63,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   settings kept). A view naming its columns, materialized or not, is left
   alone by a column added to its table (it keeps its oid); `dev` used to
   say "No changes" for a `SELECT *` view and the generated client failed
-  with 42703. A `SELECT *` naming its table's schema (`public.people`,
-  not found through the copy) is recreated when its table gains a column,
-  its fields unchecked. A declared view field the view's SQL does not
-  produce is refused before anything is written, naming the view and the
-  field; a produced column no field declares is a warning when the view
-  is created or recreated (not a column the same migration drops from a
-  table it reads). `canonical_requests` lists every declared view's SQL.
+  with 42703. A view with a select-list `*` (`SELECT *`, `p.*`) naming
+  its table's schema (`public.people`, not found through the copy) is
+  recreated when its table gains a column, its fields unchecked; a `*`
+  elsewhere (`count(*)`, a multiplication, a subquery's select list) does
+  not count, so a schema-qualified view naming its columns keeps its oid.
+  A declared view field the view's SQL does not produce is refused before
+  anything is written, naming the view and the field, also for a view
+  created together with its tables (rendered over temporary tables with
+  their columns); a produced column no field declares is a warning when
+  the view is created or recreated (not a column the same migration drops
+  from a table it reads). Not checked: offline, without TEMP, a view
+  reading another view the migration creates or recreates, a view naming
+  the schema of a table the migration creates, or a schema-qualified
+  `SELECT *` over a table gaining a column. `canonical_requests` lists every declared view's SQL.
 - **migrate/cli**: dropping a column a declared `SELECT *` view reads,
   the view no longer declaring it (and its SQL not naming it), is no
   longer refused: with `--allow-destructive` the view is dropped before

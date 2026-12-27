@@ -263,9 +263,9 @@ sql = "up.sql"
           column or table the schema drops is refused before anything is written: change its
           <code>&#64;&#64;sql</code>, or keep the column. A <code>SELECT *</code> view is the
           exception when the schema no longer declares the column on it either (and its SQL does
-          not name it): with <code>--allow-destructive</code> it is dropped before the column and
-          created again after, without it, keeping what was set on it; without the flag the column
-          drop and the view's recreation are held back together. A recreated view's down creates its
+          not name it). With <code>--allow-destructive</code>, the view is dropped before the column
+          is dropped and created again afterwards, without that column, keeping what was set on
+          it. Without the flag, the column drop and the view's recreation are both held back. A recreated view's down creates its
           previous form again (a materialized one filled, with its indexes and what was set on
           it) when its previous SQL is known: prax's record of it, written when <code>dev</code>
           created it. A view whose record is missing or stale (made or changed by hand), or that
@@ -328,10 +328,13 @@ sql = "up.sql"
           was created, so once the table has more (a column the same migration adds counts: the
           view's columns are read again against a temporary copy of the table with it), the view's
           columns differ and it is recreated after the column is added, with it. A view naming
-          its columns keeps them, and is left alone (its oid too). A <code>SELECT *</code> naming
-          its table's schema (<code>public.people</code>) reads the table, not the copy: when the
-          table gains a column, such a view is recreated, to be sure, and its fields are not
-          checked.
+          its columns keeps them, and is left alone (its oid too). A view whose select list has a
+          <code>*</code> (<code>SELECT *</code>, <code>p.*</code>) and that names its table's
+          schema (<code>public.people</code>) reads the table, not the copy: when the table gains a
+          column, such a view is recreated, to be sure, and its fields are not checked. A
+          <code>*</code> anywhere else (<code>count(*)</code>, a multiplication, a subquery's
+          select list) does not count: a view naming its columns is left alone even when it names
+          its table's schema.
         </p>
         <p class="text-muted mb-4">
           A view's declared fields are checked against the columns PostgreSQL gives it (rendered
@@ -340,10 +343,13 @@ sql = "up.sql"
           anything is written, naming the view and the field: change the
           <code>&#64;&#64;sql</code> or the fields. A column the view produces that no field
           declares is a warning, when the migration creates or recreates the view (not a column
-          the same migration drops from a table the view reads). Neither is checked offline,
-          without <code>TEMP</code>, for a view reading another view the same migration
-          recreates, or for a schema-qualified <code>SELECT *</code> over a table gaining a
-          column.
+          the same migration drops from a table the view reads). A view created together with its
+          tables (the first <code>dev</code>) is checked too: it is rendered over temporary tables
+          with the columns the migration gives them. Neither is checked offline, without
+          <code>TEMP</code>, for a view reading another view the same migration creates or
+          recreates, for a view naming the schema of a table the same migration creates
+          (<code>public.people</code> for a new <code>people</code>), or for a schema-qualified
+          <code>SELECT *</code> over a table gaining a column.
         </p>
         <p class="text-muted mb-4">
           SQL expressions (column defaults, partial index predicates, views) are compared in
