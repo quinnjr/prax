@@ -1929,10 +1929,23 @@ async fn resolve_source_schema(
         .await
         {
             Ok(forms) => source.canonical = forms,
-            Err(e) => output::warn(&format!(
-                "Could not read PostgreSQL's form of the schema's SQL expressions ({e}); \
-                 comparing them as written."
-            )),
+            // Said only when the comparison could change the diff (not
+            // for views no change could reach, as without the TEMP
+            // privilege the batch fails on every run).
+            Err(e)
+                if prax_migrate::canonical_comparison_needed(
+                    &source.schema,
+                    &requests,
+                    &changes,
+                    source.view_dependencies.as_deref(),
+                ) =>
+            {
+                output::warn(&format!(
+                    "Could not read PostgreSQL's form of the schema's SQL expressions ({e}); \
+                     comparing them as written."
+                ));
+            }
+            Err(_) => {}
         }
     }
     Ok(Some(source))

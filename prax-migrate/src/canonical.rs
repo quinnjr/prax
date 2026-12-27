@@ -282,6 +282,24 @@ pub fn canonical_requests(source: &Schema, target: &Schema) -> Vec<CanonicalRequ
     crate::diff::canonical_requests(source, target)
 }
 
+/// Whether rendering `requests` (with `changes`; both as
+/// [`canonical_requests`] and [`table_changes`] list them for a target
+/// against `source`) can change the diff, so that not reading PostgreSQL's form of
+/// them is worth a word: a default or predicate request (it differs as
+/// written), a view `source` does not have (its fields are checked on its
+/// columns), a view whose SQL differs as written from the database's, or a
+/// column added to a table a view reads (by `dependencies`, the
+/// database's view dependencies; when not known, to any table while there
+/// is a view). Otherwise, as written, no view can change.
+pub fn canonical_comparison_needed(
+    source: &Schema,
+    requests: &[CanonicalRequest],
+    changes: &[TableChange],
+    dependencies: Option<&[crate::diff::ViewDependency]>,
+) -> bool {
+    crate::diff::canonical_comparison_needed(source, requests, changes, dependencies)
+}
+
 /// A dollar-quote tag (`$prax_canon_N$`) that does not occur in `text`.
 fn dollar_tag(text: &str, base: &str) -> String {
     let mut n = 0usize;

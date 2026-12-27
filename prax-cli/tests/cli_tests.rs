@@ -8308,49 +8308,7 @@ model Thing {
         let Some(url) = e2e_url() else { return };
         let roles = Roles::create(&url, 1).await;
         let migrator = &roles.names[0];
-        let name = format!("prax_db_{}", uuid::Uuid::new_v4().simple());
-        let admin = {
-            let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
-            tokio::spawn(conn);
-            client
-        };
-        admin
-            .batch_execute(&format!("CREATE DATABASE \"{name}\""))
-            .await
-            .unwrap();
-        let _db = DatabaseGuard {
-            url: url.clone(),
-            name: name.clone(),
-        };
-        let (base, query) = url
-            .split_once('?')
-            .map_or((url.as_str(), ""), |(b, q)| (b, q));
-        let db_url = format!(
-            "{}/{name}{}",
-            &base[..base.rfind('/').unwrap()],
-            if query.is_empty() {
-                String::new()
-            } else {
-                format!("?{query}")
-            }
-        );
-        let p = Project::with_search_path(&db_url);
-        let s = &p.schema;
-        let c = p.client().await;
-        c.batch_execute(&format!(
-            "REVOKE TEMP ON DATABASE \"{name}\" FROM PUBLIC;
-             CREATE SCHEMA \"{s}\" AUTHORIZATION \"{migrator}\";"
-        ))
-        .await
-        .unwrap();
-        let toml = p.dir.path().join("prax.toml");
-        let config = fs::read_to_string(&toml).unwrap();
-        let path = format!("-csearch_path%3D{s}");
-        fs::write(
-            &toml,
-            config.replace(&path, &format!("{path}%20-crole%3D{migrator}")),
-        )
-        .unwrap();
+        let (p, _db, name) = project_without_temp(&url, migrator).await;
         let views = view_block("adults", "", "SELECT id, age FROM people WHERE age > 17");
         p.schema_file(&people_schema("Int", "", &views));
         dev_ok(&p, "init", false);
@@ -8388,11 +8346,115 @@ model Thing {
         assert!(!deploy.status.success());
         needs_temp(&String::from_utf8_lossy(&deploy.stderr));
         assert_eq!(column_type(&p, "people", "age").await, "integer");
-        drop(c);
-        drop(admin);
         p.teardown().await;
         drop(_db);
         drop(roles);
+    }
+
+    /// Without TEMP, PostgreSQL's form of the schema's SQL cannot be read:
+    /// `dev` says so once, and only when a comparison is needed (a view's
+    /// SQL changed as written, a new view, a column added to a table a view
+    /// reads); a `dev` with nothing that could change a view says nothing.
+    #[tokio::test]
+    async fn without_temp_dev_says_it_compares_as_written_only_when_needed() {
+        let Some(url) = e2e_url() else { return };
+        let roles = Roles::create(&url, 1).await;
+        let (p, _db, _) = project_without_temp(&url, &roles.names[0]).await;
+        let notice = "Could not read PostgreSQL's form";
+        let run = |p: &Project, args: &[&str]| {
+            let out = p.prax(args).output().unwrap();
+            let all = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{all}");
+            all.matches(notice).count()
+        };
+        let dev = ["migrate", "dev", "--name", "m", "--skip-seed"];
+        let schema = |filter: &str, pet: &str| {
+            people_schema(
+                "Int",
+                "",
+                &format!(
+                    "{}{pet}",
+                    view_block("adults", "", &format!("SELECT id, age FROM people{filter}"))
+                ),
+            )
+        };
+        p.schema_file(&schema(" WHERE age > 17", ""));
+        assert_eq!(run(&p, &dev), 1, "a new view's fields are compared");
+        for _ in 0..2 {
+            assert_eq!(run(&p, &dev), 0, "nothing could change a view");
+        }
+        let pet = "model Pet {\n  id Int @id @auto\n  name String?\n  @@map(\"pets\")\n}\n";
+        p.schema_file(&schema(" WHERE age > 17", pet));
+        assert_eq!(run(&p, &dev), 0, "a new table no view reads");
+        let pet_nick = "model Pet {\n  id Int @id @auto\n  name String?\n  nick String?\n  \
+                        @@map(\"pets\")\n}\n";
+        p.schema_file(&schema(" WHERE age > 17", pet_nick));
+        assert_eq!(run(&p, &dev), 0, "a column added to a table no view reads");
+        p.schema_file(&schema(" WHERE age >= 18", pet_nick));
+        let mut create_only = dev.to_vec();
+        create_only.push("--create-only");
+        assert_eq!(
+            run(&p, &create_only),
+            1,
+            "the view's SQL changed as written"
+        );
+        p.teardown().await;
+        drop(_db);
+        drop(roles);
+    }
+
+    /// A project on a database of its own that revoked TEMP from PUBLIC,
+    /// connecting as `migrator` (no superuser), which owns the project
+    /// schema; the guard drops the database, and the database's name.
+    async fn project_without_temp(url: &str, migrator: &str) -> (Project, DatabaseGuard, String) {
+        let name = format!("prax_db_{}", uuid::Uuid::new_v4().simple());
+        let admin = {
+            let (client, conn) = tokio_postgres::connect(url, NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client
+        };
+        admin
+            .batch_execute(&format!("CREATE DATABASE \"{name}\""))
+            .await
+            .unwrap();
+        let db = DatabaseGuard {
+            url: url.to_string(),
+            name: name.clone(),
+        };
+        let (base, query) = url.split_once('?').map_or((url, ""), |(b, q)| (b, q));
+        let db_url = format!(
+            "{}/{name}{}",
+            &base[..base.rfind('/').unwrap()],
+            if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{query}")
+            }
+        );
+        let p = Project::with_search_path(&db_url);
+        let s = &p.schema;
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "REVOKE TEMP ON DATABASE \"{name}\" FROM PUBLIC;
+             CREATE SCHEMA \"{s}\" AUTHORIZATION \"{migrator}\";"
+        ))
+        .await
+        .unwrap();
+        let toml = p.dir.path().join("prax.toml");
+        let config = fs::read_to_string(&toml).unwrap();
+        let path = format!("-csearch_path%3D{s}");
+        fs::write(
+            &toml,
+            config.replace(&path, &format!("{path}%20-crole%3D{migrator}")),
+        )
+        .unwrap();
+        drop(c);
+        drop(admin);
+        (p, db, name)
     }
 
     /// A migrator that is no superuser (it owns the schema, and is a member

@@ -5750,6 +5750,38 @@ pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<Canoni
     requests
 }
 
+/// See [`crate::canonical_comparison_needed`].
+pub(crate) fn canonical_comparison_needed(
+    source: &Schema,
+    requests: &[CanonicalRequest],
+    changes: &[TableChange],
+    dependencies: Option<&[ViewDependency]>,
+) -> bool {
+    let source_views: HashMap<&str, &View> =
+        source.views.values().map(|v| (v.view_name(), v)).collect();
+    let mut any_view = false;
+    for request in requests {
+        let CanonicalKind::View { view } = &request.kind else {
+            return true;
+        };
+        any_view = true;
+        let Some(existing) = source_views.get(view.as_str()) else {
+            return true;
+        };
+        let differs = existing.resolved_sql(source).is_none_or(|sql| {
+            crate::timescale::normalize_sql(sql)
+                != crate::timescale::normalize_sql(&request.expression)
+        });
+        if differs {
+            return true;
+        }
+    }
+    any_view
+        && changes.iter().any(|change| {
+            dependencies.is_none_or(|deps| deps.iter().any(|d| d.relation == change.table))
+        })
+}
+
 /// See [`crate::table_changes`].
 pub(crate) fn table_changes(source: &Schema, target: &Schema) -> Vec<TableChange> {
     let source_models: HashMap<&str, &Model> = source
@@ -8037,6 +8069,74 @@ mod tests {
                 "{sql}: {err}"
             );
         }
+    }
+
+    /// PostgreSQL's form is worth a word when it was needed: a default or
+    /// a predicate, a new view, a view whose SQL differs as written, or a
+    /// column added to a table a view reads; not for views as written
+    /// with nothing reaching them.
+    #[test]
+    fn test_canonical_comparison_needed() {
+        let schema = |sql: &str, pets: &str| {
+            prax_schema::parse_schema(&format!(
+                "model Person {{\n  id Int @id\n  @@map(\"people\")\n}}\n\
+                 model Pet {{\n  id Int @id\n{pets}  @@map(\"pets\")\n}}\n{}",
+                people_view("ids", sql, false)
+            ))
+            .unwrap()
+        };
+        let sql = "SELECT id FROM people";
+        let source = schema(sql, "");
+        let deps = view_dependencies(&[("ids", "people", Some("id"))]);
+        let needed = |target: &Schema, deps: Option<&[ViewDependency]>| {
+            let requests = canonical_requests(&source, target);
+            let changes = table_changes(&source, target);
+            canonical_comparison_needed(&source, &requests, &changes, deps)
+        };
+        assert!(!needed(&schema(sql, ""), Some(&deps)));
+        assert!(!needed(
+            &schema(" SELECT  id FROM people ", ""),
+            Some(&deps)
+        ));
+        assert!(needed(
+            &schema("SELECT id FROM people WHERE id > 1", ""),
+            Some(&deps)
+        ));
+        // A column added to a table no view reads; to one a view reads.
+        let pets = schema(sql, "  name String?\n");
+        assert!(!needed(&pets, Some(&deps)));
+        assert!(needed(&pets, None), "dependencies not known");
+        let reads_pets = view_dependencies(&[("ids", "pets", Some("id"))]);
+        assert!(needed(&pets, Some(&reads_pets)));
+        // A new view.
+        let none = prax_schema::parse_schema(
+            "model Person {\n  id Int @id\n  @@map(\"people\")\n}\n\
+             model Pet {\n  id Int @id\n  @@map(\"pets\")\n}\n",
+        )
+        .unwrap();
+        let requests = canonical_requests(&none, &source);
+        assert!(canonical_comparison_needed(
+            &none,
+            &requests,
+            &[],
+            Some(&[])
+        ));
+        // A default request.
+        let default = CanonicalRequest {
+            kind: CanonicalKind::Default {
+                table: "people".into(),
+                column: "id".into(),
+                sql_type: "INTEGER".into(),
+            },
+            expression: "1".into(),
+        };
+        assert!(canonical_comparison_needed(
+            &source,
+            &[default],
+            &[],
+            Some(&deps)
+        ));
+        assert!(!canonical_comparison_needed(&source, &[], &[], Some(&deps)));
     }
 
     /// The columns a migration adds to existing tables, by table, with
