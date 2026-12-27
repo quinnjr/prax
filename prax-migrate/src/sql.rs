@@ -455,6 +455,15 @@ fn sql_tokens(sql: &str) -> Vec<SqlToken> {
     tokens
 }
 
+/// Whether `sql` has a `*` (outside string literals and comments): a
+/// `SELECT *` or `t.*` (or a `count(*)`, a multiplication) whose columns
+/// may follow its tables'.
+pub(crate) fn sql_has_star(sql: &str) -> bool {
+    sql_tokens(sql)
+        .iter()
+        .any(|t| matches!(t, SqlToken::Punct('*')))
+}
+
 /// Whether `sql` reads relation `name`: names it where a relation is read,
 /// after `FROM`, `JOIN` or a comma of a `FROM` list (in a subquery too),
 /// quoted (`"a_view"`, exact) or bare (`a_view`, folded to lower case, as

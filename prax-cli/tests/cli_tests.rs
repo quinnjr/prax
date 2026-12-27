@@ -7577,6 +7577,132 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A column added to a table leaves alone the views (and materialized
+    /// views) that read the table by column name: their columns do not
+    /// change, so the migration only adds the column, and each keeps its
+    /// oid.
+    #[tokio::test]
+    async fn adding_a_column_leaves_views_naming_their_columns_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |nick: &str| {
+            format!(
+                "model Person {{\n  id Int @id @auto\n  age Int\n{nick}\n  @@map(\"people\")\n}}\n\n\
+                 view Adults {{\n  id Int @unique\n  age Int\n\n  @@map(\"adults\")\n  \
+                 @@sql(\"SELECT id, age FROM people WHERE age >= 18\")\n}}\n\n\
+                 view Stats {{\n  age Int @unique\n  n Int\n\n  @@map(\"stats\")\n  \
+                 @@materialized\n  \
+                 @@sql(\"SELECT age, count(*)::int AS n FROM people GROUP BY age\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        dev_ok(&p, "init", false);
+        dev_no_op(&p);
+        let oids = (view_oid(&p, "adults").await, view_oid(&p, "stats").await);
+
+        p.schema_file(&schema("  nick String?"));
+        dev_ok(&p, "nick", false);
+        let up = latest_up(&p);
+        assert!(up.contains("ADD COLUMN \"nick\""), "{up}");
+        assert!(
+            !up.contains("\"adults\"") && !up.contains("\"stats\"") && !up.contains("VIEW"),
+            "only the column is added: {up}"
+        );
+        assert_eq!(
+            (view_oid(&p, "adults").await, view_oid(&p, "stats").await),
+            oids
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// `SELECT *` views reading `SELECT *` views (view over view, view over
+    /// materialized view) all pick up a column added to the table under
+    /// them, and lose it again on rollback.
+    #[tokio::test]
+    async fn select_star_view_chains_pick_up_a_column_added_to_their_table() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |nick: &str| {
+            let view = |name: &str, extra: &str, from: &str| {
+                format!(
+                    "view V{name} {{\n  id Int @unique\n  age Int\n{nick}\n  @@map(\"{name}\")\n\
+                     {extra}  @@sql(\"SELECT * FROM {from}\")\n}}\n\n"
+                )
+            };
+            format!(
+                "model Person {{\n  id Int @id @auto\n  age Int\n{nick}\n  @@map(\"people\")\n}}\n\n\
+                 {}{}{}{}",
+                view("adults", "", "people"),
+                view("top", "", "adults"),
+                view("everyone", "  @@materialized\n", "people"),
+                view("fromall", "", "everyone"),
+            )
+        };
+        let names = ["adults", "top", "everyone", "fromall"];
+        p.schema_file(&schema(""));
+        dev_ok(&p, "init", false);
+        dev_no_op(&p);
+        let mut old = Vec::new();
+        for name in names {
+            old.push(view_columns(&p, name).await);
+        }
+        assert!(old.iter().all(|c| c == &["id", "age"]), "{old:?}");
+
+        p.schema_file(&schema("  nick String?"));
+        dev_ok(&p, "nick", false);
+        for name in names {
+            assert_eq!(
+                view_columns(&p, name).await,
+                ["id", "age", "nick"],
+                "{name}"
+            );
+        }
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        for name in names {
+            assert_eq!(view_columns(&p, name).await, ["id", "age"], "{name}");
+        }
+        p.prax(&["migrate", "deploy"]).assert().success();
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A `SELECT *` view naming its table's schema (not found through the
+    /// search path) picks up a column added to the table and declared on
+    /// the view: the field is not refused, the view is recreated after the
+    /// column is added, and then there is nothing to do.
+    #[tokio::test]
+    async fn a_schema_qualified_select_star_view_picks_up_a_new_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |nick: &str| {
+            format!(
+                "model Person {{\n  id Int @id @auto\n  age Int\n{nick}\n  @@map(\"people\")\n}}\n\n\
+                 view Adults {{\n  id Int @unique\n  age Int\n{nick}\n  @@map(\"adults\")\n  \
+                 @@sql(\"SELECT * FROM {}.people\")\n}}\n",
+                p.schema
+            )
+        };
+        p.schema_file(&schema(""));
+        dev_ok(&p, "init", false);
+        dev_no_op(&p);
+        p.schema_file(&schema("  nick String?"));
+        let out = p
+            .prax(&["migrate", "dev", "--name", "nick", "--skip-seed"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(view_columns(&p, "adults").await, ["id", "age", "nick"]);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// Removing an enum value recreates the type: a declared view using it
     /// (its column's type, or a value in its SQL), materialized or not, is
     /// dropped before and recreated after (PostgreSQL refused the change
