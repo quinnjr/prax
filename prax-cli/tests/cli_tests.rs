@@ -7703,6 +7703,159 @@ model Thing {
         p.teardown().await;
     }
 
+    /// Dropping a column a declared `SELECT *` view reads, the view no
+    /// longer declaring it: held back (with the view) without
+    /// `--allow-destructive`; with it, the view is dropped before the
+    /// column and created again after (with its privileges), without the
+    /// column, and no warning says it produces the column. The drop is
+    /// irreversible: rollback refuses it and changes nothing.
+    #[tokio::test]
+    async fn dropping_a_column_a_select_star_view_reads() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let roles = Roles::create(&url, 1).await;
+        let schema = |age: &str| {
+            format!(
+                "model Person {{\n  id Int @id @auto\n{age}\n  @@map(\"people\")\n}}\n\n\
+                 view Adults {{\n  id Int @unique\n{age}\n  @@map(\"adults\")\n  \
+                 @@sql(\"SELECT * FROM people\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema("  age Int"));
+        dev_ok(&p, "init", false);
+        let s = &p.schema;
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "REVOKE ALL ON \"{s}\".adults FROM PUBLIC;
+             GRANT SELECT ON \"{s}\".adults TO \"{}\";",
+            roles.names[0]
+        ))
+        .await
+        .unwrap();
+        // Its privileges and owner (`view_state` reads column `age`).
+        let state = view_acl(&c, s, "adults").await;
+        assert!(state.contains(&roles.names[0]), "{state}");
+        let oid = view_oid(&p, "adults").await;
+
+        p.schema_file(&schema(""));
+        let held = p
+            .prax(&["migrate", "dev", "--name", "drop", "--skip-seed"])
+            .output()
+            .unwrap();
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&held.stdout),
+            String::from_utf8_lossy(&held.stderr)
+        );
+        assert!(!held.status.success(), "{all}");
+        assert!(
+            all.contains("Drop column \"age\" from table \"people\"")
+                && all.contains("Recreate view \"adults\" (only changes held back reach it)"),
+            "{all}"
+        );
+        assert!(!all.contains("which the schema drops"), "{all}");
+        assert_eq!(column_type(&p, "people", "age").await, "integer");
+        assert_eq!(view_oid(&p, "adults").await, oid);
+
+        let out = p
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "drop",
+                "--skip-seed",
+                "--allow-destructive",
+            ])
+            .output()
+            .unwrap();
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{all}");
+        assert!(!all.contains("produces column \"age\""), "{all}");
+        let up = latest_up(&p);
+        assert!(!up.contains("produces column"), "{up}");
+        let at = |needle: &str| up.find(needle).unwrap_or_else(|| panic!("{needle}: {up}"));
+        let drop_age = "\nALTER TABLE \"people\" DROP COLUMN IF EXISTS \"age\";";
+        assert!(at("DROP VIEW IF EXISTS \"adults\"") < at(drop_age), "{up}");
+        assert!(at(drop_age) < at("VIEW \"adults\" AS"), "{up}");
+        assert_eq!(view_columns(&p, "adults").await, ["id"]);
+        assert_eq!(view_acl(&c, s, "adults").await, state);
+        dev_no_op(&p);
+
+        // The column's data is gone: the migration has no down, and
+        // rollback refuses it, changing nothing.
+        assert!(!p.migration_dirs().last().unwrap().join("down.sql").exists());
+        let rollback = p.prax(&["migrate", "rollback"]).output().unwrap();
+        assert!(
+            !rollback.status.success(),
+            "{}",
+            String::from_utf8_lossy(&rollback.stdout)
+        );
+        assert_eq!(view_columns(&p, "adults").await, ["id"]);
+        assert_eq!(view_acl(&c, s, "adults").await, state);
+        dev_no_op(&p);
+        drop(c);
+        p.teardown().await;
+        drop(roles);
+    }
+
+    /// The privileges and owner of relation `name` of `schema`.
+    async fn view_acl(client: &tokio_postgres::Client, schema: &str, name: &str) -> String {
+        client
+            .query_one(
+                "SELECT coalesce(c.relacl::text, '') || ' ' || pg_get_userbyid(c.relowner)::text \
+                 FROM pg_class c WHERE c.oid = format('%I.%I', $1::text, $2::text)::regclass",
+                &[&schema, &name],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    /// A `SELECT *` view whose SQL changes in the migration that drops a
+    /// column it read (and no longer declares) is recreated without it:
+    /// no warning says it produces that column.
+    #[tokio::test]
+    async fn a_changed_select_star_view_does_not_warn_of_a_dropped_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |age: &str, filter: &str| {
+            format!(
+                "model Person {{\n  id Int @id @auto\n{age}\n  @@map(\"people\")\n}}\n\n\
+                 view Adults {{\n  id Int @unique\n{age}\n  @@map(\"adults\")\n  \
+                 @@sql(\"SELECT * FROM people{filter}\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema("  age Int", ""));
+        dev_ok(&p, "init", false);
+        p.schema_file(&schema("", " WHERE id > 0"));
+        let out = p
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "drop",
+                "--skip-seed",
+                "--allow-destructive",
+            ])
+            .output()
+            .unwrap();
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{all}");
+        assert!(!all.contains("produces column"), "{all}");
+        assert!(!latest_up(&p).contains("produces column"));
+        assert_eq!(view_columns(&p, "adults").await, ["id"]);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// Removing an enum value recreates the type: a declared view using it
     /// (its column's type, or a value in its SQL), materialized or not, is
     /// dropped before and recreated after (PostgreSQL refused the change

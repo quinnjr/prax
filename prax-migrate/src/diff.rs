@@ -2522,7 +2522,9 @@ impl SchemaDiffer {
     /// A declared field the view does not produce is an error naming the
     /// view and the field (the generated client would fail reading it); a
     /// column it produces that no field declares is a warning, for a view
-    /// this migration creates or recreates. A view
+    /// this migration creates or recreates (but a column of that name it
+    /// drops from a table the view reads: the view no longer has it once
+    /// the column is dropped). A view
     /// reading another view this migration creates or recreates is not
     /// checked (that one's columns may change with it), nor one whose
     /// columns are not known (offline, or a `*` reading a changed table by
@@ -2599,8 +2601,21 @@ impl SchemaDiffer {
             if !changed.contains(name) {
                 continue;
             }
+            // A column the migration drops from a table the view reads
+            // (columns dropped are not simulated: the drop may be held
+            // back).
+            let dropped = |column: &str| {
+                result.alter_models.iter().any(|alter| {
+                    alter.drop_fields.iter().any(|c| c == column)
+                        && (crate::sql::sql_references(sql, &alter.table_name)
+                            || self.view_dependencies.as_ref().is_some_and(|deps| {
+                                deps.iter()
+                                    .any(|d| d.view == name && d.relation == alter.table_name)
+                            }))
+                })
+            };
             for column in &produced {
-                if !declared.iter().any(|(_, c)| c == column) {
+                if !declared.iter().any(|(_, c)| c == column) && !dropped(column) {
                     result.warnings.push(format!(
                         "view \"{name}\" produces column \"{column}\", which the schema does not \
                          declare (the generated client does not read it)"
@@ -2750,7 +2765,12 @@ impl SchemaDiffer {
     /// view reading one of those or a view altered or dropped, directly or
     /// not. A view the target does not declare is already dropped. One it
     /// declares with the SQL the database has, reading a column or table
-    /// the target drops, cannot be recreated: an error naming both.
+    /// the target drops, cannot be recreated: an error naming both. But a
+    /// `SELECT *` view reading columns the target drops, its SQL not
+    /// naming them nor its fields declaring them (the `*` expanded to
+    /// them), is recreated without them: dropped before the columns and
+    /// created again after (`migrate dev` holds it back with the drop,
+    /// without `--allow-destructive`).
     fn recreate_reached_views(
         &self,
         result: &mut SchemaDiff,
@@ -2764,6 +2784,10 @@ impl SchemaDiffer {
         // changes reaching it.
         let mut reached: BTreeMap<&str, Option<String>> = BTreeMap::new();
         let mut reaches: BTreeMap<&str, Vec<ViewReach>> = BTreeMap::new();
+        // The columns each view reads that the target drops, and the views
+        // reading a table it drops.
+        let mut dropped_columns: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut reads_dropped_table: HashSet<&str> = HashSet::new();
         for dep in dependencies {
             // What it reads that the target drops, and the columns it
             // reads that change: the one it reads (`column`), or, reading
@@ -2788,6 +2812,7 @@ impl SchemaDiffer {
                 .collect();
             if result.drop_models.contains(&dep.relation) {
                 dropped = Some(format!("table \"{}\"", dep.relation));
+                reads_dropped_table.insert(dep.view.as_str());
             } else if let Some(alter) = result
                 .alter_models
                 .iter()
@@ -2802,6 +2827,10 @@ impl SchemaDiffer {
                     Some(column) if alter.drop_fields.iter().any(|c| c == column) => {
                         dropped =
                             Some(format!("column \"{column}\" of table \"{}\"", dep.relation));
+                        dropped_columns
+                            .entry(dep.view.as_str())
+                            .or_default()
+                            .push(column);
                         columns.push(column);
                     }
                     Some(column) => columns.extend(retyped.filter(|c| *c == column)),
@@ -2868,7 +2897,21 @@ impl SchemaDiffer {
             let Some(view) = target_views.get(name) else {
                 continue;
             };
-            if let Some(dropped) = dropped {
+            // Only a `*` reads the columns dropped: recreated without them.
+            let star_only = !reads_dropped_table.contains(name)
+                && view.resolved_sql(target).is_some_and(|sql| {
+                    crate::sql::sql_has_star(sql)
+                        && dropped_columns.get(name).is_some_and(|columns| {
+                            columns.iter().all(|column| {
+                                !crate::sql::sql_names(sql, column)
+                                    && !view
+                                        .fields
+                                        .values()
+                                        .any(|f| field_column_name(f) == *column)
+                            })
+                        })
+                });
+            if let Some(dropped) = dropped.filter(|_| !star_only) {
                 return Err(MigrationError::InvalidMigration(format!(
                     "view \"{name}\" reads {dropped}, which the schema drops; change the \
                      view's SQL (`@@sql`) so it no longer reads it, or remove the view"
@@ -7886,6 +7929,114 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("declares field \"nick\""), "{err}");
+    }
+
+    /// A column the migration drops from a table a recreated view reads is
+    /// not reported as a column the view produces that the schema does
+    /// not declare (the copy the view's columns are read over keeps it).
+    #[test]
+    fn test_a_dropped_column_is_not_reported_as_produced() {
+        let schema = |age: &str, sql: &str| {
+            prax_schema::parse_schema(&format!(
+                "model Person {{\n  id Int @id\n{age}  @@map(\"people\")\n}}\n\
+                 view adults {{\n  id Int @unique\n{age}  @@map(\"adults\")\n  \
+                 @@sql(\"{sql}\")\n}}\n"
+            ))
+            .unwrap()
+        };
+        let old = "SELECT * FROM people";
+        let new = "SELECT * FROM people WHERE id > 0";
+        let diff = SchemaDiffer::new(schema("", new))
+            .with_source(schema("  age Int\n", old))
+            .with_view_definitions(vec![ViewDefinition {
+                view: "adults".to_string(),
+                viewdef: " SELECT id,\n    age\n   FROM app.people;".to_string(),
+            }])
+            .with_canonical_forms(view_forms(&[(
+                "adults",
+                new,
+                " other;",
+                &["id", "age"],
+                false,
+            )]))
+            .diff()
+            .unwrap();
+        assert_eq!(diff.alter_views.len(), 1);
+        assert_eq!(diff.alter_models[0].drop_fields, ["age"]);
+        assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+        // A column it produces that is not dropped is still reported.
+        let kept = SchemaDiffer::new(schema("", new))
+            .with_source(schema("  age Int\n", old))
+            .with_view_definitions(vec![ViewDefinition {
+                view: "adults".to_string(),
+                viewdef: " SELECT id\n   FROM app.people;".to_string(),
+            }])
+            .with_canonical_forms(view_forms(&[(
+                "adults",
+                new,
+                " other;",
+                &["id", "age", "nick"],
+                false,
+            )]))
+            .diff()
+            .unwrap();
+        assert_eq!(
+            kept.warnings,
+            [
+                "view \"adults\" produces column \"nick\", which the schema does not declare \
+              (the generated client does not read it)"
+            ]
+        );
+    }
+
+    /// A declared `SELECT *` view reading a column the schema drops, its
+    /// SQL not naming it and its fields not declaring it, is recreated
+    /// (reached by the drop: held back with it without
+    /// `--allow-destructive`); one whose SQL names the column, or whose
+    /// fields still declare it, or reading a table dropped, is refused.
+    #[test]
+    fn test_a_select_star_view_follows_a_dropped_column() {
+        let schema = |age: &str, fields: &str, sql: &str| {
+            prax_schema::parse_schema(&format!(
+                "model Person {{\n  id Int @id\n{age}  @@map(\"people\")\n}}\n\
+                 view adults {{\n  id Int @unique\n{fields}  @@map(\"adults\")\n  \
+                 @@sql(\"{sql}\")\n}}\n"
+            ))
+            .unwrap()
+        };
+        let differ = |sql: &str, fields: &str| {
+            SchemaDiffer::new(schema("", fields, sql))
+                .with_source(schema("  age Int\n", "  age Int\n", sql))
+                .with_view_dependencies(view_dependencies(&[
+                    ("adults", "people", Some("id")),
+                    ("adults", "people", Some("age")),
+                ]))
+                .diff()
+        };
+        let diff = differ("SELECT * FROM people", "").unwrap();
+        assert_eq!(diff.alter_views.len(), 1);
+        assert_eq!(
+            diff.alter_views[0].reached_by,
+            [ViewReach::Column {
+                table: "people".to_string(),
+                column: "age".to_string(),
+            }]
+        );
+        assert_eq!(diff.alter_models[0].drop_fields, ["age"]);
+        for (sql, fields) in [
+            ("SELECT *, age + 1 AS next FROM people", ""),
+            ("SELECT id, age FROM people", ""),
+            ("SELECT * FROM people", "  age Int\n"),
+        ] {
+            let err = differ(sql, fields).unwrap_err().to_string();
+            assert!(
+                err.contains(
+                    "view \"adults\" reads column \"age\" of table \"people\", which the \
+                     schema drops"
+                ),
+                "{sql}: {err}"
+            );
+        }
     }
 
     /// The columns a migration adds to existing tables, by table, with

@@ -455,6 +455,16 @@ fn sql_tokens(sql: &str) -> Vec<SqlToken> {
     tokens
 }
 
+/// Whether `sql` names `word` as an identifier anywhere (a bare one
+/// folded to lower case, a quoted one exact; string literals and comments
+/// skipped): a column named by the SQL, as opposed to one a `*` expands
+/// to.
+pub(crate) fn sql_names(sql: &str, word: &str) -> bool {
+    sql_tokens(sql)
+        .iter()
+        .any(|t| matches!(t, SqlToken::Word { text, .. } if text == word))
+}
+
 /// Whether `sql` has a `*` (outside string literals and comments): a
 /// `SELECT *` or `t.*` (or a `count(*)`, a multiplication) whose columns
 /// may follow its tables'.
