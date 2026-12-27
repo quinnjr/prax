@@ -1,3 +1,11 @@
 allowBuilds:
   esbuild: false
   sharp: false
+
+# svgo 4.1 (through astro) still asks for css-select 6 and css-what 7, whose
+# selector parsing has open advisories fixed only in css-what 8.1 and domutils
+# 4.1. css-select 7 keeps the functions svgo calls. Drop these once svgo asks
+# for css-select 7 itself.
+overrides:
+  css-select@<7.0.0: ^7.0.0
+  css-what@<8.1.0: ^8.1.0
