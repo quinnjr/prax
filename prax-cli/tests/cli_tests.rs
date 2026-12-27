@@ -7537,6 +7537,64 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The migration directories written so far (none when the directory
+    /// is not there).
+    fn migrations_written(p: &Project) -> usize {
+        if p.dir.path().join("prax/migrations").is_dir() {
+            p.migration_dirs().len()
+        } else {
+            0
+        }
+    }
+
+    /// The field check runs for a view created with its tables (the first
+    /// `dev`): a declared field the view's SQL does not produce is refused
+    /// (exit 5, by `dev` and `diff`) before anything is written, whether the view names its
+    /// columns or reads `*`; declared as the SQL produces them, it is
+    /// applied.
+    #[tokio::test]
+    async fn a_new_view_over_new_tables_has_its_fields_checked() {
+        let Some(url) = e2e_url() else { return };
+        for sql in ["SELECT id, age FROM people", "SELECT * FROM people"] {
+            let p = Project::with_search_path(&url);
+            let view = |extra: &str| {
+                format!(
+                    "view Adults {{\n  id Int @unique\n  age Int\n{extra}\n  @@map(\"adults\")\n  \
+                     @@sql(\"{sql}\")\n}}\n"
+                )
+            };
+            p.schema_file(&people_schema("Int", "", &view("  nick String?")));
+            let out = p
+                .prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(5), "{sql}: {stderr}");
+            assert!(
+                stderr.contains(
+                    "view \"adults\" declares field \"nick\", which its SQL does not produce \
+                     (it produces id, age)"
+                ),
+                "{sql}: {stderr}"
+            );
+            assert_eq!(migrations_written(&p), 0, "{sql}");
+            assert!(!p.table_exists("people").await, "{sql}");
+            let out = p.prax(&["migrate", "diff"]).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(5), "{sql}: {stderr}");
+            assert!(
+                stderr.contains("declares field \"nick\""),
+                "{sql}: {stderr}"
+            );
+
+            p.schema_file(&people_schema("Int", "", &view("")));
+            dev_ok(&p, "init", false);
+            assert_eq!(view_columns(&p, "adults").await, ["id", "age"], "{sql}");
+            dev_no_op(&p);
+            p.teardown().await;
+        }
+    }
+
     /// A view naming its table's schema whose `*` is not in its select
     /// list (`count(*)`) does not follow its table's columns: a column
     /// added to the table leaves it alone (it keeps its oid).

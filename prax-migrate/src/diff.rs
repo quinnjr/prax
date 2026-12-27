@@ -2527,8 +2527,11 @@ impl SchemaDiffer {
     /// the column is dropped). A view
     /// reading another view this migration creates or recreates is not
     /// checked (that one's columns may change with it), nor one whose
-    /// columns are not known (offline, or a `*` reading a changed table by
-    /// a schema-qualified name).
+    /// columns are not known (offline, without `TEMP`, a `*` reading a
+    /// changed table by a schema-qualified name, or a view reading a table
+    /// this migration creates by a schema-qualified name). A view over
+    /// tables this migration creates is checked: it is rendered over
+    /// temporary tables with their columns ([`TableChange::created`]).
     fn check_view_columns(
         &self,
         result: &mut SchemaDiff,
@@ -5793,9 +5796,7 @@ pub(crate) fn table_changes(source: &Schema, target: &Schema) -> Vec<TableChange
     targets.sort_by_key(|m| m.table_name());
     let mut changes = Vec::new();
     for target_model in targets {
-        let Some(source_model) = source_models.get(target_model.table_name()) else {
-            continue;
-        };
+        let source_model = source_models.get(target_model.table_name());
         let columns = |model: &Model| -> Vec<String> {
             model
                 .fields
@@ -5804,7 +5805,7 @@ pub(crate) fn table_changes(source: &Schema, target: &Schema) -> Vec<TableChange
                 .map(|f| field_column_name(f).to_string())
                 .collect()
         };
-        let source_columns = columns(source_model);
+        let source_columns = source_model.map(|m| columns(m)).unwrap_or_default();
         let add: Vec<(String, String)> = target_model
             .fields
             .values()
@@ -5822,6 +5823,7 @@ pub(crate) fn table_changes(source: &Schema, target: &Schema) -> Vec<TableChange
             changes.push(TableChange {
                 table: target_model.table_name().to_string(),
                 add,
+                created: source_model.is_none(),
             });
         }
     }
@@ -8141,7 +8143,8 @@ mod tests {
 
     /// The columns a migration adds to existing tables, by table, with
     /// their SQL types (an enum's quoted name; a type prax cannot create
-    /// as `text`); new tables and dropped columns are not listed.
+    /// as `text`), and the tables it creates, with all their columns;
+    /// dropped columns are not listed.
     #[test]
     fn test_table_changes_list_the_added_columns() {
         let source = prax_schema::parse_schema(
@@ -8159,13 +8162,21 @@ mod tests {
         .unwrap();
         assert_eq!(
             table_changes(&source, &target),
-            [TableChange {
-                table: "people".to_string(),
-                add: vec![
-                    ("nick_name".to_string(), "TEXT".to_string()),
-                    ("role".to_string(), "\"role\"".to_string()),
-                ],
-            }]
+            [
+                TableChange {
+                    table: "Toy".to_string(),
+                    add: vec![("id".to_string(), "INTEGER".to_string())],
+                    created: true,
+                },
+                TableChange {
+                    table: "people".to_string(),
+                    add: vec![
+                        ("nick_name".to_string(), "TEXT".to_string()),
+                        ("role".to_string(), "\"role\"".to_string()),
+                    ],
+                    created: false,
+                },
+            ]
         );
         assert!(table_changes(&source, &source).is_empty());
     }

@@ -121,24 +121,30 @@ pub struct CanonicalForms {
     unknown_columns: HashSet<Key>,
 }
 
-/// The columns a migration adds to an existing table, as
-/// [`table_changes`] lists them: [`canonicalization_sql_with`] renders the
-/// schema's views against the table so changed (a temporary copy of it),
-/// so a view reads the columns the migration adds. (Columns it drops are
-/// not dropped from the copy: a drop may be held back, and a view reading
-/// a dropped column is refused or recreated on what the database records
-/// it reading.)
+/// The columns a migration adds to an existing table, or a table it
+/// creates, as [`table_changes`] lists them: [`canonicalization_sql_with`]
+/// renders the schema's views against the table so changed (a temporary
+/// copy of it; of a table created, a temporary table with its columns), so
+/// a view reads the columns the migration adds, and a view over a table
+/// the migration creates is rendered too. (Columns it drops are not
+/// dropped from the copy: a drop may be held back, and a view reading a
+/// dropped column is refused or recreated on what the database records it
+/// reading.)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TableChange {
     /// The table's database name.
     pub table: String,
-    /// The columns added: `(name, SQL type)`, in the schema's order.
+    /// The columns added: `(name, SQL type)`, in the schema's order (all
+    /// of them, for a table created).
     pub add: Vec<(String, String)>,
+    /// Whether the migration creates the table (the database does not
+    /// have it).
+    pub created: bool,
 }
 
 /// The columns `target` adds to the tables `source` (the introspected
-/// database) has, by table (tables without any left out), for
-/// [`canonicalization_sql_with`].
+/// database) has, by table (tables without any left out), and the tables
+/// it creates, with all their columns, for [`canonicalization_sql_with`].
 pub fn table_changes(source: &Schema, target: &Schema) -> Vec<TableChange> {
     crate::diff::table_changes(source, target)
 }
@@ -364,7 +370,8 @@ pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> S
 /// `changes` changes: after every request is rendered (each view's
 /// definition and columns over the tables as they are), each changed
 /// table is copied (`CREATE TEMP TABLE t (LIKE db_schema.t)`, a temporary
-/// table found before it by an unqualified name) and its added columns
+/// table found before it by an unqualified name; for a table the
+/// migration creates, `CREATE TEMP TABLE t ()`) and its added columns
 /// added to the copy (as `text` when their type does not exist yet); then
 /// each view is rendered again, for its columns over the copies (they
 /// replace the first ones) and whether it still reads one of the changed
@@ -553,15 +560,17 @@ fn table_copies(db_schema: &str, changes: &[TableChange]) -> String {
         let copy = format!("pg_temp.{}", quote_ident(&change.table));
         let execute =
             |statement: &str| format!("EXECUTE {};", dollar_quote(statement, "prax_canon_expr"));
-        let mut body = format!(
-            "BEGIN\n  {}\n",
-            execute(&format!(
+        let create = if change.created {
+            format!("CREATE TEMP TABLE {} ()", quote_ident(&change.table))
+        } else {
+            format!(
                 "CREATE TEMP TABLE {} (LIKE {}.{})",
                 quote_ident(&change.table),
                 quote_ident(db_schema),
                 quote_ident(&change.table)
-            ))
-        );
+            )
+        };
+        let mut body = format!("BEGIN\n  {}\n", execute(&create));
         for (column, sql_type) in &change.add {
             let add = |ty: &str| {
                 execute(&format!(
@@ -886,6 +895,38 @@ mod tests {
     /// cannot be made is left out, but a timeout fails the batch), and each
     /// view rendered again: its columns, and whether it still reads a
     /// changed table itself (a schema-qualified name).
+    /// A table the migration creates is not copied (there is nothing
+    /// to copy): its copy is created empty, with all its columns added, so
+    /// a view over it is rendered (its fields checked) too.
+    #[test]
+    fn views_read_a_table_the_migration_creates() {
+        let view = CanonicalRequest {
+            kind: CanonicalKind::View {
+                view: "adults".into(),
+            },
+            expression: "SELECT id, age FROM people".into(),
+        };
+        let changes = [TableChange {
+            table: "people".into(),
+            add: vec![
+                ("id".into(), "INTEGER".into()),
+                ("age".into(), "INTEGER".into()),
+            ],
+            created: true,
+        }];
+        let sql = canonicalization_sql_with("app", &[view], &changes);
+        assert!(!sql.contains("LIKE"), "{sql}");
+        let copy = sql
+            .find("EXECUTE $prax_canon_expr_0$CREATE TEMP TABLE \"people\" ()$prax_canon_expr_0$;")
+            .unwrap_or_else(|| panic!("{sql}"));
+        let id = sql.find("ADD COLUMN \"id\" INTEGER").unwrap();
+        let age = sql.find("ADD COLUMN \"age\" INTEGER").unwrap();
+        let again = sql
+            .find("CREATE TEMP VIEW _prax_canon_0_changed AS SELECT id, age FROM people")
+            .unwrap();
+        assert!(copy < id && id < age && age < again, "{sql}");
+    }
+
     #[test]
     fn views_read_the_tables_as_the_migration_leaves_them() {
         let view = CanonicalRequest {
@@ -900,6 +941,7 @@ mod tests {
                 ("nick".into(), "TEXT".into()),
                 ("role".into(), "\"role\"".into()),
             ],
+            created: false,
         }];
         let sql = canonicalization_sql_with(
             "app",
