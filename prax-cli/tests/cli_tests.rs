@@ -7355,6 +7355,595 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The columns of view `name` in the project schema, in order.
+    async fn view_columns(p: &Project, name: &str) -> Vec<String> {
+        p.client()
+            .await
+            .query(
+                "SELECT a.attname::text FROM pg_attribute a \
+                 WHERE a.attrelid = format('%I.%I', $1::text, $2::text)::regclass \
+                    AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+                &[&p.schema, &name],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.get(0))
+            .collect()
+    }
+
+    /// PostgreSQL expands a `SELECT *` view's `*` when the view is
+    /// created, so a column added later is not in it until it is created
+    /// again: adding `nick` to the table and to a `SELECT *` view (and
+    /// materialized view) recreates them after the column is added, with
+    /// it; then there is nothing to do. The down drops the column and the
+    /// views have their previous columns again.
+    #[tokio::test]
+    async fn a_select_star_view_picks_up_a_column_added_to_its_table() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |nick: &str| {
+            format!(
+                "model Person {{\n  id Int @id @auto\n  age Int\n{nick}\n  @@map(\"people\")\n}}\n\n\
+                 view Adults {{\n  id Int @unique\n  age Int\n{nick}\n  @@map(\"adults\")\n  \
+                 @@sql(\"SELECT * FROM people\")\n}}\n\n\
+                 view Everyone {{\n  id Int @unique\n  age Int\n{nick}\n  @@map(\"everyone\")\n  \
+                 @@materialized\n  @@sql(\"SELECT * FROM people\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        dev_ok(&p, "init", false);
+        dev_no_op(&p);
+        let old = vec!["id".to_string(), "age".to_string()];
+        assert_eq!(view_columns(&p, "adults").await, old);
+        let roles = Roles::create(&url, 1).await;
+        let s = &p.schema;
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "REVOKE ALL ON \"{s}\".adults, \"{s}\".everyone FROM PUBLIC;
+             GRANT SELECT ON \"{s}\".adults, \"{s}\".everyone TO \"{}\";",
+            roles.names[0]
+        ))
+        .await
+        .unwrap();
+        let state = (
+            view_state(&c, s, "adults").await,
+            view_state(&c, s, "everyone").await,
+        );
+
+        p.schema_file(&schema("  nick String?"));
+        dev_ok(&p, "nick", false);
+        assert_eq!(
+            (
+                view_state(&c, s, "adults").await,
+                view_state(&c, s, "everyone").await,
+            ),
+            state
+        );
+        let up = latest_up(&p);
+        let at = |needle: &str| up.find(needle).unwrap_or_else(|| panic!("{needle}: {up}"));
+        assert!(at("ADD COLUMN \"nick\"") < at("VIEW \"adults\" AS"), "{up}");
+        assert!(at("ADD COLUMN \"nick\"") < at("MATERIALIZED VIEW \"everyone\" AS"));
+        let new = vec!["id".to_string(), "age".to_string(), "nick".to_string()];
+        assert_eq!(view_columns(&p, "adults").await, new);
+        assert_eq!(view_columns(&p, "everyone").await, new);
+        dev_no_op(&p);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(view_columns(&p, "adults").await, old);
+        assert_eq!(view_columns(&p, "everyone").await, old);
+        assert_eq!(view_state(&c, s, "adults").await, state.0);
+        p.prax(&["migrate", "deploy"]).assert().success();
+        assert_eq!(view_columns(&p, "adults").await, new);
+        dev_no_op(&p);
+        drop(c);
+        p.teardown().await;
+        drop(roles);
+    }
+
+    /// A column added to a table later (by another migration) is picked
+    /// up by its `SELECT *` view at the next `dev`, which compares
+    /// PostgreSQL's form of the view's SQL with its definition.
+    #[tokio::test]
+    async fn a_select_star_view_behind_its_table_is_recreated() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let view = "view Adults {\n  id Int @unique\n  age Int\n\n  @@map(\"adults\")\n  \
+                    @@sql(\"SELECT * FROM people\")\n}\n";
+        p.schema_file(&people_schema("Int", "", view));
+        dev_ok(&p, "init", false);
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "ALTER TABLE \"{}\".people ADD COLUMN nick text",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        p.schema_file(&people_schema("Int", "  nick String?", view));
+        let out = p
+            .prax(&["migrate", "dev", "--name", "behind", "--skip-seed"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            all.contains(
+                "view \"adults\" produces column \"nick\", which the schema does not declare"
+            ),
+            "{all}"
+        );
+        assert!(latest_up(&p).contains("VIEW \"adults\" AS"));
+        assert_eq!(view_columns(&p, "adults").await, ["id", "age", "nick"]);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A declared view field its SQL does not produce is refused before
+    /// anything is written, naming the view and the field (the generated
+    /// client would fail reading it, 42703), whether or not the table
+    /// gains such a column.
+    #[tokio::test]
+    async fn a_view_field_its_sql_does_not_produce_is_refused() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let view = |extra: &str| {
+            format!(
+                "view Adults {{\n  id Int @unique\n  age Int\n{extra}\n  @@map(\"adults\")\n  \
+                 @@sql(\"SELECT id, age FROM people\")\n}}\n"
+            )
+        };
+        p.schema_file(&people_schema("Int", "", &view("")));
+        dev_ok(&p, "init", false);
+        let definition = view_definition(&p, "adults").await;
+        for table in ["", "  nick String?"] {
+            p.schema_file(&people_schema("Int", table, &view("  nick String?")));
+            let out = p
+                .prax(&["migrate", "dev", "--name", "nick", "--skip-seed"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!out.status.success(), "{stderr}");
+            assert!(
+                stderr.contains(
+                    "view \"adults\" declares field \"nick\", which its SQL does not produce \
+                     (it produces id, age)"
+                ),
+                "{stderr}"
+            );
+            assert_eq!(p.migration_dirs().len(), 1);
+            assert_eq!(view_definition(&p, "adults").await, definition);
+            let nick: i64 = p
+                .client()
+                .await
+                .query_one(
+                    "SELECT count(*) FROM information_schema.columns \
+                     WHERE table_schema = $1 AND table_name = 'people' AND column_name = 'nick'",
+                    &[&p.schema],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(nick, 0);
+        }
+        p.teardown().await;
+    }
+
+    /// The migration directories written so far (none when the directory
+    /// is not there).
+    fn migrations_written(p: &Project) -> usize {
+        if p.dir.path().join("prax/migrations").is_dir() {
+            p.migration_dirs().len()
+        } else {
+            0
+        }
+    }
+
+    /// The field check runs for a view created with its tables (the first
+    /// `dev`): a declared field the view's SQL does not produce is refused
+    /// (exit 5, by `dev` and `diff`) before anything is written, whether the view names its
+    /// columns or reads `*`; declared as the SQL produces them, it is
+    /// applied.
+    #[tokio::test]
+    async fn a_new_view_over_new_tables_has_its_fields_checked() {
+        let Some(url) = e2e_url() else { return };
+        for sql in ["SELECT id, age FROM people", "SELECT * FROM people"] {
+            let p = Project::with_search_path(&url);
+            let view = |extra: &str| {
+                format!(
+                    "view Adults {{\n  id Int @unique\n  age Int\n{extra}\n  @@map(\"adults\")\n  \
+                     @@sql(\"{sql}\")\n}}\n"
+                )
+            };
+            p.schema_file(&people_schema("Int", "", &view("  nick String?")));
+            let out = p
+                .prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(5), "{sql}: {stderr}");
+            assert!(
+                stderr.contains(
+                    "view \"adults\" declares field \"nick\", which its SQL does not produce \
+                     (it produces id, age)"
+                ),
+                "{sql}: {stderr}"
+            );
+            assert_eq!(migrations_written(&p), 0, "{sql}");
+            assert!(!p.table_exists("people").await, "{sql}");
+            let out = p.prax(&["migrate", "diff"]).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(5), "{sql}: {stderr}");
+            assert!(
+                stderr.contains("declares field \"nick\""),
+                "{sql}: {stderr}"
+            );
+
+            p.schema_file(&people_schema("Int", "", &view("")));
+            dev_ok(&p, "init", false);
+            assert_eq!(view_columns(&p, "adults").await, ["id", "age"], "{sql}");
+            dev_no_op(&p);
+            p.teardown().await;
+        }
+    }
+
+    /// A view naming its table's schema whose `*` is not in its select
+    /// list (`count(*)`) does not follow its table's columns: a column
+    /// added to the table leaves it alone (it keeps its oid).
+    #[tokio::test]
+    async fn a_schema_qualified_count_star_view_is_kept_for_a_new_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |nick: &str| {
+            format!(
+                "model Person {{\n  id Int @id @auto\n  age Int\n{nick}\n  @@map(\"people\")\n}}\n\n\
+                 view Counted {{\n  n Int @unique\n  m Int?\n\n  @@map(\"counted\")\n  \
+                 @@sql(\"SELECT count(*)::int AS n, max(age * 2) AS m FROM {}.people\")\n}}\n",
+                p.schema
+            )
+        };
+        p.schema_file(&schema(""));
+        dev_ok(&p, "init", false);
+        dev_no_op(&p);
+        let oid = view_oid(&p, "counted").await;
+
+        p.schema_file(&schema("  nick String?"));
+        dev_ok(&p, "nick", false);
+        let up = latest_up(&p);
+        assert!(up.contains("ADD COLUMN \"nick\""), "{up}");
+        assert!(!up.contains("VIEW"), "only the column is added: {up}");
+        assert_eq!(view_oid(&p, "counted").await, oid, "the view was recreated");
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A whole-row read counts for the relation whose row it is, not for
+    /// every relation the view reads: a view reading `row_to_json(a)`
+    /// joined with `b` is left alone when a column of `b` it does not read
+    /// is retyped, and recreated when a column of `a` is.
+    #[tokio::test]
+    async fn a_whole_row_read_reaches_only_its_relation() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |x: &str, score: &str| {
+            format!(
+                "model A {{\n  id Int @id @auto\n  x {x}\n\n  @@map(\"a\")\n}}\n\n\
+                 model B {{\n  id Int @id @auto\n  aId Int @map(\"a_id\")\n  score {score}\n\n  \
+                 @@map(\"b\")\n}}\n\n\
+                 view Joined {{\n  id Int @unique\n  j String\n\n  @@map(\"joined\")\n  \
+                 @@sql(\"SELECT a.id, row_to_json(a)::text AS j FROM a JOIN b ON b.a_id = a.id\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema("Int", "Int"));
+        dev_ok(&p, "init", false);
+        let oid = view_oid(&p, "joined").await;
+
+        p.schema_file(&schema("Int", "BigInt"));
+        dev_ok(&p, "score", false);
+        let up = latest_up(&p);
+        assert!(
+            up.contains("TYPE BIGINT") && !up.contains("\"joined\""),
+            "{up}"
+        );
+        assert_eq!(view_oid(&p, "joined").await, oid, "the view was recreated");
+        dev_no_op(&p);
+
+        p.schema_file(&schema("BigInt", "BigInt"));
+        dev_ok(&p, "x", false);
+        let up = latest_up(&p);
+        assert!(up.contains("VIEW \"joined\" AS"), "{up}");
+        assert_ne!(view_oid(&p, "joined").await, oid);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A column added to a table leaves alone the views (and materialized
+    /// views) that read the table by column name: their columns do not
+    /// change, so the migration only adds the column, and each keeps its
+    /// oid.
+    #[tokio::test]
+    async fn adding_a_column_leaves_views_naming_their_columns_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |nick: &str| {
+            format!(
+                "model Person {{\n  id Int @id @auto\n  age Int\n{nick}\n  @@map(\"people\")\n}}\n\n\
+                 view Adults {{\n  id Int @unique\n  age Int\n\n  @@map(\"adults\")\n  \
+                 @@sql(\"SELECT id, age FROM people WHERE age >= 18\")\n}}\n\n\
+                 view Stats {{\n  age Int @unique\n  n Int\n\n  @@map(\"stats\")\n  \
+                 @@materialized\n  \
+                 @@sql(\"SELECT age, count(*)::int AS n FROM people GROUP BY age\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        dev_ok(&p, "init", false);
+        dev_no_op(&p);
+        let oids = (view_oid(&p, "adults").await, view_oid(&p, "stats").await);
+
+        p.schema_file(&schema("  nick String?"));
+        dev_ok(&p, "nick", false);
+        let up = latest_up(&p);
+        assert!(up.contains("ADD COLUMN \"nick\""), "{up}");
+        assert!(
+            !up.contains("\"adults\"") && !up.contains("\"stats\"") && !up.contains("VIEW"),
+            "only the column is added: {up}"
+        );
+        assert_eq!(
+            (view_oid(&p, "adults").await, view_oid(&p, "stats").await),
+            oids
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// `SELECT *` views reading `SELECT *` views (view over view, view over
+    /// materialized view) all pick up a column added to the table under
+    /// them, and lose it again on rollback.
+    #[tokio::test]
+    async fn select_star_view_chains_pick_up_a_column_added_to_their_table() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |nick: &str| {
+            let view = |name: &str, extra: &str, from: &str| {
+                format!(
+                    "view V{name} {{\n  id Int @unique\n  age Int\n{nick}\n  @@map(\"{name}\")\n\
+                     {extra}  @@sql(\"SELECT * FROM {from}\")\n}}\n\n"
+                )
+            };
+            format!(
+                "model Person {{\n  id Int @id @auto\n  age Int\n{nick}\n  @@map(\"people\")\n}}\n\n\
+                 {}{}{}{}",
+                view("adults", "", "people"),
+                view("top", "", "adults"),
+                view("everyone", "  @@materialized\n", "people"),
+                view("fromall", "", "everyone"),
+            )
+        };
+        let names = ["adults", "top", "everyone", "fromall"];
+        p.schema_file(&schema(""));
+        dev_ok(&p, "init", false);
+        dev_no_op(&p);
+        let mut old = Vec::new();
+        for name in names {
+            old.push(view_columns(&p, name).await);
+        }
+        assert!(old.iter().all(|c| c == &["id", "age"]), "{old:?}");
+
+        p.schema_file(&schema("  nick String?"));
+        dev_ok(&p, "nick", false);
+        for name in names {
+            assert_eq!(
+                view_columns(&p, name).await,
+                ["id", "age", "nick"],
+                "{name}"
+            );
+        }
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        for name in names {
+            assert_eq!(view_columns(&p, name).await, ["id", "age"], "{name}");
+        }
+        p.prax(&["migrate", "deploy"]).assert().success();
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A `SELECT *` view naming its table's schema (not found through the
+    /// search path) picks up a column added to the table and declared on
+    /// the view: the field is not refused, the view is recreated after the
+    /// column is added, and then there is nothing to do.
+    #[tokio::test]
+    async fn a_schema_qualified_select_star_view_picks_up_a_new_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |nick: &str| {
+            format!(
+                "model Person {{\n  id Int @id @auto\n  age Int\n{nick}\n  @@map(\"people\")\n}}\n\n\
+                 view Adults {{\n  id Int @unique\n  age Int\n{nick}\n  @@map(\"adults\")\n  \
+                 @@sql(\"SELECT * FROM {}.people\")\n}}\n",
+                p.schema
+            )
+        };
+        p.schema_file(&schema(""));
+        dev_ok(&p, "init", false);
+        dev_no_op(&p);
+        p.schema_file(&schema("  nick String?"));
+        let out = p
+            .prax(&["migrate", "dev", "--name", "nick", "--skip-seed"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(view_columns(&p, "adults").await, ["id", "age", "nick"]);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// Dropping a column a declared `SELECT *` view reads, the view no
+    /// longer declaring it: held back (with the view) without
+    /// `--allow-destructive`; with it, the view is dropped before the
+    /// column and created again after (with its privileges), without the
+    /// column, and no warning says it produces the column. The drop is
+    /// irreversible: rollback refuses it and changes nothing.
+    #[tokio::test]
+    async fn dropping_a_column_a_select_star_view_reads() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let roles = Roles::create(&url, 1).await;
+        let schema = |age: &str| {
+            format!(
+                "model Person {{\n  id Int @id @auto\n{age}\n  @@map(\"people\")\n}}\n\n\
+                 view Adults {{\n  id Int @unique\n{age}\n  @@map(\"adults\")\n  \
+                 @@sql(\"SELECT * FROM people\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema("  age Int"));
+        dev_ok(&p, "init", false);
+        let s = &p.schema;
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "REVOKE ALL ON \"{s}\".adults FROM PUBLIC;
+             GRANT SELECT ON \"{s}\".adults TO \"{}\";",
+            roles.names[0]
+        ))
+        .await
+        .unwrap();
+        // Its privileges and owner (`view_state` reads column `age`).
+        let state = view_acl(&c, s, "adults").await;
+        assert!(state.contains(&roles.names[0]), "{state}");
+        let oid = view_oid(&p, "adults").await;
+
+        p.schema_file(&schema(""));
+        let held = p
+            .prax(&["migrate", "dev", "--name", "drop", "--skip-seed"])
+            .output()
+            .unwrap();
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&held.stdout),
+            String::from_utf8_lossy(&held.stderr)
+        );
+        assert!(!held.status.success(), "{all}");
+        assert!(
+            all.contains("Drop column \"age\" from table \"people\"")
+                && all.contains("Recreate view \"adults\" (only changes held back reach it)"),
+            "{all}"
+        );
+        assert!(!all.contains("which the schema drops"), "{all}");
+        assert_eq!(column_type(&p, "people", "age").await, "integer");
+        assert_eq!(view_oid(&p, "adults").await, oid);
+
+        let out = p
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "drop",
+                "--skip-seed",
+                "--allow-destructive",
+            ])
+            .output()
+            .unwrap();
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{all}");
+        assert!(!all.contains("produces column \"age\""), "{all}");
+        let up = latest_up(&p);
+        assert!(!up.contains("produces column"), "{up}");
+        let at = |needle: &str| up.find(needle).unwrap_or_else(|| panic!("{needle}: {up}"));
+        let drop_age = "\nALTER TABLE \"people\" DROP COLUMN IF EXISTS \"age\";";
+        assert!(at("DROP VIEW IF EXISTS \"adults\"") < at(drop_age), "{up}");
+        assert!(at(drop_age) < at("VIEW \"adults\" AS"), "{up}");
+        assert_eq!(view_columns(&p, "adults").await, ["id"]);
+        assert_eq!(view_acl(&c, s, "adults").await, state);
+        dev_no_op(&p);
+
+        // The column's data is gone: the migration has no down, and
+        // rollback refuses it, changing nothing.
+        assert!(!p.migration_dirs().last().unwrap().join("down.sql").exists());
+        let rollback = p.prax(&["migrate", "rollback"]).output().unwrap();
+        assert!(
+            !rollback.status.success(),
+            "{}",
+            String::from_utf8_lossy(&rollback.stdout)
+        );
+        assert_eq!(view_columns(&p, "adults").await, ["id"]);
+        assert_eq!(view_acl(&c, s, "adults").await, state);
+        dev_no_op(&p);
+        drop(c);
+        p.teardown().await;
+        drop(roles);
+    }
+
+    /// The privileges and owner of relation `name` of `schema`.
+    async fn view_acl(client: &tokio_postgres::Client, schema: &str, name: &str) -> String {
+        client
+            .query_one(
+                "SELECT coalesce(c.relacl::text, '') || ' ' || pg_get_userbyid(c.relowner)::text \
+                 FROM pg_class c WHERE c.oid = format('%I.%I', $1::text, $2::text)::regclass",
+                &[&schema, &name],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    /// A `SELECT *` view whose SQL changes in the migration that drops a
+    /// column it read (and no longer declares) is recreated without it:
+    /// no warning says it produces that column.
+    #[tokio::test]
+    async fn a_changed_select_star_view_does_not_warn_of_a_dropped_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |age: &str, filter: &str| {
+            format!(
+                "model Person {{\n  id Int @id @auto\n{age}\n  @@map(\"people\")\n}}\n\n\
+                 view Adults {{\n  id Int @unique\n{age}\n  @@map(\"adults\")\n  \
+                 @@sql(\"SELECT * FROM people{filter}\")\n}}\n"
+            )
+        };
+        p.schema_file(&schema("  age Int", ""));
+        dev_ok(&p, "init", false);
+        p.schema_file(&schema("", " WHERE id > 0"));
+        let out = p
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "drop",
+                "--skip-seed",
+                "--allow-destructive",
+            ])
+            .output()
+            .unwrap();
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "{all}");
+        assert!(!all.contains("produces column"), "{all}");
+        assert!(!latest_up(&p).contains("produces column"));
+        assert_eq!(view_columns(&p, "adults").await, ["id"]);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// Removing an enum value recreates the type: a declared view using it
     /// (its column's type, or a value in its SQL), materialized or not, is
     /// dropped before and recreated after (PostgreSQL refused the change
@@ -7513,6 +8102,85 @@ model Thing {
             .await
             .unwrap();
         (0..6).map(|i| row.get::<_, String>(i)).collect()
+    }
+
+    /// A view and a materialized view whose SQL changed are recreated with
+    /// a mirrored down: rollback drops the new forms and creates the
+    /// previous ones again (the materialized one filled), keeping their
+    /// privileges and settings; deploying again recreates the new forms.
+    #[tokio::test]
+    async fn a_view_whose_sql_changed_rolls_back() {
+        let Some(url) = e2e_url() else { return };
+        let roles = Roles::create(&url, 1).await;
+        let reader = &roles.names[0];
+        let p = Project::with_search_path(&url);
+        let s = &p.schema;
+        let views = |age: u32| {
+            let sql = format!("SELECT id, age FROM people WHERE age > {age}");
+            format!(
+                "{}{}",
+                view_block("adults", "", &sql),
+                view_block("oldest", "  @@materialized\n", &sql)
+            )
+        };
+        p.schema_file(&people_schema("Int", "", &views(17)));
+        dev_ok(&p, "init", false);
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "INSERT INTO \"{s}\".people (age) VALUES (18), (30);
+             REVOKE ALL ON \"{s}\".adults, \"{s}\".oldest FROM PUBLIC;
+             GRANT SELECT ON \"{s}\".adults, \"{s}\".oldest TO \"{reader}\";
+             ALTER VIEW \"{s}\".adults SET (security_barrier = true);
+             REFRESH MATERIALIZED VIEW \"{s}\".oldest;"
+        ))
+        .await
+        .unwrap();
+        let before = (
+            view_definition(&p, "adults").await,
+            view_definition(&p, "oldest").await,
+            view_state(&c, s, "adults").await,
+            view_state(&c, s, "oldest").await,
+        );
+        let rows = async || -> i64 {
+            c.query_one(&format!("SELECT count(*) FROM \"{s}\".oldest"), &[])
+                .await
+                .unwrap()
+                .get(0)
+        };
+        assert_eq!(rows().await, 2);
+
+        p.schema_file(&people_schema("Int", "", &views(20)));
+        dev_ok(&p, "older", false);
+        let dir = p.migration_dirs().pop().unwrap();
+        let down = fs::read_to_string(dir.join("down.sql")).expect("a down.sql");
+        assert!(
+            down.contains("WHERE age > 17") && down.contains("VIEW \"oldest\""),
+            "{down}"
+        );
+        assert!(!down.contains(&p.schema), "{down}");
+        assert_eq!(rows().await, 1);
+        let after = view_definition(&p, "adults").await;
+        assert!(after.contains("20"), "{after}");
+        assert_eq!(view_state(&c, s, "adults").await, before.2);
+        assert_eq!(view_state(&c, s, "oldest").await, before.3);
+        dev_no_op(&p);
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        let restored = (
+            view_definition(&p, "adults").await,
+            view_definition(&p, "oldest").await,
+            view_state(&c, s, "adults").await,
+            view_state(&c, s, "oldest").await,
+        );
+        assert_eq!(restored, before);
+        assert_eq!(rows().await, 2);
+        p.prax(&["migrate", "deploy"]).assert().success();
+        assert_eq!(view_definition(&p, "adults").await, after);
+        assert_eq!(view_state(&c, s, "adults").await, before.2);
+        dev_no_op(&p);
+        drop(c);
+        p.teardown().await;
+        drop(roles);
     }
 
     /// A view and a materialized view recreated around a column type
@@ -7701,6 +8369,180 @@ model Thing {
         drop(c);
         p.teardown().await;
         drop(roles);
+    }
+
+    /// Drops a test database when it goes out of scope, even if the test
+    /// panics (its sessions too).
+    struct DatabaseGuard {
+        url: String,
+        name: String,
+    }
+
+    impl Drop for DatabaseGuard {
+        fn drop(&mut self) {
+            run_sql(
+                std::mem::take(&mut self.url),
+                format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", self.name),
+            );
+        }
+    }
+
+    /// Recreating a view needs the TEMP privilege on the database (the
+    /// migration captures the view's state in a temporary table), for
+    /// `deploy` as for `dev`: on a database that revoked it from PUBLIC
+    /// the migration fails with a message saying so, nothing applied.
+    #[tokio::test]
+    async fn recreating_a_view_without_temp_says_temp_is_needed() {
+        let Some(url) = e2e_url() else { return };
+        let roles = Roles::create(&url, 1).await;
+        let migrator = &roles.names[0];
+        let (p, _db, name) = project_without_temp(&url, migrator).await;
+        let views = view_block("adults", "", "SELECT id, age FROM people WHERE age > 17");
+        p.schema_file(&people_schema("Int", "", &views));
+        dev_ok(&p, "init", false);
+
+        let needs_temp = |stderr: &str| {
+            assert!(
+                stderr.contains("42501")
+                    && stderr
+                        .contains("recreating a view needs the TEMP privilege on the database")
+                    && stderr.contains(&format!("GRANT TEMP ON DATABASE {name} TO {migrator}")),
+                "{stderr}"
+            );
+        };
+        p.schema_file(&people_schema("BigInt", "", &views));
+        let dev = p
+            .prax(&["migrate", "dev", "--name", "bigger", "--skip-seed"])
+            .output()
+            .unwrap();
+        assert!(!dev.status.success());
+        needs_temp(&String::from_utf8_lossy(&dev.stderr));
+        assert_eq!(column_type(&p, "people", "age").await, "integer");
+        assert_eq!(p.migration_dirs().len(), 1);
+
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "bigger",
+            "--skip-seed",
+            "--create-only",
+        ])
+        .assert()
+        .success();
+        let deploy = p.prax(&["migrate", "deploy"]).output().unwrap();
+        assert!(!deploy.status.success());
+        needs_temp(&String::from_utf8_lossy(&deploy.stderr));
+        assert_eq!(column_type(&p, "people", "age").await, "integer");
+        p.teardown().await;
+        drop(_db);
+        drop(roles);
+    }
+
+    /// Without TEMP, PostgreSQL's form of the schema's SQL cannot be read:
+    /// `dev` says so once, and only when a comparison is needed (a view's
+    /// SQL changed as written, a new view, a column added to a table a view
+    /// reads); a `dev` with nothing that could change a view says nothing.
+    #[tokio::test]
+    async fn without_temp_dev_says_it_compares_as_written_only_when_needed() {
+        let Some(url) = e2e_url() else { return };
+        let roles = Roles::create(&url, 1).await;
+        let (p, _db, _) = project_without_temp(&url, &roles.names[0]).await;
+        let notice = "Could not read PostgreSQL's form";
+        let run = |p: &Project, args: &[&str]| {
+            let out = p.prax(args).output().unwrap();
+            let all = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(out.status.success(), "{all}");
+            all.matches(notice).count()
+        };
+        let dev = ["migrate", "dev", "--name", "m", "--skip-seed"];
+        let schema = |filter: &str, pet: &str| {
+            people_schema(
+                "Int",
+                "",
+                &format!(
+                    "{}{pet}",
+                    view_block("adults", "", &format!("SELECT id, age FROM people{filter}"))
+                ),
+            )
+        };
+        p.schema_file(&schema(" WHERE age > 17", ""));
+        assert_eq!(run(&p, &dev), 1, "a new view's fields are compared");
+        for _ in 0..2 {
+            assert_eq!(run(&p, &dev), 0, "nothing could change a view");
+        }
+        let pet = "model Pet {\n  id Int @id @auto\n  name String?\n  @@map(\"pets\")\n}\n";
+        p.schema_file(&schema(" WHERE age > 17", pet));
+        assert_eq!(run(&p, &dev), 0, "a new table no view reads");
+        let pet_nick = "model Pet {\n  id Int @id @auto\n  name String?\n  nick String?\n  \
+                        @@map(\"pets\")\n}\n";
+        p.schema_file(&schema(" WHERE age > 17", pet_nick));
+        assert_eq!(run(&p, &dev), 0, "a column added to a table no view reads");
+        p.schema_file(&schema(" WHERE age >= 18", pet_nick));
+        let mut create_only = dev.to_vec();
+        create_only.push("--create-only");
+        assert_eq!(
+            run(&p, &create_only),
+            1,
+            "the view's SQL changed as written"
+        );
+        p.teardown().await;
+        drop(_db);
+        drop(roles);
+    }
+
+    /// A project on a database of its own that revoked TEMP from PUBLIC,
+    /// connecting as `migrator` (no superuser), which owns the project
+    /// schema; the guard drops the database, and the database's name.
+    async fn project_without_temp(url: &str, migrator: &str) -> (Project, DatabaseGuard, String) {
+        let name = format!("prax_db_{}", uuid::Uuid::new_v4().simple());
+        let admin = {
+            let (client, conn) = tokio_postgres::connect(url, NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client
+        };
+        admin
+            .batch_execute(&format!("CREATE DATABASE \"{name}\""))
+            .await
+            .unwrap();
+        let db = DatabaseGuard {
+            url: url.to_string(),
+            name: name.clone(),
+        };
+        let (base, query) = url.split_once('?').map_or((url, ""), |(b, q)| (b, q));
+        let db_url = format!(
+            "{}/{name}{}",
+            &base[..base.rfind('/').unwrap()],
+            if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{query}")
+            }
+        );
+        let p = Project::with_search_path(&db_url);
+        let s = &p.schema;
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "REVOKE TEMP ON DATABASE \"{name}\" FROM PUBLIC;
+             CREATE SCHEMA \"{s}\" AUTHORIZATION \"{migrator}\";"
+        ))
+        .await
+        .unwrap();
+        let toml = p.dir.path().join("prax.toml");
+        let config = fs::read_to_string(&toml).unwrap();
+        let path = format!("-csearch_path%3D{s}");
+        fs::write(
+            &toml,
+            config.replace(&path, &format!("{path}%20-crole%3D{migrator}")),
+        )
+        .unwrap();
+        drop(c);
+        drop(admin);
+        (p, db, name)
     }
 
     /// A migrator that is no superuser (it owns the schema, and is a member

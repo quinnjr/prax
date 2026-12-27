@@ -346,12 +346,27 @@ enum SqlToken {
     Word { text: String, quoted: bool },
     /// Any other character that is not whitespace (`.`, `,`, `(`, ...).
     Punct(char),
+    /// A string literal, dollar-quoted string or number: only from
+    /// [`sql_tokens_with_literals`].
+    Literal,
 }
 
 /// The identifiers and punctuation of `sql`: string literals (`'...'`,
 /// `E'...'` with backslash escapes), dollar-quoted strings, numbers and
 /// comments are skipped.
 fn sql_tokens(sql: &str) -> Vec<SqlToken> {
+    tokenize(sql, false)
+}
+
+/// The tokens of `sql` as [`sql_tokens`] reads them, with a
+/// [`SqlToken::Literal`] for each string literal, dollar-quoted string and
+/// number (an operand: the `*` after one multiplies).
+fn sql_tokens_with_literals(sql: &str) -> Vec<SqlToken> {
+    tokenize(sql, true)
+}
+
+/// [`sql_tokens`], with literals as [`SqlToken::Literal`] when `literals`.
+fn tokenize(sql: &str, literals: bool) -> Vec<SqlToken> {
     let chars: Vec<char> = sql.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
@@ -380,8 +395,14 @@ fn sql_tokens(sql: &str) -> Vec<SqlToken> {
             i += 1;
         } else if c == '\'' {
             i = skip_string(i, false);
+            if literals {
+                tokens.push(SqlToken::Literal);
+            }
         } else if (c == 'e' || c == 'E') && chars.get(i + 1) == Some(&'\'') {
             i = skip_string(i + 1, true);
+            if literals {
+                tokens.push(SqlToken::Literal);
+            }
         } else if c == '-' && chars.get(i + 1) == Some(&'-') {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
@@ -408,6 +429,9 @@ fn sql_tokens(sql: &str) -> Vec<SqlToken> {
                     None => {
                         i = chars.len();
                     }
+                }
+                if literals {
+                    tokens.push(SqlToken::Literal);
                 }
             } else {
                 i = j;
@@ -447,12 +471,71 @@ fn sql_tokens(sql: &str) -> Vec<SqlToken> {
             while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '.') {
                 i += 1;
             }
+            if literals {
+                tokens.push(SqlToken::Literal);
+            }
         } else {
             tokens.push(SqlToken::Punct(c));
             i += 1;
         }
     }
     tokens
+}
+
+/// Whether `sql` names `word` as an identifier anywhere (a bare one
+/// folded to lower case, a quoted one exact; string literals and comments
+/// skipped): a column named by the SQL, as opposed to one a `*` expands
+/// to.
+pub(crate) fn sql_names(sql: &str, word: &str) -> bool {
+    sql_tokens(sql)
+        .iter()
+        .any(|t| matches!(t, SqlToken::Word { text, .. } if text == word))
+}
+
+/// Whether `sql` has a select-list `*` (`SELECT *`, `SELECT DISTINCT *`,
+/// `t.*`, `schema.t.*`, `a, *`) at its top level: one whose columns may
+/// follow its tables'. A `*` inside parentheses (`count(*)`, `count(t.*)`,
+/// a subquery's or a `WITH` query's select list), a multiplication, or one
+/// in a string literal or comment is not.
+pub(crate) fn sql_has_star(sql: &str) -> bool {
+    let tokens = sql_tokens_with_literals(sql);
+    let keyword = |i: usize, word: &str| matches!(tokens.get(i), Some(SqlToken::Word { text, quoted: false }) if text == word);
+    // The open parentheses, by index; and the `)` closing a top-level
+    // `DISTINCT ON (...)`, after which a `*` starts the select list.
+    let mut opens: Vec<usize> = Vec::new();
+    let mut distinct_on_close = None;
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            SqlToken::Punct('(') => {
+                opens.push(i);
+            }
+            SqlToken::Punct(')') => {
+                if let Some(open) = opens.pop()
+                    && opens.is_empty()
+                    && open >= 2
+                    && keyword(open - 1, "on")
+                    && keyword(open - 2, "distinct")
+                {
+                    distinct_on_close = Some(i);
+                }
+            }
+            SqlToken::Punct('*') if opens.is_empty() && i > 0 => {
+                let starts_list = keyword(i - 1, "select")
+                    || keyword(i - 1, "distinct")
+                    || keyword(i - 1, "all")
+                    || distinct_on_close == Some(i - 1);
+                let follows_comma = matches!(tokens[i - 1], SqlToken::Punct(','));
+                let qualified = matches!(tokens[i - 1], SqlToken::Punct('.'))
+                    && i >= 2
+                    && matches!(tokens[i - 2], SqlToken::Word { .. });
+                if starts_list || follows_comma || qualified {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether `sql` reads relation `name`: names it where a relation is read,
@@ -573,6 +656,10 @@ pub(crate) fn sql_references(sql: &str, name: &str) -> bool {
                 {
                     return true;
                 }
+            }
+            // Not produced by `sql_tokens`.
+            SqlToken::Literal => {
+                i += 1;
             }
         }
     }
@@ -2272,10 +2359,19 @@ END
     /// the views, or be used in both directions, which would keep any from
     /// being dropped first.
     fn capture_view_states(&self, views: &[&str]) -> String {
+        // Without the TEMP privilege on the database (revoked from
+        // PUBLIC on a hardened one) the table cannot be created: the
+        // migration fails saying what it needs.
         let mut stmts = vec![
-            "CREATE TEMP TABLE IF NOT EXISTS prax_view_state (captured int GENERATED ALWAYS AS \
+            "DO $prax_view_state$ BEGIN \
+             CREATE TEMP TABLE IF NOT EXISTS prax_view_state (captured int GENERATED ALWAYS AS \
              IDENTITY, relation text NOT NULL, relkind \"char\", position int NOT NULL, \
-             column_name text, statement text NOT NULL) ON COMMIT DROP;"
+             column_name text, statement text NOT NULL) ON COMMIT DROP; \
+             EXCEPTION WHEN insufficient_privilege THEN RAISE EXCEPTION USING \
+             ERRCODE = 'insufficient_privilege', MESSAGE = format('recreating a view needs the \
+             TEMP privilege on the database (GRANT TEMP ON DATABASE %I TO %I): %s', \
+             current_database(), current_user, SQLERRM); \
+             END $prax_view_state$;"
                 .to_string(),
         ];
         stmts.extend(views.iter().map(|name| self.capture_view_state(name)));
@@ -7001,6 +7097,45 @@ mod tests {
     }
 
     #[test]
+    fn test_sql_has_star_counts_select_list_stars_only() {
+        // A select-list star: its columns follow the tables'.
+        assert!(sql_has_star("SELECT * FROM people"));
+        assert!(sql_has_star("select distinct * from people"));
+        assert!(sql_has_star("SELECT ALL * FROM people"));
+        assert!(sql_has_star("SELECT DISTINCT ON (id) * FROM people"));
+        assert!(sql_has_star("SELECT p.* FROM people p"));
+        assert!(sql_has_star("SELECT public.people.* FROM public.people"));
+        assert!(sql_has_star("SELECT \"P\".* FROM people \"P\""));
+        assert!(sql_has_star("SELECT id, * FROM people"));
+        assert!(sql_has_star("SELECT 1 AS one, p.* FROM people p"));
+        assert!(sql_has_star(
+            "WITH x AS (SELECT id FROM people) SELECT * FROM x"
+        ));
+        assert!(sql_has_star("SELECT id FROM a UNION SELECT * FROM b"));
+        // Not one: an aggregate's argument, arithmetic, a string, a
+        // comment, a subquery's select list.
+        assert!(!sql_has_star(
+            "SELECT count(*)::int AS n FROM public.people"
+        ));
+        assert!(!sql_has_star("SELECT count(p.*) AS n FROM people p"));
+        assert!(!sql_has_star("SELECT id, age * 2 AS twice FROM people"));
+        assert!(!sql_has_star("SELECT id, 2 * age AS twice FROM people"));
+        assert!(!sql_has_star("SELECT id, 2 * 3 AS six FROM people"));
+        assert!(!sql_has_star("SELECT 2*3 AS six"));
+        assert!(!sql_has_star("SELECT p.age * p.id AS x FROM people p"));
+        assert!(!sql_has_star("SELECT (age) * 2 AS x FROM people"));
+        assert!(!sql_has_star("SELECT '*' AS star, id FROM people"));
+        assert!(!sql_has_star("SELECT id FROM people -- SELECT *"));
+        assert!(!sql_has_star("SELECT id /* * */ FROM people"));
+        assert!(!sql_has_star("SELECT $$*$$ AS s"));
+        assert!(!sql_has_star("SELECT id FROM (SELECT * FROM people) s"));
+        assert!(!sql_has_star(
+            "WITH x AS (SELECT * FROM people) SELECT id FROM x"
+        ));
+        assert!(!sql_has_star("SELECT id FROM people WHERE age * 2 > 10"));
+    }
+
+    #[test]
     fn test_sql_references_finds_identifiers_only() {
         assert!(sql_references("SELECT id FROM a_view", "a_view"));
         assert!(sql_references("SELECT id FROM A_VIEW", "a_view"));
@@ -7381,6 +7516,38 @@ mod tests {
             "{up}"
         );
         assert!(up.contains("'\"adults\"'"), "{up}");
+    }
+
+    /// The temporary table capturing a recreated view's state needs the
+    /// TEMP privilege on the database: without it (42501) the migration
+    /// fails with a message naming the privilege and the grant that gives
+    /// it, still as 42501.
+    #[test]
+    fn test_postgres_view_state_capture_says_temp_is_needed() {
+        let mut diff = SchemaDiff::default();
+        diff.alter_views.push(ViewDiff {
+            name: "Adults".to_string(),
+            view_name: "adults".to_string(),
+            sql_query: "SELECT id FROM people".to_string(),
+            ..Default::default()
+        });
+        let up = PostgresSqlGenerator.generate(&diff).up;
+        let create = up
+            .find("CREATE TEMP TABLE IF NOT EXISTS prax_view_state")
+            .unwrap_or_else(|| panic!("{up}"));
+        let handler = up
+            .find(
+                "EXCEPTION WHEN insufficient_privilege THEN RAISE EXCEPTION USING ERRCODE = \
+                 'insufficient_privilege', MESSAGE = format('recreating a view needs the TEMP \
+                 privilege on the database (GRANT TEMP ON DATABASE %I TO %I): %s', \
+                 current_database(), current_user, SQLERRM);",
+            )
+            .unwrap_or_else(|| panic!("{up}"));
+        assert!(
+            up[..create].ends_with("DO $prax_view_state$ BEGIN "),
+            "{up}"
+        );
+        assert!(create < handler, "{up}");
     }
 
     /// Views recreated around a type change only it reaches (their

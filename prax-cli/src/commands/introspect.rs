@@ -161,19 +161,36 @@ pub async fn canonicalize_postgres(
     schema: &str,
     requests: &[prax_migrate::CanonicalRequest],
 ) -> CliResult<Option<prax_migrate::CanonicalForms>> {
+    canonicalize_postgres_with(provider, database_url, schema, requests, &[]).await
+}
+
+/// [`canonicalize_postgres`], the views rendered against the tables as
+/// `changes` leave them
+/// ([`prax_migrate::canonical::canonicalization_sql_with`]).
+///
+/// # Errors
+///
+/// As [`canonicalize_postgres`].
+pub async fn canonicalize_postgres_with(
+    provider: &str,
+    database_url: &str,
+    schema: &str,
+    requests: &[prax_migrate::CanonicalRequest],
+    changes: &[prax_migrate::TableChange],
+) -> CliResult<Option<prax_migrate::CanonicalForms>> {
     if !matches!(get_database_type(provider)?, DatabaseType::PostgreSQL) {
         return Ok(None);
     }
     #[cfg(feature = "postgres")]
     {
         postgres::PostgresIntrospector::new(database_url.to_string())
-            .canonicalize(schema, requests)
+            .canonicalize_with(schema, requests, changes)
             .await
             .map(Some)
     }
     #[cfg(not(feature = "postgres"))]
     {
-        let _ = (database_url, schema, requests);
+        let _ = (database_url, schema, requests, changes);
         Ok(None)
     }
 }
@@ -744,8 +761,24 @@ pub mod postgres {
             schema: &str,
             requests: &[prax_migrate::CanonicalRequest],
         ) -> CliResult<prax_migrate::CanonicalForms> {
+            self.canonicalize_with(schema, requests, &[]).await
+        }
+
+        /// [`Self::canonicalize`], the views rendered against the tables as
+        /// `changes` leave them
+        /// ([`prax_migrate::canonical::canonicalization_sql_with`]).
+        ///
+        /// # Errors
+        ///
+        /// As [`Self::canonicalize`].
+        pub async fn canonicalize_with(
+            &self,
+            schema: &str,
+            requests: &[prax_migrate::CanonicalRequest],
+            changes: &[prax_migrate::TableChange],
+        ) -> CliResult<prax_migrate::CanonicalForms> {
             let client = self.connect().await?;
-            prax_migrate::canonical::canonicalize(&client, schema, requests)
+            prax_migrate::canonical::canonicalize_with(&client, schema, requests, changes)
                 .await
                 .map_err(|e| match e {
                     prax_migrate::MigrationError::Database(message) => CliError::Database(message),
@@ -1567,8 +1600,13 @@ pub mod postgres {
                 // partitioned table, the model). A view reading a whole row
                 // (`row_to_json(p)`, `SELECT p FROM people p`: a whole-row
                 // `Var`, attribute 0, in its rule) has no dependency
-                // recorded for it, so it is taken to read each relation it
-                // reads whole (no column): every column of it. An enum type
+                // recorded for it, so the relation whose row it reads (the
+                // `Var`'s type is that relation's row type) is taken to be
+                // read whole (no column): every column of it. Only that
+                // relation: the others it reads keep their columns. A
+                // whole-row `Var` of type `record` (the row of a join or a
+                // subquery) names no relation, so with one every relation
+                // the view reads counts as read whole. An enum type
                 // of the schema it uses (a column's type, or a value in its
                 // SQL; an array of it too) is one more, by the type's name.
                 // An enum never shares its name with a relation of its
@@ -1576,14 +1614,17 @@ pub mod postgres {
                 let dependency_rows = client
                     .query(
                         "SELECT DISTINCT v.relname::text, t.relname::text, \
-                            CASE WHEN whole.row THEN NULL ELSE a.attname::text END \
+                            CASE WHEN r.ev_action::text ~ \
+                                (':varattno 0 :vartype (' || ref.reltype::text || '|' \
+                                    || 'record'::regtype::oid::text || ') ') \
+                                THEN NULL ELSE a.attname::text END \
                          FROM pg_rewrite r \
-                         CROSS JOIN LATERAL (SELECT r.ev_action::text ~ ':varattno 0 ' AS row) whole \
                          JOIN pg_class v ON v.oid = r.ev_class \
                          JOIN pg_namespace vn ON vn.oid = v.relnamespace \
                          JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass \
                             AND d.objid = r.oid AND d.refclassid = 'pg_class'::regclass \
                             AND d.refobjid <> v.oid \
+                         JOIN pg_class ref ON ref.oid = d.refobjid \
                          JOIN pg_class t ON t.oid = \
                             coalesce(pg_partition_root(d.refobjid), d.refobjid) \
                          JOIN pg_namespace tn ON tn.oid = t.relnamespace \

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-27
+
 ### Breaking
 
 - **scylladb**: prax-scylladb moves from `scylla` 0.14 to `scylla` 0.15.
@@ -16,6 +18,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `into_rows_with_column_names`) to collect untyped rows. The driver types
   prax-scylladb exposes (`Session`, `PreparedStatement`, `Row`, `CqlValue`)
   are scylla 0.15's.
+- **migrate/cli**: a declared PostgreSQL view field that the view's SQL
+  does not produce is now refused (exit 5) by `migrate dev` and
+  `migrate diff`, before anything is written, including for a view
+  created together with its tables (the first `dev`). Such a schema
+  generated a client that failed reading the view (42703); a schema
+  declaring such a field must fix the view's `@@sql` or its fields when
+  upgrading.
 
 ### Changed
 
@@ -26,6 +35,83 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty words around leading and doubled underscores (`_id` in camel case
   would be `Id`), which prax still drops.
 
+### Added
+
+- **migrate**: `canonical::TableChange`, `table_changes`,
+  `canonicalization_sql_with` and `canonicalize_with` (views rendered
+  against the tables as a migration leaves them: the columns it adds),
+  and `CanonicalForms::view_columns_of`/`insert_view_columns` (the
+  columns PostgreSQL gives a rendered view),
+  `current_view_columns_of`/`insert_current_view_columns` (the columns the
+  database's view has) and `view_columns_unknown`/
+  `insert_view_columns_unknown` (a view reading a changed table by a
+  schema-qualified name). `TableChange::created` marks a table the
+  migration creates (listed with all its columns): views over it are
+  rendered over a temporary table with those columns.
+- **migrate**: `canonical_comparison_needed`, whether reading PostgreSQL's
+  form of a schema's SQL can change the diff (`migrate dev` says it could
+  not read it only then).
+
+### Fixed
+
+- **migrate/cli**: a PostgreSQL `SELECT *` view picks up a column added
+  to its table. `migrate dev` renders every declared view's SQL through
+  PostgreSQL on every run (it rendered only views whose SQL differed as
+  written, and PostgreSQL expands `*` when it creates a view). Whether the
+  view's SQL changed is decided on its definition over the tables as they
+  are; apart from that, the view is recreated when its columns over the
+  tables as the migration leaves them (the columns it adds) differ from
+  the ones it has (after the column is added, with its privileges and
+  settings kept). A view naming its columns, materialized or not, is left
+  alone by a column added to its table (it keeps its oid); `dev` used to
+  say "No changes" for a `SELECT *` view and the generated client failed
+  with 42703. A view with a select-list `*` (`SELECT *`, `p.*`) naming
+  its table's schema (`public.people`, not found through the copy) is
+  recreated when its table gains a column, its fields unchecked; a `*`
+  elsewhere (`count(*)`, a multiplication, a subquery's select list) does
+  not count, so a schema-qualified view naming its columns keeps its oid.
+  A declared view field the view's SQL does not produce is refused before
+  anything is written, naming the view and the field, also for a view
+  created together with its tables (rendered over temporary tables with
+  their columns); a produced column no field declares is a warning when
+  the view is created or recreated (not a column the same migration drops
+  from a table it reads). Not checked: offline, without TEMP, a view
+  reading another view the migration creates or recreates, a view naming
+  the schema of a table the migration creates, or a schema-qualified
+  `SELECT *` over a table gaining a column. `canonical_requests` lists every declared view's SQL.
+- **migrate/cli**: dropping a column a declared `SELECT *` view reads,
+  the view no longer declaring it (and its SQL not naming it), is no
+  longer refused: with `--allow-destructive` the view is dropped before
+  the column and created again after it, keeping its privileges and
+  settings; without it the column drop and the view's recreation are held
+  back together, as other drops are. The migration is irreversible, as
+  any column drop.
+- **cli**: on a database without TEMP, `migrate dev` says it could not
+  read PostgreSQL's form of the schema's SQL only when that could change
+  the diff (a view whose SQL changed as written, a new view, a column
+  added to a table a view reads, a default or index predicate), once;
+  not on every run of a schema with views.
+- **cli**: a view reading a table's whole row (`row_to_json(a)`) counts as
+  reading every column of that table only, not of every relation it reads:
+  retyping a column of a table it joins (`b`) but does not read no longer
+  recreates it.
+- **migrate**: a migration recreating a PostgreSQL view on a database
+  without the TEMP privilege (`REVOKE TEMP ... FROM PUBLIC`) fails with a
+  message naming the privilege and the `GRANT` that gives it (still
+  42501), for `deploy` as for `dev`.
+- **migrate**: a PostgreSQL view or materialized view recreated because
+  its SQL changed gets a mirrored down when its previous SQL is known
+  (prax's record of it): the down drops the new form and creates the
+  previous one again, with its privileges, options and indexes; such a
+  migration now has a `down.sql` and rolls back. `ViewDiff::previous` is
+  set for such views too.
+- **docs**: the gated drop of an undeclared materialized-view index is
+  "as dropping a table is" (a table's index drops are not gated);
+  removing a materialized view's own `@@unique`/`@@index` needs
+  `--allow-destructive`, unlike a table's; recreating a view needs TEMP
+  on the database; a hand-set `check_option` on a view whose new SQL is
+  not updatable fails the migration until it is reset.
+
 ## [0.17.0] - 2026-12-18
 
 ### Breaking
@@ -33,7 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate/cli**: `migrate dev` drops an index of a materialized view the
   schema does not declare (one it stopped declaring, or one made by hand,
   such as the unique index `REFRESH MATERIALIZED VIEW CONCURRENTLY` needs)
-  only with `--allow-destructive`, as it does a table: without it the drop
+  only with `--allow-destructive`, as it drops a table: without it the drop
   is listed as skipped (exit 5 when nothing else changed). `SchemaDiff`
   gains `drop_view_indexes` (a materialized view's indexes to drop, apart
   from `drop_indexes`).
@@ -3579,7 +3665,9 @@ partial-struct complexity. Leave `.select(...)` unset to keep the old
 - N/A
 -->
 
-[Unreleased]: https://github.com/quinnjr/prax/compare/v0.16.0...HEAD
+[Unreleased]: https://github.com/quinnjr/prax/compare/v0.18.0...HEAD
+[0.18.0]: https://github.com/quinnjr/prax/compare/v0.17.0...v0.18.0
+[0.17.0]: https://github.com/quinnjr/prax/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/quinnjr/prax/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/quinnjr/prax/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/quinnjr/prax/compare/v0.13.3...v0.14.0

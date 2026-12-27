@@ -1914,21 +1914,38 @@ async fn resolve_source_schema(
     // Compare the schema's SQL expressions in PostgreSQL's form: rendered
     // through the database in one round trip (rolled back). Offline, or if
     // that fails, they are compared as written.
+    // Views read the tables as the migration leaves them (the columns it
+    // adds), so a `SELECT *` expands as it will.
     let requests = prax_migrate::canonical_requests(&source.schema, target);
     if !requests.is_empty() {
-        match crate::commands::introspect::canonicalize_postgres(
+        let changes = prax_migrate::table_changes(&source.schema, target);
+        match crate::commands::introspect::canonicalize_postgres_with(
             &config.database.provider,
             &database_url,
             &migrate_schema(config),
             &requests,
+            &changes,
         )
         .await
         {
             Ok(forms) => source.canonical = forms,
-            Err(e) => output::warn(&format!(
-                "Could not read PostgreSQL's form of the schema's SQL expressions ({e}); \
-                 comparing them as written."
-            )),
+            // Said only when the comparison could change the diff (not
+            // for views no change could reach, as without the TEMP
+            // privilege the batch fails on every run).
+            Err(e)
+                if prax_migrate::canonical_comparison_needed(
+                    &source.schema,
+                    &requests,
+                    &changes,
+                    source.view_dependencies.as_deref(),
+                ) =>
+            {
+                output::warn(&format!(
+                    "Could not read PostgreSQL's form of the schema's SQL expressions ({e}); \
+                     comparing them as written."
+                ));
+            }
+            Err(_) => {}
         }
     }
     Ok(Some(source))
