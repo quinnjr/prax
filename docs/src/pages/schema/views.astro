@@ -326,7 +326,7 @@ view AdminDashboardStats {
           An index the database has on a materialized view that the schema does not declare (one you stopped
           declaring, or one made by hand, such as the unique index <code class="px-1 bg-surface-elevated rounded">REFRESH
           MATERIALIZED VIEW CONCURRENTLY</code> needs) is only dropped with
-          <code class="px-1 bg-surface-elevated rounded">--allow-destructive</code>, as a table is: without it the drop
+          <code class="px-1 bg-surface-elevated rounded">--allow-destructive</code>, as dropping a table is: without it the drop
           is listed as skipped and <code class="px-1 bg-surface-elevated rounded">dev</code> exits 5 when nothing else
           changed. Recreating the view would lose such an index too, so the recreation (and any column type change it
           is needed for) is listed as skipped until you declare the index or run with
@@ -334,6 +334,13 @@ view AdminDashboardStats {
           (the schema still declares it by name) is dropped and created again without it. A materialized view has
           no constraints: its indexes, unique ones too, are dropped with <code class="px-1 bg-surface-elevated
           rounded">DROP INDEX</code>.
+        </p>
+        <p class="text-muted mb-4">
+          This differs from a table: removing an <code class="px-1 bg-surface-elevated rounded">&#64;&#64;unique</code>
+          or <code class="px-1 bg-surface-elevated rounded">&#64;&#64;index</code> the schema itself declared on a
+          materialized view needs <code class="px-1 bg-surface-elevated rounded">--allow-destructive</code> (the
+          index is then one the schema does not declare), while removing one from a model drops the table's index
+          without it.
         </p>
         <p class="text-muted mb-4">
           A recreated materialized view is filled again (<code class="px-1 bg-surface-elevated rounded">WITH
