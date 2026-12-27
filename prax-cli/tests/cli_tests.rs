@@ -7537,6 +7537,36 @@ model Thing {
         p.teardown().await;
     }
 
+    /// A view naming its table's schema whose `*` is not in its select
+    /// list (`count(*)`) does not follow its table's columns: a column
+    /// added to the table leaves it alone (it keeps its oid).
+    #[tokio::test]
+    async fn a_schema_qualified_count_star_view_is_kept_for_a_new_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |nick: &str| {
+            format!(
+                "model Person {{\n  id Int @id @auto\n  age Int\n{nick}\n  @@map(\"people\")\n}}\n\n\
+                 view Counted {{\n  n Int @unique\n  m Int?\n\n  @@map(\"counted\")\n  \
+                 @@sql(\"SELECT count(*)::int AS n, max(age * 2) AS m FROM {}.people\")\n}}\n",
+                p.schema
+            )
+        };
+        p.schema_file(&schema(""));
+        dev_ok(&p, "init", false);
+        dev_no_op(&p);
+        let oid = view_oid(&p, "counted").await;
+
+        p.schema_file(&schema("  nick String?"));
+        dev_ok(&p, "nick", false);
+        let up = latest_up(&p);
+        assert!(up.contains("ADD COLUMN \"nick\""), "{up}");
+        assert!(!up.contains("VIEW"), "only the column is added: {up}");
+        assert_eq!(view_oid(&p, "counted").await, oid, "the view was recreated");
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// A whole-row read counts for the relation whose row it is, not for
     /// every relation the view reads: a view reading `row_to_json(a)`
     /// joined with `b` is left alone when a column of `b` it does not read
