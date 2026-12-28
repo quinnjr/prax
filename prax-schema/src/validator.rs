@@ -6,6 +6,9 @@
 //! - Required attributes are present
 //! - No duplicate definitions
 
+use indexmap::IndexMap;
+use smol_str::SmolStr;
+
 use crate::ast::*;
 use crate::error::{SchemaError, SchemaResult};
 
@@ -198,7 +201,7 @@ impl Validator {
 
         // Validate model attributes
         for attr in &model.attributes {
-            self.validate_model_attribute(attr, model);
+            self.validate_model_attribute(attr, model, schema);
         }
     }
 
@@ -517,9 +520,11 @@ impl Validator {
     }
 
     /// Validate a model-level attribute.
-    fn validate_model_attribute(&mut self, attr: &Attribute, model: &Model) {
+    fn validate_model_attribute(&mut self, attr: &Attribute, model: &Model, schema: &Schema) {
         match attr.name() {
+            "check" => self.validate_check(attr, model, schema),
             "index" | "unique" => {
+                self.validate_index_condition(attr, model.name(), &model.fields, schema);
                 self.validate_index_columns(attr, model.name(), |field| {
                     model.fields.contains_key(field)
                 });
@@ -678,6 +683,73 @@ impl Validator {
                 ));
             }
             self.validate_index_columns(attr, v.name(), |field| v.fields.contains_key(field));
+            self.validate_index_condition(attr, v.name(), &v.fields, schema);
+        }
+        if v.attributes.iter().any(|a| a.is("check")) {
+            self.errors.push(SchemaError::invalid_model(
+                v.name(),
+                "@@check is for models: a view has no constraints",
+            ));
+        }
+    }
+
+    /// Validate an `@@check`: one condition on the model's fields, and an
+    /// optional `map:`, the constraint's name, used once in the model.
+    fn validate_check(&mut self, attr: &Attribute, model: &Model, schema: &Schema) {
+        let mut problem = |message: String| {
+            self.errors
+                .push(SchemaError::invalid_model(model.name(), message));
+        };
+        for arg in &attr.args {
+            match arg.name.as_ref().map(|n| n.as_str()) {
+                None | Some("map") => {}
+                Some(other) => problem(format!(
+                    "@@check has the unknown option `{other}:` (expected `map:`)"
+                )),
+            }
+        }
+        match attr.get_arg("map") {
+            None => {}
+            Some(AttributeValue::String(name)) if !name.is_empty() => {
+                let same = |a: &&Attribute| {
+                    a.is("check") && a.get_arg("map").and_then(|v| v.as_string()) == Some(name)
+                };
+                // Reported once, at the second.
+                if model.attributes.iter().filter(same).nth(1) == Some(attr) {
+                    problem(format!("two @@check constraints are named `{name}`"));
+                }
+            }
+            Some(_) => problem("@@check `map:` must be a non-empty string".to_string()),
+        }
+        match attr.args.iter().filter(|a| a.name.is_none()).count() {
+            0 => problem("@@check needs a condition".to_string()),
+            1 => match attr.condition() {
+                Some(condition) => {
+                    if let Err(reason) = condition.resolve(&model.fields, schema) {
+                        problem(format!("@@check({condition}): {reason}"));
+                    }
+                }
+                None => problem("@@check: a string is not a condition".to_string()),
+            },
+            _ => problem("@@check takes one condition: join several with `and`".to_string()),
+        }
+    }
+
+    /// Validate an index's `where:` when it is an expression.
+    fn validate_index_condition(
+        &mut self,
+        attr: &Attribute,
+        owner: &str,
+        fields: &IndexMap<SmolStr, Field>,
+        schema: &Schema,
+    ) {
+        if let Some(condition) = attr.condition()
+            && let Err(reason) = condition.resolve(fields, schema)
+        {
+            self.errors.push(SchemaError::invalid_model(
+                owner,
+                format!("@@{} `where: {condition}`: {reason}", attr.name()),
+            ));
         }
     }
 

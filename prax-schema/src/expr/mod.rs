@@ -7,15 +7,18 @@
 //! variant depends on the model.
 
 mod parse;
+mod resolve;
 #[cfg(test)]
 mod tests;
 
+use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 pub use parse::ExprError;
+pub use resolve::SqlExpr;
 
 /// An expression, as the schema writes it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SchemaExpr {
     /// A field, or a variant of the enum it is compared with.
     Name(SmolStr),
@@ -50,7 +53,7 @@ pub enum SchemaExpr {
 }
 
 /// An operator between two operands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(missing_docs)]
 pub enum BinaryOp {
     Or,
@@ -66,7 +69,7 @@ pub enum BinaryOp {
 }
 
 /// A function of the expression language.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Function {
     /// `iff(a, b)`: both conditions hold, or neither.
     Iff,

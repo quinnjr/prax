@@ -10,6 +10,7 @@ use tracing::{debug, info};
 
 use crate::ast::*;
 use crate::error::{SchemaError, SchemaResult};
+use crate::expr::SchemaExpr;
 
 pub use grammar::{PraxParser, Rule};
 
@@ -446,7 +447,7 @@ fn parse_attribute(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Attrib
 
     let mut args = vec![];
     for item in inner {
-        if item.as_rule() == Rule::attribute_args {
+        if matches!(item.as_rule(), Rule::attribute_args | Rule::check_args) {
             args = parse_attribute_args(item.clone())?;
             // Only an index's column list, its first argument, has columns
             // with options.
@@ -489,7 +490,7 @@ fn parse_attribute_args(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<V
     let mut args = vec![];
 
     for item in pair.into_inner() {
-        if item.as_rule() == Rule::attribute_arg {
+        if matches!(item.as_rule(), Rule::attribute_arg | Rule::check_arg) {
             let arg = parse_attribute_arg(item)?;
             args.push(arg);
         }
@@ -574,6 +575,7 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
             let values: Result<Vec<_>, _> = pair.into_inner().map(parse_attribute_value).collect();
             Ok(AttributeValue::Array(values?))
         }
+        Rule::expression => parse_expression(&pair),
         Rule::attribute_value => {
             // Unwrap nested attribute_value
             parse_attribute_value(pair.into_inner().next().unwrap())
@@ -581,6 +583,30 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
         _ => {
             // Fallback: treat as identifier
             Ok(AttributeValue::Ident(SmolStr::new(pair.as_str())))
+        }
+    }
+}
+
+/// Parse a condition. One that is only a name or a literal is that value,
+/// as in any other argument.
+fn parse_expression(pair: &pest::iterators::Pair<'_, Rule>) -> SchemaResult<AttributeValue> {
+    match SchemaExpr::parse(pair.as_str()) {
+        Ok(SchemaExpr::Name(name)) => Ok(AttributeValue::Ident(name)),
+        Ok(SchemaExpr::Text(text)) => Ok(AttributeValue::String(text)),
+        Ok(SchemaExpr::Int(value)) => Ok(AttributeValue::Int(value)),
+        Ok(SchemaExpr::Bool(value)) => Ok(AttributeValue::Boolean(value)),
+        Ok(expr) => Ok(AttributeValue::Expr(expr)),
+        Err(error) => {
+            let input = pair.get_input();
+            let at = pair.as_span().start() + error.offset;
+            let position = pest::Position::new(input, at).unwrap_or(pair.as_span().start_pos());
+            let error = pest::error::Error::new_from_pos(
+                pest::error::ErrorVariant::CustomError {
+                    message: error.message,
+                },
+                position,
+            );
+            Err(syntax_error(input, &error))
         }
     }
 }

@@ -139,8 +139,32 @@ field_attribute = {
 
 // Model-level attribute: @@name or @@name(args)
 model_attribute = {
-    "@@" ~ attribute_name ~ attribute_args?
+    "@@" ~ (check_name ~ check_args | attribute_name ~ attribute_args?)
 }
+
+// A CHECK constraint: @@check(number >= 1, map: "issues_number_positive"),
+// on one line or several
+check_name = @{ "check" ~ !(ASCII_ALPHANUMERIC | "_" | ".") }
+check_args = {
+    "(" ~ NEWLINE* ~
+    (check_arg ~ NEWLINE* ~ ("," ~ NEWLINE* ~ check_arg ~ NEWLINE*)*)? ~
+    ")"
+}
+check_arg = {
+    identifier ~ ":" ~ attribute_value |
+    expression
+}
+
+// A condition, read by the expression parser (see the `expr` module): the
+// text up to the argument's end, a `,` or `)` outside strings and brackets
+expression = @{ expression_part+ }
+expression_part = _{
+    string_literal |
+    "(" ~ expression_inner* ~ ")" |
+    "[" ~ expression_inner* ~ "]" |
+    !("(" | ")" | "[" | "]" | "," | "\"") ~ ANY
+}
+expression_inner = _{ "," | expression_part }
 
 // Attribute name (can include dots for namespacing like @db.VarChar)
 attribute_name = @{ identifier ~ ("." ~ identifier)? }
@@ -152,9 +176,13 @@ attribute_args = {
 
 // Single attribute argument (named or positional)
 attribute_arg = {
+    where_name ~ ":" ~ (string_literal ~ &("," | ")") | expression) |
     identifier ~ ":" ~ attribute_value |
     attribute_value
 }
+
+// An index's condition, `where:`, is SQL in a string or an expression
+where_name = { "where" }
 
 // Dotted identifier: a.b (used in aggregate args like @sum(posts.views))
 dotted_identifier = @{ identifier ~ "." ~ identifier }

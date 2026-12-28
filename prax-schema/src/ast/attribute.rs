@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
 use super::{Ident, IndexField, Span};
+use crate::expr::SchemaExpr;
 
 /// An attribute argument value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,6 +30,9 @@ pub enum AttributeValue {
     /// The columns of an `@@index`/`@@unique`, at least one with options
     /// (e.g., `[userId, createdAt(sort: Desc)]`).
     IndexFieldList(Vec<IndexField>),
+    /// A condition: an `@@check`'s, or an index's `where:`. One that is
+    /// only a name or a literal is that value instead.
+    Expr(SchemaExpr),
 }
 
 impl AttributeValue {
@@ -228,6 +232,27 @@ impl Attribute {
         self.args.first().map(|a| &a.value)
     }
 
+    /// The condition this attribute declares, an `@@check`'s only
+    /// positional argument or an index's `where:`, unless it is SQL in a
+    /// string.
+    pub fn condition(&self) -> Option<SchemaExpr> {
+        let value = if self.is("check") {
+            self.args
+                .iter()
+                .find(|a| a.name.is_none())
+                .map(|a| &a.value)
+        } else {
+            self.get_arg("where")
+        };
+        match value? {
+            AttributeValue::Expr(expr) => Some(expr.clone()),
+            AttributeValue::Ident(name) => Some(SchemaExpr::Name(name.clone())),
+            AttributeValue::Int(value) => Some(SchemaExpr::Int(*value)),
+            AttributeValue::Boolean(value) => Some(SchemaExpr::Bool(*value)),
+            _ => None,
+        }
+    }
+
     /// Get a named argument by name.
     pub fn get_arg(&self, name: &str) -> Option<&AttributeValue> {
         self.args
@@ -290,7 +315,7 @@ impl Attribute {
     pub fn is_model_attribute(&self) -> bool {
         matches!(
             self.name(),
-            "map" | "index" | "unique" | "id" | "search" | "sql"
+            "map" | "index" | "unique" | "id" | "search" | "sql" | "check"
         )
     }
 }

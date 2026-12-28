@@ -140,3 +140,222 @@ fn deep_nesting_is_an_error() {
         assert!(error.message.contains("nested"), "{}", error.message);
     }
 }
+
+const SCHEMA: &str = r#"
+enum State {
+    Open
+    Merged @map("merged_state")
+}
+model Team {
+    id    Int  @id
+    pulls Pull[]
+}
+model Pull {
+    id        Int       @id
+    state     State
+    other     Mood?
+    title     String?
+    sourceRef String    @map("source_ref")
+    targetRef String    @map("target_ref")
+    revoked   Boolean
+    number    Int
+    mergedAt  DateTime? @map("merged_at")
+    failedAt  DateTime?
+    tags      String[]
+    teamId    Int
+    team      Team      @relation(fields: [teamId], references: [id])
+}
+enum Mood {
+    Good
+}
+"#;
+
+fn resolve(text: &str) -> Result<SqlExpr, String> {
+    let schema = crate::validate_schema(SCHEMA).expect("schema");
+    parse(text).resolve(&schema.models["Pull"].fields, &schema)
+}
+
+fn column(name: &str) -> Box<SqlExpr> {
+    Box::new(SqlExpr::Column(name.into()))
+}
+
+fn null(name: &str, negated: bool) -> Box<SqlExpr> {
+    Box::new(SqlExpr::IsNull {
+        expr: column(name),
+        negated,
+    })
+}
+
+#[test]
+fn fields_become_their_columns() {
+    assert_eq!(
+        resolve("sourceRef <> targetRef").unwrap(),
+        SqlExpr::Binary(column("source_ref"), BinaryOp::Ne, column("target_ref"))
+    );
+}
+
+#[test]
+fn enum_variants_become_their_database_values() {
+    let merged = || SqlExpr::Text("merged_state".into());
+    assert_eq!(
+        resolve("state = Merged").unwrap(),
+        SqlExpr::Binary(column("state"), BinaryOp::Eq, Box::new(merged()))
+    );
+    assert_eq!(
+        resolve("Merged = state").unwrap(),
+        SqlExpr::Binary(Box::new(merged()), BinaryOp::Eq, column("state"))
+    );
+    assert_eq!(
+        resolve("state in [Open, Merged]").unwrap(),
+        SqlExpr::In {
+            expr: column("state"),
+            values: vec![SqlExpr::Text("Open".into()), merged()],
+            negated: false,
+        }
+    );
+}
+
+#[test]
+fn null_functions_become_what_they_mean() {
+    let pair =
+        |negated, op| SqlExpr::Binary(null("title", negated), op, null("merged_at", negated));
+    for (text, expected) in [
+        (
+            "both_or_neither(title, mergedAt)",
+            pair(false, BinaryOp::Eq),
+        ),
+        ("exactly_one(title, mergedAt)", pair(false, BinaryOp::Ne)),
+        (
+            "not_both(title, mergedAt)",
+            SqlExpr::Not(Box::new(pair(true, BinaryOp::And))),
+        ),
+        (
+            "iff(title is null, mergedAt is null)",
+            pair(false, BinaryOp::Eq),
+        ),
+    ] {
+        assert_eq!(resolve(text).unwrap(), expected, "{text}");
+    }
+}
+
+#[test]
+fn valid_conditions_are_accepted() {
+    for text in [
+        "revoked",
+        "not revoked",
+        "revoked = false",
+        "number + 1 >= 1",
+        "lower(title) = \"x\"",
+        "coalesce(mergedAt, failedAt) < now()",
+        "is_distinct_from(title, sourceRef)",
+        "is_distinct_from(state, Merged)",
+        "tags is not null",
+        "title in [\"a\", \"b\"]",
+        "number not in [1, 2]",
+    ] {
+        resolve(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+    }
+}
+
+#[test]
+fn invalid_conditions_say_why() {
+    for (text, reason) in [
+        ("nope is null", "no field `nope`"),
+        ("state = Nope", "`State` has no variant `Nope`"),
+        ("state = \"Open\"", "without quotes"),
+        ("title = 1", "cannot compare"),
+        ("number = title", "cannot compare"),
+        ("state = other", "cannot compare"),
+        ("state < Open", "no order"),
+        ("title in [1]", "cannot compare"),
+        ("number in [teamId]", "literal"),
+        ("number", "not a condition"),
+        ("number and revoked", "not a condition"),
+        ("title + 1 = 2", "not a number"),
+        ("lower(number) = \"x\"", "not text"),
+        ("coalesce(title, number) = \"x\"", "cannot compare"),
+        ("team is null", "relation"),
+        ("tags = tags", "cannot be compared"),
+        ("1 = 1", "names no field"),
+        ("true", "names no field"),
+    ] {
+        let error = resolve(text).expect_err(text);
+        assert!(error.contains(reason), "{text}: {error}");
+    }
+}
+
+#[test]
+fn a_model_declares_checks() {
+    for args in [
+        r#"a >= 1 and b in ["x, (y", "]"], map: "m_a""#,
+        "\n  a >= 1\n    and b in [\"x, (y\", \"]\"],\n  map: \"m_a\"\n",
+        r#"map: "m_a", a >= 1 and b in ["x, (y", "]"]"#,
+    ] {
+        let schema = crate::validate_schema(&format!(
+            "model M {{\n a Int @id\n b String\n @@check({args})\n}}"
+        ))
+        .unwrap_or_else(|e| panic!("{args}: {e:?}"));
+        let attr = schema.models["M"].get_attribute("check").unwrap();
+        let expected = parse(r#"a >= 1 and b in ["x, (y", "]"]"#);
+        assert_eq!(attr.condition(), Some(expected));
+        assert_eq!(attr.get_arg("map").unwrap().as_string(), Some("m_a"));
+    }
+}
+
+#[test]
+fn an_index_condition_is_sql_or_an_expression() {
+    use crate::ast::AttributeValue;
+    for (text, expected) in [
+        (r#""b IS NULL""#, AttributeValue::String("b IS NULL".into())),
+        ("b is null", AttributeValue::Expr(parse("b is null"))),
+        ("c", AttributeValue::Ident("c".into())),
+    ] {
+        for attribute in ["index", "unique"] {
+            let schema = crate::validate_schema(&format!(
+                "model M {{\n a Int @id\n b String?\n c Boolean\n \
+                 @@{attribute}([a], where: {text}, map: \"x\")\n}}"
+            ))
+            .unwrap_or_else(|e| panic!("{text}: {e:?}"));
+            let attr = schema.models["M"].get_attribute(attribute).unwrap();
+            assert_eq!(attr.get_arg("where"), Some(&expected));
+            assert_eq!(attr.get_arg("map").unwrap().as_string(), Some("x"));
+        }
+    }
+}
+
+#[test]
+fn an_unreadable_condition_is_a_syntax_error_at_it() {
+    let text = "model M {\n a Int @id\n @@check(a == 1)\n}";
+    let Err(crate::SchemaError::SyntaxError { span, message, .. }) = crate::parse_schema(text)
+    else {
+        panic!("a syntax error");
+    };
+    assert_eq!(span.offset(), text.find("= 1").unwrap());
+    assert!(message.contains("expected"), "{message}");
+}
+
+#[test]
+fn invalid_checks_are_schema_errors() {
+    for (body, reason) in [
+        ("@@check(nope is null)", "no field `nope`"),
+        ("@@check(\"a > 1\")", "not a condition"),
+        ("@@check(map: \"x\")", "needs a condition"),
+        ("@@check(a > 1, a > 2)", "one condition"),
+        ("@@check(a > 1, foo: 2)", "unknown option `foo:`"),
+        ("@@check(a > 1, map: 2)", "`map:`"),
+        (
+            "@@check(a > 1, map: \"x\")\n @@check(a > 2, map: \"x\")",
+            "`x`",
+        ),
+        ("@@index([a], where: nope is null)", "no field `nope`"),
+        ("@@index([a], where: a)", "not a condition"),
+    ] {
+        let error = crate::validate_schema(&format!("model M {{\n a Int @id\n {body}\n}}"))
+            .expect_err(body);
+        assert!(format!("{error:?}").contains(reason), "{body}: {error:?}");
+    }
+    let view = "model M {\n a Int @id\n}\nview V {\n a Int @unique\n \
+                @@sql(\"SELECT a FROM M\")\n @@check(a > 1)\n}";
+    let error = crate::validate_schema(view).expect_err("a view has no checks");
+    assert!(format!("{error:?}").contains("@@check"), "{error:?}");
+}
