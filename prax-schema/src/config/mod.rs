@@ -130,6 +130,7 @@ pub enum DatabaseProvider {
     #[serde(alias = "postgres")]
     PostgreSql,
     /// MySQL / MariaDB.
+    #[serde(alias = "mariadb")]
     MySql,
     /// SQLite.
     #[serde(alias = "sqlite3")]
@@ -653,6 +654,14 @@ mod tests {
         let config = PraxConfig::from_str(toml).unwrap();
         assert_eq!(config.database.provider, DatabaseProvider::MySql);
         assert_eq!(config.database.provider.as_str(), "mysql");
+    }
+
+    /// `mariadb`, which the CLI takes, is MySQL's driver.
+    #[test]
+    fn test_database_provider_mariadb() {
+        let toml = "[database]\nprovider = \"mariadb\"\n";
+        let config = PraxConfig::from_str(toml).unwrap();
+        assert_eq!(config.database.provider, DatabaseProvider::MySql);
     }
 
     #[test]

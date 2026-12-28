@@ -1503,7 +1503,7 @@ impl NameRules {
             Some(SqlBackend::DuckDb) => Self::DuckDb,
             None => match schema.datasource.as_ref().map(|d| &d.provider) {
                 None | Some(DatabaseProvider::PostgreSQL) => Self::Postgres,
-                Some(DatabaseProvider::MySQL) => Self::MySql,
+                Some(DatabaseProvider::MySQL | DatabaseProvider::MariaDB) => Self::MySql,
                 Some(DatabaseProvider::SQLite) => Self::Sqlite,
                 Some(DatabaseProvider::MongoDB) => Self::MongoDb,
             },
@@ -2292,10 +2292,10 @@ pub fn relation_reference_problems(schema: &Schema) -> Vec<String> {
         }
         keys
     };
-    let mysql = matches!(
-        schema.datasource.as_ref().map(|d| &d.provider),
-        Some(&prax_schema::ast::DatabaseProvider::MySQL)
-    );
+    let mysql = schema
+        .datasource
+        .as_ref()
+        .is_some_and(|d| d.provider.is_mysql());
     // The indexes of `model` (MySQL), each as its field names in order:
     // the primary key, each `@unique`, each `@@unique` and `@@index`.
     let indexes = |model: &Model| -> Vec<Vec<String>> {
@@ -5716,10 +5716,10 @@ fn diff_models(
     let source_fks = extract_foreign_keys(source, source_schema);
     let target_fks = extract_foreign_keys(target, target_schema);
     let mysql = checks.backend == Some(SqlBackend::MySql)
-        || matches!(
-            target_schema.datasource.as_ref().map(|d| &d.provider),
-            Some(&prax_schema::ast::DatabaseProvider::MySQL)
-        );
+        || target_schema
+            .datasource
+            .as_ref()
+            .is_some_and(|d| d.provider.is_mysql());
     let postgres = names_are_truncated(target_schema)
         && checks.backend.is_none_or(|b| b == SqlBackend::Postgres);
     let (add_foreign_keys, drop_foreign_keys, rename_foreign_keys, alter_foreign_keys) =
@@ -9856,7 +9856,11 @@ mod tests {
         /// order.
         #[test]
         fn mysql_needs_the_referenced_columns_indexed() {
-            let mysql = |src: String| problems(&with_provider("mysql", &src));
+            let mysql = |src: String| {
+                let found = problems(&with_provider("mysql", &src));
+                assert_eq!(found, problems(&with_provider("mariadb", &src)));
+                found
+            };
             assert!(mysql(org_member("  @@index([slug])\n", "", "slug")).is_empty());
             assert!(mysql(org_member("  @@index([slug, id])\n", "", "slug")).is_empty());
             assert!(mysql(org_member("", "@unique", "slug")).is_empty());
