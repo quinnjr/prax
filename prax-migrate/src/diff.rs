@@ -9,12 +9,12 @@ use prax_schema::ast::{
 
 use crate::canonical::{CanonicalForms, CanonicalKind, CanonicalRequest, TableChange};
 use crate::checks::{
-    CheckDiff, CheckRename, RenamedValues, compared, declared_checks, pair_checks, uses_column,
-    with_renamed_values,
+    CheckDiff, CheckRename, RenamedValues, Unread, compared, declared_checks, pair_checks,
+    uses_column, with_renamed_values,
 };
 use crate::dialect::SqlBackend;
 use crate::error::{MigrateResult, MigrationError};
-use crate::expr::{Type, normalized, parse_catalog};
+use crate::expr::{Type, mentions, normalized, parse_catalog, with_renamed_literals};
 use crate::procedure::{
     ProcedureDefinition, ProcedureDiff, ProcedureDiffer, ProcedureLanguage, Volatility,
 };
@@ -763,7 +763,8 @@ pub struct IndexDiff {
 /// An index's predicate as the differ compares it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IndexCondition {
-    expr: prax_schema::expr::SqlExpr,
+    /// `None` when it is not read, and compared as text.
+    expr: Option<prax_schema::expr::SqlExpr>,
     /// Whether it uses a column whose type the migration changes: the
     /// index, made for the old type, is recreated.
     retyped: bool,
@@ -2751,6 +2752,7 @@ impl SchemaDiffer {
         source_views: &HashMap<&str, &View>,
         target_views: &HashMap<&str, &View>,
     ) -> MigrateResult<()> {
+        let renamed = renamed_enum_values(self.source_schema(), &self.target);
         for view in result
             .create_views
             .iter_mut()
@@ -2762,13 +2764,13 @@ impl SchemaDiffer {
             if !target_view.is_materialized() {
                 continue;
             }
-            view.indexes = view_indexes(target_view, &self.target)?;
+            view.indexes = view_indexes(target_view, &self.target, &RenamedValues::new())?;
             if let (Some(previous), Some(source_view)) = (
                 view.previous.as_mut(),
                 source_views.get(view.view_name.as_str()),
             ) && source_view.is_materialized()
             {
-                previous.indexes = view_indexes(source_view, self.source_schema())?;
+                previous.indexes = view_indexes(source_view, self.source_schema(), &renamed)?;
                 let (mut drops, creates) = self.view_index_changes(source_view, target_view)?;
                 view.index_changes = creates
                     .into_iter()
@@ -2779,7 +2781,7 @@ impl SchemaDiffer {
                     .collect();
             }
             if let Some(source_view) = source_views.get(view.view_name.as_str()) {
-                view.lost_indexes = view_indexes(source_view, self.source_schema())?
+                view.lost_indexes = view_indexes(source_view, self.source_schema(), &renamed)?
                     .into_iter()
                     .map(|i| i.name)
                     .filter(|name| !view.indexes.iter().any(|i| i.name == *name))
@@ -2826,8 +2828,9 @@ impl SchemaDiffer {
         source: &View,
         target: &View,
     ) -> MigrateResult<(Vec<IndexDiff>, Vec<IndexDiff>)> {
-        let mut creates = view_indexes(target, &self.target)?;
-        let mut drops = view_indexes(source, self.source_schema())?;
+        let renamed = renamed_enum_values(self.source_schema(), &self.target);
+        let mut creates = view_indexes(target, &self.target, &RenamedValues::new())?;
+        let mut drops = view_indexes(source, self.source_schema(), &renamed)?;
         let existing = drops.clone();
         drops.retain(|index| {
             !index.unmanaged
@@ -3778,7 +3781,7 @@ fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
         indexes,
         unique_constraints,
         foreign_keys,
-        checks: declared_checks(model, schema, &HashSet::new())?.checks,
+        checks: declared_checks(model, schema, &Unread::default())?.checks,
     })
 }
 
@@ -3962,8 +3965,19 @@ fn extract_renamed_index_diffs(
                     if now != condition {
                         index.predicate = Some(SqlBackend::Postgres.render_condition(&now)?);
                     }
-                    index.condition = compared(&now, model, schema).map(|expr| IndexCondition {
-                        expr,
+                    index.condition = Some(IndexCondition {
+                        expr: compared(&now, model, schema),
+                        retyped: false,
+                    });
+                } else if let Some(sql) = &index.predicate {
+                    let new = |name: &str, value: &str| {
+                        let values = renamed.get(name)?;
+                        let (_, new) = values.iter().find(|(old, _)| old == value)?;
+                        Some(new.clone())
+                    };
+                    index.predicate = Some(with_renamed_literals(sql, new));
+                    index.condition = Some(IndexCondition {
+                        expr: None,
                         retyped: false,
                     });
                 }
@@ -4477,10 +4491,8 @@ fn unmanaged_index_column(model: &Model, index: &IndexDiff) -> Option<(String, S
 
 /// Whether the predicates of two indexes, both read, mean the same.
 fn same_index_condition(source: &IndexDiff, target: &IndexDiff) -> bool {
-    match (&source.condition, &target.condition) {
-        (Some(have), Some(wanted)) => normalized(&have.expr) == normalized(&wanted.expr),
-        _ => false,
-    }
+    let read = |i: &IndexDiff| Some(normalized(i.condition.as_ref()?.expr.as_ref()?));
+    read(source).is_some_and(|have| read(target) == Some(have))
 }
 
 /// The enum values each enum of `source` has under another name in
@@ -5615,7 +5627,11 @@ fn diff_models(
     let mut source_indexes = extract_renamed_index_diffs(source, source_schema, &renamed_values)?;
     for index in &mut source_indexes {
         if let Some(condition) = &mut index.condition {
-            condition.retyped = uses_column(&condition.expr, &retyped);
+            condition.retyped = match (&condition.expr, &index.predicate) {
+                (Some(expr), _) => uses_column(expr, &retyped),
+                (None, Some(sql)) => mentions(sql, &retyped),
+                (None, None) => false,
+            };
         }
     }
     names_as_kept(&mut source_indexes, source_schema);
@@ -5750,17 +5766,21 @@ fn diff_models(
             new: new_key,
         });
 
-    let mut source_checks = declared_checks(source, source_schema, &HashSet::new())?;
+    let mut source_checks = declared_checks(source, source_schema, &Unread::default())?;
     for check in &mut source_checks.checks {
         check.condition =
             with_renamed_values(&check.condition, source, source_schema, &renamed_values);
     }
-    let target_checks = declared_checks(target, target_schema, &source_checks.unmanaged)?;
+    let unread = Unread {
+        checks: source_checks.unmanaged.clone(),
+        canonical: Some(canonical),
+    };
+    let target_checks = declared_checks(target, target_schema, &unread)?;
     let (add_checks, drop_checks, rename_checks) = pair_checks(
         source_checks,
         target_checks,
         &retyped,
-        target.table_name(),
+        (target, target_schema),
         warnings,
     );
 
@@ -5931,7 +5951,11 @@ fn pair_foreign_keys(
 /// model's (named, and their fields mapped to columns, the same way). None
 /// is a constraint's: a materialized view has no constraints, so its
 /// indexes are only ever created and dropped as indexes.
-fn view_indexes(view: &View, schema: &Schema) -> MigrateResult<Vec<IndexDiff>> {
+fn view_indexes(
+    view: &View,
+    schema: &Schema,
+    renamed: &RenamedValues,
+) -> MigrateResult<Vec<IndexDiff>> {
     let mut model = Model::new(view.name.clone(), view.span);
     model.fields = view.fields.clone();
     model.attributes = view
@@ -5940,15 +5964,16 @@ fn view_indexes(view: &View, schema: &Schema) -> MigrateResult<Vec<IndexDiff>> {
         .filter(|a| a.is("map") || a.is("index") || a.is("unique"))
         .cloned()
         .collect();
-    let mut indexes = extract_index_diffs(&model, schema).map_err(|e| match e {
-        MigrationError::InvalidMigration(message) => {
-            MigrationError::InvalidMigration(message.replace(
-                &format!(" on model {}", view.name()),
-                &format!(" on view {}", view.name()),
-            ))
-        }
-        other => other,
-    })?;
+    let mut indexes =
+        extract_renamed_index_diffs(&model, schema, renamed).map_err(|e| match e {
+            MigrationError::InvalidMigration(message) => {
+                MigrationError::InvalidMigration(message.replace(
+                    &format!(" on model {}", view.name()),
+                    &format!(" on view {}", view.name()),
+                ))
+            }
+            other => other,
+        })?;
     for index in &mut indexes {
         index.constraint = false;
     }
@@ -6078,6 +6103,44 @@ fn reparsed_default(target: &Field, pg: &str) -> Option<String> {
     field_default_sql(&field)
 }
 
+/// Each condition the target checks on a table with a constraint that no
+/// schema can declare: it may be that one.
+fn check_requests(
+    source: &Schema,
+    target: &Schema,
+    source_models: &HashMap<&str, &Model>,
+) -> Vec<CanonicalRequest> {
+    let mut requests = Vec::new();
+    for model in target.models.values() {
+        let table = model.table_name();
+        let Some(source_model) = source_models.get(table) else {
+            continue;
+        };
+        let checks = |model, schema| declared_checks(model, schema, &Unread::default());
+        let (Ok(have), Ok(wanted)) = (checks(source_model, source), checks(model, target)) else {
+            continue;
+        };
+        if have.unmanaged.is_empty() {
+            continue;
+        }
+        for check in wanted.checks {
+            let known = |c: &CheckDiff| normalized(&c.condition) == normalized(&check.condition);
+            if have.checks.iter().any(known) {
+                continue;
+            }
+            if let Ok(expression) = SqlBackend::Postgres.render_condition(&check.condition) {
+                requests.push(CanonicalRequest {
+                    kind: CanonicalKind::Predicate {
+                        table: table.to_string(),
+                    },
+                    expression,
+                });
+            }
+        }
+    }
+    requests
+}
+
 /// See [`crate::canonical_requests`].
 pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<CanonicalRequest> {
     let source_models: HashMap<&str, &Model> = source
@@ -6153,6 +6216,7 @@ pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<Canoni
             }
         }
     }
+    requests.extend(check_requests(source, target, &source_models));
     // The SQL of every view the target declares: an existing one is
     // compared on PostgreSQL's definitions even when its SQL is the
     // database's as written (a `SELECT *` expands to the columns its table

@@ -44,12 +44,11 @@
 //! - DDL statement generation (`create_sql`, `drop_sql`, `verify_schema_sql`)
 //! - Schema drift detection (`detect_drift`, `SchemaDrift`)
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::checks::declared_checks;
+use crate::checks::{Unread, declared_checks};
 use crate::error::{MigrateResult, MigrationError};
 use crate::expr::normalized;
 use crate::file::MigrationFile;
@@ -1089,8 +1088,12 @@ fn check_drift(
         check: check.to_string(),
         description,
     };
-    let compared = declared_checks(actual.0, actual.1, &HashSet::new()).and_then(|found| {
-        let wanted = declared_checks(desired.0, desired.1, &found.unmanaged)?;
+    let compared = declared_checks(actual.0, actual.1, &Unread::default()).and_then(|found| {
+        let unread = Unread {
+            checks: found.unmanaged.clone(),
+            canonical: None,
+        };
+        let wanted = declared_checks(desired.0, desired.1, &unread)?;
         Ok((wanted, found))
     });
     let (wanted, found) = match compared {
@@ -1099,7 +1102,7 @@ fn check_drift(
     };
     let mut differences = Vec::new();
     for check in &wanted.checks {
-        if found.unmanaged.contains(&check.name) {
+        if found.unmanaged.contains_key(&check.name) {
             continue;
         }
         match found.checks.iter().find(|c| c.name == check.name) {

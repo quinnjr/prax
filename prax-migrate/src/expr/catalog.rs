@@ -2,6 +2,8 @@
 
 use prax_schema::expr::{BinaryOp, SqlExpr};
 
+use super::casts::{UNKNOWN, is_literal};
+
 /// How deep parentheses may nest, and how many operators may be chained:
 /// what is beyond is not read.
 const MAX_DEPTH: usize = 256;
@@ -9,8 +11,7 @@ const MAX_CHAIN: usize = 1000;
 
 /// Read a condition as PostgreSQL writes it (`pg_get_expr`, or
 /// `pg_get_constraintdef` without its `CHECK (...)`). `None` when it uses
-/// something a schema cannot declare. Every cast is kept, but for the
-/// literals'.
+/// something a schema cannot declare. Every cast is kept.
 #[must_use]
 pub fn parse_catalog(text: &str) -> Option<SqlExpr> {
     let mut parser = Parser {
@@ -294,7 +295,7 @@ impl Parser {
 
     /// `ARRAY['a'::t, 'b'::t]`, perhaps in parentheses and cast.
     fn array(&mut self) -> Option<Vec<SqlExpr>> {
-        let values = if self.eat("(").is_some() {
+        let mut values = if self.eat("(").is_some() {
             let values = self.nested(Self::array)?;
             self.eat(")")?;
             values
@@ -307,9 +308,10 @@ impl Parser {
             let cast = self.cast()?;
             self.eat("[")?;
             self.eat("]")?;
-            if matches!(cast, Cast::Char | Cast::Moment(_)) {
-                return None;
-            }
+            values = values
+                .into_iter()
+                .map(|value| cast_value(value, cast))
+                .collect::<Option<_>>()?;
         }
         Some(values)
     }
@@ -319,7 +321,7 @@ impl Parser {
         let mut values = Vec::new();
         loop {
             let value = self.sum()?;
-            if !matches!(value, SqlExpr::Text(_) | SqlExpr::Int(_) | SqlExpr::Bool(_)) {
+            if !is_literal(&value) {
                 return None;
             }
             values.push(value);
@@ -431,6 +433,7 @@ impl Parser {
             return Some(Cast::Named);
         }
         let cast = match word.as_str() {
+            "citext" => Cast::Text("citext"),
             "text" => Cast::Text("text"),
             "bpchar" => Cast::Char,
             "character" => {
@@ -466,20 +469,102 @@ impl Parser {
     }
 }
 
-/// `value` cast. A literal is the value it is cast to; another value
-/// keeps the cast.
+/// `value` cast. `None` for a cast no condition of a schema has.
 fn cast_value(value: SqlExpr, cast: Cast) -> Option<SqlExpr> {
-    let name = match (&value, cast) {
-        (SqlExpr::Text(text), Cast::Number(_)) => return text.parse().ok().map(SqlExpr::Int),
-        (SqlExpr::Int(_), Cast::Number(_)) | (SqlExpr::Text(_), Cast::Text(_) | Cast::Named) => {
-            return Some(value);
-        }
-        (SqlExpr::Text(text), Cast::Char) => return (!text.ends_with(' ')).then_some(value),
-        (SqlExpr::Text(_) | SqlExpr::Int(_) | SqlExpr::Bool(_), _) | (_, Cast::Named) => {
-            return None;
-        }
-        (_, Cast::Text(name) | Cast::Number(name) | Cast::Moment(name)) => name,
-        (_, Cast::Char) => "bpchar",
+    let (value, name) = match (value, cast) {
+        // `'-1'::integer`
+        (SqlExpr::Text(text), Cast::Number(name)) => (SqlExpr::Int(text.parse().ok()?), name),
+        // An enum's value, or a text of a type not known here, which what
+        // it is compared with tells.
+        (value @ SqlExpr::Text(_), Cast::Named) => (value, UNKNOWN),
+        (SqlExpr::Bool(_), _) | (_, Cast::Named) => return None,
+        (SqlExpr::Text(_), Cast::Moment(_)) => return None,
+        (SqlExpr::Int(_), Cast::Text(_) | Cast::Char | Cast::Moment(_)) => return None,
+        (value, Cast::Text(name) | Cast::Number(name) | Cast::Moment(name)) => (value, name),
+        (value, Cast::Char) => (value, "bpchar"),
     };
     Some(SqlExpr::Cast(Box::new(value), name.to_string()))
+}
+
+/// A string literal, a quoted name or a word of `sql`, and where it is.
+enum Piece {
+    Text(String),
+    Name(String),
+}
+
+fn pieces(sql: &str) -> Vec<(Piece, std::ops::Range<usize>)> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(c) = sql[at..].chars().next() {
+        let rest = &sql[at..];
+        let length = match c {
+            '\'' | '"' => {
+                let Some((content, after)) = quoted(rest, c) else {
+                    break;
+                };
+                let length = rest.len() - after.len();
+                let piece = if c == '"' {
+                    Piece::Name(content)
+                } else {
+                    Piece::Text(content)
+                };
+                found.push((piece, at..at + length));
+                length
+            }
+            _ if c.is_alphabetic() || c == '_' => {
+                let length = rest
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                    .unwrap_or(rest.len());
+                let word = rest[..length].to_lowercase();
+                found.push((Piece::Name(word), at..at + length));
+                length
+            }
+            _ => c.len_utf8(),
+        };
+        at += length;
+    }
+    found
+}
+
+/// Whether a condition that is not read may use one of `columns`.
+pub(crate) fn mentions(sql: &str, columns: &std::collections::HashSet<&str>) -> bool {
+    let is_column = |piece: &Piece| matches!(piece, Piece::Name(n) if columns.contains(n.as_str()));
+    pieces(sql).iter().any(|(piece, _)| is_column(piece))
+}
+
+/// A stored condition that is not read, once `rename(type, value)` renames
+/// the values of enums (`'Bad'::"Mood"`).
+pub(crate) fn with_renamed_literals(
+    sql: &str,
+    rename: impl Fn(&str, &str) -> Option<String>,
+) -> String {
+    let pieces = pieces(sql);
+    let mut out = String::new();
+    let mut copied = 0;
+    for (i, (piece, range)) in pieces.iter().enumerate() {
+        let Piece::Text(value) = piece else {
+            continue;
+        };
+        // The type's name: the last of `::schema.name`.
+        let mut end = range.end;
+        let mut name = None;
+        for (next, own) in &pieces[i + 1..] {
+            let joint = if name.is_none() { "::" } else { "." };
+            let Piece::Name(part) = next else {
+                break;
+            };
+            if &sql[end..own.start] != joint {
+                break;
+            }
+            name = Some(part);
+            end = own.end;
+        }
+        if let Some(new) = name.and_then(|name| rename(name, value)) {
+            out.push_str(&sql[copied..range.start]);
+            out.push_str(&format!("'{}'", new.replace('\'', "''")));
+            copied = range.end;
+        }
+    }
+    out.push_str(&sql[copied..]);
+    out
 }

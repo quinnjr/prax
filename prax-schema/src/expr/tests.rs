@@ -418,3 +418,29 @@ fn a_check_is_refused_where_the_database_has_none() {
         assert!(error.contains("@@check is not supported"), "{error}");
     }
 }
+
+#[test]
+fn a_carriage_return_ends_a_comment() {
+    let read = SchemaExpr::parse("a > 0 // c\r and a < 9").unwrap();
+    assert_eq!(read.to_string(), "a > 0 and a < 9");
+}
+
+#[test]
+fn types_postgres_has_no_operator_for_are_not_compared() {
+    let check = |condition: &str| {
+        crate::validate_schema(&format!(
+            "model T {{\n  id Int @id\n  a DateTime @db.Time\n  b DateTime @db.Timetz\n  \
+             m Decimal @db.Money\n  n Decimal @db.Money\n  @@check({condition})\n}}\n"
+        ))
+        .is_ok()
+    };
+    for (condition, ok) in [
+        ("a < b", false),
+        ("a = a", true),
+        ("m < n", true),
+        ("m + n = m", false),
+        ("m > 1", false),
+    ] {
+        assert_eq!(check(condition), ok, "{condition}");
+    }
+}

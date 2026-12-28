@@ -91,7 +91,10 @@ impl Kind {
     fn is_ordered(&self) -> bool {
         matches!(
             self,
-            Self::Number | Self::Text | Self::DateTime | Self::Opaque("a time")
+            Self::Number
+                | Self::Text
+                | Self::DateTime
+                | Self::Opaque("a time" | "a time with time zone" | "money")
         )
     }
 }
@@ -372,9 +375,9 @@ fn native_kind(field: &Field) -> Option<Kind> {
             let text = native.contains("text") || native.contains("char");
             (!text).then_some(Kind::Incomparable)
         }
-        (FieldType::Scalar(ScalarType::DateTime), "Time" | "Timetz") => {
-            Some(Kind::Opaque("a time"))
-        }
+        (FieldType::Scalar(_), "Time") => Some(Kind::Opaque("a time")),
+        (FieldType::Scalar(_), "Timetz") => Some(Kind::Opaque("a time with time zone")),
+        (FieldType::Scalar(_), "Money") => Some(Kind::Opaque("money")),
         _ => None,
     }
 }

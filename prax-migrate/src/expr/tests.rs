@@ -324,7 +324,59 @@ fn postgres_casts_are_told_from_ones_someone_wrote() {
         "(lower(ci) = 'a'::citext)",
         "((vc)::citext = 'a'::citext)",
         "(COALESCE(i2, '1'::smallint) = 1)",
+        "(f8 <> (16777217)::real)",
+        "(f8 = ('16777217'::real)::double precision)",
+        "(ci = 'ADMIN'::text)",
+        "(tx = ('abc'::\"char\")::text)",
+        "((id > 0) AND ('a'::citext = 'A'::citext))",
+        "(vc = ANY (ARRAY['a'::text]))",
     ] {
         assert_eq!(declared_condition(stored, model, &schema), None, "{stored}");
     }
+}
+
+/// What a user writes PostgreSQL has not read yet: a literal's cast decides
+/// the operator.
+#[test]
+fn a_literals_cast_is_part_of_a_written_condition() {
+    let schema = prax_schema::validate_schema(TYPES).unwrap();
+    let read = |sql: &str| {
+        parse_catalog(sql).and_then(|read| compared(&read, &schema.models["T"], &schema))
+    };
+    for (a, b, same) in [
+        ("ci = 'A'", "ci = 'A'::text", false),
+        ("ci = 'A'", "ci = 'A'::citext", true),
+        ("ci in ('A','B')", "ci in ('A'::text,'B'::text)", false),
+        ("ci in ('A','B')", "ci in ('A','B'::text)", false),
+        ("f8 = 16777217", "f8 = 16777217::real", false),
+        ("vc = 'A'", "(vc)::text = 'A'::text", true),
+        ("i4 = 1", "i4 = 1::numeric", false),
+        ("i4 in (1, 2)", "i4 in (1, 2::numeric)", false),
+        ("bc = 'a '", "bc = 'a '::bpchar", true),
+        ("tx = 'a '", "tx = 'a '::bpchar", false),
+        (
+            "coalesce('a', 'b') = tx",
+            "coalesce('a'::text, 'b'::text) = tx",
+            true,
+        ),
+    ] {
+        assert_eq!(read(a).is_some() && read(a) == read(b), same, "{a} / {b}");
+    }
+}
+
+#[test]
+fn enum_values_are_renamed_in_conditions_that_are_not_read() {
+    let rename =
+        |name: &str, value: &str| (name == "Mood" && value == "Bad").then(|| "it's".to_string());
+    let renamed = |sql| super::with_renamed_literals(sql, rename);
+    assert_eq!(
+        renamed(
+            "((mood = 'Bad'::public.\"Mood\") AND (t ~~ 'Bad'::text) AND (o = 'Bad'::\"Other\"))"
+        ),
+        "((mood = 'it''s'::public.\"Mood\") AND (t ~~ 'Bad'::text) AND (o = 'Bad'::\"Other\"))"
+    );
+    assert_eq!(
+        renamed("(t ~~ '''Bad''::\"Mood\"'::text)"),
+        "(t ~~ '''Bad''::\"Mood\"'::text)"
+    );
 }

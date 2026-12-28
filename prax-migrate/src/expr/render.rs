@@ -125,6 +125,8 @@ impl SqlBackend {
             }
             SqlExpr::Coalesce(values) => Sql::single(format!("COALESCE({})", self.list(values)?)),
             SqlExpr::Lower(inner) => Sql::single(format!("LOWER({})", self.expr(inner)?.text)),
+            // A literal of a type not known here.
+            SqlExpr::Cast(inner, to) if to == super::casts::UNKNOWN => self.expr(inner)?,
             SqlExpr::Cast(inner, to) => {
                 Sql::single(format!("CAST({} AS {to})", self.expr(inner)?.text))
             }

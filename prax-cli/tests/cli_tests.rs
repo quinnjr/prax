@@ -11086,6 +11086,74 @@ model Task {
         p.teardown().await;
     }
 
+    /// The next migration leaves a constraint `db pull` left out alone.
+    #[tokio::test]
+    async fn a_check_the_schemas_names_cannot_say_is_left_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TYPE st AS ENUM ('doneAt', 'open');
+             CREATE TABLE t (id int PRIMARY KEY, state st, done_at st,
+                 CONSTRAINT c CHECK (state = 'doneAt'))",
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        dev(&p, &pulled.replace("state ", "extra Int?\n  state "));
+        assert_eq!(check_names(&p).await, ["c"]);
+        p.teardown().await;
+    }
+
+    /// The indexes of a materialized view, and conditions prax does not
+    /// read, follow a renamed enum value too.
+    #[tokio::test]
+    async fn a_renamed_enum_value_rolls_back_in_every_index() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |bad: &str| {
+            format!(
+                "enum Mood {{\n  Good\n  {bad}\n}}\n\nmodel T {{\n  id Int @id\n  t String\n  \
+                 mood Mood\n  @@index([id], where: \"mood = 'Good' and t like 'x%'\", map: \"g\")\n}}\n\n\
+                 view V {{\n  id Int @unique\n  mood Mood\n  @@materialized\n  \
+                 @@sql(\"SELECT id, mood FROM \\\"T\\\"\")\n  \
+                 @@index([id], where: mood = Bad, map: \"v\")\n}}\n"
+            )
+        };
+        dev(&p, &schema("Bad"));
+        sql(
+            &p,
+            "CREATE INDEX l ON \"T\" (id) WHERE mood = 'Bad' AND t LIKE 'y%'",
+        )
+        .await;
+        dev(&p, &schema("Bad @map(\"bad_v\")"));
+        dev_no_op(&p);
+        // It drops `l`, which the schema does not declare: back again.
+        p.prax(&["migrate", "rollback"]).assert().success();
+        sql(&p, "DROP INDEX l").await;
+        dev_no_op_after_rollback(&p, &schema("Bad"));
+        p.teardown().await;
+    }
+
+    /// The database is as `schema` says again (the rolled back migration is
+    /// removed: it would be applied anew).
+    fn dev_no_op_after_rollback(p: &Project, schema: &str) {
+        let last = dev_migration_dirs(&p.dir).pop().unwrap();
+        fs::remove_dir_all(last).unwrap();
+        p.schema_file(schema);
+        dev_no_op(p);
+    }
+
     /// An inherited constraint and one that is `NOT VALID` are more than a
     /// `@@check` says: they are left alone.
     #[tokio::test]

@@ -10,9 +10,11 @@ use prax_schema::ast::{
 use prax_schema::expr::{BinaryOp, Function, SchemaExpr, SqlExpr};
 use prax_schema::parser::escape_prax_string;
 
+use crate::canonical::CanonicalForms;
+use crate::dialect::SqlBackend;
 use crate::diff::{SchemaDiff, condition_type, field_column_name, pg_identifier, pg_object_name};
 use crate::error::{MigrateResult, MigrationError};
-use crate::expr::{is_condition, normalized, parse_catalog, with_casts};
+use crate::expr::{is_condition, normalized, parse_catalog, with_casts, without_literal_casts};
 
 /// A CHECK constraint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,7 +59,7 @@ pub fn declared_condition(sql: &str, model: &Model, schema: &Schema) -> Option<A
     let condition = compared(&stored, model, schema)?;
     // PostgreSQL's own casts are all there: without one, an operator is
     // not the one a schema means.
-    if condition != normalized(&stored) {
+    if condition != normalized(&without_literal_casts(&stored)) {
         return None;
     }
     let expr = Declaration { model, schema }.of(&condition)?;
@@ -155,7 +157,7 @@ impl Renaming<'_> {
                 negated: *negated,
             },
             SqlExpr::Lower(inner) => SqlExpr::Lower(sub(inner, None)),
-            SqlExpr::Cast(inner, to) => SqlExpr::Cast(sub(inner, None), to.clone()),
+            SqlExpr::Cast(inner, to) => SqlExpr::Cast(sub(inner, labels), to.clone()),
             SqlExpr::Column(_) | SqlExpr::Int(_) | SqlExpr::Bool(_) | SqlExpr::Now => expr.clone(),
         }
     }
@@ -307,17 +309,45 @@ fn null_test(expr: &SqlExpr, negated: bool) -> Option<&SqlExpr> {
 pub(crate) struct ModelChecks {
     /// Those a schema declares, named, in its order.
     pub checks: Vec<CheckDiff>,
-    /// The names of those the database has and no schema can declare.
-    pub unmanaged: HashSet<String>,
+    /// The conditions, by name, of those the database has and no schema
+    /// can declare.
+    pub unmanaged: HashMap<String, String>,
+}
+
+/// The constraints a database has and no schema can declare, which one the
+/// schema declares may still be: PostgreSQL's form of its condition tells.
+#[derive(Default)]
+pub(crate) struct Unread<'a> {
+    pub checks: HashMap<String, String>,
+    pub canonical: Option<&'a CanonicalForms>,
+}
+
+impl Unread<'_> {
+    /// Whether `condition` on `table`, named `name` if it is, is one.
+    fn has(&self, table: &str, name: Option<&str>, condition: &SqlExpr) -> bool {
+        if self.checks.is_empty() {
+            return false;
+        }
+        let form = SqlBackend::Postgres
+            .render_condition(condition)
+            .ok()
+            .and_then(|sql| self.canonical?.predicate_of(table, &sql));
+        form.is_some_and(|form| {
+            self.checks
+                .iter()
+                .any(|(own, sql)| sql.trim() == form.trim() && name.is_none_or(|n| n == own))
+        })
+    }
 }
 
 /// The constraints of `model`. One without `map:` is named as PostgreSQL
 /// names it: after its column when it has one, then numbered past the
-/// names the others have and those `in_use`.
+/// names the others have and those of the `unread`; one that is one of
+/// those is left out.
 pub(crate) fn declared_checks(
     model: &Model,
     schema: &Schema,
-    in_use: &HashSet<String>,
+    unread: &Unread<'_>,
 ) -> MigrateResult<ModelChecks> {
     let mut found = ModelChecks::default();
     let mut unnamed = Vec::new();
@@ -327,7 +357,9 @@ pub(crate) fn declared_checks(
             .and_then(|v| v.as_string())
             .map(pg_identifier);
         let Some(condition) = attr.condition() else {
-            found.unmanaged.extend(name);
+            let sql = attr.first_arg().and_then(|v| v.as_string());
+            let sql = sql.unwrap_or_default().to_string();
+            found.unmanaged.extend(name.map(|name| (name, sql)));
             continue;
         };
         let condition = condition.resolve(&model.fields, schema).map_err(|reason| {
@@ -336,6 +368,9 @@ pub(crate) fn declared_checks(
                 model.name()
             ))
         })?;
+        if unread.has(model.table_name(), name.as_deref(), &condition) {
+            continue;
+        }
         if name.is_none() {
             unnamed.push(found.checks.len());
         }
@@ -345,7 +380,7 @@ pub(crate) fn declared_checks(
         });
     }
     let mut taken: HashSet<String> = found.checks.iter().map(|c| c.name.clone()).collect();
-    taken.extend(in_use.iter().cloned());
+    taken.extend(unread.checks.keys().cloned());
     for i in unnamed {
         let mut columns = Vec::new();
         columns_of(&found.checks[i].condition, &mut columns);
@@ -399,18 +434,20 @@ fn columns_of(expr: &SqlExpr, columns: &mut Vec<String>) {
 /// a drop and an add. One the schema declares under the name of one no
 /// schema can declare is taken to be it, with a warning. One on a column
 /// whose type changes (`retyped`) is replaced: PostgreSQL stored it for the
-/// old type.
+/// old type. One that cannot be declared because of what `model` (of
+/// `schema`) calls its fields is left alone, with a warning.
 pub(crate) fn pair_checks(
     source: ModelChecks,
     target: ModelChecks,
     retyped: &HashSet<&str>,
-    table: &str,
+    (model, schema): (&Model, &Schema),
     warnings: &mut Vec<String>,
 ) -> (Vec<CheckDiff>, Vec<CheckDiff>, Vec<CheckRename>) {
+    let table = model.table_name();
     let mut drops = source.checks;
     let mut adds = target.checks;
     adds.retain(|check| {
-        let unmanaged = source.unmanaged.contains(&check.name);
+        let unmanaged = source.unmanaged.contains_key(&check.name);
         if unmanaged {
             warnings.push(format!(
                 "check constraint \"{}\" on \"{table}\" is declared, but the database's has a \
@@ -445,10 +482,46 @@ pub(crate) fn pair_checks(
         }
         found.is_none()
     });
+    drops.retain(|check| {
+        let misread = !uses_column(&check.condition, retyped)
+            && !adds.iter().any(|new| new.name == check.name)
+            && matches!(
+                declaration(&check.condition, model, schema),
+                Some(Err(Misread))
+            );
+        if misread {
+            warnings.push(format!(
+                "check constraint \"{}\" on \"{table}\" is left as it is: with the names the \
+                 fields of model {} have, an @@check of it would mean something else",
+                check.name,
+                model.name()
+            ));
+        }
+        !misread
+    });
     adds.sort_by(|a, b| a.name.cmp(&b.name));
     drops.sort_by(|a, b| a.name.cmp(&b.name));
     renames.sort_by(|a, b| a.new.name.cmp(&b.new.name));
     (adds, drops, renames)
+}
+
+/// A condition that, written with a model's names, means something else: an
+/// enum's value has the name of a field, or a field that of a keyword.
+struct Misread;
+
+/// `condition` as `model` (of `schema`) declares it. `None` when it uses
+/// what the schema no longer has.
+fn declaration(
+    condition: &SqlExpr,
+    model: &Model,
+    schema: &Schema,
+) -> Option<Result<SchemaExpr, Misread>> {
+    let expr = Declaration { model, schema }.of(condition)?;
+    let read = SchemaExpr::parse(&expr.to_string()).ok();
+    let same = read
+        .and_then(|read| read.resolve(&model.fields, schema).ok())
+        .is_some_and(|read| normalized(&read) == normalized(condition));
+    Some(if same { Ok(expr) } else { Err(Misread) })
 }
 
 /// A warning for each constraint `diff` drops because `target` (the
@@ -467,13 +540,7 @@ pub fn dropped_check_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<String>
                 continue;
             }
             let declaration = model
-                .and_then(|model| {
-                    Declaration {
-                        model,
-                        schema: target,
-                    }
-                    .of(&check.condition)
-                })
+                .and_then(|model| declaration(&check.condition, model, target)?.ok())
                 .map(|condition| {
                     format!(
                         ". To keep it, declare `@@check({condition}, map: \"{}\")` on model {}",
@@ -599,6 +666,59 @@ mod tests {
                 "tasks_number_check2"
             ]
         );
+    }
+
+    /// One prax does not read back is still the schema's own when
+    /// PostgreSQL writes the schema's condition the same: it is not added
+    /// again under the next name.
+    #[test]
+    fn an_unread_check_that_is_the_schemas_own_is_not_added_again() {
+        let mut source = schema("");
+        let stored = "(number % 1 >= 1)";
+        let info = CheckInfo {
+            name: "tasks_number_check".to_string(),
+            expression: stored.to_string(),
+        };
+        let key = source.models.keys().next().unwrap().clone();
+        let attributes = &mut source.models.get_mut(&key).unwrap().attributes;
+        attributes.push(unmanaged_check_attribute(&info));
+        let target = schema("@@check(number >= 1)");
+        let requests = crate::canonical_requests(&source, &target);
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        let names = |form: &str| {
+            let mut forms = CanonicalForms::new();
+            forms.insert(&requests[0], form);
+            let diff = SchemaDiffer::new(target.clone())
+                .with_source(source.clone())
+                .with_canonical_forms(forms)
+                .diff()
+                .unwrap();
+            let added = diff.alter_models.iter().flat_map(|m| &m.add_checks);
+            added.map(|c| c.name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(stored), Vec::<String>::new());
+        assert_eq!(names("(number >= 1)"), ["tasks_number_check1"]);
+    }
+
+    /// An index whose condition is not read is recreated too when a column
+    /// it may use changes type.
+    #[test]
+    fn an_unread_index_condition_follows_a_type_change() {
+        let schema = |kind: &str| {
+            prax_schema::validate_schema(&format!(
+                "model T {{\n id Int @id\n a {kind}\n b String\n \
+                 @@index([id], where: \"a LIKE 'b%'\", map: \"i\")\n \
+                 @@index([id], where: \"b LIKE 'a%'\", map: \"j\")\n}}"
+            ))
+            .unwrap()
+        };
+        let diff = SchemaDiffer::new(schema("String @db.VarChar(9)"))
+            .with_source(schema("String"))
+            .diff()
+            .unwrap();
+        let changed = &diff.alter_models[0].change_indexes;
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert_eq!(changed[0].new.name, "i");
     }
 
     /// A name PostgreSQL would cut, or that another constraint of the table

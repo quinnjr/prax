@@ -573,6 +573,7 @@ pub(crate) fn view_from_database(
         postgres_schema_declaring(&as_table, IntrospectionConfig::default(), &declared)?.schema;
     if camel {
         camel_case_fields(&mut built);
+        type_index_conditions(&mut built);
     }
     let mut view = View::new(Ident::new(name, span), span);
     let mut indexes = Vec::new();

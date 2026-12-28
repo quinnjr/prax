@@ -110,9 +110,72 @@ impl Type {
 /// columns' types. `None` when a column is unknown, or types meet that a
 /// schema's conditions do not compare.
 ///
-/// Literals carry no cast: the types they are used with say theirs.
+/// Literals come out without a cast: `e = 'A'::text` of a `citext` is
+/// `(e)::text = 'A'`, what the cast does to the operator being all it does.
 pub(crate) fn with_casts(expr: &SqlExpr, column: &dyn Fn(&str) -> Option<Type>) -> Option<SqlExpr> {
     Some(Casts { column }.of(expr)?.0)
+}
+
+/// The type of a text literal cast to one [`Type`] does not know.
+pub(super) const UNKNOWN: &str = "unknown";
+
+/// Whether `expr` is a literal, cast or not.
+pub(super) fn is_literal(expr: &SqlExpr) -> bool {
+    match expr {
+        SqlExpr::Text(_) | SqlExpr::Int(_) | SqlExpr::Bool(_) => true,
+        SqlExpr::Cast(inner, _) => is_literal(inner),
+        _ => false,
+    }
+}
+
+/// `expr` without the casts of its literals, as [`with_casts`] writes them.
+pub(crate) fn without_literal_casts(expr: &SqlExpr) -> SqlExpr {
+    let sub = |e: &SqlExpr| Box::new(without_literal_casts(e));
+    let all = |values: &[SqlExpr]| values.iter().map(without_literal_casts).collect();
+    match expr {
+        SqlExpr::Cast(inner, _) if is_literal(inner) => without_literal_casts(inner),
+        SqlExpr::Cast(inner, to) => SqlExpr::Cast(sub(inner), to.clone()),
+        SqlExpr::Binary(left, op, right) => SqlExpr::Binary(sub(left), *op, sub(right)),
+        SqlExpr::IsDistinctFrom(left, right) => SqlExpr::IsDistinctFrom(sub(left), sub(right)),
+        SqlExpr::Not(inner) => SqlExpr::Not(sub(inner)),
+        SqlExpr::Lower(inner) => SqlExpr::Lower(sub(inner)),
+        SqlExpr::IsNull { expr, negated } => SqlExpr::IsNull {
+            expr: sub(expr),
+            negated: *negated,
+        },
+        SqlExpr::In {
+            expr,
+            values,
+            negated,
+        } => SqlExpr::In {
+            expr: sub(expr),
+            values: all(values),
+            negated: *negated,
+        },
+        SqlExpr::Coalesce(values) => SqlExpr::Coalesce(all(values)),
+        SqlExpr::Column(_)
+        | SqlExpr::Text(_)
+        | SqlExpr::Int(_)
+        | SqlExpr::Bool(_)
+        | SqlExpr::Now => expr.clone(),
+    }
+}
+
+/// A literal cast to `to`: itself, unless the cast makes it another value,
+/// or it was cast before to a type that is not known.
+fn cast_literal((value, own): Typed, before: bool, to: &Type) -> Option<SqlExpr> {
+    let same = match &value {
+        // What a `real` holds exactly.
+        SqlExpr::Int(value) => *to != Type::Real || value.unsigned_abs() <= 1 << 24,
+        // A `bpchar`'s spaces at the end are none.
+        SqlExpr::Text(text) => {
+            own == *to
+                || (!(before && own == Type::Unknown)
+                    && !(own == Type::Char && text.ends_with(' ')))
+        }
+        _ => true,
+    };
+    same.then_some(value)
 }
 
 struct Casts<'a> {
@@ -135,8 +198,18 @@ impl Casts<'_> {
             SqlExpr::Bool(_) => (expr.clone(), Type::Boolean),
             SqlExpr::Now => (expr.clone(), Type::TimestampTz),
             SqlExpr::Cast(inner, name) => {
-                let to = Type::named(name);
-                (cast(self.of(inner)?, &to), to)
+                let to = if name == UNKNOWN {
+                    Type::Unknown
+                } else {
+                    Type::named(name)
+                };
+                let before = matches!(**inner, SqlExpr::Cast(..));
+                let inner = self.of(inner)?;
+                if is_literal(&inner.0) {
+                    (cast_literal(inner, before, &to)?, to)
+                } else {
+                    (cast(inner, &to)?, to)
+                }
             }
             SqlExpr::Binary(left, op @ (BinaryOp::And | BinaryOp::Or), right) => {
                 let (left, right) = (self.of(left)?.0, self.of(right)?.0);
@@ -172,12 +245,24 @@ impl Casts<'_> {
                 values,
                 negated,
             } => {
-                // The values are literals, which take the column's type.
-                let (expr, _) = operands(self.of(expr)?, unknown())?.0;
+                let mut common = Type::Unknown;
+                let mut literals = Vec::new();
+                for value in values {
+                    let (value, own) = self.of(value)?;
+                    common = common_type(common, &own)?;
+                    literals.push(value);
+                }
+                // Uncast integers take the column's type.
+                let uncast = !values.iter().any(|v| matches!(v, SqlExpr::Cast(..)));
+                if uncast && common.is_number() {
+                    common = Type::Integer;
+                }
+                let value = (SqlExpr::Text(String::new()), common);
+                let (expr, _) = operands(self.of(expr)?, value)?.0;
                 (
                     SqlExpr::In {
                         expr: boxed(expr),
-                        values: values.clone(),
+                        values: literals,
                         negated: *negated,
                     },
                     Type::Boolean,
@@ -192,7 +277,18 @@ impl Casts<'_> {
                 for (_, own) in &values {
                     common = common_type(common, own)?;
                 }
-                let values = values.into_iter().map(|v| cast(v, &common)).collect();
+                // As text, when nothing says otherwise.
+                if common == Type::Unknown {
+                    common = Type::Text;
+                }
+                let own = matches!(common, Type::Citext | Type::Char);
+                if own && values.iter().all(|v| is_literal(&v.0)) {
+                    return None;
+                }
+                let values = values
+                    .into_iter()
+                    .map(|v| cast(v, &common))
+                    .collect::<Option<_>>()?;
                 (SqlExpr::Coalesce(values), common)
             }
             SqlExpr::Lower(inner) => {
@@ -200,25 +296,24 @@ impl Casts<'_> {
                 if inner.1 != Type::Unknown && !inner.1.is_text() {
                     return None;
                 }
-                let inner = cast(inner, &Type::Text);
+                let inner = cast(inner, &Type::Text)?;
                 (SqlExpr::Lower(boxed(inner)), Type::Text)
             }
         })
     }
 }
 
-fn unknown() -> Typed {
-    (SqlExpr::Text(String::new()), Type::Unknown)
-}
-
-/// `value` as a `to`: a literal needs no cast.
-fn cast((value, own): Typed, to: &Type) -> SqlExpr {
-    let literal = matches!(value, SqlExpr::Text(_) | SqlExpr::Int(_) | SqlExpr::Bool(_));
-    if own == *to || literal {
-        value
-    } else {
-        SqlExpr::Cast(Box::new(value), to.name().to_string())
+/// `value` as a `to`: a literal needs no cast. `None` when that makes it
+/// another value: a `bpchar`'s spaces at the end are none.
+fn cast((value, own): Typed, to: &Type) -> Option<SqlExpr> {
+    if own == *to {
+        return Some(value);
     }
+    if is_literal(&value) {
+        let cut = matches!(&value, SqlExpr::Text(text) if text.ends_with(' '));
+        return (own != Type::Char || !cut).then_some(value);
+    }
+    Some(SqlExpr::Cast(Box::new(value), to.name().to_string()))
 }
 
 /// The two operands of a comparison, `+` or `-`, as the operator PostgreSQL
@@ -226,22 +321,29 @@ fn cast((value, own): Typed, to: &Type) -> SqlExpr {
 fn operands(left: Typed, right: Typed) -> Option<(Typed, Typed)> {
     use Type::{Char, Citext, Double, Numeric, Text, Unknown, VarChar};
     let to = |(left, right): (Typed, Typed), a: Type, b: Type| {
-        ((cast(left, &a), a), (cast(right, &b), b))
+        Some(((cast(left, &a)?, a), (cast(right, &b)?, b)))
     };
     let (a, b) = (left.1.clone(), right.1.clone());
+    // Two literals say nothing of a type that compares in its own way.
+    if is_literal(&left.0)
+        && is_literal(&right.0)
+        && [&a, &b].iter().any(|t| matches!(t, Citext | Char))
+    {
+        return None;
+    }
     let sides = (left, right);
-    Some(match (&a, &b) {
+    match (&a, &b) {
         // There is no `varchar` operator.
         (VarChar, VarChar | Unknown) | (Unknown, VarChar) => to(sides, Text, Text),
         (Unknown, _) => to(sides, b.clone(), b),
         (_, Unknown) => to(sides, a.clone(), a),
         (Char, VarChar) | (VarChar, Char) => to(sides, Char, Char),
-        (Text, Text) | (Char, Char) | (Citext, Citext) => sides,
+        (Text, Text) | (Char, Char) | (Citext, Citext) => Some(sides),
         _ if a.is_text() && b.is_text() => to(sides, Text, Text),
         _ if a.is_number() && b.is_number() => {
             // Integers of any size, and floats, have operators of their own.
             if a == b || (a.is_integer() && b.is_integer()) || (a.is_float() && b.is_float()) {
-                sides
+                Some(sides)
             } else if a.is_float() {
                 to(sides, a, Double)
             } else if b.is_float() {
@@ -250,10 +352,10 @@ fn operands(left: Typed, right: Typed) -> Option<(Typed, Typed)> {
                 to(sides, Numeric, Numeric)
             }
         }
-        _ if a.is_moment() && b.is_moment() => sides,
-        _ if a == b => sides,
-        _ => return None,
-    })
+        _ if a.is_moment() && b.is_moment() => Some(sides),
+        _ if a == b => Some(sides),
+        _ => None,
+    }
 }
 
 /// The type of a COALESCE of an `own` after the ones of type `common`.

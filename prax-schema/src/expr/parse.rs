@@ -78,7 +78,7 @@ fn tokenize(text: &str) -> Parsed<Vec<(Token<'_>, usize)>> {
             at += 1;
             continue;
         } else if rest.starts_with("//") {
-            at += rest.find('\n').unwrap_or(rest.len());
+            at += rest.find(['\n', '\r']).unwrap_or(rest.len());
             continue;
         } else if c.is_ascii_alphabetic() {
             let length = run(|c| c.is_ascii_alphanumeric() || c == '_');
