@@ -4,12 +4,13 @@ use prax_schema::expr::{BinaryOp, SqlExpr};
 
 /// How deep parentheses may nest, and how many operators may be chained:
 /// what is beyond is not read.
-const MAX_DEPTH: usize = 128;
+const MAX_DEPTH: usize = 256;
 const MAX_CHAIN: usize = 1000;
 
 /// Read a condition as PostgreSQL writes it (`pg_get_expr`, or
 /// `pg_get_constraintdef` without its `CHECK (...)`). `None` when it uses
-/// something a schema cannot declare.
+/// something a schema cannot declare. Every cast is kept, but for the
+/// literals'.
 #[must_use]
 pub fn parse_catalog(text: &str) -> Option<SqlExpr> {
     let mut parser = Parser {
@@ -61,6 +62,7 @@ pub fn normalized(condition: &SqlExpr) -> SqlExpr {
         SqlExpr::IsDistinctFrom(left, right) => SqlExpr::IsDistinctFrom(sub(left), sub(right)),
         SqlExpr::Coalesce(values) => SqlExpr::Coalesce(values.iter().map(normalized).collect()),
         SqlExpr::Lower(inner) => SqlExpr::Lower(sub(inner)),
+        SqlExpr::Cast(inner, to) => SqlExpr::Cast(sub(inner), to.clone()),
         SqlExpr::Column(_)
         | SqlExpr::Text(_)
         | SqlExpr::Int(_)
@@ -158,12 +160,15 @@ fn quoted(text: &str, quote: char) -> Option<(String, &str)> {
     }
 }
 
-/// What a value is cast to, as far as reading it goes.
+/// What a value is cast to, as far as reading it goes, with the type's
+/// name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cast {
-    Text,
-    Integer,
-    Number,
+    Text(&'static str),
+    /// `bpchar`, for which spaces at the end are none.
+    Char,
+    Number(&'static str),
+    Moment(&'static str),
     /// A type of the database's own: an enum.
     Named,
 }
@@ -302,7 +307,7 @@ impl Parser {
             let cast = self.cast()?;
             self.eat("[")?;
             self.eat("]")?;
-            if !matches!(cast, Cast::Text | Cast::Named) {
+            if matches!(cast, Cast::Char | Cast::Moment(_)) {
                 return None;
             }
         }
@@ -426,20 +431,31 @@ impl Parser {
             return Some(Cast::Named);
         }
         let cast = match word.as_str() {
-            "text" | "bpchar" => Cast::Text,
+            "text" => Cast::Text("text"),
+            "bpchar" => Cast::Char,
             "character" => {
-                let _ = self.eat_words(&["varying"]);
-                Cast::Text
+                self.eat_words(&["varying"])?;
+                Cast::Text("character varying")
             }
-            "smallint" | "integer" | "bigint" => Cast::Integer,
-            "numeric" | "real" => Cast::Number,
+            "smallint" => Cast::Number("smallint"),
+            "integer" => Cast::Number("integer"),
+            "bigint" => Cast::Number("bigint"),
+            "numeric" => Cast::Number("numeric"),
+            "real" => Cast::Number("real"),
             "double" => {
                 self.eat_words(&["precision"])?;
-                Cast::Number
+                Cast::Number("double precision")
             }
-            "interval" | "timestamp" | "date" | "time" | "uuid" | "json" | "jsonb" | "bytea"
-            | "boolean" | "bit" | "inet" | "cidr" | "money" | "oid" | "name" | "regclass"
-            | "tsvector" | "tsquery" | "xml" | "point" => return None,
+            "timestamp" if self.eat_words(&["with", "time", "zone"]).is_some() => {
+                Cast::Moment("timestamp with time zone")
+            }
+            "timestamp" => {
+                self.eat_words(&["without", "time", "zone"])?;
+                Cast::Moment("timestamp without time zone")
+            }
+            "interval" | "date" | "time" | "uuid" | "json" | "jsonb" | "bytea" | "boolean"
+            | "bit" | "inet" | "cidr" | "money" | "oid" | "name" | "regclass" | "tsvector"
+            | "tsquery" | "xml" | "point" => return None,
             _ => Cast::Named,
         };
         // `character varying(20)` cuts a longer text.
@@ -450,16 +466,20 @@ impl Parser {
     }
 }
 
-/// `value` cast, when the cast changes nothing a schema would say
-/// differently.
+/// `value` cast. A literal is the value it is cast to; another value
+/// keeps the cast.
 fn cast_value(value: SqlExpr, cast: Cast) -> Option<SqlExpr> {
-    match (value, cast) {
-        (SqlExpr::Text(text), Cast::Integer) => text.parse().ok().map(SqlExpr::Int),
-        (SqlExpr::Int(value), Cast::Integer | Cast::Number) => Some(SqlExpr::Int(value)),
-        (value @ SqlExpr::Text(_), Cast::Text | Cast::Named) => Some(value),
-        (value @ (SqlExpr::Column(_) | SqlExpr::Lower(_) | SqlExpr::Coalesce(_)), Cast::Text) => {
-            Some(value)
+    let name = match (&value, cast) {
+        (SqlExpr::Text(text), Cast::Number(_)) => return text.parse().ok().map(SqlExpr::Int),
+        (SqlExpr::Int(_), Cast::Number(_)) | (SqlExpr::Text(_), Cast::Text(_) | Cast::Named) => {
+            return Some(value);
         }
-        _ => None,
-    }
+        (SqlExpr::Text(text), Cast::Char) => return (!text.ends_with(' ')).then_some(value),
+        (SqlExpr::Text(_) | SqlExpr::Int(_) | SqlExpr::Bool(_), _) | (_, Cast::Named) => {
+            return None;
+        }
+        (_, Cast::Text(name) | Cast::Number(name) | Cast::Moment(name)) => name,
+        (_, Cast::Char) => "bpchar",
+    };
+    Some(SqlExpr::Cast(Box::new(value), name.to_string()))
 }

@@ -10877,6 +10877,226 @@ model Task {
         p.teardown().await;
     }
 
+    async fn sql(p: &Project, statements: &str) {
+        let path = format!(
+            "CREATE SCHEMA IF NOT EXISTS \"{s}\"; SET search_path TO \"{s}\", public;",
+            s = p.schema
+        );
+        let client = p.client().await;
+        client.batch_execute(&path).await.unwrap();
+        client.batch_execute(statements).await.unwrap();
+    }
+
+    fn dev(p: &Project, schema: &str) {
+        p.schema_file(schema);
+        p.prax(&["migrate", "dev", "--name", "step", "--skip-seed"])
+            .assert()
+            .success();
+    }
+
+    async fn check_names(p: &Project) -> Vec<String> {
+        check_defs(p).await.into_iter().map(|c| c.0).collect()
+    }
+
+    /// Constraints that compare columns of different number, text or time
+    /// types, which PostgreSQL stores with casts, are the schema's own:
+    /// unchanged as declared, replaced when changed, dropped when removed.
+    #[tokio::test]
+    async fn check_constraints_on_mixed_types_are_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |checks: &str| {
+            format!(
+                "model T {{\n  id Int @id\n  qty Int\n  big BigInt\n  price Decimal\n  \
+                 rate Float\n  v String @db.VarChar(20)\n  t String\n  \
+                 at DateTime @db.Timestamp\n  day DateTime @db.Date\n  {checks}\n}}\n"
+            )
+        };
+        let declared = "@@check(price >= qty, map: \"a\")\n  @@check(rate > qty, map: \"b\")\n  \
+                        @@check(rate < price, map: \"c\")\n  @@check(qty + 1 < price, map: \"d\")\n  \
+                        @@check(coalesce(big, qty) > 0, map: \"e\")\n  @@check(v <> t, map: \"f\")\n  \
+                        @@check(coalesce(at, now()) <= now(), map: \"g\")\n  \
+                        @@check(day <= now(), map: \"h\")\n  @@check(coalesce(v, t) = \"x\", map: \"i\")";
+        dev(&p, &schema(declared));
+        dev_no_op(&p);
+        dev(&p, &schema("@@check(price < qty, map: \"a\")"));
+        assert_eq!(check_names(&p).await, ["a"]);
+        assert!(check_defs(&p).await[0].1.contains("price < "));
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(check_names(&p).await.len(), 9);
+        p.teardown().await;
+    }
+
+    /// A cast someone wrote changes what a constraint means: it is not the
+    /// constraint without it.
+    #[tokio::test]
+    async fn a_check_with_a_cast_of_its_own_is_not_the_one_without() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = "model T {\n  id Int @id\n  a Int\n  b Int\n  \
+                      @@check(a < b, map: \"c\")\n}\n";
+        dev(&p, schema);
+        sql(
+            &p,
+            "ALTER TABLE \"T\" DROP CONSTRAINT c, ADD CONSTRAINT c CHECK (a::text < b::text)",
+        )
+        .await;
+        p.prax(&["migrate", "diff"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("cannot express"));
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(!pulled.contains("@@check"), "{pulled}");
+        p.teardown().await;
+    }
+
+    /// Renaming an enum value renames it in the stored constraints and
+    /// index conditions: nothing is recreated, and it rolls back.
+    #[tokio::test]
+    async fn an_enum_value_a_check_names_is_renamed_and_rolled_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |bad: &str, more: &str| {
+            format!(
+                "enum Mood {{\n  Good\n  {bad}\n}}\n\nmodel T {{\n  id Int @id\n  mood Mood\n  \
+                 @@check(mood <> Bad{more}, map: \"c\")\n  \
+                 @@index([id], where: mood = Bad{more}, map: \"i\")\n}}\n"
+            )
+        };
+        dev(&p, &schema("Bad", ""));
+        let before = check_defs(&p).await;
+        dev(&p, &schema("Bad @map(\"bad_v\")", ""));
+        assert!(check_defs(&p).await[0].1.contains("bad_v"));
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(check_defs(&p).await, before);
+        p.teardown().await;
+        // Renamed, and changed.
+        let p = Project::with_search_path(&url);
+        dev(&p, &schema("Bad", ""));
+        dev(&p, &schema("Bad @map(\"bad_v\")", " and id > 0"));
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(check_defs(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// A constraint or index condition on a column whose type changes is
+    /// dropped before and created after.
+    #[tokio::test]
+    async fn a_checked_column_changes_type() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |a: &str, bad: &str, n: &str| {
+            format!(
+                "enum Mood {{\n  Good\n  Bad\n}}\n\nmodel T {{\n  id Int @id\n  a {a}\n  m Mood\n  \
+                 n {n}\n  @@check(a <> {bad}, map: \"c\")\n  @@check(n in [1, 2], map: \"n\")\n  \
+                 @@index([id], where: a = {bad}, map: \"i\")\n}}\n"
+            )
+        };
+        let text = schema("String", "\"Bad\"", "Int");
+        dev(&p, &text);
+        let before = check_defs(&p).await;
+        dev(&p, &schema("Mood", "Bad", "Float"));
+        dev_no_op(&p);
+        assert_eq!(check_names(&p).await, ["c", "n"]);
+        dev(&p, &schema("Mood", "Bad", "Decimal"));
+        dev_no_op(&p);
+        dev(&p, &text);
+        dev_no_op(&p);
+        assert_eq!(check_defs(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// `db pull` names fields in camelCase: a condition is written with the
+    /// names the fields end up with, never one that means something else.
+    #[tokio::test]
+    async fn a_pulled_check_does_not_take_a_variant_for_a_field() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TYPE st AS ENUM ('doneAt', 'open');
+             CREATE TABLE t (id int PRIMARY KEY, state st, done_at st,
+                 CONSTRAINT c CHECK (state = 'doneAt'), CONSTRAINT d CHECK (done_at = 'open'))",
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(!pulled.contains("state = doneAt"), "{pulled}");
+        assert!(pulled.contains("// check constraint \"c\""), "{pulled}");
+        assert!(
+            pulled.contains("@@check(doneAt = open, map: \"d\")"),
+            "{pulled}"
+        );
+        p.teardown().await;
+    }
+
+    /// An inherited constraint and one that is `NOT VALID` are more than a
+    /// `@@check` says: they are left alone.
+    #[tokio::test]
+    async fn inherited_and_not_valid_checks_are_left_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |m: &str| {
+            format!(
+                "model P {{\n  id Int @id\n  n Int\n  @@check(n > 0, map: \"inherited\")\n}}\n\n\
+                 model C {{\n  id Int @id\n  n Int\n  {m}\n}}\n"
+            )
+        };
+        dev(&p, &schema("@@check(n > 0, map: \"inherited\")"));
+        sql(
+            &p,
+            "ALTER TABLE \"C\" INHERIT \"P\";
+             INSERT INTO \"C\" VALUES (1, 200);
+             ALTER TABLE \"C\" ADD CONSTRAINT late CHECK (n < 100) NOT VALID",
+        )
+        .await;
+        dev(&p, &schema("m Int?"));
+        assert_eq!(check_names(&p).await, ["inherited", "inherited", "late"]);
+        p.teardown().await;
+    }
+
+    /// An unnamed `@@check` whose default name a hand-made constraint has
+    /// takes the next one, as PostgreSQL would.
+    #[tokio::test]
+    async fn an_unnamed_check_does_not_take_a_hand_made_ones_name() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |m: &str| format!("model T {{\n  id Int @id\n  n String\n  {m}\n}}\n");
+        dev(&p, &schema(""));
+        sql(
+            &p,
+            "ALTER TABLE \"T\" ADD CONSTRAINT \"T_n_check\" CHECK (n LIKE 'a%')",
+        )
+        .await;
+        dev(&p, &schema("@@check(n <> \"\")"));
+        assert_eq!(check_names(&p).await, ["T_n_check", "T_n_check1"]);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// A database built from raw SQL names its foreign keys
     /// `<table>_<column>_fkey`: a schema relation with the same definition
     /// renames it to the schema's name (not a drop and add); the next

@@ -47,6 +47,8 @@ pub enum SqlExpr {
     Lower(Box<SqlExpr>),
     /// The current time.
     Now,
+    /// `CAST(a AS type)`: a database's, which no schema writes.
+    Cast(Box<SqlExpr>, String),
 }
 
 impl SchemaExpr {
@@ -89,7 +91,7 @@ impl Kind {
     fn is_ordered(&self) -> bool {
         matches!(
             self,
-            Self::Number | Self::Text | Self::DateTime | Self::Opaque("a date" | "a time")
+            Self::Number | Self::Text | Self::DateTime | Self::Opaque("a time")
         )
     }
 }
@@ -201,6 +203,9 @@ impl Scope<'_> {
         if field.modifier.is_list() {
             return Ok(Kind::Incomparable);
         }
+        if let Some(kind) = native_kind(field) {
+            return Ok(kind);
+        }
         Ok(match &field.field_type {
             FieldType::Enum(name) => Kind::Enum(name.clone()),
             FieldType::Model(name) if self.schema.enums.contains_key(name) => {
@@ -222,8 +227,7 @@ impl Scope<'_> {
                 | ScalarType::NanoId
                 | ScalarType::Ulid => Kind::Text,
                 ScalarType::Boolean => Kind::Condition,
-                ScalarType::DateTime => Kind::DateTime,
-                ScalarType::Date => Kind::Opaque("a date"),
+                ScalarType::DateTime | ScalarType::Date => Kind::DateTime,
                 ScalarType::Time => Kind::Opaque("a time"),
                 ScalarType::Uuid => Kind::Opaque("a UUID"),
                 ScalarType::Bytes => Kind::Opaque("binary data"),
@@ -352,6 +356,27 @@ fn comparable(whole: &SchemaExpr, left: &Kind, right: &Kind) -> Result<(), Strin
         return Err(format!("`{whole}`: cannot compare {left} with {right}"));
     }
     Ok(())
+}
+
+/// What a `@db.*` type makes of a `String` or `DateTime` field, when that
+/// is not what its own type is compared as.
+fn native_kind(field: &Field) -> Option<Kind> {
+    let native = field
+        .attributes
+        .iter()
+        .find_map(|a| a.name().strip_prefix("db."))?;
+    match (&field.field_type, native) {
+        (FieldType::Scalar(ScalarType::String), "Uuid") => Some(Kind::Opaque("a UUID")),
+        (FieldType::Scalar(ScalarType::String), _) => {
+            let native = native.to_ascii_lowercase();
+            let text = native.contains("text") || native.contains("char");
+            (!text).then_some(Kind::Incomparable)
+        }
+        (FieldType::Scalar(ScalarType::DateTime), "Time" | "Timetz") => {
+            Some(Kind::Opaque("a time"))
+        }
+        _ => None,
+    }
 }
 
 fn column(field: &Field) -> SqlExpr {

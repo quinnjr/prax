@@ -8,10 +8,13 @@ use prax_schema::ast::{
 };
 
 use crate::canonical::{CanonicalForms, CanonicalKind, CanonicalRequest, TableChange};
-use crate::checks::{CheckDiff, CheckRename, declared_checks, pair_checks};
+use crate::checks::{
+    CheckDiff, CheckRename, RenamedValues, compared, declared_checks, pair_checks, uses_column,
+    with_renamed_values,
+};
 use crate::dialect::SqlBackend;
 use crate::error::{MigrateResult, MigrationError};
-use crate::expr::same_condition;
+use crate::expr::{Type, normalized, parse_catalog};
 use crate::procedure::{
     ProcedureDefinition, ProcedureDiff, ProcedureDiffer, ProcedureLanguage, Volatility,
 };
@@ -735,6 +738,9 @@ pub struct IndexDiff {
     pub default_opclasses: Vec<String>,
     /// Partial index predicate (`where:`), SQL.
     pub predicate: Option<String>,
+    /// `predicate`, read, to be compared by meaning: set by the differ when
+    /// it reads it.
+    pub condition: Option<IndexCondition>,
     /// `NULLS NOT DISTINCT` (`nulls: NotDistinct`, unique indexes only).
     pub nulls_not_distinct: bool,
     /// Whether the index is a UNIQUE constraint's (a field-level `@unique`,
@@ -752,6 +758,15 @@ pub struct IndexDiff {
     /// `unmanaged: true`, with no columns. It is never compared, dropped or
     /// recreated, and a schema index of the same name is taken to be it.
     pub unmanaged: bool,
+}
+
+/// An index's predicate as the differ compares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexCondition {
+    expr: prax_schema::expr::SqlExpr,
+    /// Whether it uses a column whose type the migration changes: the
+    /// index, made for the old type, is recreated.
+    retyped: bool,
 }
 
 impl IndexDiff {
@@ -775,6 +790,7 @@ impl IndexDiff {
             opclasses: Vec::new(),
             default_opclasses: Vec::new(),
             predicate: None,
+            condition: None,
             nulls_not_distinct: false,
             constraint: false,
             explicit_name: false,
@@ -1944,6 +1960,44 @@ pub fn name_conflicts(schema: &Schema, backend: Option<SqlBackend>) -> Vec<Strin
     conflicts
 }
 
+/// Each `@@check` of `model` with the name of another constraint of it, a
+/// key or a unique, as a message.
+fn check_name_clashes(model: &Model) -> Vec<String> {
+    let name = |attr: &prax_schema::ast::Attribute| {
+        let given = attr.get_arg("map").or_else(|| attr.get_arg("name"));
+        given.and_then(|v| v.as_string()).map(str::to_string)
+    };
+    let mut others: HashSet<String> = model
+        .attributes
+        .iter()
+        // One with `where:` is an index, not a constraint.
+        .filter(|a| a.is("id") || (a.is("unique") && a.get_arg("where").is_none()))
+        .filter_map(name)
+        .collect();
+    for field in model.fields.values() {
+        let named = field.attributes.iter();
+        others.extend(
+            named
+                .filter(|a| a.is("id") || a.is("unique") || a.is("relation"))
+                .filter_map(name),
+        );
+    }
+    model
+        .attributes
+        .iter()
+        .filter(|a| a.is("check"))
+        .filter_map(name)
+        .filter(|name| others.contains(name))
+        .map(|name| {
+            format!(
+                "model {}: a @@check and another constraint are both named \"{name}\"; a \
+                 table's constraints need different names",
+                model.name()
+            )
+        })
+        .collect()
+}
+
 /// Every name `schema` gives explicitly that PostgreSQL would cut (over
 /// 63 bytes), as a message naming it, where it is given and its length: a
 /// table's or enum's `@@map`, a column's `@map`, the `map:` (or `name:`) of
@@ -1977,6 +2031,7 @@ pub fn identifier_length_problems(schema: &Schema) -> Vec<String> {
             .and_then(|v| v.as_string())
             .map(str::to_string)
     };
+    let mut clashes = Vec::new();
     let mut models: Vec<&Model> = schema.models.values().collect();
     models.sort_by_key(|m| m.name());
     for model in models {
@@ -1988,13 +2043,14 @@ pub fn identifier_length_problems(schema: &Schema) -> Vec<String> {
                     .and_then(|v| v.as_string())
                     .map(str::to_string),
                 "index" | "unique" => named(attr, &["map", "name"]),
-                "id" => named(attr, &["map"]),
+                "id" | "check" => named(attr, &["map"]),
                 _ => None,
             };
             if let Some(name) = name {
                 check(owner.clone(), render_model_attribute(attr), &name);
             }
         }
+        clashes.extend(check_name_clashes(model));
         for field in model.fields.values() {
             for attr in &field.attributes {
                 let name = match attr.name() {
@@ -2032,6 +2088,7 @@ pub fn identifier_length_problems(schema: &Schema) -> Vec<String> {
             );
         }
     }
+    problems.extend(clashes);
     problems
 }
 
@@ -3721,7 +3778,7 @@ fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
         indexes,
         unique_constraints,
         foreign_keys,
-        checks: declared_checks(model, schema)?.checks,
+        checks: declared_checks(model, schema, &HashSet::new())?.checks,
     })
 }
 
@@ -3817,6 +3874,16 @@ pub(crate) fn index_column_name(model: &Model, field_name: &str) -> String {
 /// The index options are read too (see [`read_index_options`]); one that is
 /// malformed or does not apply is an error naming the model and the index.
 fn extract_index_diffs(model: &Model, schema: &Schema) -> MigrateResult<Vec<IndexDiff>> {
+    extract_renamed_index_diffs(model, schema, &RenamedValues::new())
+}
+
+/// [`extract_index_diffs`] of the database's `model`, its predicates as
+/// they are once the enum values are `renamed`.
+fn extract_renamed_index_diffs(
+    model: &Model,
+    schema: &Schema,
+    renamed: &RenamedValues,
+) -> MigrateResult<Vec<IndexDiff>> {
     let mut indexes = Vec::new();
 
     for attr in &model.attributes {
@@ -3882,9 +3949,23 @@ fn extract_index_diffs(model: &Model, schema: &Schema) -> MigrateResult<Vec<Inde
         }
         read_index_options(attr, &mut index)
             .and_then(|()| {
-                if let Some(condition) = attr.condition() {
-                    let condition = condition.resolve(&model.fields, schema)?;
-                    index.predicate = Some(SqlBackend::Postgres.render_condition(&condition)?);
+                let condition = match attr.condition() {
+                    Some(condition) => {
+                        let condition = condition.resolve(&model.fields, schema)?;
+                        index.predicate = Some(SqlBackend::Postgres.render_condition(&condition)?);
+                        Some(condition)
+                    }
+                    None => index.predicate.as_deref().and_then(parse_catalog),
+                };
+                if let Some(condition) = condition {
+                    let now = with_renamed_values(&condition, model, schema, renamed);
+                    if now != condition {
+                        index.predicate = Some(SqlBackend::Postgres.render_condition(&now)?);
+                    }
+                    index.condition = compared(&now, model, schema).map(|expr| IndexCondition {
+                        expr,
+                        retyped: false,
+                    });
                 }
                 check_opclass_types(model, &index)
             })
@@ -4394,6 +4475,36 @@ fn unmanaged_index_column(model: &Model, index: &IndexDiff) -> Option<(String, S
     })
 }
 
+/// Whether the predicates of two indexes, both read, mean the same.
+fn same_index_condition(source: &IndexDiff, target: &IndexDiff) -> bool {
+    match (&source.condition, &target.condition) {
+        (Some(have), Some(wanted)) => normalized(&have.expr) == normalized(&wanted.expr),
+        _ => false,
+    }
+}
+
+/// The enum values each enum of `source` has under another name in
+/// `target` (see [`enum_alter`]).
+fn renamed_enum_values(source: &Schema, target: &Schema) -> RenamedValues {
+    let mut renamed = RenamedValues::new();
+    for old in source.enums.values() {
+        let name = old.database_name();
+        if let Some(new) = target.enums.values().find(|e| e.database_name() == name)
+            && let Some(alter) = enum_alter(name, old, new)
+            && !alter.rename_values.is_empty()
+        {
+            renamed.insert(name.to_string(), alter.rename_values);
+        }
+    }
+    renamed
+}
+
+/// The type a condition on `field` (of a model of `schema`) sees.
+pub(crate) fn condition_type(field: &Field, schema: &Schema) -> Option<Type> {
+    let column = enum_column_type(field, schema).unwrap_or_else(|| column_type(field));
+    Some(Type::named(column_type_display(&column)))
+}
+
 /// Whether database index `source` is target index `target` (same shape)
 /// as declared: same method (none is B-tree), operator class (an explicit
 /// one matches the database's default one it names), order of each column
@@ -4426,10 +4537,12 @@ fn index_matches(source: &IndexDiff, target: &IndexDiff, canonical: &CanonicalFo
     let predicate = match (&source.predicate, &target.predicate) {
         (None, None) => true,
         (Some(have), Some(wanted)) => {
-            let wanted = canonical
+            let canonical = canonical
                 .predicate_of(&target.table_name, wanted)
                 .unwrap_or(wanted);
-            have.trim() == wanted.trim() || same_condition(have, wanted)
+            let read = source.condition.as_ref();
+            !read.is_some_and(|c| c.retyped)
+                && (have.trim() == canonical.trim() || same_index_condition(source, target))
         }
         _ => false,
     };
@@ -5493,7 +5606,18 @@ fn diff_models(
     // An index covering a column of a type prax cannot manage is managed
     // on neither side, as the column is not: introspection leaves the
     // database's out, and the schema's is reported, not created.
-    let mut source_indexes = extract_index_diffs(source, source_schema)?;
+    let renamed_values = renamed_enum_values(source_schema, target_schema);
+    let retyped: HashSet<&str> = alter_fields
+        .iter()
+        .filter(|f| f.old_type != f.new_type)
+        .map(|f| f.column_name.as_str())
+        .collect();
+    let mut source_indexes = extract_renamed_index_diffs(source, source_schema, &renamed_values)?;
+    for index in &mut source_indexes {
+        if let Some(condition) = &mut index.condition {
+            condition.retyped = uses_column(&condition.expr, &retyped);
+        }
+    }
     names_as_kept(&mut source_indexes, source_schema);
     source_indexes.retain(|i| unmanaged_index_column(source, i).is_none());
     // An index the database has that a schema cannot declare (see
@@ -5626,9 +5750,16 @@ fn diff_models(
             new: new_key,
         });
 
+    let mut source_checks = declared_checks(source, source_schema, &HashSet::new())?;
+    for check in &mut source_checks.checks {
+        check.condition =
+            with_renamed_values(&check.condition, source, source_schema, &renamed_values);
+    }
+    let target_checks = declared_checks(target, target_schema, &source_checks.unmanaged)?;
     let (add_checks, drop_checks, rename_checks) = pair_checks(
-        declared_checks(source, source_schema)?,
-        declared_checks(target, target_schema)?,
+        source_checks,
+        target_checks,
+        &retyped,
         target.table_name(),
         warnings,
     );
@@ -5954,6 +6085,7 @@ pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<Canoni
         .values()
         .map(|m| (m.table_name(), m))
         .collect();
+    let renamed = renamed_enum_values(source, target);
     let mut requests = Vec::new();
     let mut targets: Vec<&Model> = target.models.values().collect();
     targets.sort_by_key(|m| m.table_name());
@@ -6000,17 +6132,16 @@ pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<Canoni
         }
         // Each partial index predicate that differs, as written, from the
         // database's index of the same shape.
-        let source_indexes = extract_index_diffs(source_model, source).unwrap_or_default();
+        let source_indexes =
+            extract_renamed_index_diffs(source_model, source, &renamed).unwrap_or_default();
         for index in extract_index_diffs(target_model, target).unwrap_or_default() {
-            let Some(predicate) = index.predicate else {
+            let Some(predicate) = index.predicate.clone() else {
                 continue;
             };
             let unchanged = source_indexes.iter().any(|s| {
                 s.unique == index.unique
                     && s.columns == index.columns
-                    && s.predicate
-                        .as_deref()
-                        .is_some_and(|have| have == predicate || same_condition(have, &predicate))
+                    && (s.predicate.as_ref() == Some(&predicate) || same_index_condition(s, &index))
             });
             if !unchanged {
                 requests.push(CanonicalRequest {

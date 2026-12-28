@@ -44,8 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `iff`, `both_or_neither`, `exactly_one`, `not_both`, `is_distinct_from`,
   `coalesce`, `lower` and `now`. `migrate dev` and `migrate diff` create,
   compare, rename and drop them, and `db pull` writes them. One whose
-  condition a schema cannot declare is left alone, with a warning. On other
-  databases `@@check` is an error.
+  condition a schema cannot declare (it has a cast of its own, `LIKE`, or is
+  `NOT VALID` or inherited) is left alone, with a warning. On other
+  databases `@@check` is a schema error.
   `detect_drift` reports them in the new `SchemaDrift::check_differences`.
 - **schema/migrate/cli**: an index's `where:` can be such an expression too
   (`where: state in [Draft, Open]`), and `db pull` writes one where it can.
@@ -76,7 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   which writes them. `migrate dev` and `migrate diff` warn about each one
   they drop, with the `@@check` line that keeps it.
 - **schema/migrate**: new variant `AttributeValue::Expr` and new public
-  fields `ModelDiff::checks`, `ModelAlterDiff::add_checks`, `drop_checks` and
+  fields `IndexDiff::condition`, `ModelDiff::checks`, `ModelAlterDiff::add_checks`, `drop_checks` and
   `rename_checks`: code that matches or builds these exhaustively needs
   updating.
 - **migrate/cli**: an index with a sort order that the schema does not

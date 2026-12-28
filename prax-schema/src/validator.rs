@@ -701,6 +701,14 @@ impl Validator {
             self.errors
                 .push(SchemaError::invalid_model(model.name(), message));
         };
+        if let Some(datasource) = &schema.datasource
+            && datasource.provider != crate::ast::DatabaseProvider::PostgreSQL
+        {
+            problem(format!(
+                "@@check is not supported on {}, only on PostgreSQL",
+                datasource.provider.as_str()
+            ));
+        }
         for arg in &attr.args {
             match arg.name.as_ref().map(|n| n.as_str()) {
                 None | Some("map") => {}

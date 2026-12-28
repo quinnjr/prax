@@ -1900,7 +1900,6 @@ END
         sql
     }
 
-    /// Generate a FOREIGN KEY constraint clause.
     /// `CONSTRAINT "name" CHECK (condition)`.
     fn check_constraint(&self, check: &CheckDiff) -> String {
         let condition = SqlBackend::Postgres

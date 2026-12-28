@@ -360,3 +360,61 @@ fn invalid_checks_are_schema_errors() {
     let error = crate::validate_schema(view).expect_err("a view has no checks");
     assert!(format!("{error:?}").contains("@@check"), "{error:?}");
 }
+
+#[test]
+fn a_comment_may_end_any_line_of_a_check() {
+    let schema = crate::validate_schema(
+        "model T {\n  id Int @id\n  a Int\n  @@check(\n    a > 0 // positive, (\"really\"\n    \
+         and a < 9 // small)\n  )\n}\n",
+    )
+    .unwrap();
+    let check = &schema.models["T"].attributes[0];
+    assert_eq!(check.condition().unwrap().to_string(), "a > 0 and a < 9");
+    assert_eq!(
+        SchemaExpr::parse("a = \"// text\"").unwrap().to_string(),
+        "a = \"// text\""
+    );
+}
+
+/// Each `+` nests PostgreSQL's parentheses one deeper.
+#[test]
+fn a_very_long_sum_is_refused() {
+    let sum = |n| "a + ".repeat(n) + "1 > 0";
+    assert!(SchemaExpr::parse(&sum(100)).is_ok());
+    assert!(SchemaExpr::parse(&sum(101)).is_err());
+}
+
+#[test]
+fn a_native_type_says_what_a_string_is_compared_with() {
+    let check = |field: &str, condition: &str| {
+        crate::validate_schema(&format!(
+            "model T {{\n  id Int @id\n  {field}\n  b String @db.Uuid\n  \
+             @@check({condition})\n}}\n"
+        ))
+    };
+    assert!(check("a String @db.Uuid", "a <> b").is_ok());
+    let error = check("a String @db.Uuid", "a <> \"x\"").unwrap_err();
+    assert!(
+        format!("{error:?}").contains("a UUID with text"),
+        "{error:?}"
+    );
+    assert!(check("a String", "a <> b").is_err());
+    assert!(check("a String @db.VarChar(9)", "a <> \"x\"").is_ok());
+    assert!(check("a String @db.Inet", "a <> \"x\"").is_err());
+    assert!(check("a DateTime @db.Time", "a < now()").is_err());
+}
+
+#[test]
+fn a_check_is_refused_where_the_database_has_none() {
+    let schema = |provider: &str| {
+        crate::validate_schema(&format!(
+            "datasource db {{\n  provider = \"{provider}\"\n  url = \"x\"\n}}\n\
+             model T {{\n  id Int @id\n  @@check(id > 0)\n}}\n"
+        ))
+    };
+    assert!(schema("postgresql").is_ok());
+    for provider in ["sqlite", "mysql"] {
+        let error = format!("{:?}", schema(provider).unwrap_err());
+        assert!(error.contains("@@check is not supported"), "{error}");
+    }
+}

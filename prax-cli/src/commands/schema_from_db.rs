@@ -38,7 +38,7 @@
 //!   renamed to the schema's name; pin the database's name with
 //!   `@relation(map: ...)` to keep it.
 
-use prax_migrate::checks::CheckInfo;
+use prax_migrate::checks::{CheckInfo, check_attribute, unmanaged_check_attribute};
 use prax_migrate::{
     ColumnInfo as MigrateColumn, ConstraintInfo, EnumInfo as MigrateEnum,
     IndexInfo as MigrateIndex, IntrospectionConfig, IntrospectionResult, SchemaBuilder,
@@ -150,6 +150,7 @@ pub fn render_postgres_pull(
     let span = Span::new(0, 0);
     camel_case_fields(&mut schema);
     type_index_conditions(&mut schema);
+    let undeclared = name_check_conditions(&mut schema, db);
     let enums: Vec<prax_schema::ast::Enum> = schema.enums.values().cloned().collect();
 
     let mut comments: std::collections::HashMap<String, Vec<String>> =
@@ -522,6 +523,7 @@ pub fn render_postgres_pull(
         .map(|u| u.warning.clone())
         .collect::<Vec<_>>();
     warnings.extend(result.warnings);
+    warnings.extend(undeclared);
     Ok((output, warnings))
 }
 
@@ -723,6 +725,36 @@ fn camel_case_fields(schema: &mut prax_schema::ast::Schema) {
             }
         }
     }
+}
+
+/// Write each `@@check` with the names the fields have now: one may be an
+/// enum value's, which was none before. Returns a warning for each that a
+/// schema can then no longer declare.
+fn name_check_conditions(schema: &mut prax_schema::Schema, db: &DatabaseSchema) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let whole = schema.clone();
+    for (key, model) in &mut schema.models {
+        let Some(table) = db.tables.iter().find(|t| t.name == model.table_name()) else {
+            continue;
+        };
+        let checks = map_checks(&table.check_constraints);
+        let table = model.table_name().to_string();
+        for attr in model.attributes.iter_mut().filter(|a| a.is("check")) {
+            let name = attr.get_arg("map").and_then(|v| v.as_string());
+            if let Some(check) = checks.iter().find(|c| Some(c.name.as_str()) == name) {
+                let declared = check_attribute(check, &whole.models[key], &whole);
+                if declared.is_none() && attr.condition().is_some() {
+                    warnings.push(format!(
+                        "check constraint \"{}\" on \"{table}\" has a condition a prax schema \
+                         cannot declare: migrations leave it as it is",
+                        check.name
+                    ));
+                }
+                *attr = declared.unwrap_or_else(|| unmanaged_check_attribute(check));
+            }
+        }
+    }
+    warnings
 }
 
 /// Write each index's `where:` as an expression, where one says it; the

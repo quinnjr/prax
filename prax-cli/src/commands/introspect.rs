@@ -1251,12 +1251,15 @@ pub mod postgres {
             }
 
             // CHECK constraints of the table's own (a partition's or child
-            // table's inherited ones are the parent's). What a schema's
+            // table's, only inherited, are the parent's; one that is both
+            // cannot be dropped). What a schema's
             // `@@check` does not say is added to the condition, which makes
             // it one a schema cannot declare.
             let check_sql = "SELECT t.relname::text, c.conname::text, \
                     pg_get_expr(c.conbin, c.conrelid) \
                         || CASE WHEN c.connoinherit THEN ' NO INHERIT' ELSE '' END \
+                        || CASE WHEN c.coninhcount > 0 THEN ' INHERITED' ELSE '' END \
+                        || CASE WHEN c.convalidated THEN '' ELSE ' NOT VALID' END \
                         || CASE WHEN to_jsonb(c) ->> 'conenforced' = 'false' \
                             THEN ' NOT ENFORCED' ELSE '' END \
                  FROM pg_constraint c \

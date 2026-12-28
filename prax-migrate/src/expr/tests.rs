@@ -1,6 +1,7 @@
 use prax_schema::expr::{SchemaExpr, SqlExpr};
 
 use super::{normalized, parse_catalog};
+use crate::checks::{compared, declared_condition};
 use crate::dialect::SqlBackend;
 
 const SCHEMA: &str = r#"
@@ -13,7 +14,7 @@ model T {
     id       Int       @id
     number   Int
     state    State
-    kind     String
+    kind     String    @db.VarChar(20)
     source   String?
     sourceId String?   @map("source_id")
     at       DateTime?
@@ -28,6 +29,13 @@ fn resolve(text: &str) -> SqlExpr {
         .unwrap()
         .resolve(&schema.models["T"].fields, &schema)
         .unwrap_or_else(|e| panic!("{text}: {e}"))
+}
+
+/// `condition` as it is compared.
+fn as_compared(condition: &SqlExpr) -> SqlExpr {
+    let schema = prax_schema::validate_schema(SCHEMA).unwrap();
+    compared(condition, &schema.models["T"], &schema)
+        .unwrap_or_else(|| panic!("{condition:?}: not compared"))
 }
 
 /// The conditions condukt's schema has, and others the language allows, as
@@ -56,7 +64,7 @@ const POSTGRES: &[(&str, &str)] = &[
         "source is null or sourceId is not null",
         "((source IS NULL) OR (source_id IS NOT NULL))",
     ),
-    ("kind <> source", "(kind <> source)"),
+    ("kind <> source", "((kind)::text <> source)"),
     (
         "state in [Draft, Open]",
         "(state = ANY (ARRAY['Draft'::public.\"State\", 'Open'::public.\"State\"]))",
@@ -92,11 +100,11 @@ const POSTGRES: &[(&str, &str)] = &[
         "coalesce(at, failedAt) is not null",
         "(COALESCE(at, failed_at) IS NOT NULL)",
     ),
-    ("lower(kind) = kind", "(lower(kind) = kind)"),
+    ("lower(kind) = kind", "(lower((kind)::text) = (kind)::text)"),
     ("lower(kind) = \"x\"", "(lower((kind)::text) = 'x'::text)"),
     (
         "is_distinct_from(source, kind)",
-        "(source IS DISTINCT FROM kind)",
+        "(source IS DISTINCT FROM (kind)::text)",
     ),
 ];
 
@@ -105,8 +113,8 @@ fn postgres_conditions_read_back_as_declared() {
     for (declared, stored) in POSTGRES {
         let read = parse_catalog(stored).unwrap_or_else(|| panic!("{stored}: not read"));
         assert_eq!(
-            normalized(&read),
-            normalized(&resolve(declared)),
+            as_compared(&read),
+            as_compared(&resolve(declared)),
             "{declared}"
         );
     }
@@ -119,7 +127,7 @@ fn postgres_rendering_reads_back_as_declared() {
         let declared = resolve(declared);
         let sql = SqlBackend::Postgres.render_condition(&declared).unwrap();
         let read = parse_catalog(&sql).unwrap_or_else(|| panic!("{sql}: not read"));
-        assert_eq!(normalized(&read), normalized(&declared), "{sql}");
+        assert_eq!(as_compared(&read), as_compared(&declared), "{sql}");
     }
 }
 
@@ -161,7 +169,6 @@ fn what_a_schema_cannot_declare_is_not_read() {
         "(kind ~ '^a'::text)",
         "(char_length(kind) > 1)",
         "((number)::numeric > 0.5)",
-        "((kind)::integer = 1)",
         "((number * 2) > 1)",
         "(flag IS TRUE)",
         "(at > (now() - '1 day'::interval))",
@@ -261,5 +268,63 @@ fn now_is_refused_where_a_constraint_cannot_call_it() {
     for flavor in [SqlBackend::MySql, SqlBackend::Sqlite] {
         let error = flavor.render_condition(&resolve("at < now()")).unwrap_err();
         assert!(error.contains("now()"), "{error}");
+    }
+}
+
+const TYPES: &str = r#"
+model T {
+    id Int      @id
+    i2 Int      @db.SmallInt
+    i4 Int
+    i8 BigInt
+    nu Decimal
+    f4 Float    @db.Real
+    f8 Float    @db.DoublePrecision
+    tx String
+    vc String   @db.VarChar(20)
+    bc String   @db.Char(5)
+    ci String   @db.Citext
+    ts DateTime @db.Timestamp
+    tz DateTime @db.Timestamptz
+    da DateTime @db.Date
+}
+"#;
+
+/// Every pair of types, as PostgreSQL 16 stores it: `declared => stored`.
+/// Read back, each is what was declared, and nothing else is.
+#[test]
+fn postgres_casts_are_told_from_ones_someone_wrote() {
+    let schema = prax_schema::validate_schema(TYPES).unwrap();
+    let model = &schema.models["T"];
+    for line in include_str!("postgres_casts.txt").lines() {
+        let (declared, stored) = line.split_once(" => ").unwrap();
+        let read = declared_condition(stored, model, &schema)
+            .unwrap_or_else(|| panic!("{line}: not read"));
+        let resolved = |text: &str| {
+            let expr = SchemaExpr::parse(text).unwrap();
+            normalized(&expr.resolve(&model.fields, &schema).unwrap())
+        };
+        let prax_schema::ast::AttributeValue::Expr(read) = read else {
+            panic!("{line}: {read:?}");
+        };
+        assert_eq!(resolved(&read.to_string()), resolved(declared), "{line}");
+    }
+    for stored in [
+        "((i4)::text < (i8)::text)",
+        "((ci)::text = 'ADMIN'::text)",
+        "((tx)::bpchar = 'x'::bpchar)",
+        "(tx = ('x '::bpchar)::text)",
+        "((vc)::integer = 1)",
+        "((f8)::integer = 1)",
+        "((nu)::integer = i4)",
+        "((i8)::integer = i4)",
+        "((i4)::numeric = 1)",
+        "((tz)::timestamp without time zone < now())",
+        "((ts)::timestamp with time zone < now())",
+        "(lower(ci) = 'a'::citext)",
+        "((vc)::citext = 'a'::citext)",
+        "(COALESCE(i2, '1'::smallint) = 1)",
+    ] {
+        assert_eq!(declared_condition(stored, model, &schema), None, "{stored}");
     }
 }

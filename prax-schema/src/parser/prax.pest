@@ -159,6 +159,7 @@ check_arg = {
 // text up to the argument's end, a `,` or `)` outside strings and brackets
 expression = @{ expression_part+ }
 expression_part = _{
+    "//" ~ (!NEWLINE ~ ANY)* |
     string_literal |
     "(" ~ expression_inner* ~ ")" |
     "[" ~ expression_inner* ~ "]" |

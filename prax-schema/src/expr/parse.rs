@@ -12,6 +12,10 @@ const MAX_DEPTH: usize = 64;
 /// the tree one level deeper.
 const MAX_CHAIN: usize = 500;
 
+/// How many of them may be `+` or `-`, which a database writes back with a
+/// pair of parentheses each.
+const MAX_SUM: usize = 100;
+
 /// Why an expression cannot be read, and where.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExprError {
@@ -73,6 +77,9 @@ fn tokenize(text: &str) -> Parsed<Vec<(Token<'_>, usize)>> {
         let (token, length) = if c.is_ascii_whitespace() {
             at += 1;
             continue;
+        } else if rest.starts_with("//") {
+            at += rest.find('\n').unwrap_or(rest.len());
+            continue;
         } else if c.is_ascii_alphabetic() {
             let length = run(|c| c.is_ascii_alphanumeric() || c == '_');
             (Token::Word(&rest[..length]), length)
@@ -126,6 +133,7 @@ impl SchemaExpr {
             next: 0,
             depth: 0,
             chained: 0,
+            summed: 0,
         };
         let expr = parser.or()?;
         match parser.peek() {
@@ -140,6 +148,7 @@ struct Parser<'a> {
     next: usize,
     depth: usize,
     chained: usize,
+    summed: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -200,6 +209,12 @@ impl<'a> Parser<'a> {
                 return error(self.offset(), "this expression is nested too deeply");
             }
             self.chained += 1;
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+                self.summed += 1;
+                if self.summed > MAX_SUM {
+                    return error(self.offset(), "this sum is too long");
+                }
+            }
             self.next += 1;
             left = SchemaExpr::Binary(Box::new(left), *op, Box::new(operand(self)?));
         }

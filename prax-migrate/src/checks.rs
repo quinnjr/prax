@@ -1,7 +1,7 @@
 //! CHECK constraints: declared by `@@check`, read back from the database,
 //! and compared.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use prax_schema::Schema;
 use prax_schema::ast::{
@@ -10,9 +10,9 @@ use prax_schema::ast::{
 use prax_schema::expr::{BinaryOp, Function, SchemaExpr, SqlExpr};
 use prax_schema::parser::escape_prax_string;
 
-use crate::diff::{SchemaDiff, field_column_name, pg_identifier, pg_object_name};
+use crate::diff::{SchemaDiff, condition_type, field_column_name, pg_identifier, pg_object_name};
 use crate::error::{MigrateResult, MigrationError};
-use crate::expr::{is_condition, normalized, parse_catalog};
+use crate::expr::{is_condition, normalized, parse_catalog, with_casts};
 
 /// A CHECK constraint.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,15 +53,112 @@ pub fn check_attribute(check: &CheckInfo, model: &Model, schema: &Schema) -> Opt
 /// (in `schema`). `None` when no schema can declare it.
 #[must_use]
 pub fn declared_condition(sql: &str, model: &Model, schema: &Schema) -> Option<AttributeValue> {
-    let condition = parse_catalog(sql)?;
+    let stored = parse_catalog(sql)?;
+    let condition = compared(&stored, model, schema)?;
+    // PostgreSQL's own casts are all there: without one, an operator is
+    // not the one a schema means.
+    if condition != normalized(&stored) {
+        return None;
+    }
     let expr = Declaration { model, schema }.of(&condition)?;
     // Written, it must be read back, as the same condition: a field may
     // have the name of a keyword, or of a variant.
     if SchemaExpr::parse(&expr.to_string()).as_ref() != Ok(&expr) {
         return None;
     }
+    // So must a cast PostgreSQL does not add itself.
     let declared = expr.resolve(&model.fields, schema).ok()?;
-    (normalized(&declared) == normalized(&condition)).then(|| expr.into())
+    (compared(&declared, model, schema)? == condition).then(|| expr.into())
+}
+
+/// `condition` on `model` in the form in which two are the same when
+/// PostgreSQL stores them as the same: with the casts it adds. `None` when
+/// what it adds is not known.
+pub(crate) fn compared(condition: &SqlExpr, model: &Model, schema: &Schema) -> Option<SqlExpr> {
+    let column = |name: &str| condition_type(column_field(model, name)?, schema);
+    Some(normalized(&with_casts(condition, &column)?))
+}
+
+fn column_field<'a>(model: &'a Model, column: &str) -> Option<&'a Field> {
+    model
+        .fields
+        .values()
+        .find(|f| !f.is_relation() && field_column_name(f) == column)
+}
+
+/// The enum values a migration renames: by the enum's database name, the
+/// old and new value of each.
+pub(crate) type RenamedValues = HashMap<String, Vec<(String, String)>>;
+
+/// `condition` on `model` once the values of its enums are renamed, which
+/// PostgreSQL does in the conditions it stores.
+pub(crate) fn with_renamed_values(
+    condition: &SqlExpr,
+    model: &Model,
+    schema: &Schema,
+    renamed: &RenamedValues,
+) -> SqlExpr {
+    if renamed.is_empty() {
+        return condition.clone();
+    }
+    Renaming {
+        columns: Declaration { model, schema },
+        renamed,
+    }
+    .of(condition, None)
+}
+
+struct Renaming<'a> {
+    columns: Declaration<'a>,
+    renamed: &'a RenamedValues,
+}
+
+impl Renaming<'_> {
+    /// `expr`, a text being a value of the enum `labels` when it is
+    /// compared with one.
+    fn of(&self, expr: &SqlExpr, labels: Option<&Enum>) -> SqlExpr {
+        let sub = |e: &SqlExpr, labels| Box::new(self.of(e, labels));
+        let all = |values: &[SqlExpr], labels| values.iter().map(|v| self.of(v, labels)).collect();
+        let enum_of = |e: &SqlExpr| self.columns.enum_of(e);
+        match expr {
+            SqlExpr::Text(text) => {
+                let new = labels
+                    .and_then(|e| self.renamed.get(e.database_name()))
+                    .and_then(|values| values.iter().find(|(old, _)| old == text))
+                    .map_or(text, |(_, new)| new);
+                SqlExpr::Text(new.clone())
+            }
+            SqlExpr::Binary(left, op, right) => {
+                let labels = enum_of(left).or_else(|| enum_of(right));
+                SqlExpr::Binary(sub(left, labels), *op, sub(right, labels))
+            }
+            SqlExpr::IsDistinctFrom(left, right) => {
+                let labels = enum_of(left).or_else(|| enum_of(right));
+                SqlExpr::IsDistinctFrom(sub(left, labels), sub(right, labels))
+            }
+            SqlExpr::In {
+                expr,
+                values,
+                negated,
+            } => {
+                let labels = enum_of(expr);
+                SqlExpr::In {
+                    expr: sub(expr, None),
+                    values: all(values, labels),
+                    negated: *negated,
+                }
+            }
+            SqlExpr::Coalesce(values) => SqlExpr::Coalesce(all(values, enum_of(expr))),
+            SqlExpr::Not(inner) => SqlExpr::Not(sub(inner, None)),
+            SqlExpr::IsNull { expr, negated } => SqlExpr::IsNull {
+                expr: sub(expr, None),
+                negated: *negated,
+            },
+            SqlExpr::Lower(inner) => SqlExpr::Lower(sub(inner, None)),
+            SqlExpr::Cast(inner, to) => SqlExpr::Cast(sub(inner, None), to.clone()),
+            SqlExpr::Column(_) | SqlExpr::Int(_) | SqlExpr::Bool(_) | SqlExpr::Now => expr.clone(),
+        }
+    }
 }
 
 /// What stands for a constraint no schema can declare, so that the differ
@@ -95,10 +192,7 @@ struct Declaration<'a> {
 
 impl Declaration<'_> {
     fn field(&self, column: &str) -> Option<&Field> {
-        self.model
-            .fields
-            .values()
-            .find(|f| !f.is_relation() && field_column_name(f) == column)
+        column_field(self.model, column)
     }
 
     fn of(&self, expr: &SqlExpr) -> Option<SchemaExpr> {
@@ -159,6 +253,8 @@ impl Declaration<'_> {
             }
             SqlExpr::Lower(inner) => SchemaExpr::Call(Function::Lower, vec![self.of(inner)?]),
             SqlExpr::Now => SchemaExpr::Call(Function::Now, Vec::new()),
+            // The one PostgreSQL adds: what it adds is compared after.
+            SqlExpr::Cast(inner, _) => self.of(inner)?,
         })
     }
 
@@ -192,6 +288,7 @@ impl Declaration<'_> {
                 _ => None,
             },
             SqlExpr::Coalesce(values) => values.iter().find_map(|v| self.enum_of(v)),
+            SqlExpr::Cast(inner, _) => self.enum_of(inner),
             _ => None,
         }
     }
@@ -215,8 +312,13 @@ pub(crate) struct ModelChecks {
 }
 
 /// The constraints of `model`. One without `map:` is named as PostgreSQL
-/// names it: after its column when it has one, then numbered.
-pub(crate) fn declared_checks(model: &Model, schema: &Schema) -> MigrateResult<ModelChecks> {
+/// names it: after its column when it has one, then numbered past the
+/// names the others have and those `in_use`.
+pub(crate) fn declared_checks(
+    model: &Model,
+    schema: &Schema,
+    in_use: &HashSet<String>,
+) -> MigrateResult<ModelChecks> {
     let mut found = ModelChecks::default();
     let mut unnamed = Vec::new();
     for attr in model.attributes.iter().filter(|a| a.is("check")) {
@@ -243,6 +345,7 @@ pub(crate) fn declared_checks(model: &Model, schema: &Schema) -> MigrateResult<M
         });
     }
     let mut taken: HashSet<String> = found.checks.iter().map(|c| c.name.clone()).collect();
+    taken.extend(in_use.iter().cloned());
     for i in unnamed {
         let mut columns = Vec::new();
         columns_of(&found.checks[i].condition, &mut columns);
@@ -267,6 +370,13 @@ pub(crate) fn declared_checks(model: &Model, schema: &Schema) -> MigrateResult<M
     Ok(found)
 }
 
+/// Whether `condition` uses one of `columns`.
+pub(crate) fn uses_column(condition: &SqlExpr, columns: &HashSet<&str>) -> bool {
+    let mut used = Vec::new();
+    columns_of(condition, &mut used);
+    used.iter().any(|c| columns.contains(c.as_str()))
+}
+
 fn columns_of(expr: &SqlExpr, columns: &mut Vec<String>) {
     match expr {
         SqlExpr::Column(name) => columns.push(name.clone()),
@@ -278,7 +388,8 @@ fn columns_of(expr: &SqlExpr, columns: &mut Vec<String>) {
         SqlExpr::Not(expr)
         | SqlExpr::IsNull { expr, .. }
         | SqlExpr::In { expr, .. }
-        | SqlExpr::Lower(expr) => columns_of(expr, columns),
+        | SqlExpr::Lower(expr)
+        | SqlExpr::Cast(expr, _) => columns_of(expr, columns),
         SqlExpr::Coalesce(values) => values.iter().for_each(|v| columns_of(v, columns)),
     }
 }
@@ -286,10 +397,13 @@ fn columns_of(expr: &SqlExpr, columns: &mut Vec<String>) {
 /// Compare the database's constraints (`source`) with the schema's
 /// (`target`): those to add, to drop and to rename. A changed condition is
 /// a drop and an add. One the schema declares under the name of one no
-/// schema can declare is taken to be it, with a warning.
+/// schema can declare is taken to be it, with a warning. One on a column
+/// whose type changes (`retyped`) is replaced: PostgreSQL stored it for the
+/// old type.
 pub(crate) fn pair_checks(
     source: ModelChecks,
     target: ModelChecks,
+    retyped: &HashSet<&str>,
     table: &str,
     warnings: &mut Vec<String>,
 ) -> (Vec<CheckDiff>, Vec<CheckDiff>, Vec<CheckRename>) {
@@ -307,7 +421,9 @@ pub(crate) fn pair_checks(
         }
         !unmanaged
     });
-    let same = |a: &CheckDiff, b: &CheckDiff| normalized(&a.condition) == normalized(&b.condition);
+    let same = |a: &CheckDiff, b: &CheckDiff| {
+        normalized(&a.condition) == normalized(&b.condition) && !uses_column(&a.condition, retyped)
+    };
     adds.retain(|new| {
         let found = drops
             .iter()
@@ -483,6 +599,26 @@ mod tests {
                 "tasks_number_check2"
             ]
         );
+    }
+
+    /// A name PostgreSQL would cut, or that another constraint of the table
+    /// has, is an error before the database makes it one.
+    #[test]
+    fn names_the_database_would_refuse_are_errors() {
+        let problems = |attributes: &str| {
+            SchemaDiffer::new(schema(attributes))
+                .with_backend(SqlBackend::Postgres)
+                .diff()
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default()
+        };
+        let long = format!("@@check(number > 0, map: \"{}\")", "n".repeat(64));
+        assert!(problems(&long).contains("64 bytes"));
+        let clash = "@@check(number > 0, map: \"n\")\n  @@unique([number], map: \"n\")";
+        assert!(problems(clash).contains("\"n\""), "{}", problems(clash));
+        let index = "@@check(number > 0, map: \"n\")\n  @@index([number], map: \"n\")";
+        assert_eq!(problems(index), "");
     }
 
     /// Another spelling of a condition is not a change, nor the order the

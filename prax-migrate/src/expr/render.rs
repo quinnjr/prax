@@ -125,6 +125,9 @@ impl SqlBackend {
             }
             SqlExpr::Coalesce(values) => Sql::single(format!("COALESCE({})", self.list(values)?)),
             SqlExpr::Lower(inner) => Sql::single(format!("LOWER({})", self.expr(inner)?.text)),
+            SqlExpr::Cast(inner, to) => {
+                Sql::single(format!("CAST({} AS {to})", self.expr(inner)?.text))
+            }
             SqlExpr::Now => Sql::single(match self {
                 Self::Postgres | Self::DuckDb => "NOW()",
                 Self::Mssql => "SYSUTCDATETIME()",
