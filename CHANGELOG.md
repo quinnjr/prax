@@ -71,6 +71,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **codegen**: a crate that uses the query macros is compiled again when the
+  `prax.toml` that chooses its schema changes, not only the schema files.
 - **cli**: `prax init` keeps an existing `prax/schema.prax`, says so, and
   creates the rest. It used to replace the file with the example schema,
   without asking when there was no `prax.toml`.
