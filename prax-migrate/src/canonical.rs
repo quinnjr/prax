@@ -886,15 +886,6 @@ mod tests {
         assert!(!forms.view_columns_unknown("ids", "SELECT 2"));
     }
 
-    /// With table changes, every request is rendered first over the tables
-    /// as they are (a view's definition never reads a copy: a view the
-    /// migration leaves alone reads as the database's definition); then
-    /// each changed table is copied into `pg_temp` (qualified `LIKE`: the
-    /// table itself is only read) once, its added columns added to the
-    /// copy (as `text` when their type does not exist yet; a copy that
-    /// cannot be made is left out, but a timeout fails the batch), and each
-    /// view rendered again: its columns, and whether it still reads a
-    /// changed table itself (a schema-qualified name).
     /// A table the migration creates is not copied (there is nothing
     /// to copy): its copy is created empty, with all its columns added, so
     /// a view over it is rendered (its fields checked) too.
@@ -927,6 +918,15 @@ mod tests {
         assert!(copy < id && id < age && age < again, "{sql}");
     }
 
+    /// With table changes, every request is rendered first over the tables
+    /// as they are (a view's definition never reads a copy: a view the
+    /// migration leaves alone reads as the database's definition); then
+    /// each changed table is copied into `pg_temp` (qualified `LIKE`: the
+    /// table itself is only read) once, its added columns added to the
+    /// copy (as `text` when their type does not exist yet; a copy that
+    /// cannot be made is left out, but a timeout fails the batch), and each
+    /// view rendered again: its columns, and whether it still reads a
+    /// changed table itself (a schema-qualified name).
     #[test]
     fn views_read_the_tables_as_the_migration_leaves_them() {
         let view = CanonicalRequest {
