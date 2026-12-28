@@ -345,18 +345,20 @@ sql = "up.sql"
         </p>
         <p class="text-muted mb-4">
           A view's declared fields are checked against the columns PostgreSQL gives it (rendered
-          the same way, so as the migration leaves the tables). A field the view does not produce
-          (the generated client would fail reading it, 42703) stops <code>dev</code> before
-          anything is written, naming the view and the field: change the
+          the same way, so as the migration leaves the tables). A field the view does not
+          produce (the generated client would fail reading it, 42703) stops <code>dev</code>
+          before anything is written, naming the view and the field: change the
           <code>&#64;&#64;sql</code> or the fields. A column the view produces that no field
           declares is a warning, when the migration creates or recreates the view (not a column
-          the same migration drops from a table the view reads). A view created together with its
-          tables (the first <code>dev</code>) is checked too: it is rendered over temporary tables
-          with the columns the migration gives them. Neither is checked offline, without
+          the same migration drops from a table the view reads). A view created together with
+          its tables (the first <code>dev</code>) is checked too, whether it names their schema
+          (<code>public.people</code>) or not: it is rendered over the tables, created with the
+          columns the migration gives them inside a transaction that is rolled back, so nothing
+          is left behind (without <code>CREATE</code> on the schema, over temporary tables,
+          which only an unqualified name finds). Neither is checked offline, without
           <code>TEMP</code>, for a view reading another view the same migration creates or
-          recreates, for a view naming the schema of a table the same migration creates
-          (<code>public.people</code> for a new <code>people</code>), or for a schema-qualified
-          <code>SELECT *</code> over a table gaining a column.
+          recreates, or for a schema-qualified <code>SELECT *</code> over a table gaining a
+          column.
         </p>
         <p class="text-muted mb-4">
           SQL expressions (column defaults, partial index predicates, views) are compared in
