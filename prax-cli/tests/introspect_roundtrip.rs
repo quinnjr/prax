@@ -816,6 +816,63 @@ mod sqlite {
             assert!(error.contains("rebuild the table"), "{error}");
         }
     }
+
+    /// A NOT NULL column without a default is added to an empty table, as
+    /// on PostgreSQL. SQLite refuses it on a table with rows, which the
+    /// migration warns about.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn a_required_column_is_added_to_an_empty_table() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("nn.db").display());
+        let pool = SqlitePool::builder()
+            .url(&url)
+            .build()
+            .await
+            .expect("open sqlite");
+        let eng = SqliteRawEngine::new(pool);
+        let migrate = async |fields: &[&str]| {
+            let db = introspect_database("sqlite", &url, &IntrospectionOptions::default())
+                .await
+                .expect("introspect");
+            let source = schema_from_database(&db, IntrospectionConfig::default())
+                .expect("map")
+                .schema;
+            let target = prax_schema::parse_schema(&sized_schema("sq_nn", fields)).unwrap();
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .with_backend(prax_migrate::SqlBackend::Sqlite)
+                .diff()
+                .expect("diff");
+            prax_migrate::SqliteGenerator.generate(&diff)
+        };
+        let run = async |sql: &str| eng.raw_sql_execute(sql, &[]).await;
+        run(&migrate(&[]).await.up).await.expect("create");
+        let added = migrate(&["a Int"]).await;
+        run(&added.up).await.expect("the table is empty");
+        assert_eq!(migrate(&["a Int"]).await.up, "");
+        run(&added.down).await.expect("down");
+
+        run("INSERT INTO sq_nn (id) VALUES (1)").await.expect("row");
+        let refused = run(&added.up).await.expect_err("the table has a row");
+        let refused = refused.to_string();
+        assert!(refused.contains("NOT NULL column"), "{refused}");
+        let [warning] = &added.warnings[..] else {
+            panic!("{:?}", added.warnings);
+        };
+        assert!(warning.contains("has rows"), "{warning}");
+        // What the warning says to do.
+        for field in ["b Int @default(1)", "c Int?"] {
+            let added = migrate(&[field]).await;
+            assert!(added.warnings.is_empty(), "{:?}", added.warnings);
+            run(&added.up).await.expect(field);
+            run(&added.down).await.expect("down");
+        }
+    }
 }
 
 // ============================================================================

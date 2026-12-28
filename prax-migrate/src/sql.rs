@@ -3453,6 +3453,19 @@ impl SqliteGenerator {
                 }
             }
 
+            // As on PostgreSQL, a required column is added to an empty
+            // table and refused on one with rows.
+            for field in alter.add_fields.iter().filter(|f| {
+                !f.nullable && !f.is_primary_key && f.default.is_none() && f.generated.is_none()
+            }) {
+                warnings.push(format!(
+                    "Adding column '{}' to table '{}' fails if the table has rows: it is NOT \
+                     NULL and has no default. Give the field a `@default(...)` or make it \
+                     optional (`Type?`)",
+                    field.column_name, alter.table_name
+                ));
+            }
+
             // SQLite cannot ADD CONSTRAINT to an existing table, so adding a
             // foreign key requires a table rebuild; only warn.
             for fk in &alter.add_foreign_keys {

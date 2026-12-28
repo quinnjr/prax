@@ -95,6 +95,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: on SQLite, adding a required column without a default warns
+  that it fails if the table has rows, and what to do instead. On an empty
+  table it works, as on PostgreSQL.
 - **migrate/cli**: on MySQL, MariaDB and SQL Server, a column's length and
   precision are read. A `@db.*` type such as `@db.VarChar(64)` or
   `@db.Decimal(10, 2)` no longer repeats its `MODIFY COLUMN` or `ALTER
