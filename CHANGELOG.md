@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-27
+
+### Fixed
+
+- **migrate/cli**: a PostgreSQL view naming its table's schema whose
+  select-list `*` is in parentheses is no longer refused (exit 5, "declares
+  field ..., which its SQL does not produce") when its table gains a column
+  declared on the view; 0.18.0 counted only a `*` outside parentheses. A
+  view has a `*` when any select list in it, at any depth (a parenthesised
+  set-operation arm, a subquery, a `WITH` query, a scalar subquery), has a
+  bare `*`, `t.*`, `schema.t.*` or `(expr).*`, or when it uses `TABLE
+  name` (`SELECT * FROM name`, never counted before): such a view is
+  recreated, keeping its privileges, with the new column when its outer
+  select list has the `*`, and its fields are not checked. So a
+  schema-qualified view whose only `*` is in a subquery or `WITH` query
+  (`SELECT id FROM (SELECT * FROM public.people) s`) is now recreated when
+  its table gains a column, where 0.18.0 left it alone. A `*` in a
+  function's arguments (`count(*)`), a multiplication, a `t.*` outside a
+  select list (`WHERE t.* IS NOT NULL`, `ORDER BY t.*`, `GROUP BY t.*`)
+  and anything in a string, quoted identifier or comment do not count;
+  block comments nest, as PostgreSQL's do. A clause keyword ends a select
+  list only when it is that clause: not `WITHIN GROUP (...)`, nor `ORDER
+  BY` or `WHERE` inside an aggregate's or window's parentheses, nor a word
+  after `.` or `AS` (`p.order`, `id AS limit`, an identifier); such a word
+  is never `TABLE` or `SELECT` either (`1 AS table` has no `*`).
+- **migrate/cli**: a declared view field the view's SQL does not produce
+  is now refused on the first `dev` also when the view names the schema
+  of the table the migration creates (`SELECT id, age FROM
+  public.people`); 0.18.0 left it unchecked. The table is created in its
+  schema (and the schema, when missing) inside the check's transaction,
+  which is rolled back, so nothing is left behind. That attempt waits at
+  most a few hundred milliseconds for another session's lock, and any
+  failure of it falls back to a temporary table, as before, without
+  failing the check: without `CREATE` on the schema, or while another
+  session is creating the same table or schema, a view naming the schema
+  of a table the migration creates stays unchecked, as in 0.18.0.
+
 ## [0.18.0] - 2026-12-27
 
 ### Breaking
@@ -78,7 +115,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from a table it reads). Not checked: offline, without TEMP, a view
   reading another view the migration creates or recreates, a view naming
   the schema of a table the migration creates, or a schema-qualified
-  `SELECT *` over a table gaining a column. `canonical_requests` lists every declared view's SQL.
+  `SELECT *` over a table gaining a column. `canonical_requests` lists
+  every declared view's SQL.
 - **migrate/cli**: dropping a column a declared `SELECT *` view reads,
   the view no longer declaring it (and its SQL not naming it), is no
   longer refused: with `--allow-destructive` the view is dropped before
@@ -3665,7 +3703,8 @@ partial-struct complexity. Leave `.select(...)` unset to keep the old
 - N/A
 -->
 
-[Unreleased]: https://github.com/quinnjr/prax/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/quinnjr/prax/compare/v0.18.1...HEAD
+[0.18.1]: https://github.com/quinnjr/prax/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/quinnjr/prax/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/quinnjr/prax/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/quinnjr/prax/compare/v0.15.0...v0.16.0
