@@ -408,11 +408,20 @@ fn tokenize(sql: &str, literals: bool) -> Vec<SqlToken> {
                 i += 1;
             }
         } else if c == '/' && chars.get(i + 1) == Some(&'*') {
+            // Block comments nest, as PostgreSQL's do.
+            let mut depth = 1;
             i += 2;
-            while i < chars.len() && !(chars[i] == '*' && chars.get(i + 1) == Some(&'/')) {
-                i += 1;
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
-            i += 2;
         } else if c == '$' {
             // A dollar-quoted string (`$tag$ ... $tag$`), else a parameter.
             let mut j = i + 1;
@@ -492,43 +501,119 @@ pub(crate) fn sql_names(sql: &str, word: &str) -> bool {
         .any(|t| matches!(t, SqlToken::Word { text, .. } if text == word))
 }
 
-/// Whether `sql` has a select-list `*` (`SELECT *`, `SELECT DISTINCT *`,
-/// `t.*`, `schema.t.*`, `a, *`) at its top level: one whose columns may
-/// follow its tables'. A `*` inside parentheses (`count(*)`, `count(t.*)`,
-/// a subquery's or a `WITH` query's select list), a multiplication, or one
-/// in a string literal or comment is not.
+/// Whether `sql` has a select-list `*`, one whose columns may follow its
+/// tables': a bare `*` (`SELECT *`, `SELECT DISTINCT [ON (...)] *`,
+/// `SELECT ALL *`, `a, *`), `t.*`, `schema.t.*` or `(expr).*` in any select
+/// list, at any depth (a parenthesised set-operation arm, a subquery, a
+/// `WITH` query, a scalar subquery); or a `TABLE name` (`SELECT * FROM
+/// name`). A `*` in a function's arguments (`count(*)`, `count(t.*)`), a
+/// multiplication, a `t.*` outside a select list (`WHERE t.* IS NOT NULL`,
+/// `ORDER BY t.*`, `GROUP BY t.*`), or one in a string literal, quoted
+/// identifier, dollar-quoted string or comment is not.
+///
+/// A select list runs, at its parenthesis level, from its `SELECT` (and
+/// `DISTINCT [ON (...)]` or `ALL`) to that level's `FROM`, `WHERE`,
+/// `GROUP`, `HAVING`, `WINDOW`, `ORDER`, `LIMIT`, `OFFSET`, `FETCH`, `FOR`,
+/// set operation, `INTO` or closing parenthesis; a `*` in it counts after
+/// the list's start, a `,` or a `.`.
 pub(crate) fn sql_has_star(sql: &str) -> bool {
+    /// One parenthesis (or bracket) level.
+    #[derive(Default)]
+    struct Level {
+        /// Whether its select list is being read.
+        in_list: bool,
+        /// The token after which a `*` starts its select list: its
+        /// `SELECT`, `DISTINCT`, `ALL` or the `)` of `DISTINCT ON (...)`.
+        head: Option<usize>,
+        /// Whether this level is the parenthesis of the enclosing level's
+        /// `DISTINCT ON (...)`.
+        distinct_on: bool,
+    }
+    const LIST_ENDS: [&str; 15] = [
+        "from",
+        "where",
+        "group",
+        "having",
+        "window",
+        "order",
+        "limit",
+        "offset",
+        "fetch",
+        "for",
+        "union",
+        "intersect",
+        "except",
+        "into",
+        "returning",
+    ];
     let tokens = sql_tokens_with_literals(sql);
     let keyword = |i: usize, word: &str| matches!(tokens.get(i), Some(SqlToken::Word { text, quoted: false }) if text == word);
-    // The open parentheses, by index; and the `)` closing a top-level
-    // `DISTINCT ON (...)`, after which a `*` starts the select list.
-    let mut opens: Vec<usize> = Vec::new();
-    let mut distinct_on_close = None;
+    let mut levels = vec![Level::default()];
     for (i, token) in tokens.iter().enumerate() {
         match token {
-            SqlToken::Punct('(') => {
-                opens.push(i);
+            SqlToken::Punct('(' | '[') => {
+                let distinct_on = i >= 2 && {
+                    let parent = levels.last().expect("a level is always open");
+                    parent.in_list
+                        && parent.head == Some(i - 2)
+                        && keyword(i - 2, "distinct")
+                        && keyword(i - 1, "on")
+                };
+                levels.push(Level {
+                    distinct_on,
+                    ..Level::default()
+                });
             }
-            SqlToken::Punct(')') => {
-                if let Some(open) = opens.pop()
-                    && opens.is_empty()
-                    && open >= 2
-                    && keyword(open - 1, "on")
-                    && keyword(open - 2, "distinct")
-                {
-                    distinct_on_close = Some(i);
+            SqlToken::Punct(')' | ']') => {
+                if levels.len() > 1 {
+                    let closed = levels.pop().expect("more than one level is open");
+                    if closed.distinct_on {
+                        levels.last_mut().expect("a level is always open").head = Some(i);
+                    }
                 }
             }
-            SqlToken::Punct('*') if opens.is_empty() && i > 0 => {
-                let starts_list = keyword(i - 1, "select")
-                    || keyword(i - 1, "distinct")
-                    || keyword(i - 1, "all")
-                    || distinct_on_close == Some(i - 1);
-                let follows_comma = matches!(tokens[i - 1], SqlToken::Punct(','));
-                let qualified = matches!(tokens[i - 1], SqlToken::Punct('.'))
-                    && i >= 2
-                    && matches!(tokens[i - 2], SqlToken::Word { .. });
-                if starts_list || follows_comma || qualified {
+            SqlToken::Word {
+                text,
+                quoted: false,
+            } => {
+                let level = levels.last_mut().expect("a level is always open");
+                match text.as_str() {
+                    "select" => {
+                        level.in_list = true;
+                        level.head = Some(i);
+                    }
+                    "distinct" | "all"
+                        if i > 0
+                            && level.in_list
+                            && level.head == Some(i - 1)
+                            && keyword(i - 1, "select") =>
+                    {
+                        level.head = Some(i);
+                    }
+                    // `TABLE name` is `SELECT * FROM name`.
+                    "table"
+                        if !(i > 0 && matches!(tokens[i - 1], SqlToken::Punct('.')))
+                            && matches!(tokens.get(i + 1), Some(SqlToken::Word { .. })) =>
+                    {
+                        return true;
+                    }
+                    // `a IS [NOT] DISTINCT FROM b` is an expression.
+                    "from"
+                        if i >= 2
+                            && keyword(i - 1, "distinct")
+                            && (keyword(i - 2, "is") || keyword(i - 2, "not")) => {}
+                    word if LIST_ENDS.contains(&word) => {
+                        level.in_list = false;
+                    }
+                    _ => {}
+                }
+            }
+            SqlToken::Punct('*') if i > 0 => {
+                let level = levels.last().expect("a level is always open");
+                if level.in_list
+                    && (level.head == Some(i - 1)
+                        || matches!(tokens[i - 1], SqlToken::Punct(',' | '.')))
+                {
                     return true;
                 }
             }
@@ -7113,7 +7198,7 @@ mod tests {
         ));
         assert!(sql_has_star("SELECT id FROM a UNION SELECT * FROM b"));
         // Not one: an aggregate's argument, arithmetic, a string, a
-        // comment, a subquery's select list.
+        // comment.
         assert!(!sql_has_star(
             "SELECT count(*)::int AS n FROM public.people"
         ));
@@ -7128,11 +7213,79 @@ mod tests {
         assert!(!sql_has_star("SELECT id FROM people -- SELECT *"));
         assert!(!sql_has_star("SELECT id /* * */ FROM people"));
         assert!(!sql_has_star("SELECT $$*$$ AS s"));
-        assert!(!sql_has_star("SELECT id FROM (SELECT * FROM people) s"));
-        assert!(!sql_has_star(
+        assert!(!sql_has_star("SELECT id FROM people WHERE age * 2 > 10"));
+    }
+
+    #[test]
+    fn test_sql_has_star_counts_stars_in_select_lists_at_any_depth() {
+        // A select list in parentheses: a set operation's arm, a subquery,
+        // a `WITH` query, a scalar subquery.
+        assert!(sql_has_star(
+            "(SELECT * FROM public.people) UNION ALL (SELECT * FROM public.people)"
+        ));
+        assert!(sql_has_star("(SELECT * FROM public.people)"));
+        assert!(sql_has_star(
+            "SELECT id FROM a UNION (SELECT p.* FROM public.people p)"
+        ));
+        assert!(sql_has_star("SELECT id FROM (SELECT * FROM people) s"));
+        assert!(sql_has_star(
             "WITH x AS (SELECT * FROM people) SELECT id FROM x"
         ));
-        assert!(!sql_has_star("SELECT id FROM people WHERE age * 2 > 10"));
+        assert!(sql_has_star("SELECT (SELECT * FROM people LIMIT 1) AS one"));
+        assert!(sql_has_star(
+            "SELECT id FROM t WHERE id IN (SELECT DISTINCT ON (a, (b)) * FROM u)"
+        ));
+        // A composite's expansion: `(expr).*`.
+        assert!(sql_has_star("SELECT (p).* FROM public.people p"));
+        assert!(sql_has_star("SELECT id, (f(p.x)).* FROM people p"));
+        assert!(sql_has_star("SELECT a.b.c.* FROM a.b.c"));
+        // `TABLE name` is `SELECT * FROM name`.
+        assert!(sql_has_star("TABLE public.people"));
+        assert!(sql_has_star("table people"));
+        assert!(sql_has_star("SELECT id, age FROM a UNION ALL TABLE b"));
+        assert!(sql_has_star("WITH x AS (TABLE people) SELECT id FROM x"));
+    }
+
+    #[test]
+    fn test_sql_has_star_ignores_stars_outside_select_lists() {
+        // A `.*` after the select list.
+        assert!(!sql_has_star(
+            "SELECT id FROM people p WHERE p.* IS NOT NULL"
+        ));
+        assert!(!sql_has_star("SELECT id FROM people p ORDER BY p.*"));
+        assert!(!sql_has_star("SELECT p.id FROM people p GROUP BY p.*"));
+        assert!(!sql_has_star(
+            "SELECT id FROM people p GROUP BY id HAVING count(p.*) > 1"
+        ));
+        // A function's argument or arithmetic, at any depth.
+        assert!(!sql_has_star(
+            "SELECT id FROM (SELECT count(*) AS n FROM t) s"
+        ));
+        assert!(!sql_has_star(
+            "SELECT id FROM t WHERE (SELECT count(*) FROM u) > 0"
+        ));
+        assert!(!sql_has_star(
+            "SELECT x FROM t WHERE x IN (SELECT y * 2 FROM u)"
+        ));
+        assert!(!sql_has_star("SELECT (SELECT max(a) FROM u) * 2 AS x"));
+        assert!(!sql_has_star(
+            "SELECT CASE WHEN a THEN 1 END * 2 AS x FROM t"
+        ));
+        assert!(!sql_has_star("SELECT row(p.*) AS r FROM people p"));
+        assert!(!sql_has_star("SELECT a = ALL (b) * 2 AS x FROM t"));
+        assert!(!sql_has_star(
+            "SELECT a IS DISTINCT FROM b AS d, 2 * 3 AS six FROM t"
+        ));
+        // Nothing in a string, quoted identifier, dollar-quoted string or
+        // comment, block comments nesting as PostgreSQL's do.
+        assert!(!sql_has_star("SELECT /* /* */ * */ id FROM t"));
+        assert!(!sql_has_star("SELECT /* a /* b */ c */ id FROM t /* * */"));
+        assert!(!sql_has_star("SELECT id FROM t -- (SELECT *)"));
+        assert!(!sql_has_star("SELECT 'TABLE t' AS s, '(SELECT *)' AS x"));
+        assert!(!sql_has_star("SELECT E'\\' *' AS s"));
+        assert!(!sql_has_star("SELECT $q$ (SELECT * FROM t) $q$ AS s"));
+        assert!(!sql_has_star("SELECT \"*\" FROM t"));
+        assert!(!sql_has_star("SELECT \"table\" FROM t"));
     }
 
     #[test]

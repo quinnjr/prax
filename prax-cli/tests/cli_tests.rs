@@ -7791,6 +7791,77 @@ model Thing {
         p.teardown().await;
     }
 
+    /// Views naming their table's schema whose select-list `*` is in
+    /// parentheses (each arm of a parenthesised `UNION ALL`) or expands a
+    /// composite (`(p).*`) follow their table's columns: a column added to
+    /// the table and declared on them is not refused, and each is recreated
+    /// with the column, keeping its privileges.
+    #[tokio::test]
+    async fn schema_qualified_parenthesised_star_views_pick_up_a_new_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let roles = Roles::create(&url, 1).await;
+        let s = p.schema.clone();
+        let schema = |nick: &str| {
+            format!(
+                "model Person {{\n  id Int @id @auto\n  age Int\n{nick}\n  @@map(\"people\")\n}}\n\n\
+                 view Twice {{\n  id Int\n  age Int\n{nick}\n  @@map(\"twice\")\n  \
+                 @@sql(\"(SELECT * FROM {s}.people) UNION ALL (SELECT * FROM {s}.people)\")\n}}\n\n\
+                 view Rows {{\n  id Int @unique\n  age Int\n{nick}\n  @@map(\"rows\")\n  \
+                 @@sql(\"SELECT (p).* FROM {s}.people p\")\n}}\n"
+            )
+        };
+        let names = ["twice", "rows"];
+        p.schema_file(&schema(""));
+        dev_ok(&p, "init", false);
+        dev_no_op(&p);
+        let c = p.client().await;
+        let mut before = Vec::new();
+        for name in names {
+            c.batch_execute(&format!(
+                "REVOKE ALL ON \"{s}\".\"{name}\" FROM PUBLIC;
+                 GRANT SELECT ON \"{s}\".\"{name}\" TO \"{}\";",
+                roles.names[0]
+            ))
+            .await
+            .unwrap();
+            let state = view_acl(&c, &s, name).await;
+            assert!(state.contains(&roles.names[0]), "{name}: {state}");
+            assert_eq!(view_columns(&p, name).await, ["id", "age"], "{name}");
+            before.push((view_oid(&p, name).await, state));
+        }
+
+        p.schema_file(&schema("  nick String?"));
+        let out = p
+            .prax(&["migrate", "dev", "--name", "nick", "--skip-seed"])
+            .output()
+            .unwrap();
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_ne!(out.status.code(), Some(5), "{all}");
+        assert!(out.status.success(), "{all}");
+        assert!(!all.contains("declares field \"nick\""), "{all}");
+        let up = latest_up(&p);
+        assert!(up.contains("ADD COLUMN \"nick\""), "{up}");
+        for (name, (oid, state)) in names.iter().zip(&before) {
+            assert!(up.contains(&format!("VIEW \"{name}\" AS")), "{name}: {up}");
+            assert_ne!(view_oid(&p, name).await, *oid, "{name} was not recreated");
+            assert_eq!(
+                view_columns(&p, name).await,
+                ["id", "age", "nick"],
+                "{name}"
+            );
+            assert_eq!(view_acl(&c, &s, name).await, *state, "{name}");
+        }
+        dev_no_op(&p);
+        drop(c);
+        p.teardown().await;
+        drop(roles);
+    }
+
     /// Dropping a column a declared `SELECT *` view reads, the view no
     /// longer declaring it: held back (with the view) without
     /// `--allow-destructive`; with it, the view is dropped before the
