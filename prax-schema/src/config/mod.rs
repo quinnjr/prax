@@ -127,7 +127,7 @@ fn default_provider() -> DatabaseProvider {
 #[serde(rename_all = "lowercase")]
 pub enum DatabaseProvider {
     /// PostgreSQL.
-    #[serde(alias = "postgres")]
+    #[serde(alias = "postgres", alias = "pg")]
     PostgreSql,
     /// MySQL / MariaDB.
     #[serde(alias = "mariadb")]
@@ -135,6 +135,11 @@ pub enum DatabaseProvider {
     /// SQLite.
     #[serde(alias = "sqlite3")]
     Sqlite,
+    /// Microsoft SQL Server.
+    #[serde(alias = "sqlserver", alias = "sql_server")]
+    Mssql,
+    /// DuckDB.
+    DuckDb,
     /// MongoDB.
     #[serde(alias = "mongo")]
     MongoDb,
@@ -147,6 +152,8 @@ impl DatabaseProvider {
             Self::PostgreSql => "postgresql",
             Self::MySql => "mysql",
             Self::Sqlite => "sqlite",
+            Self::Mssql => "mssql",
+            Self::DuckDb => "duckdb",
             Self::MongoDb => "mongodb",
         }
     }
@@ -694,6 +701,25 @@ mod tests {
         let config = PraxConfig::from_str(toml).unwrap();
         assert_eq!(config.database.provider, DatabaseProvider::MongoDb);
         assert_eq!(config.database.provider.as_str(), "mongodb");
+    }
+
+    /// `PraxConfig` takes every name a schema's datasource does.
+    #[test]
+    fn every_provider_of_a_schema_is_read() {
+        use crate::ast::DatabaseProvider as SchemaProvider;
+        for provider in SchemaProvider::ALL {
+            for name in std::iter::once(&provider.as_str()).chain(provider.aliases()) {
+                let config = PraxConfig::from_str(&format!("[database]\nprovider = \"{name}\"\n"))
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+                // It has no MariaDB of its own.
+                let read = SchemaProvider::from_str(config.database.provider.as_str());
+                let expected = match provider {
+                    SchemaProvider::MariaDB => SchemaProvider::MySQL,
+                    ref other => other.clone(),
+                };
+                assert_eq!(read, Some(expected), "{name}");
+            }
+        }
     }
 
     #[test]

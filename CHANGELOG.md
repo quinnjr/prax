@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **schema/cli**: SQL Server and DuckDB are providers of a schema's
+  `datasource` and of `PraxConfig`: `provider = "mssql"` (or `"sqlserver"`,
+  `"sql_server"`) and `"duckdb"`. `"pg"`, `"sqlite3"` and `"mongo"` are read
+  in a schema as in `prax.toml`. New: `DatabaseProvider::ALL`, `aliases()`
+  and `accepted_names()`.
 - **migrate/query**: `prax_migrate::record_column_type`,
   `prax_query::introspection::mssql_column_type` and the new public field
   `ColumnInfo::column_type`, the column's type in full on MySQL and SQL
@@ -48,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **schema/import**: an unknown `provider` in a schema's `datasource`, or in
+  an imported Prisma schema, is an error that lists the accepted names. It
+  was read as PostgreSQL without a word. Prisma's `cockroachdb` is still
+  imported as `postgresql`.
+- **schema/import**: new variants `SqlServer` and `DuckDB` of
+  `ast::DatabaseProvider`, and `Mssql` and `DuckDb` of
+  `config::DatabaseProvider`: code that matches these exhaustively needs
+  updating. `prax_import`'s `SchemaBuilder::with_datasource` returns a
+  `Result`.
 - **schema**: new variant `ast::DatabaseProvider::MariaDB`: code that matches
   the provider exhaustively needs updating. `is_mysql()` is true for it and
   for `MySQL`.

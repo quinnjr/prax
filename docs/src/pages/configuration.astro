@@ -22,7 +22,7 @@ const fullConfig = `# ==========================================================
 # Database Configuration
 # =============================================================================
 [database]
-# Database provider: "postgresql", "mysql", "sqlite", "mongodb"
+# Database provider: "postgresql", "mysql", "mariadb", "sqlite", "mssql", "duckdb", "mongodb"
 provider = "postgresql"
 
 # Connection URL - supports environment variable interpolation with ${env('VAR_NAME')}
@@ -651,7 +651,7 @@ max_lifetime = "1h"      # hours`;
             <tbody class="text-muted">
               <tr class="border-b border-border/50">
                 <td class="py-2 px-3"><code class="text-primary-400">"postgresql"</code></td>
-                <td class="py-2 px-3"><code>"postgres"</code></td>
+                <td class="py-2 px-3"><code>"postgres"</code>, <code>"pg"</code></td>
                 <td class="py-2 px-3"><code>postgresql://user:pass&#64;host:5432/db</code></td>
               </tr>
               <tr class="border-b border-border/50">
@@ -663,6 +663,16 @@ max_lifetime = "1h"      # hours`;
                 <td class="py-2 px-3"><code class="text-primary-400">"sqlite"</code></td>
                 <td class="py-2 px-3"><code>"sqlite3"</code></td>
                 <td class="py-2 px-3"><code>sqlite:./path/to/db.sqlite</code></td>
+              </tr>
+              <tr class="border-b border-border/50">
+                <td class="py-2 px-3"><code class="text-primary-400">"mssql"</code></td>
+                <td class="py-2 px-3"><code>"sqlserver"</code>, <code>"sql_server"</code></td>
+                <td class="py-2 px-3"><code>server=host,1433;database=db;user=user;password=pass</code></td>
+              </tr>
+              <tr class="border-b border-border/50">
+                <td class="py-2 px-3"><code class="text-primary-400">"duckdb"</code> (no <code>prax migrate</code> or <code>prax db</code>)</td>
+                <td class="py-2 px-3"></td>
+                <td class="py-2 px-3"><code>duckdb:///path/to/db.duckdb</code></td>
               </tr>
               <tr class="border-b border-border/50">
                 <td class="py-2 px-3"><code class="text-primary-400">"mongodb"</code></td>

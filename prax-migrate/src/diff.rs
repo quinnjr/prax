@@ -1473,6 +1473,8 @@ impl NameRules {
                 None | Some(DatabaseProvider::PostgreSQL) => Self::Postgres,
                 Some(DatabaseProvider::MySQL | DatabaseProvider::MariaDB) => Self::MySql,
                 Some(DatabaseProvider::SQLite) => Self::Sqlite,
+                Some(DatabaseProvider::SqlServer) => Self::Mssql,
+                Some(DatabaseProvider::DuckDB) => Self::DuckDb,
                 Some(DatabaseProvider::MongoDB) => Self::MongoDb,
             },
         }
@@ -5533,16 +5535,9 @@ fn diff_models(
         .collect();
     // SQLite and SQL Server do not drop a column's with the column: it is
     // dropped first.
-    let sqlite = checks.backend == Some(SqlBackend::Sqlite)
-        || (checks.backend.is_none()
-            && target_schema
-                .datasource
-                .as_ref()
-                .is_some_and(|d| d.provider == prax_schema::ast::DatabaseProvider::SQLite));
-    let with_column: &[String] = if sqlite || checks.backend == Some(SqlBackend::Mssql) {
-        &[]
-    } else {
-        &drop_fields
+    let with_column: &[String] = match NameRules::of(target_schema, checks.backend) {
+        NameRules::Sqlite | NameRules::Mssql => &[],
+        _ => &drop_fields,
     };
     source_indexes.extend(field_unique_indexes(source, with_column));
     target_indexes.extend(field_unique_indexes(target, &added));
@@ -9535,7 +9530,7 @@ mod tests {
         /// are PostgreSQL's; MongoDB has none of these.
         #[test]
         fn other_providers_apply_their_own_rules() {
-            for provider in ["mysql", "sqlite"] {
+            for provider in ["mysql", "sqlite", "sqlserver", "duckdb"] {
                 assert_eq!(
                     problems(&with_provider(provider, TABLE_AND_VIEW)).len(),
                     1,
@@ -9549,7 +9544,7 @@ mod tests {
                 }
             }
             assert!(problems(&with_provider("mongodb", TABLE_AND_VIEW)).is_empty());
-            // A backend the schema cannot name (SQL Server, DuckDB) is
+            // A backend the schema does not name is
             // given.
             for backend in [SqlBackend::Mssql, SqlBackend::DuckDb, SqlBackend::MySql] {
                 let of = |src: &str| {
