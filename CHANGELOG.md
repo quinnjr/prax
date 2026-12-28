@@ -71,6 +71,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cli**: `prax init` keeps an existing `prax/schema.prax`, says so, and
+  creates the rest. It used to replace the file with the example schema,
+  without asking when there was no `prax.toml`.
 - **import**: a Prisma `@@index` or `@@unique` keeps its fields' `sort:` and
   its `map:`. A sorted field used to be written as `created_at(sort:_desc)`,
   which prax cannot read, and the name was lost. `@@id` with `map:`, and all

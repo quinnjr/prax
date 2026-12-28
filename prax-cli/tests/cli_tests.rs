@@ -1904,6 +1904,40 @@ fn init_does_not_shadow_an_existing_schema() {
         .stdout(predicate::str::contains("Schema: main.prax"));
 }
 
+/// `prax init` keeps an existing `prax/schema.prax`, with or without a
+/// `prax.toml`, says so, and creates the rest.
+#[test]
+fn init_keeps_an_existing_schema_file() {
+    const MINE: &str = "// mine\nmodel Mine {\n  id Int @id\n}\n";
+    for args in [
+        &["init", "--yes"][..],
+        &["init", "--yes", "--no-example"][..],
+    ] {
+        for initialized in [false, true] {
+            let dir = dev_project(None);
+            if !initialized {
+                fs::remove_dir_all(dir.path().join("prax/migrations")).unwrap();
+                fs::remove_file(dir.path().join("prax.toml")).unwrap();
+            }
+            fs::write(dir.path().join("prax/schema.prax"), MINE).unwrap();
+            prax_in(&dir, args)
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(
+                    "prax/schema.prax already exists: it is kept",
+                ))
+                .stdout(predicate::str::contains("Database schema definition").not());
+            assert_eq!(
+                fs::read_to_string(dir.path().join("prax/schema.prax")).unwrap(),
+                MINE
+            );
+            for created in ["prax.toml", "prax/migrations", ".env", ".gitignore"] {
+                assert!(dir.path().join(created).exists(), "{created}");
+            }
+        }
+    }
+}
+
 /// `import` of a Prisma directory writes `[schema] path` by default.
 #[test]
 fn importing_a_directory_writes_the_configured_path() {

@@ -32,17 +32,21 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
         }
     }
 
-    // The schema the project has elsewhere, kept: `[schema] path` in the
-    // prax.toml being replaced, or the directory prax/schema/. A
-    // prax/schema.prax would never be read, or be read in its place.
+    // The schema the project already has, kept: `[schema] path` in the
+    // prax.toml being replaced, prax/schema.prax, or the directory
+    // prax/schema/ (beside the other two a new prax/schema.prax would never
+    // be read, or be read in its place).
     let configured_schema = Config::load(&config_path)
         .ok()
         .and_then(|config| config.schema.path);
     let existing_schema = match &configured_schema {
-        Some(path) => Some(path.display().to_string()),
-        None => (!project_path.join(SCHEMA_FILE_PATH).exists()
-            && project_path.join(SCHEMA_DIR_PATH).is_dir())
-        .then(|| format!("{SCHEMA_DIR_PATH}/")),
+        Some(path) if path != Path::new(SCHEMA_FILE_PATH) => Some(path.display().to_string()),
+        _ if project_path.join(SCHEMA_FILE_PATH).exists() => Some(SCHEMA_FILE_PATH.to_string()),
+        Some(_) => None,
+        None => project_path
+            .join(SCHEMA_DIR_PATH)
+            .is_dir()
+            .then(|| format!("{SCHEMA_DIR_PATH}/")),
     };
 
     // Get database provider
@@ -97,7 +101,9 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
 
     // Create schema file in prax/ directory
     let schema_path = project_path.join(SCHEMA_FILE_PATH);
-    if let Some(existing) = &existing_schema {
+    if existing_schema.as_deref() == Some(SCHEMA_FILE_PATH) {
+        output::list_item(&format!("{SCHEMA_FILE_PATH} already exists: it is kept"));
+    } else if let Some(existing) = &existing_schema {
         output::list_item(&format!(
             "The project's schema is {existing}: {SCHEMA_FILE_PATH} is not created"
         ));
