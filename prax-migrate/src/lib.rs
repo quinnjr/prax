@@ -270,8 +270,8 @@ pub use retry::{
     is_retryable_sql_state, is_valid_lock_timeout_ms,
 };
 pub use shadow::{
-    FieldDrift, IndexDrift, SchemaDrift, ShadowConfig, ShadowDatabase, ShadowDatabaseManager,
-    ShadowDiffResult, ShadowState, detect_drift,
+    CheckDrift, FieldDrift, IndexDrift, SchemaDrift, ShadowConfig, ShadowDatabase,
+    ShadowDatabaseManager, ShadowDiffResult, ShadowState, detect_drift,
 };
 pub use sql::{
     DuckDbSqlGenerator, MigrationSql, MssqlGenerator, MySqlGenerator, PostgresSqlGenerator,

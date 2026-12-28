@@ -46,6 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   compare, rename and drop them, and `db pull` writes them. One whose
   condition a schema cannot declare is left alone, with a warning. On other
   databases `@@check` is an error.
+  `detect_drift` reports them in the new `SchemaDrift::check_differences`.
 - **schema/migrate/cli**: an index's `where:` can be such an expression too
   (`where: state in [Draft, Open]`), and `db pull` writes one where it can.
   SQL in a string still works, and the two are compared by meaning.
