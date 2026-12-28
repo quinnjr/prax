@@ -995,6 +995,8 @@ struct IndexSignature {
     unique: bool,
     /// Indexed column names in order (`@map`-resolved, matching the differ).
     fields: Vec<String>,
+    /// How each column sorts.
+    orders: Vec<prax_schema::ast::IndexOrder>,
 }
 
 /// Extract normalized index signatures from a model's `@@index`/`@@unique`
@@ -1018,17 +1020,11 @@ fn model_index_signatures(model: &prax_schema::Model) -> Vec<IndexSignature> {
             )
         })
         .filter_map(|attr| {
-            let fields: Vec<String> = match attr.first_arg()? {
-                prax_schema::ast::AttributeValue::FieldRef(col) => vec![col.to_string()],
-                prax_schema::ast::AttributeValue::FieldRefList(cols) => {
-                    cols.iter().map(|c| c.to_string()).collect()
-                }
-                _ => return None,
-            };
+            let fields = attr.first_arg()?.index_fields()?;
 
             let columns: Vec<String> = fields
                 .iter()
-                .map(|f| crate::diff::index_column_name(model, f))
+                .map(|f| crate::diff::index_column_name(model, &f.name))
                 .collect();
 
             let custom_name = attr
@@ -1046,6 +1042,7 @@ fn model_index_signatures(model: &prax_schema::Model) -> Vec<IndexSignature> {
                 name,
                 unique,
                 fields: columns,
+                orders: fields.iter().map(|f| f.order().normalized()).collect(),
             })
         })
         // Declaration order, each signature once.

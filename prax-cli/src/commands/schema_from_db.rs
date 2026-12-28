@@ -48,6 +48,8 @@ use prax_query::introspection::{
     ReferentialAction, TableInfo,
 };
 
+use prax_schema::ast::IndexOrder;
+
 use crate::error::CliResult;
 use std::collections::HashSet;
 
@@ -666,6 +668,13 @@ fn camel_case_fields(schema: &mut prax_schema::ast::Schema) {
                     }
                 }
             }
+            AttributeValue::IndexFieldList(fields) => {
+                for field in fields.iter_mut() {
+                    if let Some(new) = names.get(field.name.as_str()) {
+                        field.name = new.as_str().into();
+                    }
+                }
+            }
             AttributeValue::FieldRef(r) => {
                 if let Some(new) = names.get(r.as_str()) {
                     *r = new.as_str().into();
@@ -1190,8 +1199,8 @@ fn referential_action_sql(action: ReferentialAction) -> Option<String> {
     }
 }
 
-/// Map indexes, flattening the query layer's `IndexColumn` (which carries sort
-/// order/nulls position) to the engine's plain column-name list.
+/// Map indexes, splitting the query layer's `IndexColumn` into the engine's
+/// column names, orders and operator classes.
 ///
 /// Every index reaching this function is carried through verbatim. MySQL's
 /// implicit FK-backing indexes (which would otherwise churn the diff against
@@ -1217,6 +1226,7 @@ fn map_indexes(indexes: &[IndexInfo], table_name: &str) -> Vec<MigrateIndex> {
                 name: idx.name.clone(),
                 table_name: table_name.to_string(),
                 columns: idx.columns.iter().map(|c| c.name.clone()).collect(),
+                orders: index_orders(&idx.columns),
                 is_unique: idx.is_unique,
                 is_primary: idx.is_primary,
                 index_method: idx
@@ -1233,6 +1243,35 @@ fn map_indexes(indexes: &[IndexInfo], table_name: &str) -> Vec<MigrateIndex> {
             }
         })
         .collect()
+}
+
+/// How each of an index's columns sorts, with its NULLs position only when
+/// that is not the default for its sort order; empty when every one is
+/// ascending with NULLs last.
+fn index_orders(columns: &[IndexColumn]) -> Vec<IndexOrder> {
+    use prax_query::introspection::{NullsOrder, SortOrder};
+
+    let orders: Vec<IndexOrder> = columns
+        .iter()
+        .map(|c| {
+            IndexOrder {
+                sort: match c.order {
+                    SortOrder::Asc => prax_schema::ast::SortOrder::Asc,
+                    SortOrder::Desc => prax_schema::ast::SortOrder::Desc,
+                },
+                nulls: Some(match c.nulls {
+                    NullsOrder::First => prax_schema::ast::NullsOrder::First,
+                    NullsOrder::Last => prax_schema::ast::NullsOrder::Last,
+                }),
+            }
+            .normalized()
+        })
+        .collect();
+    if orders.iter().all(IndexOrder::is_default) {
+        Vec::new()
+    } else {
+        orders
+    }
 }
 
 /// An index's operator classes as `(opclasses, default_opclasses)`: when
@@ -2291,6 +2330,83 @@ mod tests {
         assert!(alter.drop_fields.is_empty());
     }
 
+    /// An index's column orders are pulled as `sort:` and `nulls:`, without
+    /// the default NULLs position of a sort order, and the pulled schema
+    /// diffs empty against the database it came from.
+    #[test]
+    fn pulled_index_orders_round_trip() {
+        use prax_query::introspection::{NullsOrder, RenderExtras, SortOrder};
+        let key = |name: &str, order, nulls| IndexColumn {
+            name: name.to_string(),
+            order,
+            nulls,
+            opclass: Some("int4_ops".to_string()),
+            opclass_is_default: true,
+            ..Default::default()
+        };
+        let index = |name: &str, columns, is_unique| IndexInfo {
+            name: name.to_string(),
+            columns,
+            is_unique,
+            index_type: Some("btree".to_string()),
+            ..Default::default()
+        };
+        let (asc, desc) = (SortOrder::Asc, SortOrder::Desc);
+        let (first, last) = (NullsOrder::First, NullsOrder::Last);
+        let mut partial = index(
+            "t_ab",
+            vec![key("a_id", asc, last), key("b", desc, first)],
+            false,
+        );
+        partial.filter = Some("(b > 0)".to_string());
+        let db = DatabaseSchema {
+            name: "db".to_string(),
+            schema: Some("public".to_string()),
+            tables: vec![TableInfo {
+                name: "T".to_string(),
+                columns: vec![
+                    column("id", NormalizedType::Int, false),
+                    column("a_id", NormalizedType::Int, false),
+                    column("b", NormalizedType::Int, true),
+                ],
+                primary_key: vec!["id".to_string()],
+                indexes: vec![
+                    partial,
+                    index("t_b_last", vec![key("b", desc, last)], false),
+                    index("t_b_first", vec![key("b", asc, first)], true),
+                    index("t_plain", vec![key("a_id", asc, last)], false),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (pulled, warnings) = crate::commands::introspect::format_postgres_as_prax_with(
+            &db,
+            &crate::config::Config::default(),
+            &[],
+            &RenderExtras::default(),
+        )
+        .unwrap();
+        assert_eq!(warnings, Vec::<String>::new());
+        for line in [
+            "@@index([aId, b(sort: Desc)], map: \"t_ab\", where: \"(b > 0)\")",
+            "@@index([b(sort: Desc, nulls: Last)], map: \"t_b_last\")",
+            "@@unique([b(nulls: First)], map: \"t_b_first\")",
+            "@@index([aId], map: \"t_plain\")",
+        ] {
+            assert!(pulled.contains(line), "{line}\n{pulled}");
+        }
+        let source = postgres_schema_from_database(&db, IntrospectionConfig::default())
+            .unwrap()
+            .schema;
+        let target = prax_schema::validate_schema(&pulled).unwrap();
+        let diff = prax_migrate::SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.is_empty(), "{pulled}\n{}", diff.summary());
+    }
+
     /// Operator classes map to `opclass` when any is not the column type's
     /// default, else to the shared default one.
     #[test]
@@ -2337,7 +2453,6 @@ mod tests {
     /// the warning `migrate dev` prints about it.
     #[test]
     fn each_unmanaged_index_warning_reads_once() {
-        use prax_query::introspection::{NullsOrder, SortOrder};
         let key = |name: &str| IndexColumn {
             name: name.to_string(),
             ..Default::default()
@@ -2353,10 +2468,6 @@ mod tests {
         expression.columns.clear();
         let mut include = index("t_include");
         include.include = vec!["b".to_string()];
-        let mut desc = index("t_desc");
-        desc.columns[0].order = SortOrder::Desc;
-        let mut nulls_first = index("t_nulls");
-        nulls_first.columns[0].nulls = NullsOrder::First;
         let mut collated = index("t_collate");
         collated.columns[0].collation = Some("C".to_string());
         let mut stored = index("t_fill");
@@ -2372,15 +2483,7 @@ mod tests {
                     column("a", NormalizedType::Int, false),
                     column("b", NormalizedType::Int, false),
                 ],
-                indexes: vec![
-                    bloom,
-                    collated,
-                    desc,
-                    expression,
-                    stored,
-                    include,
-                    nulls_first,
-                ],
+                indexes: vec![bloom, collated, expression, stored, include],
                 primary_key: vec!["a".to_string()],
                 ..Default::default()
             }],
@@ -2398,18 +2501,12 @@ mod tests {
                     "index \"t_collate\" on \"t\" has a column with a non-default collation, \
                      {tail}"
                 ),
-                format!(
-                    "index \"t_desc\" on \"t\" has a column sorted DESC or NULLS FIRST, {tail}"
-                ),
                 format!("index \"t_expr\" on \"t\" has a key that is an expression, {tail}"),
                 format!(
                     "index \"t_fill\" on \"t\" has storage parameters other than `m`, \
                      `ef_construction` and `lists`, {tail}"
                 ),
                 format!("index \"t_include\" on \"t\" has INCLUDE columns, {tail}"),
-                format!(
-                    "index \"t_nulls\" on \"t\" has a column sorted DESC or NULLS FIRST, {tail}"
-                ),
             ]
         );
         for warning in &warnings {
@@ -2761,23 +2858,23 @@ mod tests {
     }
 
     /// `db pull` of a database whose foreign key references a unique index
-    /// a schema cannot declare as it is (DESC) writes a schema whose
+    /// a schema cannot declare as it is (`fillfactor`) writes a schema whose
     /// relation references a unique key: `relation_reference_problems`
     /// finds nothing.
     #[test]
     fn a_pulled_relation_to_an_unmanaged_unique_validates() {
-        use prax_query::introspection::{SortOrder, generate_prax_schema};
-        let mut desc = IndexInfo {
-            name: "org_code_desc".to_string(),
+        use prax_query::introspection::generate_prax_schema;
+        let mut filled = IndexInfo {
+            name: "org_code_fill".to_string(),
             columns: vec![IndexColumn {
                 name: "code".to_string(),
-                order: SortOrder::Desc,
                 ..Default::default()
             }],
             is_unique: true,
             ..Default::default()
         };
-        desc.index_type = Some("btree".to_string());
+        filled.index_type = Some("btree".to_string());
+        filled.options = vec!["fillfactor=70".to_string()];
         let db = DatabaseSchema {
             name: "db".to_string(),
             tables: vec![
@@ -2788,7 +2885,7 @@ mod tests {
                         column("code", NormalizedType::Int, false),
                     ],
                     primary_key: vec!["id".to_string()],
-                    indexes: vec![desc],
+                    indexes: vec![filled],
                     ..Default::default()
                 },
                 TableInfo {

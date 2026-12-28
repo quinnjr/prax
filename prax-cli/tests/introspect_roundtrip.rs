@@ -43,6 +43,41 @@ fn diff_against_source(target_prax: &str, source: prax_schema::Schema) -> prax_m
         .expect("diff")
 }
 
+/// A table `prefix` with an index and a unique index on a column `b`, listed
+/// as `b` says (`b(sort: Desc)`).
+#[allow(dead_code)]
+fn index_order_schema(prefix: &str, b: &str) -> String {
+    format!(
+        "model Doc {{\n  id Int @id\n  a Int\n  b Int\n  @@index([a, {b}], map: \
+         \"{prefix}_ab\")\n  @@unique([{b}], map: \"{prefix}_b\")\n  @@map(\"{prefix}\")\n}}\n"
+    )
+}
+
+/// The diff creating [`index_order_schema`] with `b` descending.
+#[allow(dead_code)]
+fn create_descending(prefix: &str, backend: prax_migrate::SqlBackend) -> prax_migrate::SchemaDiff {
+    let target = prax_schema::parse_schema(&index_order_schema(prefix, "b(sort: Desc)")).unwrap();
+    SchemaDiffer::new(target)
+        .with_backend(backend)
+        .diff()
+        .expect("diff")
+}
+
+/// `db`, created by [`create_descending`]'s SQL, diffs empty against its
+/// schema, differs from the ascending one, and is pulled as descending.
+#[allow(dead_code)]
+fn check_descending(prefix: &str, db: &prax_query::introspection::DatabaseSchema) {
+    let source = schema_from_database(db, IntrospectionConfig::default())
+        .expect("map")
+        .schema;
+    let same = diff_against_source(&index_order_schema(prefix, "b(sort: Desc)"), source.clone());
+    assert!(same.is_empty(), "{}", same.summary());
+    let ascending = diff_against_source(&index_order_schema(prefix, "b"), source);
+    assert_eq!(ascending.alter_models.len(), 1);
+    let pulled = prax_query::introspection::generate_prax_schema(db);
+    assert!(pulled.contains("@@index([a, b(sort: Desc)])"), "{pulled}");
+}
+
 // ============================================================================
 // PostgreSQL
 // ============================================================================
@@ -281,6 +316,39 @@ mod mysql {
         assert_eq!(delta.alter_models.len(), 1, "one altered model");
         assert_eq!(delta.alter_models[0].add_fields[0].column_name, "bio");
     }
+
+    /// A `DESC` index column (MySQL 8) is created and read back as one.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn descending_index_columns_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let url = url().expect("MYSQL_URL required");
+        let eng = engine(&url).await;
+        eng.raw_sql_execute("DROP TABLE IF EXISTS my_desc", &[])
+            .await
+            .expect("drop");
+        let diff = create_descending("my_desc", prax_migrate::SqlBackend::MySql);
+        let up = prax_migrate::MySqlGenerator.generate(&diff).up;
+        for stmt in up.split(';').filter(|s| !s.trim().is_empty()) {
+            eng.raw_sql_execute(stmt, &[]).await.expect("ddl");
+        }
+        let db_name = url.rsplit('/').next().unwrap().split('?').next().unwrap();
+        let opts = IntrospectionOptions {
+            schema: Some(db_name.to_string()),
+            table_filter: Some("my_desc*".to_string()),
+            ..Default::default()
+        };
+        let db = introspect_database("mysql", &url, &opts)
+            .await
+            .expect("introspect");
+        check_descending("my_desc", &db);
+        eng.raw_sql_execute("DROP TABLE my_desc", &[])
+            .await
+            .expect("drop");
+    }
 }
 
 // ============================================================================
@@ -375,6 +443,37 @@ mod sqlite {
         assert!(delta.create_models.is_empty(), "no new tables");
         assert_eq!(delta.alter_models.len(), 1, "one altered model");
         assert_eq!(delta.alter_models[0].add_fields[0].column_name, "bio");
+    }
+
+    /// A `DESC` index column is created and read back as one.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn descending_index_columns_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("desc.db").display());
+        let pool = SqlitePool::builder()
+            .url(&url)
+            .build()
+            .await
+            .expect("open sqlite");
+        let eng = SqliteRawEngine::new(pool);
+        let diff = create_descending("sq_desc", prax_migrate::SqlBackend::Sqlite);
+        let up = prax_migrate::SqliteGenerator.generate(&diff).up;
+        for stmt in up.split(';').filter(|s| !s.trim().is_empty()) {
+            eng.raw_sql_execute(stmt, &[]).await.expect("ddl");
+        }
+        let opts = IntrospectionOptions {
+            table_filter: Some("sq_desc*".to_string()),
+            ..Default::default()
+        };
+        let db = introspect_database("sqlite", &url, &opts)
+            .await
+            .expect("introspect");
+        check_descending("sq_desc", &db);
     }
 }
 
@@ -473,5 +572,46 @@ mod mssql {
         assert!(delta.create_models.is_empty(), "no new tables");
         assert_eq!(delta.alter_models.len(), 1, "one altered model");
         assert_eq!(delta.alter_models[0].add_fields[0].column_name, "bio");
+    }
+
+    /// A `DESC` index column is created and read back as one.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn descending_index_columns_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let url = url().expect("MSSQL_URL required");
+        let pool = MssqlPool::builder()
+            .connection_string(url.clone())
+            .build()
+            .await
+            .expect("connect mssql");
+        let diff = create_descending("ms_desc", prax_migrate::SqlBackend::Mssql);
+        let up = prax_migrate::MssqlGenerator.generate(&diff).up;
+        {
+            let mut conn = pool.get().await.expect("conn");
+            conn.execute(
+                "IF OBJECT_ID('ms_desc','U') IS NOT NULL DROP TABLE ms_desc",
+                &[],
+            )
+            .await
+            .expect("drop");
+            for stmt in up.split(';').filter(|s| !s.trim().is_empty()) {
+                conn.execute(stmt, &[]).await.expect("ddl");
+            }
+        }
+        let opts = IntrospectionOptions {
+            schema: Some("dbo".to_string()),
+            table_filter: Some("ms_desc*".to_string()),
+            ..Default::default()
+        };
+        let db = introspect_database("mssql", &url, &opts)
+            .await
+            .expect("introspect");
+        check_descending("ms_desc", &db);
+        let mut conn = pool.get().await.expect("conn");
+        conn.execute("DROP TABLE ms_desc", &[]).await.expect("drop");
     }
 }

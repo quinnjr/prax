@@ -10994,7 +10994,7 @@ model Thing {
     }
 
     /// Indexes a schema cannot declare (a key that is an expression,
-    /// INCLUDE columns, DESC) are never read as an index on their plain
+    /// INCLUDE columns, a collation) are never read as an index on their plain
     /// columns: undeclared, they survive `dev` untouched, with a warning
     /// naming each; declared by name, they converge.
     #[tokio::test]
@@ -11018,7 +11018,8 @@ model Thing {
                  CREATE INDEX doc_expr ON \"Doc\" (\"tenantId\", lower(name)); \
                  CREATE INDEX doc_lower ON \"Doc\" (lower(name)); \
                  CREATE INDEX doc_include ON \"Doc\" (\"tenantId\") INCLUDE (extra); \
-                 CREATE UNIQUE INDEX doc_desc ON \"Doc\" (\"tenantId\" DESC, name); \
+                 CREATE UNIQUE INDEX doc_desc_include ON \"Doc\" (\"tenantId\" DESC, name) \
+                 INCLUDE (extra); \
                  CREATE INDEX doc_collate ON \"Doc\" (name COLLATE \"C\"); \
                  CREATE INDEX doc_fill ON \"Doc\" (extra) WITH (fillfactor = 70);",
                 s = p.schema
@@ -11041,7 +11042,7 @@ model Thing {
                 "index \"doc_include\" on \"Doc\" has INCLUDE columns",
             ))
             .and(predicate::str::contains(
-                "index \"doc_desc\" on \"Doc\" has a column sorted DESC or NULLS FIRST",
+                "index \"doc_desc_include\" on \"Doc\" has INCLUDE columns",
             ))
             .and(predicate::str::contains(
                 "index \"doc_collate\" on \"Doc\" has a column with a non-default collation",
@@ -11071,6 +11072,127 @@ model Thing {
         dev_no_op(&p);
         assert_eq!(doc_indexes().await, before);
         assert_eq!(p.migration_dirs().len(), 1);
+        p.teardown().await;
+    }
+
+    /// Indexes with a column order, made by hand (`DESC` and a predicate
+    /// among them), are pulled without a warning, diff as no change, and
+    /// come out the same (`pg_get_indexdef`) on an empty database.
+    #[tokio::test]
+    async fn hand_made_index_orders_are_pulled_and_recreated() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE SCHEMA \"{s}\"; SET search_path = \"{s}\"; \
+                 CREATE TABLE notes (id serial PRIMARY KEY, user_id int NOT NULL, \
+                     title text, created_at timestamptz NOT NULL, deleted_at timestamptz); \
+                 CREATE TABLE marks (id serial PRIMARY KEY, user_id int NOT NULL, \
+                     note_id int NOT NULL); \
+                 CREATE INDEX notes_recent ON notes (user_id, created_at DESC) \
+                     WHERE deleted_at IS NULL; \
+                 CREATE INDEX notes_last ON notes (created_at DESC NULLS LAST); \
+                 CREATE INDEX notes_first ON notes (deleted_at NULLS FIRST, id); \
+                 CREATE INDEX notes_spelled ON notes (title ASC NULLS LAST, id DESC NULLS FIRST); \
+                 CREATE INDEX notes_ops ON notes (title text_pattern_ops DESC, user_id); \
+                 CREATE UNIQUE INDEX notes_one ON notes (title DESC); \
+                 CREATE UNIQUE INDEX notes_nnd ON notes (user_id DESC, title) \
+                     NULLS NOT DISTINCT; \
+                 CREATE UNIQUE INDEX notes_key ON notes (user_id, id DESC); \
+                 ALTER TABLE marks ADD CONSTRAINT marks_note_fk \
+                     FOREIGN KEY (user_id, note_id) REFERENCES notes (user_id, id);",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        let schema = p.schema.clone();
+        p.prax(&["db", "pull", "--schema", &schema])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("cannot declare").not())
+            .stderr(predicate::str::contains("cannot declare").not());
+        let pulled = fs::read_to_string(p.dir.path().join("prax/schema.prax")).unwrap();
+        for index in [
+            "@@index([userId, createdAt(sort: Desc)], map: \"notes_recent\", \
+             where: \"(deleted_at IS NULL)\")",
+            "@@index([createdAt(sort: Desc, nulls: Last)], map: \"notes_last\")",
+            "@@index([deletedAt(nulls: First), id], map: \"notes_first\")",
+            "@@index([title, id(sort: Desc)], map: \"notes_spelled\")",
+            "@@unique([title(sort: Desc)], map: \"notes_one\")",
+            "@@unique([userId, id(sort: Desc)], map: \"notes_key\")",
+        ] {
+            assert!(pulled.contains(index), "{index}\n{pulled}");
+        }
+        p.prax(&["validate"]).assert().success();
+        p.prax(&["migrate", "diff"]).assert().success().stdout(
+            predicate::str::contains("No changes")
+                .and(predicate::str::contains("cannot declare").not()),
+        );
+        let made = index_defs(&p).await;
+        dev_no_op(&p);
+        // Formatted, the schema says the same.
+        p.prax(&["format"]).assert().success();
+        dev_no_op(&p);
+
+        // On an empty database (a schema of its own), the same indexes.
+        let fresh = Project::with_search_path(&url);
+        fresh.schema_file(&pulled);
+        fresh
+            .prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        dev_no_op(&fresh);
+        let recreated: std::collections::BTreeMap<String, String> = index_defs(&fresh)
+            .await
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with("_prax"))
+            .map(|(name, def)| (name, def.replace(&fresh.schema, &p.schema)))
+            .collect();
+        assert_eq!(recreated.len(), 10, "{recreated:#?}");
+        assert_eq!(recreated, made);
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// A changed column order recreates the index, a spelled-out default
+    /// changes nothing, and the rollback restores the previous order.
+    #[tokio::test]
+    async fn a_changed_index_order_is_applied_and_rolled_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |at: &str| {
+            format!(
+                "model Doc {{\n  id     Int      @id @auto\n  userId Int\n  at     DateTime\n\n  \
+                 @@index([userId, {at}], where: \"id > 0\", map: \"doc_at\")\n}}\n"
+            )
+        };
+        let defs = || async { index_defs(&p).await["doc_at"].clone() };
+        p.schema_file(&schema("at"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let plain = defs().await;
+        assert!(plain.contains("(\"userId\", at) WHERE"), "{plain}");
+        for (name, column, expected) in [
+            ("desc", "at(sort: Desc)", "at DESC)"),
+            ("last", "at(sort: Desc, nulls: Last)", "at DESC NULLS LAST)"),
+            ("first", "at(nulls: First)", "at NULLS FIRST)"),
+        ] {
+            p.schema_file(&schema(column));
+            p.prax(&["migrate", "dev", "--name", name, "--skip-seed"])
+                .assert()
+                .success();
+            let def = defs().await;
+            assert!(def.contains(expected), "{column}: {def}");
+            dev_no_op(&p);
+        }
+        for expected in ["at DESC NULLS LAST)", "at DESC)", "at)"] {
+            p.prax(&["migrate", "rollback"]).assert().success();
+            let def = defs().await;
+            assert!(def.contains(expected), "{expected}: {def}");
+        }
+        assert_eq!(defs().await, plain);
         p.teardown().await;
     }
 

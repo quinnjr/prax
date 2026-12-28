@@ -289,9 +289,8 @@ pub struct IndexInfo {
 
 impl IndexInfo {
     /// Why a Prax schema cannot declare this index as it is, when it
-    /// cannot: a key that is an expression, `INCLUDE` columns, a column
-    /// sorted other than ascending with NULLs last, a column with a
-    /// collation other than its own, or storage parameters other than
+    /// cannot: a key that is an expression, `INCLUDE` columns, a column with
+    /// a collation other than its own, or storage parameters other than
     /// pgvector's (`m`, `ef_construction`, `lists`), such as `fillfactor`
     /// or `fastupdate`. `None` when its columns, method and options say all
     /// there is.
@@ -308,12 +307,6 @@ impl IndexInfo {
             Some("a key that is an expression")
         } else if !self.include.is_empty() {
             Some("INCLUDE columns")
-        } else if self
-            .columns
-            .iter()
-            .any(|c| c.order == SortOrder::Desc || c.nulls == NullsOrder::First)
-        {
-            Some("a column sorted DESC or NULLS FIRST")
         } else if self.columns.iter().any(|c| c.collation.is_some()) {
             Some("a column with a non-default collation")
         } else if !self.options.iter().all(declarable) {
@@ -331,7 +324,8 @@ pub struct IndexColumn {
     pub name: String,
     /// Sort order.
     pub order: SortOrder,
-    /// Nulls position.
+    /// Nulls position. A database whose indexes have no such option (MySQL,
+    /// SQLite, SQL Server) is read as [`NullsOrder::default_for`] `order`.
     pub nulls: NullsOrder,
     /// Operator class (PostgreSQL), when read.
     #[serde(default)]
@@ -360,6 +354,41 @@ pub enum NullsOrder {
     #[default]
     Last,
     First,
+}
+
+impl NullsOrder {
+    /// Where NULLs sort when an index column does not say (PostgreSQL):
+    /// last ascending, first descending.
+    #[must_use]
+    pub fn default_for(order: SortOrder) -> Self {
+        match order {
+            SortOrder::Asc => Self::Last,
+            SortOrder::Desc => Self::First,
+        }
+    }
+}
+
+impl IndexColumn {
+    /// The column as `@@index` lists it, its field named `field`:
+    /// `createdAt`, `createdAt(sort: Desc)`, `createdAt(nulls: First)`.
+    /// The default NULLs position of its sort order is left out.
+    fn to_prax(&self, field: &str) -> String {
+        let mut options = Vec::new();
+        if self.order == SortOrder::Desc {
+            options.push("sort: Desc");
+        }
+        if self.nulls != NullsOrder::default_for(self.order) {
+            options.push(match self.nulls {
+                NullsOrder::First => "nulls: First",
+                NullsOrder::Last => "nulls: Last",
+            });
+        }
+        if options.is_empty() {
+            field.to_string()
+        } else {
+            format!("{field}({})", options.join(", "))
+        }
+    }
 }
 
 /// Unique constraint information.
@@ -755,7 +784,8 @@ pub mod queries {
                         NOT non_unique as is_unique, \
                         index_name = 'PRIMARY' as is_primary, \
                         index_type, \
-                        NULL as filter \
+                        NULL as filter, \
+                        COALESCE(collation = 'D', FALSE) as is_descending \
                      FROM information_schema.statistics \
                      WHERE table_name = '{}' {} \
                      ORDER BY index_name, seq_in_index",
@@ -777,7 +807,8 @@ pub mod queries {
                         i.is_unique, \
                         i.is_primary_key as is_primary, \
                         i.type_desc as index_type, \
-                        i.filter_definition as filter \
+                        i.filter_definition as filter, \
+                        ic.is_descending_key as is_descending \
                      FROM sys.indexes i \
                      JOIN sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id \
                      JOIN sys.columns c ON ic.object_id = c.object_id AND ic.column_id = c.column_id \
@@ -1419,7 +1450,7 @@ fn generate_model_attributes(table: &TableInfo, all_tables: &[TableInfo]) -> Str
     }
 
     // Indexes. One a schema cannot declare (an expression key, INCLUDE
-    // columns, DESC) is left out with a comment, rather than written as a
+    // columns) is left out with a comment, rather than written as a
     // different index on its plain columns.
     for idx in &table.indexes {
         if let Some(reason) = idx.unsupported_reason().filter(|_| !idx.is_primary) {
@@ -1462,7 +1493,11 @@ fn generate_model_attributes(table: &TableInfo, all_tables: &[TableInfo]) -> Str
             continue;
         }
         if !idx.is_primary {
-            let cols: Vec<_> = idx.columns.iter().map(|c| camel_case(&c.name)).collect();
+            let cols: Vec<_> = idx
+                .columns
+                .iter()
+                .map(|c| c.to_prax(&camel_case(&c.name)))
+                .collect();
             if idx.is_unique {
                 output.push_str(&format!("    @@unique([{}])\n", cols.join(", ")));
             } else {
@@ -1841,9 +1876,9 @@ mod tests {
     /// key; one no foreign key references is left out.
     #[test]
     fn an_unmanaged_unique_a_foreign_key_references_is_declared() {
-        let mut desc = index("org_code_desc", &["code"]);
-        desc.is_unique = true;
-        desc.columns[0].order = SortOrder::Desc;
+        let mut included = index("org_code_inc", &["code"]);
+        included.is_unique = true;
+        included.include = vec!["a".into()];
         let mut filled = index("org_ab_fill", &["a", "b"]);
         filled.is_unique = true;
         filled.options = vec!["fillfactor=70".into()];
@@ -1875,7 +1910,7 @@ mod tests {
                         .map(column)
                         .collect(),
                     primary_key: vec!["id".into()],
-                    indexes: vec![desc, filled, lonely],
+                    indexes: vec![included, filled, lonely],
                     ..Default::default()
                 },
                 TableInfo {
@@ -1896,7 +1931,7 @@ mod tests {
         };
         let pulled = generate_prax_schema(&db);
         assert!(
-            pulled.contains("    @@unique([code], map: \"org_code_desc\")\n"),
+            pulled.contains("    @@unique([code], map: \"org_code_inc\")\n"),
             "{pulled}"
         );
         assert!(
@@ -1905,7 +1940,7 @@ mod tests {
         );
         assert!(
             pulled.contains(
-                "// index \"org_code_desc\" has a column sorted DESC or NULLS FIRST, which a \
+                "// index \"org_code_inc\" has INCLUDE columns, which a \
                  schema cannot declare: declared by its columns, as a foreign key references it; \
                  migrations leave it as it is"
             ),
@@ -1918,8 +1953,33 @@ mod tests {
         );
     }
 
-    /// An expression key, INCLUDE columns and a DESC or NULLS FIRST column
-    /// are what a schema cannot declare; `db pull` leaves such an index
+    /// An index's column orders are written as `sort:` and `nulls:`, the
+    /// default NULLs position of a sort order left out.
+    #[test]
+    fn index_orders_are_pulled() {
+        let mut idx = index("i", &["a", "b", "c", "due_at"]);
+        for (column, order, nulls) in [
+            (0, SortOrder::Desc, NullsOrder::First),
+            (1, SortOrder::Desc, NullsOrder::Last),
+            (2, SortOrder::Asc, NullsOrder::First),
+        ] {
+            idx.columns[column].order = order;
+            idx.columns[column].nulls = nulls;
+        }
+        assert_eq!(idx.unsupported_reason(), None);
+        let mut db = extras_fixture();
+        db.tables[0].indexes = vec![idx];
+        let pulled = generate_prax_schema(&db);
+        assert!(
+            pulled.contains(
+                "    @@index([a(sort: Desc), b(sort: Desc, nulls: Last), c(nulls: First), dueAt])\n"
+            ),
+            "{pulled}"
+        );
+    }
+
+    /// An expression key, INCLUDE columns, a collation and storage
+    /// parameters are what a schema cannot declare; `db pull` leaves such an index
     /// out with a comment instead of writing another index.
     #[test]
     fn indexes_a_schema_cannot_declare() {
@@ -1933,12 +1993,6 @@ mod tests {
         let mut include = index("inc", &["a"]);
         include.include = vec!["c".into()];
         assert_eq!(include.unsupported_reason(), Some("INCLUDE columns"));
-        let mut desc = index("desc", &["a", "c"]);
-        desc.columns[0].order = SortOrder::Desc;
-        assert!(desc.unsupported_reason().is_some());
-        let mut nulls_first = index("nf", &["a"]);
-        nulls_first.columns[0].nulls = NullsOrder::First;
-        assert!(nulls_first.unsupported_reason().is_some());
         // A column with a collation other than its own (`COLLATE "C"`).
         let mut collated = index("coll", &["a"]);
         collated.columns[0].collation = Some("C".into());

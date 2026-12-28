@@ -8,6 +8,7 @@ use crate::diff::{
 use crate::procedure::{DatabaseType as ProcedureDbType, ProcedureSqlGenerator};
 use crate::timescale::sql as timescale_sql;
 use crate::txscan::{ViewQuery, view_query};
+use prax_schema::ast::{IndexOrder, NullsOrder, SortOrder};
 
 /// The `down` side of a generated migration: the inverse of each `up`
 /// statement, or the `up` statements that have no safe inverse.
@@ -2252,7 +2253,8 @@ END
     }
 
     /// Generate CREATE INDEX statement: `CREATE [UNIQUE] INDEX "name" ON
-    /// "table" [USING method]("col" [opclass], ...) [NULLS NOT DISTINCT]
+    /// "table" [USING method]("col" [opclass] [DESC] [NULLS FIRST | LAST],
+    /// ...) [NULLS NOT DISTINCT]
     /// [WITH (storage parameters)] [WHERE predicate];`.
     fn create_index(&self, index: &IndexDiff) -> String {
         let unique = if index.unique { "UNIQUE " } else { "" };
@@ -2265,9 +2267,23 @@ END
             .columns
             .iter()
             .zip(opclasses)
-            .map(|(c, opclass)| match opclass {
-                Some(o) => format!("\"{c}\" {o}"),
-                None => format!("\"{c}\""),
+            .zip(index.column_orders())
+            .map(|((c, opclass), order)| {
+                let mut key = format!("\"{c}\"");
+                if let Some(opclass) = opclass {
+                    key.push(' ');
+                    key.push_str(&opclass);
+                }
+                if order.sort == SortOrder::Desc {
+                    key.push_str(" DESC");
+                }
+                // Only one that is not the sort order's default.
+                match order.nulls {
+                    Some(NullsOrder::First) => key.push_str(" NULLS FIRST"),
+                    Some(NullsOrder::Last) => key.push_str(" NULLS LAST"),
+                    None => {}
+                }
+                key
             })
             .collect();
         let nulls = if index.nulls_not_distinct {
@@ -3165,7 +3181,12 @@ impl MySqlGenerator {
             _ => "",
         };
 
-        let cols: Vec<String> = index.columns.iter().map(|c| format!("`{}`", c)).collect();
+        let cols: Vec<String> = index
+            .columns
+            .iter()
+            .zip(index.column_orders())
+            .map(|(c, order)| format!("`{c}`{}", desc_suffix(order)))
+            .collect();
         format!(
             "CREATE {}{}INDEX `{}` ON `{}`({});",
             unique,
@@ -3195,6 +3216,16 @@ impl MySqlGenerator {
     /// Generate DROP VIEW statement.
     fn drop_view(&self, name: &str) -> String {
         format!("DROP VIEW IF EXISTS `{}`;", name)
+    }
+}
+
+/// ` DESC` for a descending index column, as MySQL, SQLite and SQL Server
+/// write it; they have no `NULLS FIRST | LAST` in an index (the differ
+/// refuses a column's `nulls:` for them).
+fn desc_suffix(order: IndexOrder) -> &'static str {
+    match order.sort {
+        SortOrder::Asc => "",
+        SortOrder::Desc => " DESC",
     }
 }
 
@@ -3631,7 +3662,12 @@ impl SqliteGenerator {
     fn create_index(&self, index: &IndexDiff) -> String {
         let unique = if index.unique { "UNIQUE " } else { "" };
 
-        let cols: Vec<String> = index.columns.iter().map(|c| format!("\"{}\"", c)).collect();
+        let cols: Vec<String> = index
+            .columns
+            .iter()
+            .zip(index.column_orders())
+            .map(|(c, order)| format!("\"{c}\"{}", desc_suffix(order)))
+            .collect();
         format!(
             "CREATE {}INDEX \"{}\" ON \"{}\"({});",
             unique,
@@ -4145,7 +4181,12 @@ impl MssqlGenerator {
     fn create_index(&self, index: &IndexDiff) -> String {
         let unique = if index.unique { "UNIQUE " } else { "" };
 
-        let cols: Vec<String> = index.columns.iter().map(|c| format!("[{}]", c)).collect();
+        let cols: Vec<String> = index
+            .columns
+            .iter()
+            .zip(index.column_orders())
+            .map(|(c, order)| format!("[{c}]{}", desc_suffix(order)))
+            .collect();
         format!(
             "CREATE {}INDEX [{}] ON [{}]({});",
             unique,
@@ -5119,6 +5160,52 @@ mod tests {
         assert_eq!(stmts.len(), 1);
         assert!(stmts[0].contains("ADD COLUMN"));
         assert!(stmts[0].contains("age"));
+    }
+
+    /// A column's order renders after its operator class, a NULLs position
+    /// only when it is not the sort order's default; the other dialects
+    /// have `DESC` alone.
+    #[test]
+    fn index_column_orders_render() {
+        let order = |sort, nulls| IndexOrder { sort, nulls };
+        let index = IndexDiff::new("i", "t", vec!["a".into(), "b".into(), "c".into()]);
+        let ordered = index
+            .clone()
+            .with_opclasses(vec![
+                "text_pattern_ops".into(),
+                "int4_ops".into(),
+                "int4_ops".into(),
+            ])
+            .with_orders(vec![
+                order(SortOrder::Desc, Some(NullsOrder::First)),
+                order(SortOrder::Desc, Some(NullsOrder::Last)),
+                order(SortOrder::Asc, Some(NullsOrder::First)),
+            ])
+            .with_predicate("a > 1")
+            .unique();
+        assert!(!ordered.fits_a_constraint());
+        assert_eq!(
+            PostgresSqlGenerator.create_index(&ordered),
+            "CREATE UNIQUE INDEX \"i\" ON \"t\"(\"a\" text_pattern_ops DESC, \"b\" int4_ops DESC \
+             NULLS LAST, \"c\" int4_ops NULLS FIRST) WHERE a > 1;"
+        );
+        let desc = index.with_orders(vec![
+            order(SortOrder::Asc, None),
+            order(SortOrder::Desc, None),
+            order(SortOrder::Asc, None),
+        ]);
+        assert_eq!(
+            MySqlGenerator.create_index(&desc),
+            "CREATE INDEX `i` ON `t`(`a`, `b` DESC, `c`);"
+        );
+        assert_eq!(
+            SqliteGenerator.create_index(&desc),
+            "CREATE INDEX \"i\" ON \"t\"(\"a\", \"b\" DESC, \"c\");"
+        );
+        assert_eq!(
+            MssqlGenerator.create_index(&desc),
+            "CREATE INDEX [i] ON [t]([a], [b] DESC, [c]);"
+        );
     }
 
     /// Index options render in PostgreSQL's syntax.

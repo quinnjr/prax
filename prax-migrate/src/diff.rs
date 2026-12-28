@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use prax_schema::Schema;
-use prax_schema::ast::{Field, FieldType, GeneratedAttribute, IndexType, Model, VectorOps, View};
+use prax_schema::ast::{
+    Field, FieldType, GeneratedAttribute, IndexOrder, IndexType, Model, VectorOps, View,
+};
 
 use crate::canonical::{CanonicalForms, CanonicalKind, CanonicalRequest, TableChange};
 use crate::dialect::SqlBackend;
@@ -692,6 +694,9 @@ pub struct IndexDiff {
     pub table_name: String,
     /// Columns in the index.
     pub columns: Vec<String>,
+    /// How each column sorts (`createdAt(sort: Desc)`), one per column;
+    /// empty when none says (ascending, NULLs last).
+    pub orders: Vec<IndexOrder>,
     /// Whether this is a unique index.
     pub unique: bool,
     /// Index type (btree, hash, hnsw, ivfflat, etc.).
@@ -727,8 +732,8 @@ pub struct IndexDiff {
     /// it; a derived one leaves the database's name alone.
     pub explicit_name: bool,
     /// Whether the index is one the database has but a schema cannot
-    /// declare as it is (a key that is an expression, `INCLUDE` columns, a
-    /// DESC column, an unknown method): introspection marks it
+    /// declare as it is (a key that is an expression, `INCLUDE` columns, an
+    /// unknown method): introspection marks it
     /// `unmanaged: true`, with no columns. It is never compared, dropped or
     /// recreated, and a schema index of the same name is taken to be it.
     pub unmanaged: bool,
@@ -745,6 +750,7 @@ impl IndexDiff {
             name: name.into(),
             table_name: table_name.into(),
             columns,
+            orders: Vec::new(),
             unique: false,
             index_type: None,
             vector_ops: None,
@@ -771,6 +777,25 @@ impl IndexDiff {
     pub fn with_opclasses(mut self, opclasses: Vec<String>) -> Self {
         self.opclasses = opclasses;
         self
+    }
+
+    /// Set how each column sorts, one order per column.
+    pub fn with_orders(mut self, orders: Vec<IndexOrder>) -> Self {
+        self.orders = orders;
+        self
+    }
+
+    /// How each column sorts, with `nulls` only where it is not the
+    /// default for the sort order: equal lists are equal orders.
+    pub fn column_orders(&self) -> Vec<IndexOrder> {
+        (0..self.columns.len())
+            .map(|i| self.orders.get(i).copied().unwrap_or_default().normalized())
+            .collect()
+    }
+
+    /// Whether a column sorts other than ascending with NULLs last.
+    fn has_order(&self) -> bool {
+        self.orders.iter().any(|order| !order.is_default())
     }
 
     /// Make this a partial index with `predicate`.
@@ -815,11 +840,13 @@ impl IndexDiff {
     }
 
     /// Whether the index has an option beyond its columns and uniqueness:
-    /// a method other than B-tree, an operator class, a predicate,
-    /// `NULLS NOT DISTINCT` or a storage parameter.
+    /// a method other than B-tree, an operator class, a column sorted
+    /// other than ascending with NULLs last, a predicate, `NULLS NOT
+    /// DISTINCT` or a storage parameter.
     pub fn has_options(&self) -> bool {
         !matches!(self.index_type, None | Some(IndexType::BTree))
             || self.column_opclasses().iter().any(Option::is_some)
+            || self.has_order()
             || self.predicate.is_some()
             || self.nulls_not_distinct
             || self.hnsw_m.is_some()
@@ -828,8 +855,8 @@ impl IndexDiff {
     }
 
     /// Whether the index can be a UNIQUE constraint's: unique, with no
-    /// method other than B-tree, operator class, predicate or parameters
-    /// (`NULLS NOT DISTINCT` is allowed). A schema's `@unique` and
+    /// method other than B-tree, operator class, column order, predicate or
+    /// parameters (`NULLS NOT DISTINCT` is allowed). A schema's `@unique` and
     /// `@@unique` that can be are always created as constraints, so a
     /// table gets the same form whether it is created or altered.
     #[must_use]
@@ -1244,13 +1271,12 @@ fn render_model_attribute(attr: &prax_schema::ast::Attribute) -> String {
 /// (or `name:`), else `idx_`/`uq_`, the table and the columns; `None` when
 /// it lists no columns.
 fn model_index_name(model: &Model, attr: &prax_schema::ast::Attribute) -> Option<String> {
-    let columns: Vec<String> = match attr.first_arg()? {
-        prax_schema::ast::AttributeValue::FieldRef(col) => vec![col.to_string()],
-        prax_schema::ast::AttributeValue::FieldRefList(cols) => {
-            cols.iter().map(|c| c.to_string()).collect()
-        }
-        _ => return None,
-    };
+    let columns: Vec<String> = attr
+        .first_arg()?
+        .index_fields()?
+        .iter()
+        .map(|f| f.name.to_string())
+        .collect();
     let custom = attr
         .get_arg("map")
         .or_else(|| attr.get_arg("name"))
@@ -3773,13 +3799,10 @@ fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
 
         // Extract column list from first positional arg
         let columns = if let Some(first_arg) = attr.first_arg() {
-            match first_arg {
-                prax_schema::ast::AttributeValue::FieldRef(col) => vec![col.to_string()],
-                prax_schema::ast::AttributeValue::FieldRefList(cols) => {
-                    cols.iter().map(|c| c.to_string()).collect()
-                }
+            match (first_arg.index_fields(), first_arg) {
+                (Some(fields), _) => fields,
                 // `[]`, as an unmanaged index is written.
-                prax_schema::ast::AttributeValue::Array(items)
+                (None, prax_schema::ast::AttributeValue::Array(items))
                     if items.is_empty()
                         && matches!(
                             attr.get_arg("unmanaged"),
@@ -3804,7 +3827,7 @@ fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
         // Map field names to column names (respecting @map)
         let column_names: Vec<String> = columns
             .iter()
-            .map(|field_name| index_column_name(model, field_name))
+            .map(|field| index_column_name(model, &field.name))
             .collect();
 
         // Look for custom index name via `map` or `name` named arg
@@ -3826,6 +3849,9 @@ fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
         let mut index = IndexDiff::new(index_name, model.table_name(), column_names);
         index.unique = attr_name == "unique";
         index.explicit_name = custom_name.is_some();
+        if columns.iter().any(|f| f.order() != IndexOrder::default()) {
+            index.orders = columns.iter().map(|f| f.order()).collect();
+        }
         read_index_options(attr, &mut index)
             .and_then(|()| check_opclass_types(model, &index))
             .map_err(|problem| {
@@ -3891,6 +3917,13 @@ fn read_index_options(
                  Hnsw, IvfFlat or FullText)"
             )
         })?);
+    }
+    if index.has_order() && !matches!(index.index_type, None | Some(IndexType::BTree)) {
+        return Err(
+            "only a B-tree index sorts its columns: `sort:` and `nulls:` on a column do not \
+             apply to this `type:`"
+                .to_string(),
+        );
     }
     // `ops:` and `defaultOps:`: one name, or a list of one per column.
     let names = |name: &str| -> Result<Vec<String>, String> {
@@ -4097,8 +4130,9 @@ fn check_opclass_types(model: &Model, index: &IndexDiff) -> Result<(), String> {
 
 /// Check that `backend` can create `index` of model `model` as declared:
 /// PostgreSQL honours every option but `type: FullText` (a MySQL index);
-/// MySQL only `type: FullText` (and B-tree); the other backends none. An
-/// option a backend cannot honour is an error naming the model and the
+/// MySQL only `type: FullText` (and B-tree); the other backends none. A
+/// column's `sort: Desc` is every backend's but DuckDB's (whose indexes have
+/// no order), its `nulls:` PostgreSQL's alone. An option a backend cannot honour is an error naming the model and the
 /// index, never a silent fallback.
 fn check_index_support(backend: SqlBackend, model: &str, index: &IndexDiff) -> MigrateResult<()> {
     let method = index.index_type.unwrap_or(IndexType::BTree);
@@ -4111,6 +4145,7 @@ fn check_index_support(backend: SqlBackend, model: &str, index: &IndexDiff) -> M
         _ => {
             let plain = IndexDiff {
                 index_type: None,
+                orders: Vec::new(),
                 ..index.clone()
             };
             let method_ok = match backend {
@@ -4119,6 +4154,10 @@ fn check_index_support(backend: SqlBackend, model: &str, index: &IndexDiff) -> M
             };
             if !method_ok {
                 Some(format!("`type: {method:?}`"))
+            } else if index.orders.iter().any(|order| order.nulls.is_some()) {
+                Some("`nulls:` on an index column".to_string())
+            } else if backend == SqlBackend::DuckDb && index.has_order() {
+                Some("`sort: Desc` on an index column".to_string())
             } else if plain.has_options() {
                 Some(
                     "index options other than `type:` (`ops:`, `where:`, `nulls:`, `m:`, \
@@ -4156,7 +4195,8 @@ fn unmanaged_index_column(model: &Model, index: &IndexDiff) -> Option<(String, S
 
 /// Whether database index `source` is target index `target` (same shape)
 /// as declared: same method (none is B-tree), operator class (an explicit
-/// one matches the database's default one it names), predicate (compared in
+/// one matches the database's default one it names), order of each column
+/// (one that spells out the default matches none), predicate (compared in
 /// PostgreSQL's form when it was read, see [`crate::canonical`]),
 /// `NULLS NOT DISTINCT` and storage parameters (a pgvector parameter left
 /// out is pgvector's default, so `m: 16` matches none).
@@ -4194,6 +4234,7 @@ fn index_matches(source: &IndexDiff, target: &IndexDiff, canonical: &CanonicalFo
     };
     source.table_name == target.table_name
         && source.columns == target.columns
+        && source.column_orders() == target.column_orders()
         && source.unique == target.unique
         && method(source) == method(target)
         && opclass
@@ -4256,7 +4297,8 @@ fn field_unique_indexes(model: &Model, skip: &[String]) -> Vec<IndexDiff> {
 /// distances) stay two. In order:
 ///
 /// 1. identical definitions ([`index_matches`]: columns, uniqueness, method,
-///    operator classes, predicate, `NULLS NOT DISTINCT`, parameters),
+///    operator classes, column orders, predicate, `NULLS NOT DISTINCT`,
+///    parameters),
 ///    same-named ones first: nothing to do, unless the schema names the
 ///    index explicitly (`map:`) and the database calls it something else:
 ///    then it is renamed;
@@ -10357,6 +10399,113 @@ mod tests {
             assert!(e.contains("`jsonb_path_ops` does not apply"), "{e}");
             // One unknown to prax is left to PostgreSQL.
             assert_eq!(indexes("@@index([id], ops: my_int_ops)").len(), 1);
+        }
+
+        /// Column orders compare as PostgreSQL applies them: one that
+        /// spells out a default is the same index, any other is not.
+        #[test]
+        fn column_orders_compare_with_their_defaults() {
+            let matches = |db: &str, schema: &str| {
+                let index = |columns: &str| indexes(&format!("@@index([{columns}])")).remove(0);
+                index_matches(&index(db), &index(schema), &CanonicalForms::new())
+            };
+            for same in [
+                ("id", "id(sort: Asc)"),
+                ("id", "id(sort: Asc, nulls: Last)"),
+                ("id(sort: Desc)", "id(sort: Desc, nulls: First)"),
+                ("id(nulls: First)", "id(sort: Asc, nulls: First)"),
+                (
+                    "id, email(sort: Desc)",
+                    "id(nulls: Last), email(sort: Desc)",
+                ),
+            ] {
+                assert!(matches(same.0, same.1), "{same:?}");
+                assert!(matches(same.1, same.0), "{same:?}");
+            }
+            for other in [
+                ("id", "id(sort: Desc)"),
+                ("id", "id(nulls: First)"),
+                ("id(sort: Desc)", "id(sort: Desc, nulls: Last)"),
+                ("id(sort: Desc), email", "id, email(sort: Desc)"),
+            ] {
+                assert!(!matches(other.0, other.1), "{other:?}");
+                assert!(!matches(other.1, other.0), "{other:?}");
+            }
+        }
+
+        /// A changed order recreates the index, reversibly; `@@unique` with
+        /// one is a unique index, never a constraint.
+        #[test]
+        fn a_changed_order_recreates_the_index() {
+            use crate::sql::PostgresSqlGenerator;
+            let sql = |source: &str, target: &str| {
+                let diff = SchemaDiffer::new(model(target))
+                    .with_source(model(source))
+                    .with_backend(SqlBackend::Postgres)
+                    .diff()
+                    .unwrap();
+                PostgresSqlGenerator.generate(&diff)
+            };
+            let options = "where: \"active\", map: \"i\"";
+            let plain = format!("@@index([id, email], {options})");
+            let desc = format!("@@index([id, email(sort: Desc)], {options})");
+            let changed = sql(&plain, &desc);
+            assert!(changed.up.contains("DROP INDEX"), "{}", changed.up);
+            let create = "CREATE INDEX \"i\" ON \"T\"(\"id\", \"email\" DESC) WHERE active;";
+            assert!(changed.up.contains(create), "{}", changed.up);
+            assert!(
+                changed
+                    .down
+                    .contains("CREATE INDEX \"i\" ON \"T\"(\"id\", \"email\") WHERE active;"),
+                "{}",
+                changed.down
+            );
+            assert_eq!(sql(&desc, &desc).up, "");
+            // Dropped, it comes back in the rollback with its order.
+            assert!(sql(&desc, "").down.contains(create));
+
+            let unique = sql("", "@@unique([id, email(sort: Desc)])").up;
+            assert_eq!(
+                unique,
+                "CREATE UNIQUE INDEX \"uq_T_id_email\" ON \"T\"(\"id\", \"email\" DESC);"
+            );
+            let from_constraint = sql(
+                "@@unique([id, email], map: \"u\", constraint: true)",
+                "@@unique([id, email(sort: Desc)], map: \"u\")",
+            )
+            .up;
+            assert!(
+                from_constraint.contains("DROP CONSTRAINT")
+                    && from_constraint.contains("CREATE UNIQUE INDEX \"u\""),
+                "{from_constraint}"
+            );
+        }
+
+        /// The backends without `NULLS FIRST | LAST` in an index refuse a
+        /// column's `nulls:`; DuckDB, whose indexes have no order, `sort:
+        /// Desc` too. Only a B-tree index has an order at all.
+        #[test]
+        fn an_order_the_backend_cannot_honour_is_an_error() {
+            let refused = |backend, columns: &str| {
+                diff_for(backend, &format!("@@index([{columns}])"))
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default()
+            };
+            for backend in [SqlBackend::MySql, SqlBackend::Sqlite, SqlBackend::Mssql] {
+                assert_eq!(refused(backend, "id, email(sort: Desc)"), "");
+                let e = refused(backend, "email(sort: Desc, nulls: Last)");
+                assert!(
+                    e.contains("`nulls:` on an index column is not supported"),
+                    "{e}"
+                );
+            }
+            let e = refused(SqlBackend::DuckDb, "email(sort: Desc)");
+            assert!(e.contains("`sort: Desc` on an index column is not"), "{e}");
+            assert_eq!(refused(SqlBackend::DuckDb, "email(sort: Asc)"), "");
+            // Refused by the validator before this, for a schema it reads.
+            let e = error("@@index([doc(sort: Desc)], type: Gin)");
+            assert!(e.contains("only a B-tree index sorts its columns"), "{e}");
         }
 
         /// Operator classes compare column by column: an introspected index

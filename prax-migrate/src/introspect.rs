@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 use prax_schema::Schema;
 use prax_schema::ast::{
-    Attribute, AttributeArg, AttributeValue, Enum, EnumVariant, Field, FieldType, Ident, Model,
-    ScalarType, Span, TypeModifier, View,
+    Attribute, AttributeArg, AttributeValue, Enum, EnumVariant, Field, FieldType, Ident,
+    IndexField, IndexOrder, Model, ScalarType, Span, TypeModifier, View,
 };
 
 use crate::error::MigrateResult;
@@ -214,6 +214,9 @@ pub struct IndexInfo {
     pub table_name: String,
     /// Columns in the index.
     pub columns: Vec<String>,
+    /// How each column sorts, one per column; empty when every one is
+    /// ascending with NULLs last.
+    pub orders: Vec<IndexOrder>,
     /// Whether the index is unique.
     pub is_unique: bool,
     /// Whether this is a primary key index.
@@ -238,7 +241,7 @@ pub struct IndexInfo {
     /// `DROP INDEX` cannot drop.
     pub is_constraint: bool,
     /// Why a schema cannot declare the index as it is (a key that is an
-    /// expression, `INCLUDE` columns, a DESC column), when it cannot:
+    /// expression, `INCLUDE` columns), when it cannot:
     /// `columns` then does not describe it, so it is not compared at all.
     /// The schema built from it marks it `unmanaged`, and the differ never
     /// drops, changes or recreates it.
@@ -643,8 +646,8 @@ impl SchemaBuilder {
             }
 
             // An index a schema cannot declare as it is (an expression key,
-            // INCLUDE columns, DESC, or a method prax does not know, such as
-            // an extension's `bloom`) is kept as `unmanaged`: read as its
+            // INCLUDE columns, or a method prax does not know, such as an
+            // extension's `bloom`) is kept as `unmanaged`: read as its
             // plain columns it would be a different index, so it is never
             // compared, and the differ neither drops nor recreates it (nor
             // creates a schema index of the same name).
@@ -697,25 +700,30 @@ impl SchemaBuilder {
             }) {
                 continue;
             }
-            let field_names: Vec<String> = index
+            let fields: Vec<IndexField> = index
                 .columns
                 .iter()
-                .map(|c| field_of(c))
-                .filter(|f| model.get_field(f).is_some())
+                .enumerate()
+                .map(|(i, c)| {
+                    let order = index.orders.get(i).copied().unwrap_or_default();
+                    IndexField::with_order(field_of(c), order.normalized())
+                })
+                .filter(|f| model.get_field(&f.name).is_some())
                 .collect();
-            if field_names.is_empty() {
+            if fields.is_empty() {
                 continue;
             }
 
             let options = index_option_args(index, &method, span);
             // `defaultOps:` only says which operator class an explicit
             // `ops:` would match: it does not set the index apart.
-            // Nor does `constraint:`.
-            let plain = options.iter().all(|a| {
-                a.name
-                    .as_ref()
-                    .is_some_and(|n| matches!(n.as_str(), "defaultOps" | "constraint"))
-            });
+            // Nor does `constraint:`. A column's order does.
+            let plain = fields.iter().all(|f| f.order().is_default())
+                && options.iter().all(|a| {
+                    a.name
+                        .as_ref()
+                        .is_some_and(|n| matches!(n.as_str(), "defaultOps" | "constraint"))
+                });
 
             // Single-column UNIQUE constraints map to field-level @unique,
             // matching how they are emitted (unless they have options, e.g.
@@ -730,7 +738,7 @@ impl SchemaBuilder {
             });
             let a_constraint =
                 index.is_constraint || backs_constraint || !self.postgres_native_types;
-            if index.is_unique && field_names.len() == 1 && plain && a_constraint {
+            if index.is_unique && fields.len() == 1 && plain && a_constraint {
                 let default_name = format!("{}_{}_key", table.name, index.columns[0]);
                 let args = if index.name == default_name {
                     Vec::new()
@@ -743,7 +751,7 @@ impl SchemaBuilder {
                 };
                 // The index of a UNIQUE constraint the field's `@unique`
                 // already stands for (`backs_constraint`): name it.
-                if let Some(field) = model.fields.get_mut(field_names[0].as_str())
+                if let Some(field) = model.fields.get_mut(&fields[0].name)
                     && (backs_constraint || !field.has_attribute("unique"))
                 {
                     field.attributes.retain(|a| !a.is("unique"));
@@ -758,12 +766,7 @@ impl SchemaBuilder {
             model.attributes.push(Attribute::new(
                 Ident::new(attr_name, span),
                 vec![
-                    AttributeArg::positional(
-                        AttributeValue::FieldRefList(
-                            field_names.iter().map(|f| f.as_str().into()).collect(),
-                        ),
-                        span,
-                    ),
+                    AttributeArg::positional(AttributeValue::from_index_fields(fields), span),
                     // Preserve the database index name; diff.rs reads `map`
                     // as the custom index name when diffing.
                     AttributeArg::named(
@@ -1814,6 +1817,7 @@ pub mod postgres_queries {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prax_schema::ast::{NullsOrder, SortOrder};
 
     #[test]
     fn test_to_pascal_case() {
@@ -2480,6 +2484,31 @@ mod tests {
                         default_opclasses: vec!["text_ops".into()],
                         ..index("docs_code_key", "code", "btree")
                     },
+                    // A column's order, on a single-column unique too; the
+                    // default NULLs position of a sort order is left out.
+                    IndexInfo {
+                        columns: vec!["email".into(), "code".into(), "id".into()],
+                        orders: vec![
+                            IndexOrder {
+                                sort: SortOrder::Desc,
+                                nulls: Some(NullsOrder::First),
+                            },
+                            IndexOrder {
+                                sort: SortOrder::Desc,
+                                nulls: Some(NullsOrder::Last),
+                            },
+                            IndexOrder::default(),
+                        ],
+                        ..index("docs_order", "email", "btree")
+                    },
+                    IndexInfo {
+                        is_unique: true,
+                        orders: vec![IndexOrder {
+                            sort: SortOrder::Asc,
+                            nulls: Some(NullsOrder::First),
+                        }],
+                        ..index("docs_nulls", "email", "btree")
+                    },
                     // `(code, lower(email))`, read as its plain column.
                     IndexInfo {
                         unsupported: Some("a key that is an expression".into()),
@@ -2532,6 +2561,18 @@ mod tests {
         assert!(
             matches!(email.get_arg("nulls"), Some(AttributeValue::Ident(n)) if n.as_str() == "NotDistinct")
         );
+        for (kind, name, columns) in [
+            (
+                "index",
+                "docs_order",
+                "email(sort: Desc), code(sort: Desc, nulls: Last), id",
+            ),
+            ("unique", "docs_nulls", "email(nulls: First)"),
+        ] {
+            let fields = attr(kind, name).first_arg().unwrap().index_fields();
+            let shown: Vec<String> = fields.unwrap().iter().map(ToString::to_string).collect();
+            assert_eq!(shown.join(", "), columns);
+        }
         // One a schema cannot declare is kept, unmanaged and without
         // columns (never as an index on `code`), with a warning naming it.
         for (name, reason) in [

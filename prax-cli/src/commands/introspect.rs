@@ -13,8 +13,8 @@ use prax_query::introspection::{DatabaseSchema, RenderExtras, generate_prax_sche
     feature = "mssql"
 ))]
 use prax_query::introspection::{
-    ColumnInfo, ForeignKeyInfo, IndexColumn, IndexInfo, ReferentialAction, SortOrder, TableInfo,
-    normalize_type, postgres_column_type, queries,
+    ColumnInfo, ForeignKeyInfo, IndexColumn, IndexInfo, NullsOrder, ReferentialAction, SortOrder,
+    TableInfo, normalize_type, postgres_column_type, queries,
 };
 // `ViewInfo` is only constructed by the PostgreSQL introspector (the other
 // backends build views differently or not at all); `EnumInfo`/`NormalizedType`
@@ -26,7 +26,7 @@ use prax_query::introspection::EnumInfo;
 #[cfg(feature = "mysql")]
 use prax_query::introspection::NormalizedType;
 #[cfg(feature = "postgres")]
-use prax_query::introspection::{NullsOrder, ViewDependencyInfo, ViewInfo};
+use prax_query::introspection::{ViewDependencyInfo, ViewInfo};
 use prax_query::sql::DatabaseType;
 
 use crate::config::Config;
@@ -1898,6 +1898,23 @@ fn json_i32(row: &serde_json::Value, key: &str) -> Option<i32> {
     }
 }
 
+/// An index column of a database whose indexes have no NULLs option (MySQL,
+/// SQLite, SQL Server): `desc` is its order.
+#[cfg(any(feature = "mysql", feature = "sqlite", feature = "mssql"))]
+fn index_column(name: String, desc: bool) -> IndexColumn {
+    let order = if desc {
+        SortOrder::Desc
+    } else {
+        SortOrder::Asc
+    };
+    IndexColumn {
+        name,
+        order,
+        nulls: NullsOrder::default_for(order),
+        ..Default::default()
+    }
+}
+
 // ============================================================================
 // MySQL Introspector
 // ============================================================================
@@ -2213,11 +2230,8 @@ pub mod mysql {
                 }
             });
             if let Some(col) = json_str(row, "column_name") {
-                idx.columns.push(IndexColumn {
-                    name: col,
-                    order: SortOrder::Asc,
-                    ..Default::default()
-                });
+                idx.columns
+                    .push(index_column(col, json_bool(row, "is_descending")));
             }
         }
         // MySQL auto-creates a non-unique index for every FK column set;
@@ -2457,7 +2471,7 @@ pub mod sqlite {
     ///
     /// SQLite exposes structure through PRAGMAs rather than an
     /// `information_schema`, so this introspector parses PRAGMA output shapes
-    /// (`table_info`, `foreign_key_list`, `index_list`/`index_info`) directly.
+    /// (`table_info`, `foreign_key_list`, `index_list`/`index_xinfo`) directly.
     pub struct SqliteIntrospector {
         connection_string: String,
     }
@@ -2652,20 +2666,19 @@ pub mod sqlite {
             let is_primary = origin == "pk";
             let is_unique = json_i32(row, "unique").unwrap_or(0) != 0;
 
-            // PRAGMA index_info(name): seqno, cid, name — the indexed columns.
+            // PRAGMA index_xinfo(name): seqno, cid, name, desc, coll, key —
+            // the indexed columns (key = 1), then the rowid or primary key
+            // SQLite appends to them.
             let info_rows = SqliteIntrospector::rows(
                 engine,
-                &format!("PRAGMA index_info('{}')", idx_name.replace('\'', "''")),
+                &format!("PRAGMA index_xinfo('{}')", idx_name.replace('\'', "''")),
             )
             .await?;
+            let flag = |row, key| json_i32(row, key).unwrap_or(0) != 0;
             let columns: Vec<IndexColumn> = info_rows
                 .iter()
-                .filter_map(|r| json_str(r, "name"))
-                .map(|name| IndexColumn {
-                    name,
-                    order: SortOrder::Asc,
-                    ..Default::default()
-                })
+                .filter(|r| flag(r, "key"))
+                .filter_map(|r| Some(index_column(json_str(r, "name")?, flag(r, "desc"))))
                 .collect();
 
             table.indexes.push(IndexInfo {
@@ -3113,11 +3126,8 @@ pub mod mssql {
                         }
                     });
                     if let Some(col) = row_str(row, "column_name") {
-                        idx.columns.push(IndexColumn {
-                            name: col,
-                            order: SortOrder::Asc,
-                            ..Default::default()
-                        });
+                        idx.columns
+                            .push(index_column(col, row_bool(row, "is_descending")));
                     }
                 }
                 db_schema.tables[i].indexes = idx_order
