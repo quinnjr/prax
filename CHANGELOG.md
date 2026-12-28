@@ -16,6 +16,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exists nothing changes. `db pull` and `import`, whose default output is
   `prax/schema.prax`, refuse to create it beside a schema directory (it
   would be read in the directory's place) without `--force` or `--output`.
+- **schema/migrate/cli**: a column of `@@index` and `@@unique` can have a
+  sort order: `@@index([userId, createdAt(sort: Desc)])`, with `nulls:
+  First` or `nulls: Last` on PostgreSQL. It combines with `where:`,
+  `type: BTree`, `ops:` and `map:`; `db pull` writes it, and `migrate dev`
+  and `migrate diff` compare it (a changed order recreates the index, a
+  spelled-out default does not). Until now such an index was left alone
+  with a warning, and pulled as a comment. A `@@unique` with an order is a
+  unique index, not a constraint. MySQL, SQLite and SQL Server support
+  `sort: Desc` (not `nulls:`); DuckDB refuses both. Indexes on
+  expressions still cannot be declared.
+
+### Changed
+
+- **schema/migrate**: new variant `AttributeValue::IndexFieldList` and new
+  public fields `IndexField::nulls`, `IndexDiff::orders` and
+  `prax_migrate::IndexInfo::orders`: code that matches or builds these
+  exhaustively needs updating.
+- **migrate/cli**: an existing descending index column is now compared. On
+  PostgreSQL, an `@@index` or `@@unique` declared without the order of the
+  database's index of that name (which was taken to be it) is a change:
+  add `sort:`/`nulls:` to keep the index. MySQL, SQLite and SQL Server
+  index columns are now read as descending where they are, instead of
+  always ascending.
 
 ### Fixed
 
