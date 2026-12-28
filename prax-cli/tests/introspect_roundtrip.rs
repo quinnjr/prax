@@ -869,4 +869,70 @@ mod mssql {
         assert_eq!(migrate(&v1).await.up, "");
         run(clean).await;
     }
+
+    /// Columns with a default, a UNIQUE constraint and both are added to a
+    /// table with a row, rolled back, added again and dropped.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn columns_with_constraints_are_added_and_dropped() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let url = url().expect("MSSQL_URL required");
+        let pool = MssqlPool::builder()
+            .connection_string(url.clone())
+            .build()
+            .await
+            .expect("connect mssql");
+        let run = async |sql: &str| {
+            let mut conn = pool.get().await.expect("conn");
+            for batch in sql.split("\nGO\n").filter(|s| !s.trim().is_empty()) {
+                conn.execute(batch, &[])
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}: {batch}"));
+            }
+        };
+        let schema = |fields: &str| {
+            let text = format!("model T {{\n  id Int @id\n{fields}\n  @@map(\"ms_dc\")\n}}\n");
+            prax_schema::parse_schema(&text).unwrap()
+        };
+        let read = async || {
+            let opts = IntrospectionOptions {
+                schema: Some("dbo".to_string()),
+                table_filter: Some("ms_dc*".to_string()),
+                ..Default::default()
+            };
+            let db = introspect_database("mssql", &url, &opts)
+                .await
+                .expect("introspect");
+            schema_from_database(&db, IntrospectionConfig::default())
+                .expect("map")
+                .schema
+        };
+        let migrate = async |target: &prax_schema::Schema| {
+            let diff = SchemaDiffer::new(target.clone())
+                .with_source(read().await)
+                .with_backend(prax_migrate::SqlBackend::Mssql)
+                .diff()
+                .expect("diff");
+            prax_migrate::MssqlGenerator.generate(&diff)
+        };
+        run("DROP TABLE IF EXISTS ms_dc").await;
+        let plain = schema("");
+        let full = schema(
+            "  a Int @default(1)\n  b Int? @unique\n  c Int @unique @default(3)\n  \
+             s String @default(\"x\")",
+        );
+        run(&migrate(&plain).await.up).await;
+        run("INSERT INTO ms_dc (id) VALUES (1)").await;
+        let added = migrate(&full).await;
+        run(&added.up).await;
+        run(&added.down).await;
+        assert_eq!(read().await.models["MsDc"].fields.len(), 1);
+        run(&added.up).await;
+        run(&migrate(&plain).await.up).await;
+        assert_eq!(read().await.models["MsDc"].fields.len(), 1);
+        run("DROP TABLE ms_dc").await;
+    }
 }

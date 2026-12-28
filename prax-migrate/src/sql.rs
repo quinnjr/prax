@@ -4037,12 +4037,17 @@ impl MssqlGenerator {
         )
     }
 
+    /// The name of the UNIQUE constraint a column's definition carries: the
+    /// one every backend gives it, so it can be dropped by name.
+    fn unique_name(table: &str, column: &str) -> String {
+        crate::diff::pg_object_name(table, Some(column), "key")
+    }
+
     /// Generate column definition for MSSQL, of a column of `table` whose
     /// `keys` are the columns in a key or index.
     fn column_definition(&self, table: &str, field: &FieldDiff, keys: &HashSet<&str>) -> String {
-        // Named as every backend names it, so it can be dropped by name.
         let unique = (field.is_unique && !field.is_primary_key).then(|| {
-            let name = crate::diff::pg_object_name(table, Some(&field.column_name), "key");
+            let name = Self::unique_name(table, &field.column_name);
             format!("CONSTRAINT [{name}] UNIQUE")
         });
         // MSSQL computed columns: `[col] AS (<expr>) [PERSISTED]`. The type is
@@ -4088,10 +4093,10 @@ impl MssqlGenerator {
 
     /// Generate ALTER TABLE statements, each with its inverse.
     ///
-    /// An added column is undone by `DROP COLUMN` only when nothing
-    /// constrains it: T-SQL refuses to drop a column with a DEFAULT
-    /// (server-named here) or UNIQUE constraint. Column
-    /// alters have no inverse (see [`Self::generate`]).
+    /// T-SQL refuses to drop a column with a DEFAULT or UNIQUE constraint, so
+    /// those are dropped before it, here and where the down drops an added
+    /// column. One added to the primary key has no inverse, nor do column
+    /// alters (see [`Self::generate`]).
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let table = &alter.table_name;
         let mut stmts = Vec::new();
@@ -4146,17 +4151,21 @@ impl MssqlGenerator {
                 table,
                 self.column_definition(table, field, &keys)
             );
-            if field.default.is_some() || field.is_unique || field.is_primary_key {
+            if field.is_primary_key {
                 stmts.push(Paired::irreversible(add));
-            } else {
-                stmts.push(Paired::reversible(
-                    add,
-                    format!(
-                        "ALTER TABLE [{}] DROP COLUMN [{}];",
-                        table, field.column_name
-                    ),
-                ));
+                continue;
             }
+            let column = &field.column_name;
+            let mut drops = Vec::new();
+            if field.is_unique {
+                let name = Self::unique_name(table, column);
+                drops.push(format!("ALTER TABLE [{table}] DROP CONSTRAINT [{name}];"));
+            }
+            if field.default.is_some() {
+                drops.push(mssql_drop_default(table, column));
+            }
+            drops.push(format!("ALTER TABLE [{table}] DROP COLUMN [{column}];"));
+            stmts.push(Paired::reversible(add, drops.join("\n")));
         }
 
         // Drop indexes, before the columns: T-SQL refuses to drop a column
@@ -4168,8 +4177,14 @@ impl MssqlGenerator {
             ));
         }
 
-        // Drop columns
+        // Drop columns, each after its default constraint, if it has one (the
+        // diff does not say). That step has no inverse of its own: the
+        // dropped column makes the whole migration irreversible.
         for name in &alter.drop_fields {
+            stmts.push(Paired::reversible(
+                mssql_drop_default(table, name),
+                String::new(),
+            ));
             stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE [{}] DROP COLUMN [{}];",
                 table, name
@@ -10131,15 +10146,19 @@ mod down_inverse_tests {
                 "DROP TABLE IF EXISTS [tags];",
             ]
         );
-        // A column with a (server-named) default constraint cannot be dropped
-        // by name.
+        // A column with a (server-named) default constraint is dropped after it.
         let mut diff = SchemaDiff::default();
         let mut users = alter("users");
         let mut flag = field("flag", "BIT");
         flag.default = Some("0".to_string());
         users.add_fields.push(flag);
         diff.alter_models.push(users);
-        assert!(MssqlGenerator.generate(&diff).down.is_empty());
+        assert!(
+            MssqlGenerator
+                .generate(&diff)
+                .down
+                .ends_with("DROP COLUMN [flag];")
+        );
         for (needle, diff) in irreversible_diffs() {
             let sql = MssqlGenerator.generate(&diff);
             if sql.up.is_empty() {
@@ -10624,6 +10643,30 @@ mod key_order_tests {
             sql.down,
             "EXEC sp_rename N'[Org].[org_new]', N'org_old', N'INDEX';"
         );
+    }
+
+    /// SQL Server refuses to drop a column with a default or a UNIQUE
+    /// constraint, so they go first: from the up that drops the column, and
+    /// from the rollback of one that added it.
+    #[test]
+    fn mssql_drops_a_columns_constraints_before_it() {
+        let user = |extra: &str| format!("model User {{\n  id Int @id\n{extra}}}\n");
+        let default = "@prax_drop_default";
+        let unique = "DROP CONSTRAINT [User_code_key]";
+        let column = "DROP COLUMN [code];";
+        for (field, first) in [
+            ("  code Int @default(1)\n", vec![default]),
+            ("  code Int? @unique\n", vec![unique]),
+            ("  code Int @unique @default(1)\n", vec![unique, default]),
+        ] {
+            let sql = migration(SqlBackend::Mssql, Some(&user("")), &user(field));
+            assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+            assert_in_order(&sql.down, &[&first[..], &[column]].concat());
+        }
+        let with_default = user("  code Int @default(1)\n");
+        let sql = migration(SqlBackend::Mssql, Some(&with_default), &user(""));
+        assert_in_order(&sql.up, &[default, column]);
+        assert_eq!(sql.irreversible, ["ALTER TABLE [User] DROP COLUMN [code];"]);
     }
 
     /// SQLite refuses to drop a column an index covers, so the index goes

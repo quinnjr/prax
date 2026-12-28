@@ -84,6 +84,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: on SQL Server, a dropped column's default constraint is dropped
+  first; the migration failed on it. Adding a column with a default or
+  `@unique` can now be rolled back.
 - **migrate**: on SQL Server, an index or unique is renamed in place
   (`sp_rename`) instead of dropped and created again, which fails while a
   foreign key references it.
