@@ -1651,6 +1651,156 @@ fn dev_with_an_invalid_migration_and_an_unreachable_database_writes_nothing() {
 }
 
 // =============================================================================
+// A schema directory (`prax/schema/`), given or found by default
+// =============================================================================
+
+/// A project whose schema is the directory `prax/schema/`: `Team` and
+/// `Member` in files of their own, each with a relation to the other.
+fn schema_dir_project() -> TempDir {
+    let dir = dev_project(None);
+    fs::remove_file(dir.path().join("prax/schema.prax")).unwrap();
+    write_schema_dir(dir.path());
+    dir
+}
+
+/// Write the schema directory of [`schema_dir_project`] under `root`.
+fn write_schema_dir(root: &std::path::Path) {
+    fs::create_dir_all(root.join("prax/schema/people")).unwrap();
+    fs::write(
+        root.join("prax/schema/team.prax"),
+        "model Team {\n    id      Int      @id @auto\n    members Member[]\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("prax/schema/people/member.prax"),
+        "model Member {\n    id     Int  @id @auto\n    teamId Int\n    \
+         team   Team @relation(fields: [teamId], references: [id])\n}\n",
+    )
+    .unwrap();
+}
+
+/// `prax <args>` in `dir`, without a database.
+fn prax_in(dir: &TempDir, args: &[&str]) -> Command {
+    let mut cmd = prax_cmd();
+    cmd.current_dir(dir.path())
+        .env_remove("DATABASE_URL")
+        .args(args);
+    cmd
+}
+
+/// `migrate diff` and `migrate dev` read a schema directory, whether
+/// `--schema` names it or it is the default (no `prax/schema.prax`).
+#[test]
+fn migrate_reads_a_schema_directory() {
+    for schema in [&["--schema", "prax/schema"][..], &[][..]] {
+        let dir = schema_dir_project();
+        let mut diff = vec!["migrate", "diff", "--from-empty"];
+        diff.extend(schema);
+        prax_in(&dir, &diff).assert().success().stdout(
+            predicate::str::contains("CREATE TABLE \"Team\"")
+                .and(predicate::str::contains("CREATE TABLE \"Member\""))
+                .and(predicate::str::contains("REFERENCES \"Team\"")),
+        );
+        let mut dev = vec!["--create-only", "--name", "init"];
+        dev.extend(schema);
+        dev_cmd(&dir, &dev)
+            .assert()
+            .success()
+            .stdout(predicate::str::is_match(r"Schema: prax/schema\n").unwrap());
+        let [migration] = &dev_migration_dirs(&dir)[..] else {
+            panic!("one migration expected");
+        };
+        let up = fs::read_to_string(migration.join("up.sql")).unwrap();
+        assert!(up.contains("CREATE TABLE \"Team\""), "{up}");
+        assert!(up.contains("CREATE TABLE \"Member\""), "{up}");
+    }
+}
+
+/// Without `--schema` and without `prax/schema.prax`, every command that
+/// reads the schema reads the directory `prax/schema/`.
+#[test]
+fn every_command_defaults_to_the_schema_directory() {
+    let dir = schema_dir_project();
+    for args in [&["validate"][..], &["generate"][..]] {
+        prax_in(&dir, args)
+            .assert()
+            .success()
+            .stdout(predicate::str::is_match(r"Schema: prax/schema\n").unwrap())
+            .stdout(predicate::str::contains("Source files: 2"));
+    }
+    prax_in(&dir, &["format"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("2 schema file(s)"));
+    // `db push` reads the schema before it says it is not available.
+    prax_in(&dir, &["db", "push"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not yet available"));
+}
+
+/// `prax/schema.prax` stays the default whenever it exists, a schema
+/// directory beside it or not.
+#[test]
+fn an_existing_schema_file_wins_over_the_directory() {
+    let dir = dev_project(None);
+    write_schema_dir(dir.path());
+    prax_in(&dir, &["migrate", "diff", "--from-empty"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("CREATE TABLE \"Alpha\"")
+                .and(predicate::str::contains("\"Team\"").not()),
+        );
+    prax_in(&dir, &["validate"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Schema: prax/schema.prax"));
+}
+
+/// With neither the file nor the directory, the error names the default
+/// file, and why it could not be read.
+#[test]
+fn a_missing_schema_names_the_default_file_and_the_cause() {
+    let dir = dev_project(None);
+    fs::remove_file(dir.path().join("prax/schema.prax")).unwrap();
+    for args in [
+        &["validate"][..],
+        &["generate"][..],
+        &["migrate", "diff", "--from-empty"][..],
+    ] {
+        prax_in(&dir, args).assert().code(3).stderr(
+            predicate::str::contains("prax/schema.prax")
+                .and(predicate::str::contains("No such file or directory")),
+        );
+    }
+}
+
+/// `db pull` and `import` write `prax/schema.prax` by default, which would
+/// take the place of a schema directory: refused without `--force`.
+#[test]
+fn writing_the_default_schema_file_does_not_shadow_a_schema_directory() {
+    let dir = schema_dir_project();
+    fs::write(
+        dir.path().join("prax.toml"),
+        "[database]\nprovider = \"postgresql\"\nurl = \"postgres://u:p@127.0.0.1:1/db\"\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("in.prisma"), "model U {\n  id Int @id\n}\n").unwrap();
+    for args in [
+        &["db", "pull"][..],
+        &["import", "--from", "prisma", "--input", "in.prisma"][..],
+    ] {
+        prax_in(&dir, args).assert().failure().stderr(
+            predicate::str::contains("prax/schema/")
+                .and(predicate::str::contains("--force"))
+                .and(predicate::str::contains("--output")),
+        );
+        assert!(!dir.path().join("prax/schema.prax").exists());
+    }
+}
+
+// =============================================================================
 // migrate deploy / resolve / history / rollback (PRAX_E2E-gated, Postgres)
 // =============================================================================
 
@@ -10804,6 +10954,42 @@ model Thing {
             .unwrap();
         dev_no_op(&p);
         assert_eq!(unique_constraints().await, vec!["uq_T_a_b"]);
+        p.teardown().await;
+    }
+
+    /// `migrate dev` and `migrate diff` against a database, on a schema
+    /// directory: applied, then no change, then a change in one file.
+    #[tokio::test]
+    async fn dev_and_diff_on_a_schema_directory() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        write_schema_dir(p.dir.path());
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .args(["--schema", "prax/schema"])
+            .assert()
+            .success();
+        assert!(p.table_exists("Team").await && p.table_exists("Member").await);
+        dev_no_op(&p);
+        fs::write(
+            p.dir.path().join("prax/schema/tag.prax"),
+            "model Tag {\n    id Int @id @auto\n}\n",
+        )
+        .unwrap();
+        for schema in [&["--schema", "prax/schema"][..], &[][..]] {
+            p.prax(&["migrate", "diff"])
+                .args(schema)
+                .assert()
+                .success()
+                .stdout(
+                    predicate::str::contains("CREATE TABLE \"Tag\"")
+                        .and(predicate::str::contains("CREATE TABLE \"Team\"").not()),
+                );
+        }
+        p.prax(&["migrate", "dev", "--name", "tag", "--skip-seed"])
+            .assert()
+            .success();
+        assert!(p.table_exists("Tag").await);
+        dev_no_op(&p);
         p.teardown().await;
     }
 

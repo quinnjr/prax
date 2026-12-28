@@ -8,7 +8,7 @@ use crate::cli::MigrateArgs;
 use crate::commands::seed::{
     SeedRunner, configured_database_url, find_seed_file, get_database_url,
 };
-use crate::config::{CONFIG_FILE_NAME, Config, SCHEMA_FILE_PATH};
+use crate::config::{CONFIG_FILE_NAME, Config};
 use crate::error::{CliError, CliResult};
 use crate::output::{self, success, warn};
 
@@ -41,12 +41,8 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 
     let migrations_dir = migrations_dir(&cwd, &config);
 
-    let display_path = args
-        .schema
-        .as_deref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| SCHEMA_FILE_PATH.to_string());
-    output::kv("Schema", &display_path);
+    let schema_path = crate::schema_loader::resolve_schema_path(args.schema.as_deref());
+    output::kv("Schema", &schema_path.display().to_string());
     output::kv("Migrations", &migrations_dir.display().to_string());
     output::newline();
 
@@ -55,7 +51,7 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 
     // 1. Parse and validate schema
     output::step(1, total_steps, "Parsing schema...");
-    let loaded = crate::schema_loader::load_schema(args.schema.as_deref())?;
+    let loaded = crate::schema_loader::load_schema(Some(&schema_path))?;
     let schema = loaded.schema;
     for relation in unbacked_list_relations(&schema) {
         warn(&unbacked_relation_warning(&relation));

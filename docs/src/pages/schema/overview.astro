@@ -112,6 +112,17 @@ view UserStats {
     """)
 }`;
 
+const schemaDirectory = `prax/
+└── schema/
+    ├── datasource.prax
+    ├── user.prax          # model User
+    └── blog/
+        ├── post.prax      # model Post, with a relation to User
+        └── enums.prax
+
+prax migrate dev                        # reads prax/schema/
+prax migrate diff --schema db/schema    # or any other directory`;
+
 const fileStructure = `my-project/
 ├── prax.toml          # Configuration (project root)
 ├── prax/              # Prax directory
@@ -321,6 +332,24 @@ use generated::*;`;
           for the schema and migrations:
         </p>
         <CodeBlock code={fileStructure} lang="text" />
+
+        <h3 class="text-xl font-semibold mt-8 mb-4">Splitting the schema into files</h3>
+        <p class="text-muted mb-4">
+          A schema can also be a directory: every <code>.prax</code> file under it (at any depth) is
+          merged into one schema, so a model in one file can relate to a model in another. A model
+          declared twice, or a second <code>datasource</code>, is an error naming both files.
+        </p>
+        <CodeBlock code={schemaDirectory} lang="text" />
+        <p class="text-muted mt-4">
+          Every command that reads the schema (<code>prax validate</code>, <code>format</code>,
+          <code>generate</code>, <code>migrate dev</code>, <code>migrate diff</code>) takes a file or a
+          directory in <code>--schema</code>. Without it, they read <code>prax/schema.prax</code>; when
+          that file does not exist and <code>prax/schema/</code> is a directory, they read the
+          directory. When both exist, the file is read and the directory is not.
+          <code>prax db pull</code> and <code>prax import</code>, which write
+          <code>prax/schema.prax</code> by default, refuse to create it beside a schema directory
+          without <code>--force</code> or <code>--output</code>.
+        </p>
       </section>
 
       <!-- Workflow -->

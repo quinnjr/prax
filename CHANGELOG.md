@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **cli**: without `--schema`, and when `prax/schema.prax` does not exist,
+  every command that reads the schema (`validate`, `format`, `generate`,
+  `migrate dev`, `migrate diff`, `db push`) reads the directory
+  `prax/schema/`, as `--schema prax/schema` does. When `prax/schema.prax`
+  exists nothing changes. `db pull` and `import`, whose default output is
+  `prax/schema.prax`, refuse to create it beside a schema directory (it
+  would be read in the directory's place) without `--force` or `--output`.
+
+### Fixed
+
+- **cli**: a schema path that cannot be read says why (`failed to read
+  file: prax/schema (No such file or directory (os error 2))`).
+
 ## [0.18.1] - 2026-12-27
 
 ### Fixed

@@ -1,7 +1,6 @@
 //! `prax validate` command - Validate Prax schema file.
 
 use crate::cli::ValidateArgs;
-use crate::config::SCHEMA_FILE_PATH;
 use crate::error::{CliError, CliResult};
 use crate::output::{self, success, warn};
 
@@ -9,17 +8,13 @@ use crate::output::{self, success, warn};
 pub async fn run(args: ValidateArgs) -> CliResult<()> {
     output::header("Validate Schema");
 
-    let display_path = args
-        .schema
-        .as_deref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| SCHEMA_FILE_PATH.to_string());
-    output::kv("Schema", &display_path);
+    let schema_path = crate::schema_loader::resolve_schema_path(args.schema.as_deref());
+    output::kv("Schema", &schema_path.display().to_string());
     output::newline();
 
     // Parse schema
     output::step(1, 3, "Parsing schema...");
-    let loaded = crate::schema_loader::load_schema(args.schema.as_deref())?;
+    let loaded = crate::schema_loader::load_schema(Some(&schema_path))?;
     let schema = &loaded.schema;
     if loaded.sources.len() > 1 {
         output::kv("Source files", &loaded.sources.len().to_string());

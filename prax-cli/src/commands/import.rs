@@ -58,9 +58,12 @@ pub async fn run(args: ImportArgs) -> CliResult<()> {
         output::newline();
         output::info("Next steps:");
         output::info("  1. Review the generated schema directory");
-        output::info("  2. Set `[schema].path = \"prax/schema\"` in prax.toml (if needed)");
-        output::info("  3. Run `prax validate` to check the merged schema");
-        output::info("  4. Run `prax generate` to generate Rust client code");
+        output::info("  2. Run `prax validate` to check the merged schema");
+        output::info("  3. Run `prax generate` to generate Rust client code");
+        output::info(
+            "Commands read prax/schema/ when prax/schema.prax does not exist; pass --schema \
+             <directory> for another one.",
+        );
         return Ok(());
     }
 
@@ -85,6 +88,10 @@ pub async fn run(args: ImportArgs) -> CliResult<()> {
         // Print to stdout
         println!("{}", schema_text);
     } else {
+        if args.output.is_none() && !args.force {
+            crate::schema_loader::check_default_output()?;
+        }
+
         // Determine output path
         let output_path = args.output.unwrap_or_else(|| {
             // Default to prax/schema.prax

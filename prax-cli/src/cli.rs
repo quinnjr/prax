@@ -98,7 +98,8 @@ impl std::fmt::Display for DatabaseProvider {
 /// Arguments for the `generate` command
 #[derive(Args, Debug)]
 pub struct GenerateArgs {
-    /// Path to schema file
+    /// Path to the schema: a .prax file, or a directory of them (default:
+    /// prax/schema.prax or, when it does not exist, prax/schema/)
     #[arg(short, long)]
     pub schema: Option<PathBuf>,
 
@@ -122,7 +123,8 @@ pub struct GenerateArgs {
 /// Arguments for the `validate` command
 #[derive(Args, Debug)]
 pub struct ValidateArgs {
-    /// Path to schema file
+    /// Path to the schema: a .prax file, or a directory of them (default:
+    /// prax/schema.prax or, when it does not exist, prax/schema/)
     #[arg(short, long)]
     pub schema: Option<PathBuf>,
 }
@@ -137,7 +139,8 @@ pub struct ValidateArgs {
 /// relations or types. Use `prax validate` to type-check.
 #[derive(Args, Debug)]
 pub struct FormatArgs {
-    /// Path to schema file
+    /// Path to the schema: a .prax file, or a directory of them (default:
+    /// prax/schema.prax or, when it does not exist, prax/schema/)
     #[arg(short, long)]
     pub schema: Option<PathBuf>,
 
@@ -210,7 +213,8 @@ pub struct MigrateDevArgs {
     #[arg(long)]
     pub skip_seed: bool,
 
-    /// Path to schema file
+    /// Path to the schema: a .prax file, or a directory of them (default:
+    /// prax/schema.prax or, when it does not exist, prax/schema/)
     #[arg(short, long)]
     pub schema: Option<PathBuf>,
 
@@ -284,7 +288,8 @@ pub struct MigrateResolveArgs {
 /// Arguments for `migrate diff`
 #[derive(Args, Debug)]
 pub struct MigrateDiffArgs {
-    /// Path to schema file
+    /// Path to the schema: a .prax file, or a directory of them (default:
+    /// prax/schema.prax or, when it does not exist, prax/schema/)
     #[arg(short, long)]
     pub schema: Option<PathBuf>,
 
@@ -363,7 +368,8 @@ pub enum DbSubcommand {
 /// Arguments for `db push`
 #[derive(Args, Debug)]
 pub struct DbPushArgs {
-    /// Path to schema file
+    /// Path to the schema: a .prax file, or a directory of them (default:
+    /// prax/schema.prax or, when it does not exist, prax/schema/)
     #[arg(short, long)]
     pub schema: Option<PathBuf>,
 

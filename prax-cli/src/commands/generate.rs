@@ -4,10 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::cli::GenerateArgs;
-use crate::config::{CONFIG_FILE_NAME, Config, SCHEMA_FILE_PATH};
+use crate::config::{CONFIG_FILE_NAME, Config};
 use crate::error::CliResult;
 use crate::output::{self, success};
-use crate::schema_loader::load_schema;
+use crate::schema_loader::{load_schema, resolve_schema_path};
 
 /// Run the generate command
 pub async fn run(args: GenerateArgs) -> CliResult<()> {
@@ -33,18 +33,14 @@ pub async fn run(args: GenerateArgs) -> CliResult<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(&config.generator.output));
 
-    let display_path = args
-        .schema
-        .as_deref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| SCHEMA_FILE_PATH.to_string());
-    output::kv("Schema", &display_path);
+    let schema_path = resolve_schema_path(args.schema.as_deref());
+    output::kv("Schema", &schema_path.display().to_string());
     output::kv("Output", &output_dir.display().to_string());
     output::newline();
 
     output::step(1, 4, "Reading schema...");
 
-    let loaded = load_schema(args.schema.as_deref())?;
+    let loaded = load_schema(Some(&schema_path))?;
     let schema = &loaded.schema;
     if loaded.sources.len() > 1 {
         output::kv("Source files", &loaded.sources.len().to_string());

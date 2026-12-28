@@ -17,6 +17,10 @@ pub const SCHEMA_FILE_NAME: &str = "schema.prax";
 /// Default schema file path (relative to project root)
 pub const SCHEMA_FILE_PATH: &str = "prax/schema.prax";
 
+/// Default schema directory (relative to project root): a schema split into
+/// several `.prax` files, read when [`SCHEMA_FILE_PATH`] does not exist
+pub const SCHEMA_DIR_PATH: &str = "prax/schema";
+
 /// Default migrations directory (relative to project root)
 pub const MIGRATIONS_DIR: &str = "prax/migrations";
 
