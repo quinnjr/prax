@@ -2612,6 +2612,10 @@ pub fn generate_migration_sql(
         ));
     }
     let mut warnings = prax_migrate::sequence_name_warnings(schema, Some(backend));
+    warnings.extend(super::mysql_references::non_unique_reference_warnings(
+        schema,
+        Some(&config.database.provider),
+    ));
     warnings.extend(prax_migrate::lost_index_order_warnings(&diff, schema));
     warnings.extend(migration.warnings.iter().cloned());
     let warnings = one_line_safe(warnings);

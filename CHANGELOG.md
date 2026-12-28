@@ -74,6 +74,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **cli**: `prax init` keeps an existing `prax/schema.prax`, says so, and
   creates the rest. It used to replace the file with the example schema,
   without asking when there was no `prax.toml`.
+- **cli/migrate**: on MySQL, `validate`, `migrate dev` and `migrate diff`
+  warn about a relation that references columns with only a non-unique
+  index, and say to add `@@unique`: MySQL 8.4 refuses that foreign key by
+  default. It is not an error because MariaDB, which also uses `provider =
+  "mysql"`, accepts it. The error for columns with no index at all now
+  suggests `@@unique` too, instead of `@@index`.
 - **import**: a Prisma `@@index` or `@@unique` keeps its fields' `sort:` and
   its `map:`. A sorted field used to be written as `created_at(sort:_desc)`,
   which prax cannot read, and the name was lost. `@@id` with `map:`, and all

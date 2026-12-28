@@ -2291,7 +2291,7 @@ pub fn relation_reference_problems(schema: &Schema) -> Vec<String> {
                 problems.push(format!(
                     "relation {}.{} references {}, which no index of model {} covers: MySQL \
                      needs an index whose first columns are the referenced ones; add \
-                     `@@index([{}])` to {}, or reference its primary key",
+                     `@@unique([{}])` to {}, or reference its primary key",
                     model.name(),
                     field.name(),
                     referenced.join(", "),
@@ -9613,7 +9613,7 @@ mod tests {
             assert!(found[0].contains("Member.org"), "{found:?}");
             assert!(found[0].contains("Org.slug"), "{found:?}");
             assert!(found[0].contains("index"), "{found:?}");
-            assert!(found[0].contains("@@index([slug])"), "{found:?}");
+            assert!(found[0].contains("@@unique([slug])"), "{found:?}");
             assert_eq!(
                 mysql(org_member("  @@index([id, slug])\n", "", "slug")).len(),
                 1

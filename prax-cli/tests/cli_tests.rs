@@ -1938,6 +1938,44 @@ fn init_keeps_an_existing_schema_file() {
     }
 }
 
+/// A MySQL relation to columns with only a non-unique index, which MySQL
+/// 8.4 refuses, is a warning of `validate` and of `migrate diff`, saying to
+/// add `@@unique`; a `prax.toml` that says MariaDB has none.
+#[test]
+fn a_mysql_reference_to_a_plain_index_is_warned_about() {
+    let dir = dev_project(None);
+    fs::write(
+        dir.path().join("prax/schema.prax"),
+        "datasource db {\n  provider = \"mysql\"\n  url = env(\"DATABASE_URL\")\n}\n\
+         model Org {\n  id Int @id\n  slug String @db.VarChar(64)\n  members Member[]\n  \
+         @@index([slug])\n}\n\
+         model Member {\n  id Int @id\n  orgSlug String @db.VarChar(64)\n  \
+         org Org @relation(fields: [orgSlug], references: [slug])\n}\n",
+    )
+    .unwrap();
+    for (provider, warned) in [("mysql", true), ("mariadb", false)] {
+        fs::write(
+            dir.path().join("prax.toml"),
+            format!("[database]\nprovider = \"{provider}\"\n"),
+        )
+        .unwrap();
+        for args in [&["validate"][..], &["migrate", "diff", "--from-empty"][..]] {
+            let output = prax_in(&dir, args).output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{provider} {args:?}: {text}");
+            assert_eq!(
+                text.contains("add `@@unique([slug])` to Org"),
+                warned,
+                "{provider} {args:?}: {text}"
+            );
+        }
+    }
+}
+
 /// `import` of a Prisma directory writes `[schema] path` by default.
 #[test]
 fn importing_a_directory_writes_the_configured_path() {
