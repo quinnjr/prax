@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **migrate/cli**: a PostgreSQL view naming its table's schema whose
+  select-list `*` is in parentheses is no longer refused (exit 5, "declares
+  field ..., which its SQL does not produce") when its table gains a column
+  declared on the view; 0.18.0 counted only a `*` outside parentheses. A
+  view has a `*` when any select list in it, at any depth (a parenthesised
+  set-operation arm, a subquery, a `WITH` query, a scalar subquery), has a
+  bare `*`, `t.*`, `schema.t.*` or `(expr).*`, or when it uses `TABLE
+  name` (`SELECT * FROM name`, never counted before): such a view is
+  recreated with the new column, keeping its privileges. A `*` in a
+  function's arguments (`count(*)`), a multiplication, a `t.*` outside a
+  select list (`WHERE t.* IS NOT NULL`, `ORDER BY t.*`, `GROUP BY t.*`)
+  and anything in a string, quoted identifier or comment do not count;
+  block comments nest, as PostgreSQL's do.
+
 ## [0.18.0] - 2026-12-27
 
 ### Breaking
@@ -78,7 +94,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from a table it reads). Not checked: offline, without TEMP, a view
   reading another view the migration creates or recreates, a view naming
   the schema of a table the migration creates, or a schema-qualified
-  `SELECT *` over a table gaining a column. `canonical_requests` lists every declared view's SQL.
+  `SELECT *` over a table gaining a column. `canonical_requests` lists
+  every declared view's SQL.
 - **migrate/cli**: dropping a column a declared `SELECT *` view reads,
   the view no longer declaring it (and its SQL not naming it), is no
   longer refused: with `--allow-destructive` the view is dropped before
