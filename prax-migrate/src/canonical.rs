@@ -124,7 +124,8 @@ pub struct CanonicalForms {
 /// The columns a migration adds to an existing table, or a table it
 /// creates, as [`table_changes`] lists them: [`canonicalization_sql_with`]
 /// renders the schema's views against the table so changed (a temporary
-/// copy of it; of a table created, a temporary table with its columns), so
+/// copy of it; of a table created, the table itself, created in its
+/// schema inside the batch, which rolls back, with its columns), so
 /// a view reads the columns the migration adds, and a view over a table
 /// the migration creates is rendered too. (Columns it drops are not
 /// dropped from the copy: a drop may be held back, and a view reading a
@@ -371,7 +372,10 @@ pub fn canonicalization_sql(db_schema: &str, requests: &[CanonicalRequest]) -> S
 /// definition and columns over the tables as they are), each changed
 /// table is copied (`CREATE TEMP TABLE t (LIKE db_schema.t)`, a temporary
 /// table found before it by an unqualified name; for a table the
-/// migration creates, `CREATE TEMP TABLE t ()`) and its added columns
+/// migration creates, the table itself, `CREATE TABLE db_schema.t ()`
+/// (its schema too, when missing), found by a schema-qualified name as
+/// well, else, when it cannot be created there, `CREATE TEMP TABLE t ()`)
+/// and its added columns
 /// added to the copy (as `text` when their type does not exist yet); then
 /// each view is rendered again, for its columns over the copies (they
 /// replace the first ones) and whether it still reads one of the changed
@@ -471,22 +475,34 @@ pub fn canonicalization_sql_with(
         .collect();
     if !changes.is_empty() && !views.is_empty() {
         sql.push_str(&table_copies(db_schema, changes));
+        // A table the migration creates is not one its views read
+        // themselves: it is created in its schema for the batch only.
         let tables: Vec<String> = changes
             .iter()
+            .filter(|c| !c.created)
             .map(|c| dollar_quote(&c.table, "prax_canon_table"))
             .collect();
-        for (n, request) in views {
-            let temp = format!("_prax_canon_{n}_changed");
-            let read = format!(
-                "(n, columns, reads_table) SELECT {n}, {}, EXISTS (SELECT 1 FROM pg_depend d \
+        let reads_table = |temp: &str| {
+            if tables.is_empty() {
+                return String::from("false");
+            }
+            format!(
+                "EXISTS (SELECT 1 FROM pg_depend d \
                  JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid \
                  WHERE r.ev_class = 'pg_temp.{temp}'::regclass \
                  AND d.refclassid = 'pg_class'::regclass AND d.refobjid IN (SELECT c.oid \
                  FROM pg_class c JOIN pg_namespace s ON s.oid = c.relnamespace \
                  WHERE s.nspname = {} AND c.relname IN ({})))",
-                columns_of(&format!("'pg_temp.{temp}'::regclass")),
                 dollar_quote(db_schema, "prax_canon_schema"),
                 tables.join(", ")
+            )
+        };
+        for (n, request) in views {
+            let temp = format!("_prax_canon_{n}_changed");
+            let read = format!(
+                "(n, columns, reads_table) SELECT {n}, {}, {}",
+                columns_of(&format!("'pg_temp.{temp}'::regclass")),
+                reads_table(&temp)
             );
             sql.push_str(&request_block(
                 &[view_statement(&temp, request)],
@@ -557,26 +573,59 @@ fn table_copies(db_schema: &str, changes: &[TableChange]) -> String {
     let rethrow = "EXCEPTION WHEN lock_not_available OR query_canceled THEN RAISE;\n";
     let mut sql = String::new();
     for change in changes {
-        let copy = format!("pg_temp.{}", quote_ident(&change.table));
         let execute =
             |statement: &str| format!("EXECUTE {};", dollar_quote(statement, "prax_canon_expr"));
-        let create = if change.created {
-            format!("CREATE TEMP TABLE {} ()", quote_ident(&change.table))
+        let temp = format!("pg_temp.{}", quote_ident(&change.table));
+        // A created table's added columns go to `target`, the relation
+        // the block made; a changed table's to its temporary copy.
+        let mut body = String::from(if change.created {
+            "DECLARE target text;\nBEGIN\n"
         } else {
-            format!(
-                "CREATE TEMP TABLE {} (LIKE {}.{})",
-                quote_ident(&change.table),
-                quote_ident(db_schema),
-                quote_ident(&change.table)
-            )
-        };
-        let mut body = format!("BEGIN\n  {}\n", execute(&create));
+            "BEGIN\n"
+        });
+        if change.created {
+            // The table itself, in its schema (the batch rolls back), so a
+            // schema-qualified name finds it too; else (no `CREATE` on the
+            // schema or database) an empty temporary table, found by an
+            // unqualified name only.
+            let real = format!("{}.{}", quote_ident(db_schema), quote_ident(&change.table));
+            // Its schema too, when the migration creates that as well.
+            body.push_str(&format!(
+                "  BEGIN\n    IF to_regnamespace({}) IS NULL THEN\n      {}\n    END IF;\n    \
+                 {}\n    target := {};\n  {rethrow}  WHEN OTHERS THEN\n    {}\n    \
+                 target := {};\n  END;\n",
+                dollar_quote(&quote_ident(db_schema), "prax_canon_schema"),
+                execute(&format!("CREATE SCHEMA {}", quote_ident(db_schema))),
+                execute(&format!("CREATE TABLE {real} ()")),
+                dollar_quote(&real, "prax_canon_target"),
+                execute(&format!(
+                    "CREATE TEMP TABLE {} ()",
+                    quote_ident(&change.table)
+                )),
+                dollar_quote(&temp, "prax_canon_target"),
+            ));
+        } else {
+            body.push_str(&format!(
+                "  {}\n",
+                execute(&format!(
+                    "CREATE TEMP TABLE {} (LIKE {}.{})",
+                    quote_ident(&change.table),
+                    quote_ident(db_schema),
+                    quote_ident(&change.table)
+                ))
+            ));
+        }
         for (column, sql_type) in &change.add {
             let add = |ty: &str| {
-                execute(&format!(
-                    "ALTER TABLE {copy} ADD COLUMN {} {ty}",
-                    quote_ident(column)
-                ))
+                let add_column = format!(" ADD COLUMN {} {ty}", quote_ident(column));
+                if change.created {
+                    format!(
+                        "EXECUTE 'ALTER TABLE ' || target || {};",
+                        dollar_quote(&add_column, "prax_canon_expr")
+                    )
+                } else {
+                    execute(&format!("ALTER TABLE {temp}{add_column}"))
+                }
             };
             body.push_str(&format!(
                 "  BEGIN {} EXCEPTION WHEN OTHERS THEN BEGIN {} EXCEPTION WHEN OTHERS THEN \
@@ -887,8 +936,13 @@ mod tests {
     }
 
     /// A table the migration creates is not copied (there is nothing
-    /// to copy): its copy is created empty, with all its columns added, so
-    /// a view over it is rendered (its fields checked) too.
+    /// to copy): it is created itself, empty, in its schema, inside the
+    /// batch (which rolls back), with all its columns added, so a view over
+    /// it is rendered (its fields checked) too, whether it names the table
+    /// by a schema-qualified name or not. When it cannot be created there
+    /// (no `CREATE` on the schema), an empty temporary table stands in,
+    /// found by an unqualified name only. Its views do not count as
+    /// reading a changed table itself.
     #[test]
     fn views_read_a_table_the_migration_creates() {
         let view = CanonicalRequest {
@@ -907,7 +961,12 @@ mod tests {
         }];
         let sql = canonicalization_sql_with("app", &[view], &changes);
         assert!(!sql.contains("LIKE"), "{sql}");
-        let copy = sql
+        let real = sql
+            .find(
+                "EXECUTE $prax_canon_expr_0$CREATE TABLE \"app\".\"people\" ()$prax_canon_expr_0$;",
+            )
+            .unwrap_or_else(|| panic!("{sql}"));
+        let fallback = sql
             .find("EXECUTE $prax_canon_expr_0$CREATE TEMP TABLE \"people\" ()$prax_canon_expr_0$;")
             .unwrap_or_else(|| panic!("{sql}"));
         let id = sql.find("ADD COLUMN \"id\" INTEGER").unwrap();
@@ -915,7 +974,15 @@ mod tests {
         let again = sql
             .find("CREATE TEMP VIEW _prax_canon_0_changed AS SELECT id, age FROM people")
             .unwrap();
-        assert!(copy < id && id < age && age < again, "{sql}");
+        assert!(
+            real < fallback && fallback < id && id < age && age < again,
+            "{sql}"
+        );
+        // The batch still rolls back: nothing is left.
+        assert!(sql.trim_end().ends_with("ROLLBACK;"), "{sql}");
+        // A created table is not a changed table its views read.
+        let reads = &sql[again..];
+        assert!(!reads.contains("$prax_canon_table_0$people"), "{sql}");
     }
 
     /// With table changes, every request is rendered first over the tables

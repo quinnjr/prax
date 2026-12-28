@@ -7549,14 +7549,21 @@ model Thing {
 
     /// The field check runs for a view created with its tables (the first
     /// `dev`): a declared field the view's SQL does not produce is refused
-    /// (exit 5, by `dev` and `diff`) before anything is written, whether the view names its
-    /// columns or reads `*`; declared as the SQL produces them, it is
-    /// applied.
+    /// (exit 5, by `dev` and `diff`) before anything is written, whether
+    /// the view names its columns or reads `*`, and whether it names its
+    /// table's schema or not; declared as the SQL produces them, it is
+    /// applied. The check leaves no table behind.
     #[tokio::test]
     async fn a_new_view_over_new_tables_has_its_fields_checked() {
         let Some(url) = e2e_url() else { return };
-        for sql in ["SELECT id, age FROM people", "SELECT * FROM people"] {
+        for sql in [
+            "SELECT id, age FROM people",
+            "SELECT * FROM people",
+            "SELECT id, age FROM {schema}.people",
+        ] {
             let p = Project::with_search_path(&url);
+            let sql = sql.replace("{schema}", &p.schema);
+            let sql = sql.as_str();
             let view = |extra: &str| {
                 format!(
                     "view Adults {{\n  id Int @unique\n  age Int\n{extra}\n  @@map(\"adults\")\n  \
@@ -7793,11 +7800,12 @@ model Thing {
 
     /// Views naming their table's schema whose select-list `*` is in
     /// parentheses (each arm of a parenthesised `UNION ALL`) or expands a
-    /// composite (`(p).*`) follow their table's columns: a column added to
-    /// the table and declared on them is not refused, and each is recreated
-    /// with the column, keeping its privileges.
+    /// composite (`(p).*`), and a `TABLE` view, follow their table's
+    /// columns: a column added to the table and declared on them is not
+    /// refused, and each is recreated with the column, keeping its
+    /// privileges.
     #[tokio::test]
-    async fn schema_qualified_parenthesised_star_views_pick_up_a_new_column() {
+    async fn schema_qualified_star_and_table_views_pick_up_a_new_column() {
         let Some(url) = e2e_url() else { return };
         let p = Project::with_search_path(&url);
         let roles = Roles::create(&url, 1).await;
@@ -7808,10 +7816,12 @@ model Thing {
                  view Twice {{\n  id Int\n  age Int\n{nick}\n  @@map(\"twice\")\n  \
                  @@sql(\"(SELECT * FROM {s}.people) UNION ALL (SELECT * FROM {s}.people)\")\n}}\n\n\
                  view Rows {{\n  id Int @unique\n  age Int\n{nick}\n  @@map(\"rows\")\n  \
-                 @@sql(\"SELECT (p).* FROM {s}.people p\")\n}}\n"
+                 @@sql(\"SELECT (p).* FROM {s}.people p\")\n}}\n\n\
+                 view Whole {{\n  id Int @unique\n  age Int\n{nick}\n  @@map(\"whole\")\n  \
+                 @@sql(\"TABLE {s}.people\")\n}}\n"
             )
         };
-        let names = ["twice", "rows"];
+        let names = ["twice", "rows", "whole"];
         p.schema_file(&schema(""));
         dev_ok(&p, "init", false);
         dev_no_op(&p);
