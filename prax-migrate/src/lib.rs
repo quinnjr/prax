@@ -162,6 +162,7 @@ pub mod error;
 pub mod event;
 pub mod event_store;
 pub mod executor;
+pub mod expr;
 pub mod file;
 pub mod history;
 pub mod introspect;

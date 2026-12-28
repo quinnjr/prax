@@ -1,0 +1,265 @@
+use prax_schema::expr::{SchemaExpr, SqlExpr};
+
+use super::{normalized, parse_catalog};
+use crate::dialect::SqlBackend;
+
+const SCHEMA: &str = r#"
+enum State {
+    Draft
+    Open
+    Closed
+}
+model T {
+    id       Int       @id
+    number   Int
+    state    State
+    kind     String
+    source   String?
+    sourceId String?   @map("source_id")
+    at       DateTime?
+    failedAt DateTime? @map("failed_at")
+    flag     Boolean
+}
+"#;
+
+fn resolve(text: &str) -> SqlExpr {
+    let schema = prax_schema::validate_schema(SCHEMA).unwrap();
+    SchemaExpr::parse(text)
+        .unwrap()
+        .resolve(&schema.models["T"].fields, &schema)
+        .unwrap_or_else(|e| panic!("{text}: {e}"))
+}
+
+/// The conditions condukt's schema has, and others the language allows, as
+/// PostgreSQL 16 writes them back.
+const POSTGRES: &[(&str, &str)] = &[
+    ("number >= 1", "(number >= 1)"),
+    ("number > -1", "(number > '-1'::integer)"),
+    ("number + 1 > 2", "((number + 1) > 2)"),
+    (
+        "exactly_one(source, sourceId)",
+        "((source IS NULL) <> (source_id IS NULL))",
+    ),
+    (
+        "both_or_neither(source, sourceId)",
+        "((source IS NULL) = (source_id IS NULL))",
+    ),
+    (
+        "not_both(source, sourceId)",
+        "(NOT ((source IS NOT NULL) AND (source_id IS NOT NULL)))",
+    ),
+    (
+        "iff(state = Closed, source is not null and at is not null)",
+        "((state = 'Closed'::issue_state) = ((source IS NOT NULL) AND (at IS NOT NULL)))",
+    ),
+    (
+        "source is null or sourceId is not null",
+        "((source IS NULL) OR (source_id IS NOT NULL))",
+    ),
+    ("kind <> source", "(kind <> source)"),
+    (
+        "state in [Draft, Open]",
+        "(state = ANY (ARRAY['Draft'::public.\"State\", 'Open'::public.\"State\"]))",
+    ),
+    (
+        "state not in [Draft, Open]",
+        "(state <> ALL (ARRAY['Draft'::\"State\", 'Open'::\"State\"]))",
+    ),
+    ("state in [Draft]", "(state = 'Draft'::\"State\")"),
+    ("state not in [Draft]", "(state <> 'Draft'::\"State\")"),
+    (
+        "state in [Draft, Open] or source is null",
+        "((state = ANY (ARRAY['Draft'::a, 'Open'::a])) OR (source IS NULL))",
+    ),
+    (
+        "kind in [\"a\", \"it's\"]",
+        "((kind)::text = ANY ((ARRAY['a'::character varying, 'it''s'::character varying])::text[]))",
+    ),
+    ("kind = \"a\"", "((kind)::text = 'a'::text)"),
+    ("flag", "flag"),
+    ("flag = true", "(flag = true)"),
+    ("not flag", "(NOT flag)"),
+    (
+        "number = 1 and flag and at is null",
+        "((number = 1) AND flag AND (at IS NULL))",
+    ),
+    (
+        "number = 1 and (flag and at is null)",
+        "((number = 1) AND flag AND (at IS NULL))",
+    ),
+    ("at < now()", "(at < now())"),
+    (
+        "coalesce(at, failedAt) is not null",
+        "(COALESCE(at, failed_at) IS NOT NULL)",
+    ),
+    ("lower(kind) = kind", "(lower(kind) = kind)"),
+    ("lower(kind) = \"x\"", "(lower((kind)::text) = 'x'::text)"),
+    (
+        "is_distinct_from(source, kind)",
+        "(source IS DISTINCT FROM kind)",
+    ),
+];
+
+#[test]
+fn postgres_conditions_read_back_as_declared() {
+    for (declared, stored) in POSTGRES {
+        let read = parse_catalog(stored).unwrap_or_else(|| panic!("{stored}: not read"));
+        assert_eq!(
+            normalized(&read),
+            normalized(&resolve(declared)),
+            "{declared}"
+        );
+    }
+}
+
+/// What prax writes, prax reads.
+#[test]
+fn postgres_rendering_reads_back_as_declared() {
+    for (declared, _) in POSTGRES {
+        let declared = resolve(declared);
+        let sql = SqlBackend::Postgres.render_condition(&declared).unwrap();
+        let read = parse_catalog(&sql).unwrap_or_else(|| panic!("{sql}: not read"));
+        assert_eq!(normalized(&read), normalized(&declared), "{sql}");
+    }
+}
+
+#[test]
+fn different_conditions_stay_different() {
+    let conditions = [
+        "number >= 1",
+        "number > 1",
+        "number - 1 - 1 > 0",
+        "number - (1 - 1) > 0",
+        "not_both(source, sourceId)",
+        "source is null or sourceId is null",
+        "flag",
+        "flag = true",
+        "kind = \"1\"",
+        "number = 1",
+        "state in [Draft, Open]",
+        "state in [Open, Draft]",
+        "flag and source is null or at is null",
+        "flag and (source is null or at is null)",
+    ];
+    for (i, a) in conditions.iter().enumerate() {
+        for b in &conditions[i + 1..] {
+            assert_ne!(
+                normalized(&resolve(a)),
+                normalized(&resolve(b)),
+                "{a} / {b}"
+            );
+        }
+    }
+}
+
+/// Reading less than the whole condition would make two different ones
+/// equal.
+#[test]
+fn what_a_schema_cannot_declare_is_not_read() {
+    for stored in [
+        "(kind ~~ 'a%'::text)",
+        "(kind ~ '^a'::text)",
+        "(char_length(kind) > 1)",
+        "((number)::numeric > 0.5)",
+        "((kind)::integer = 1)",
+        "((number * 2) > 1)",
+        "(flag IS TRUE)",
+        "(at > (now() - '1 day'::interval))",
+        "(number = ANY (ids))",
+        "(kind = 'a'::text COLLATE \"C\")",
+        "(kind = E'a\\\\b'::text)",
+        "((number > 1) garbage",
+        "number > 1)",
+        "",
+    ] {
+        assert_eq!(parse_catalog(stored), None, "{stored}");
+    }
+}
+
+#[test]
+fn deep_catalog_conditions_are_not_read() {
+    let text = "(".repeat(100_000) + "flag" + &")".repeat(100_000);
+    assert_eq!(parse_catalog(&text), None);
+    let text = "flag AND ".repeat(100_000) + "flag";
+    assert_eq!(parse_catalog(&text), None);
+}
+
+#[test]
+fn quoted_columns_keep_their_names() {
+    assert_eq!(
+        parse_catalog("(\"we\"\"ird Name\" IS NULL)"),
+        Some(SqlExpr::IsNull {
+            expr: Box::new(SqlExpr::Column("we\"ird Name".into())),
+            negated: false,
+        })
+    );
+}
+
+#[test]
+fn each_database_gets_its_own_sql() {
+    use SqlBackend::*;
+    for (declared, flavor, sql) in [
+        ("kind = \"it's\"", Postgres, r#""kind" = 'it''s'"#),
+        ("kind = \"a\\\\b\"", MySql, r"`kind` = 'a\\b'"),
+        ("kind = \"it's\"", Mssql, "[kind] = N'it''s'"),
+        ("flag", Postgres, r#""flag""#),
+        ("flag", MySql, "`flag`"),
+        ("flag", Mssql, "[flag] = 1"),
+        ("not flag", Mssql, "NOT ([flag] = 1)"),
+        ("flag = false", Postgres, r#""flag" = FALSE"#),
+        ("flag = false", Sqlite, r#""flag" = 0"#),
+        ("flag = false", Mssql, "[flag] = 0"),
+        (
+            "both_or_neither(source, sourceId)",
+            Sqlite,
+            r#"("source" IS NULL) = ("source_id" IS NULL)"#,
+        ),
+        // T-SQL has no boolean values; the second WHEN keeps "unknown" null.
+        (
+            "iff(flag, number > 1)",
+            Mssql,
+            "[flag] = CASE WHEN [number] > 1 THEN 1 WHEN NOT ([number] > 1) THEN 0 END",
+        ),
+        (
+            "state in [Draft, Open]",
+            MySql,
+            "`state` IN ('Draft', 'Open')",
+        ),
+        ("number not in [1, 2]", DuckDb, r#""number" NOT IN (1, 2)"#),
+        (
+            "is_distinct_from(source, kind)",
+            MySql,
+            "NOT (`source` <=> `kind`)",
+        ),
+        (
+            "is_distinct_from(source, kind)",
+            Sqlite,
+            r#""source" IS NOT "kind""#,
+        ),
+        (
+            "is_distinct_from(source, kind)",
+            Mssql,
+            "[source] IS DISTINCT FROM [kind]",
+        ),
+        ("at < now()", Mssql, "[at] < SYSUTCDATETIME()"),
+        (
+            "number - (number + 1) > 0",
+            Postgres,
+            r#"("number" - ("number" + 1)) > 0"#,
+        ),
+    ] {
+        assert_eq!(
+            flavor.render_condition(&resolve(declared)).as_deref(),
+            Ok(sql),
+            "{flavor:?} {declared}"
+        );
+    }
+}
+
+#[test]
+fn now_is_refused_where_a_constraint_cannot_call_it() {
+    for flavor in [SqlBackend::MySql, SqlBackend::Sqlite] {
+        let error = flavor.render_condition(&resolve("at < now()")).unwrap_err();
+        assert!(error.contains("now()"), "{error}");
+    }
+}
