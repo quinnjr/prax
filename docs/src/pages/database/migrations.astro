@@ -354,11 +354,14 @@ sql = "up.sql"
           its tables (the first <code>dev</code>) is checked too, whether it names their schema
           (<code>public.people</code>) or not: it is rendered over the tables, created with the
           columns the migration gives them inside a transaction that is rolled back, so nothing
-          is left behind (without <code>CREATE</code> on the schema, over temporary tables,
-          which only an unqualified name finds). Neither is checked offline, without
-          <code>TEMP</code>, for a view reading another view the same migration creates or
-          recreates, or for a schema-qualified <code>SELECT *</code> over a table gaining a
-          column.
+          is left behind (without <code>CREATE</code> on the schema, or while another session is
+          creating the same table or schema, over temporary tables, which only an unqualified
+          name finds). Neither is checked offline, without <code>TEMP</code>, for a view reading
+          another view the same migration creates or recreates, for a schema-qualified
+          <code>SELECT *</code> over a table gaining a column, or, when the check falls back to
+          temporary tables (no <code>CREATE</code> on the schema, or another session creating
+          the same table or schema), for a view naming the schema of a table the same migration
+          creates (<code>public.people</code> for a new <code>people</code>).
         </p>
         <p class="text-muted mb-4">
           SQL expressions (column defaults, partial index predicates, views) are compared in

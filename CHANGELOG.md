@@ -35,8 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the table the migration creates (`SELECT id, age FROM
   public.people`); 0.18.0 left it unchecked. The table is created in its
   schema (and the schema, when missing) inside the check's transaction,
-  which is rolled back, so nothing is left behind; without `CREATE` on the
-  schema the check falls back to a temporary table, as before.
+  which is rolled back, so nothing is left behind. That attempt waits at
+  most a few hundred milliseconds for another session's lock, and any
+  failure of it falls back to a temporary table, as before, without
+  failing the check: without `CREATE` on the schema, or while another
+  session is creating the same table or schema, a view naming the schema
+  of a table the migration creates stays unchecked, as in 0.18.0.
 
 ## [0.18.0] - 2026-12-27
 
