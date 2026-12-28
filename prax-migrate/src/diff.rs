@@ -4287,12 +4287,11 @@ fn is_sqlite_constraint(index: &IndexDiff) -> bool {
 /// Fail when a SQLite UNIQUE constraint is dropped or changed: SQLite can
 /// do neither to an existing table's (`DROP INDEX` on its index fails), and
 /// prax does not rebuild tables.
-fn check_no_sqlite_constraint_changes(
-    drops: &[IndexDiff],
-    changes: &[IndexChange],
+fn check_no_sqlite_constraint_changes<'a>(
+    drops: impl Iterator<Item = &'a IndexDiff>,
+    changes: &'a [IndexChange],
 ) -> MigrateResult<()> {
     let dropped = drops
-        .iter()
         .chain(changes.iter().map(|c| &c.old))
         .find(|i| is_sqlite_constraint(i));
     match dropped {
@@ -4307,6 +4306,41 @@ fn check_no_sqlite_constraint_changes(
             index.columns.join(", ")
         ))),
     }
+}
+
+/// Whether `index` is on one column alone, one of `dropped`.
+fn of_dropped_column(index: &IndexDiff, dropped: &[String]) -> bool {
+    matches!(index.columns.as_slice(), [column] if dropped.contains(column))
+}
+
+/// Fail when `diff` drops a SQLite column that was created `UNIQUE` with its
+/// table, which SQLite refuses ("cannot drop UNIQUE column").
+///
+/// Not part of [`SchemaDiffer::diff`]: a column the schema no longer has is
+/// only dropped when the caller allows destructive changes, and one kept is
+/// no error. Call it on the diff that is to be applied.
+///
+/// # Errors
+///
+/// [`MigrationError::InvalidMigration`], naming the table and the column.
+pub fn check_sqlite_column_drops(diff: &SchemaDiff) -> MigrateResult<()> {
+    for alter in &diff.alter_models {
+        let unique = alter
+            .drop_indexes
+            .iter()
+            .find(|i| is_sqlite_constraint(i) && of_dropped_column(i, &alter.drop_fields));
+        if let Some(index) = unique {
+            return Err(MigrationError::InvalidMigration(format!(
+                "column \"{}\" of \"{}\" was created UNIQUE with the table, and SQLite cannot \
+                 drop it: rebuild the table in a migration written by hand (create a new table \
+                 without it, copy the rows, drop the old table, rename the new one), or keep \
+                 the field and its `@unique`",
+                index.columns.join(", "),
+                alter.table_name,
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The first column of `index` (on `model`'s table) whose type prax cannot
@@ -5484,7 +5518,20 @@ fn diff_models(
         .filter(|f| f.is_unique)
         .map(|f| f.column_name.clone())
         .collect();
-    source_indexes.extend(field_unique_indexes(source, &drop_fields));
+    // SQLite and SQL Server do not drop a column's with the column: it is
+    // dropped first.
+    let sqlite = checks.backend == Some(SqlBackend::Sqlite)
+        || (checks.backend.is_none()
+            && target_schema
+                .datasource
+                .as_ref()
+                .is_some_and(|d| d.provider == prax_schema::ast::DatabaseProvider::SQLite));
+    let with_column: &[String] = if sqlite || checks.backend == Some(SqlBackend::Mssql) {
+        &[]
+    } else {
+        &drop_fields
+    };
+    source_indexes.extend(field_unique_indexes(source, with_column));
     target_indexes.extend(field_unique_indexes(target, &added));
     target_indexes.retain(|i| !declared_unmanaged(i, warnings));
 
@@ -5493,7 +5540,12 @@ fn diff_models(
     // SQLite does not report a UNIQUE constraint's own name, so it cannot
     // differ from the schema's.
     rename_indexes.retain(|r| !is_sqlite_constraint(&r.old));
-    check_no_sqlite_constraint_changes(&drop_indexes, &change_indexes)?;
+    // A dropped column's own is checked once it is known to be dropped
+    // ([`check_sqlite_column_drops`]).
+    let drops = drop_indexes
+        .iter()
+        .filter(|i| !of_dropped_column(i, &drop_fields));
+    check_no_sqlite_constraint_changes(drops, &change_indexes)?;
     check_no_foreign_key_depends(&change_indexes, source_schema)?;
 
     // Diff foreign keys on their whole definition (see

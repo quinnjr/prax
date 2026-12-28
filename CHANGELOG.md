@@ -40,6 +40,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **migrate**: on SQL Server, a `String` column in a primary key, unique,
+  index or foreign key is created as `NVARCHAR(450)` instead of
+  `NVARCHAR(MAX)`, which SQL Server refuses there. That is 900 bytes, the
+  most a clustered key can hold. `@db.VarChar(n)` or `@db.NVarChar(n)` sets
+  another length. Existing columns are not changed: `migrate dev` and
+  `migrate diff` warn when one becomes part of a key or index, with the
+  `ALTER COLUMN` to run first if it is `NVARCHAR(MAX)`.
+- **migrate**: on SQL Server, a field's `@unique` is now created. Until
+  0.18.1 it was left out of new tables and columns without a word, so the
+  next `migrate dev` or `migrate diff` adds the missing constraints; it
+  fails if there are duplicates. SQL Server's UNIQUE allows one NULL.
 - **import**: `PrismaFieldAttribute::Unique` is now a struct variant with
   `map` and `descending`.
 - **schema/migrate**: new variant `AttributeValue::IndexFieldList` and new
@@ -73,6 +84,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: on SQL Server, an index or unique is renamed in place
+  (`sp_rename`) instead of dropped and created again, which fails while a
+  foreign key references it.
+- **migrate**: on SQL Server, a multi-column UNIQUE constraint is read as one,
+  so rolling back its removal restores a constraint, not an index.
+- **migrate**: on SQLite and SQL Server, the indexes on a dropped column are
+  dropped before it. SQLite cannot drop a column that was created `UNIQUE`
+  with its table: `--allow-destructive` now reports that as an error instead
+  of writing a migration that fails.
 - **migrate**: the warning about a sort-ordered index a migration drops no
   longer suggests an `@@index` on a field the schema does not have.
 - **cli**: `prax init` creates the schema `[schema] path` names when it does

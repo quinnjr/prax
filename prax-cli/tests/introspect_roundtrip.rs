@@ -771,4 +771,102 @@ mod mssql {
         let mut conn = pool.get().await.expect("conn");
         conn.execute("DROP TABLE ms_desc", &[]).await.expect("drop");
     }
+
+    /// Keys on SQL Server: a field's `@unique` is created, `String` columns
+    /// in one can be indexed and referenced, the created tables diff empty,
+    /// a unique a foreign key references is renamed, a unique column is
+    /// dropped, and a multi-column `@@unique` reads back as the constraint
+    /// it is, so the rollback of its removal restores one.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn unique_keys_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let url = url().expect("MSSQL_URL required");
+        let pool = MssqlPool::builder()
+            .connection_string(url.clone())
+            .build()
+            .await
+            .expect("connect mssql");
+        let backend = prax_migrate::SqlBackend::Mssql;
+        let schema = |code: &str, email: &str, pair: &str| {
+            prax_schema::parse_schema(&format!(
+                "model Org {{\n  id Int @id\n  code String @unique{code}\n  {email}\n  \
+                 a String\n  b Int\n  members Member[]\n  {pair}\n  \
+                 @@map(\"ms_uq_org\")\n}}\n\
+                 model Member {{\n  id Int @id\n  orgCode String\n  org Org \
+                 @relation(fields: [orgCode], references: [code], map: \"ms_uq_member_org\")\n  \
+                 @@map(\"ms_uq_member\")\n}}\n"
+            ))
+            .unwrap()
+        };
+        let run = async |sql: &str| {
+            let mut conn = pool.get().await.expect("conn");
+            for batch in sql.split("\nGO\n").filter(|s| !s.trim().is_empty()) {
+                conn.execute(batch, &[])
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}: {batch}"));
+            }
+        };
+        let read = async || {
+            let opts = IntrospectionOptions {
+                schema: Some("dbo".to_string()),
+                table_filter: Some("ms_uq_*".to_string()),
+                ..Default::default()
+            };
+            let db = introspect_database("mssql", &url, &opts)
+                .await
+                .expect("introspect");
+            schema_from_database(&db, IntrospectionConfig::default())
+                .expect("map")
+                .schema
+        };
+        let migrate = async |target: &prax_schema::Schema| {
+            let diff = SchemaDiffer::new(target.clone())
+                .with_source(read().await)
+                .with_backend(backend)
+                .diff()
+                .expect("diff");
+            prax_migrate::MssqlGenerator.generate(&diff)
+        };
+        let clean = "DROP TABLE IF EXISTS ms_uq_member\nGO\nDROP TABLE IF EXISTS ms_uq_org";
+        run(clean).await;
+
+        let email = "email String @unique";
+        let pair = "@@unique([a, b], map: \"ms_uq_ab\")";
+        let v1 = schema("", email, pair);
+        let created = migrate(&v1).await;
+        run(&created.up).await;
+        assert_eq!(migrate(&v1).await.up, "");
+
+        // Renamed while `ms_uq_member_org` references it, and back.
+        let renamed = schema("(map: \"ms_uq_code\")", email, pair);
+        let sql = migrate(&renamed).await;
+        assert!(sql.up.contains("sp_rename"), "{}", sql.up);
+        run(&sql.up).await;
+        assert_eq!(migrate(&renamed).await.up, "");
+        run(&sql.down).await;
+        assert_eq!(migrate(&v1).await.up, "");
+
+        // A removed pair comes back as the constraint it was.
+        let sql = migrate(&schema("", email, "")).await;
+        run(&sql.up).await;
+        run(&sql.down).await;
+        assert!(
+            sql.down.contains("ADD CONSTRAINT [ms_uq_ab] UNIQUE"),
+            "{}",
+            sql.down
+        );
+        assert_eq!(migrate(&v1).await.up, "");
+
+        // A unique column is dropped, and added again.
+        let without = schema("", "", pair);
+        run(&migrate(&without).await.up).await;
+        assert_eq!(migrate(&without).await.up, "");
+        run(&migrate(&v1).await.up).await;
+        assert_eq!(migrate(&v1).await.up, "");
+        run(clean).await;
+    }
 }

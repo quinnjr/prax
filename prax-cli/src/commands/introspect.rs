@@ -3120,6 +3120,7 @@ pub mod mssql {
                             columns: Vec::new(),
                             is_unique: row_bool(row, "is_unique"),
                             is_primary: row_bool(row, "is_primary"),
+                            is_constraint: row_bool(row, "is_constraint"),
                             index_type: row_str(row, "index_type").map(|desc| index_method(&desc)),
                             filter: row_str(row, "filter"),
                             ..Default::default()

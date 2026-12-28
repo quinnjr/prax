@@ -195,9 +195,9 @@ pub use diff::{
     Deferrability, EnumAlterDiff, EnumDiff, ExtensionDiff, FieldAlterDiff, FieldDiff,
     ForeignKeyDiff, ForeignKeyRename, IndexChange, IndexDiff, ModelAlterDiff, ModelDiff,
     PrimaryKeyChange, PrimaryKeyDiff, SchemaDiff, SchemaDiffer, UniqueConstraint, ViewDefinition,
-    ViewDependency, ViewDiff, ViewReach, extensions_created_by, foreign_keys_of,
-    identifier_length_problems, index_name_conflicts, lost_index_order_warnings, name_conflicts,
-    namespace_conflicts, relation_reference_problems, sequence_name_warnings,
+    ViewDependency, ViewDiff, ViewReach, check_sqlite_column_drops, extensions_created_by,
+    foreign_keys_of, identifier_length_problems, index_name_conflicts, lost_index_order_warnings,
+    name_conflicts, namespace_conflicts, relation_reference_problems, sequence_name_warnings,
 };
 pub use engine::{
     DevResult, MigrationConfig, MigrationEngine, MigrationPlan, MigrationResult, MigrationStatus,
@@ -273,7 +273,7 @@ pub use shadow::{
 };
 pub use sql::{
     DuckDbSqlGenerator, MigrationSql, MssqlGenerator, MySqlGenerator, PostgresSqlGenerator,
-    SqliteGenerator,
+    SqliteGenerator, mssql_key_column_warnings,
 };
 pub use state::MigrationState;
 pub use step::{LegacyObject, MigrationStep};

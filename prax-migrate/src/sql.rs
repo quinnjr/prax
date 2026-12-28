@@ -8,7 +8,8 @@ use crate::diff::{
 use crate::procedure::{DatabaseType as ProcedureDbType, ProcedureSqlGenerator};
 use crate::timescale::sql as timescale_sql;
 use crate::txscan::{ViewQuery, view_query};
-use prax_schema::ast::{IndexOrder, NullsOrder, SortOrder};
+use prax_schema::ast::{IndexOrder, NullsOrder, Schema, SortOrder};
+use std::collections::HashSet;
 
 /// The `down` side of a generated migration: the inverse of each `up`
 /// statement, or the `up` statements that have no safe inverse.
@@ -211,6 +212,120 @@ fn mssql_drop_default(table: &str, column: &str) -> String {
         table_l = literal(&bracket(table)),
         column_l = literal(column),
     )
+}
+
+/// A T-SQL statement renaming index `from` of `table`, and the UNIQUE
+/// constraint it is of, if any, to `to`.
+fn mssql_rename_index(table: &str, from: &str, to: &str) -> String {
+    let bracket = |name: &str| format!("[{}]", name.replace(']', "]]"));
+    let literal = |text: &str| text.replace('\'', "''");
+    format!(
+        "EXEC sp_rename N'{}.{}', N'{}', N'INDEX';",
+        literal(&bracket(table)),
+        literal(&bracket(from)),
+        literal(to)
+    )
+}
+
+/// The SQL Server type of a column of `sql_type` (as the differ names it).
+///
+/// `is_key`: whether the column is in a key or index, which SQL Server
+/// refuses on `NVARCHAR(MAX)`. An unsized `String` is `NVARCHAR(450)` there:
+/// 900 bytes, the most a clustered key can hold.
+fn mssql_column_type(sql_type: &str, is_key: bool) -> String {
+    match sql_type {
+        "INTEGER" => "INT",
+        "TEXT" if is_key => "NVARCHAR(450)",
+        "TEXT" => "NVARCHAR(MAX)",
+        "DOUBLE PRECISION" => "FLOAT",
+        "TIMESTAMP WITH TIME ZONE" => "DATETIMEOFFSET",
+        "BOOLEAN" => "BIT",
+        "BYTEA" => "VARBINARY(MAX)",
+        // SQL Server 2016+ reads JSON in text.
+        "JSONB" | "JSON" => "NVARCHAR(MAX)",
+        "UUID" => "UNIQUEIDENTIFIER",
+        "DECIMAL" => "DECIMAL(18,2)",
+        // SQL Server has no arrays: a list is stored as JSON text.
+        t if t.ends_with("[]") => "NVARCHAR(MAX)",
+        other => other,
+    }
+    .to_string()
+}
+
+/// The columns in a key or index: a foreign key's too, as SQL Server wants
+/// them of the type and length of the key they reference.
+fn mssql_key_columns<'a>(
+    unique_constraints: impl Iterator<Item = &'a Vec<String>>,
+    indexes: impl IntoIterator<Item = &'a IndexDiff>,
+    primary_key: Option<&'a Vec<String>>,
+    foreign_keys: &'a [ForeignKeyDiff],
+) -> HashSet<&'a str> {
+    unique_constraints
+        .chain(indexes.into_iter().map(|i| &i.columns))
+        .chain(primary_key)
+        .chain(foreign_keys.iter().map(|fk| &fk.columns))
+        .flatten()
+        .map(String::as_str)
+        .collect()
+}
+
+/// A warning for each existing `String` column that `diff` puts in a key,
+/// index or foreign key on SQL Server, which refuses it if the column is
+/// `NVARCHAR(MAX)`. The column is not changed: its length is not read, and
+/// shortening it fails on a longer value.
+#[must_use]
+pub fn mssql_key_column_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for alter in &diff.alter_models {
+        let Some(model) = target
+            .models
+            .values()
+            .find(|m| m.table_name() == alter.table_name)
+        else {
+            continue;
+        };
+        let keys = mssql_key_columns(
+            std::iter::empty(),
+            alter
+                .add_indexes
+                .iter()
+                .chain(alter.change_indexes.iter().map(|c| &c.new)),
+            alter
+                .primary_key
+                .as_ref()
+                .and_then(|c| c.new.as_ref())
+                .map(|k| &k.columns),
+            &alter.add_foreign_keys,
+        );
+        let table = &alter.table_name;
+        for field in model.fields.values().filter(|f| !f.is_relation()) {
+            let column = crate::diff::field_column_name(field);
+            let written = alter.add_fields.iter().any(|f| f.column_name == column)
+                || alter
+                    .alter_fields
+                    .iter()
+                    .any(|f| f.column_name == column && f.new_type.is_some());
+            let text = matches!(
+                crate::diff::column_type(field),
+                crate::diff::ColumnType::Sql(sql) if sql == "TEXT"
+            );
+            if !text || written || !keys.contains(column) {
+                continue;
+            }
+            let null = if field.is_optional() {
+                "NULL"
+            } else {
+                "NOT NULL"
+            };
+            warnings.push(format!(
+                "column \"{column}\" of \"{table}\" becomes part of a key, index or foreign key, \
+                 which SQL Server refuses if it is NVARCHAR(MAX), the type prax gives a String \
+                 column outside one. If it is, first run `ALTER TABLE [{table}] ALTER COLUMN \
+                 [{column}] NVARCHAR(450) {null};` (it fails if a value is longer)"
+            ));
+        }
+    }
+    warnings
 }
 
 /// Rename every object of `renames` — `(scope, current name, wanted
@@ -3595,6 +3710,15 @@ impl SqliteGenerator {
             }
         }
 
+        // Drop indexes, before the columns: SQLite refuses to drop a column
+        // one still covers.
+        for index in &alter.drop_indexes {
+            stmts.push(Paired::reversible(
+                self.drop_index(&index.name),
+                self.create_index(index),
+            ));
+        }
+
         // Drop columns (native since SQLite 3.35)
         for name in &alter.drop_fields {
             stmts.push(Paired::irreversible(format!(
@@ -3610,12 +3734,6 @@ impl SqliteGenerator {
             stmts.push(Paired::reversible(
                 self.create_index(index),
                 self.drop_index(&index.name),
-            ));
-        }
-        for index in &alter.drop_indexes {
-            stmts.push(Paired::reversible(
-                self.drop_index(&index.name),
-                self.create_index(index),
             ));
         }
         for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
@@ -3874,8 +3992,14 @@ impl MssqlGenerator {
     fn create_table(&self, model: &ModelDiff) -> String {
         let mut columns = Vec::new();
 
+        let keys = mssql_key_columns(
+            model.unique_constraints.iter().map(|u| &u.columns),
+            &model.indexes,
+            Some(&model.primary_key),
+            &model.foreign_keys,
+        );
         for field in &model.fields {
-            columns.push(self.column_definition(field));
+            columns.push(self.column_definition(&model.table_name, field, &keys));
         }
 
         // Add primary key constraint
@@ -3913,40 +4037,33 @@ impl MssqlGenerator {
         )
     }
 
-    /// Generate column definition for MSSQL.
-    fn column_definition(&self, field: &FieldDiff) -> String {
+    /// Generate column definition for MSSQL, of a column of `table` whose
+    /// `keys` are the columns in a key or index.
+    fn column_definition(&self, table: &str, field: &FieldDiff, keys: &HashSet<&str>) -> String {
+        // Named as every backend names it, so it can be dropped by name.
+        let unique = (field.is_unique && !field.is_primary_key).then(|| {
+            let name = crate::diff::pg_object_name(table, Some(&field.column_name), "key");
+            format!("CONSTRAINT [{name}] UNIQUE")
+        });
         // MSSQL computed columns: `[col] AS (<expr>) [PERSISTED]`. The type is
         // omitted — MSSQL infers it from the expression.
         if let Some(generated_col) = &field.generated {
-            return if generated_col.stored {
-                format!(
-                    "[{}] AS ({}) PERSISTED",
-                    field.column_name, generated_col.expression
-                )
-            } else {
-                format!("[{}] AS ({})", field.column_name, generated_col.expression)
-            };
+            let mut column = format!("[{}] AS ({})", field.column_name, generated_col.expression);
+            if generated_col.stored {
+                column.push_str(" PERSISTED");
+            }
+            if let Some(unique) = unique {
+                column.push(' ');
+                column.push_str(&unique);
+            }
+            return column;
         }
 
         let mut parts = vec![format!("[{}]", field.column_name)];
 
-        // MSSQL type mapping
-        let sql_type = match field.sql_type.as_str() {
-            "INTEGER" => "INT".to_string(),
-            "BIGINT" => "BIGINT".to_string(),
-            "TEXT" => "NVARCHAR(MAX)".to_string(),
-            "DOUBLE PRECISION" => "FLOAT".to_string(),
-            "TIMESTAMP WITH TIME ZONE" => "DATETIMEOFFSET".to_string(),
-            "BOOLEAN" => "BIT".to_string(),
-            "BYTEA" => "VARBINARY(MAX)".to_string(),
-            "JSONB" | "JSON" => "NVARCHAR(MAX)".to_string(), // MSSQL 2016+ has JSON support
-            "UUID" => "UNIQUEIDENTIFIER".to_string(),
-            "DECIMAL" => "DECIMAL(18,2)".to_string(),
-            // SQL Server has no arrays: a list is stored as JSON text.
-            t if t.ends_with("[]") => "NVARCHAR(MAX)".to_string(),
-            other => other.to_string(),
-        };
-        parts.push(sql_type);
+        let is_key =
+            field.is_unique || field.is_primary_key || keys.contains(field.column_name.as_str());
+        parts.push(mssql_column_type(&field.sql_type, is_key));
 
         if field.is_auto_increment {
             parts.push("IDENTITY(1,1)".to_string());
@@ -3956,13 +4073,10 @@ impl MssqlGenerator {
             parts.push("NOT NULL".to_string());
         }
 
-        if field.is_unique && !field.is_primary_key {
-            // Unique constraint will be added at table level in MSSQL
-        }
-
         if let Some(default) = &field.default {
             parts.push(format!("DEFAULT {}", mssql_default(default)));
         }
+        parts.extend(unique);
 
         parts.join(" ")
     }
@@ -3975,8 +4089,8 @@ impl MssqlGenerator {
     /// Generate ALTER TABLE statements, each with its inverse.
     ///
     /// An added column is undone by `DROP COLUMN` only when nothing
-    /// server-named hangs off it: T-SQL refuses to drop a column with a
-    /// DEFAULT or UNIQUE constraint, and those are unnamed here. Column
+    /// constrains it: T-SQL refuses to drop a column with a DEFAULT
+    /// (server-named here) or UNIQUE constraint. Column
     /// alters have no inverse (see [`Self::generate`]).
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let table = &alter.table_name;
@@ -4011,12 +4125,26 @@ impl MssqlGenerator {
             );
         }
 
+        let keys = mssql_key_columns(
+            std::iter::empty(),
+            alter
+                .add_indexes
+                .iter()
+                .chain(alter.change_indexes.iter().map(|c| &c.new)),
+            alter
+                .primary_key
+                .as_ref()
+                .and_then(|c| c.new.as_ref())
+                .map(|k| &k.columns),
+            &alter.add_foreign_keys,
+        );
+
         // Add columns
         for field in &alter.add_fields {
             let add = format!(
                 "ALTER TABLE [{}] ADD {};",
                 table,
-                self.column_definition(field)
+                self.column_definition(table, field, &keys)
             );
             if field.default.is_some() || field.is_unique || field.is_primary_key {
                 stmts.push(Paired::irreversible(add));
@@ -4031,6 +4159,15 @@ impl MssqlGenerator {
             }
         }
 
+        // Drop indexes, before the columns: T-SQL refuses to drop a column
+        // one still covers.
+        for index in &alter.drop_indexes {
+            stmts.push(Paired::reversible(
+                self.drop_index_of(index),
+                self.create_index_of(index),
+            ));
+        }
+
         // Drop columns
         for name in &alter.drop_fields {
             stmts.push(Paired::irreversible(format!(
@@ -4042,7 +4179,7 @@ impl MssqlGenerator {
         // Alter columns
         for field in &alter.alter_fields {
             stmts.extend(
-                self.alter_column(table, field)
+                self.alter_column(table, field, keys.contains(field.column_name.as_str()))
                     .into_iter()
                     .map(Paired::irreversible),
             );
@@ -4055,22 +4192,16 @@ impl MssqlGenerator {
             ));
         }
 
-        // Indexes: added ones are dropped by the down, dropped ones
-        // recreated from their definition; changed and renamed ones are
-        // recreated.
+        // Indexes: added ones are dropped by the down, changed ones are
+        // recreated. A renamed one is renamed in place: a unique one a
+        // foreign key references cannot be dropped.
         for index in &alter.add_indexes {
             stmts.push(Paired::reversible(
                 self.create_index_of(index),
                 self.drop_index_of(index),
             ));
         }
-        for index in &alter.drop_indexes {
-            stmts.push(Paired::reversible(
-                self.drop_index_of(index),
-                self.create_index_of(index),
-            ));
-        }
-        for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
+        for change in &alter.change_indexes {
             stmts.push(Paired::reversible(
                 self.drop_index_of(&change.old),
                 self.create_index_of(&change.old),
@@ -4080,6 +4211,13 @@ impl MssqlGenerator {
                 self.drop_index_of(&change.new),
             ));
         }
+        stmts.extend(rename_steps(
+            alter
+                .rename_indexes
+                .iter()
+                .map(|r| (table.as_str(), r.old.name.clone(), r.new.name.clone())),
+            mssql_rename_index,
+        ));
 
         stmts
     }
@@ -4168,7 +4306,7 @@ impl MssqlGenerator {
     /// `sys.default_constraints`; a new default is then added as CONSTRAINT
     /// [DF_<table>_<column>] (mirroring the PK_/UQ_ naming used by
     /// create_table).
-    fn alter_column(&self, table: &str, field: &FieldAlterDiff) -> Vec<String> {
+    fn alter_column(&self, table: &str, field: &FieldAlterDiff, is_key: bool) -> Vec<String> {
         let mut stmts = Vec::new();
 
         if field.new_type.is_some() || field.new_nullable.is_some() {
@@ -4182,7 +4320,10 @@ impl MssqlGenerator {
                 };
                 stmts.push(format!(
                     "ALTER TABLE [{}] ALTER COLUMN [{}] {}{};",
-                    table, field.column_name, sql_type, nullability
+                    table,
+                    field.column_name,
+                    mssql_column_type(sql_type, is_key),
+                    nullability
                 ));
             } else {
                 stmts.push(format!(
@@ -7086,7 +7227,7 @@ mod tests {
             old_default: None,
             new_default: None,
         };
-        let stmts = generator.alter_column("users", &nullable_only);
+        let stmts = generator.alter_column("users", &nullable_only, false);
         assert_eq!(stmts.len(), 1);
         assert_eq!(
             stmts[0],
@@ -7104,7 +7245,7 @@ mod tests {
             old_default: None,
             new_default: None,
         };
-        let stmts = generator.alter_column("users", &with_type);
+        let stmts = generator.alter_column("users", &with_type, false);
         assert_eq!(stmts.len(), 1);
         assert_eq!(
             stmts[0],
@@ -7123,7 +7264,7 @@ mod tests {
             old_default: None,
             new_default: Some("0".to_string()),
         };
-        let stmts = generator.alter_column("users", &with_default);
+        let stmts = generator.alter_column("users", &with_default, false);
         assert_eq!(stmts.len(), 2);
         assert!(stmts[0].contains("sys.default_constraints"), "{}", stmts[0]);
         assert_eq!(
@@ -10256,13 +10397,80 @@ mod key_order_tests {
         format!("model Doc {{\n  id Int @id\n  a Int\n  b Int\n\n  {attributes}\n}}\n")
     }
 
+    /// `Doc` with unique `doc_ab` on (a, b), as introspection reads it from
+    /// SQL Server: a UNIQUE constraint's index, or one of its own.
+    fn introspected_doc(is_constraint: bool) -> prax_schema::Schema {
+        use crate::introspect::{
+            ColumnInfo, ConstraintInfo, IndexInfo, IntrospectionConfig, SchemaBuilder, TableInfo,
+        };
+        let column = |name: &str| ColumnInfo {
+            name: name.to_string(),
+            data_type: "integer".to_string(),
+            udt_name: "int4".to_string(),
+            character_maximum_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            datetime_precision: None,
+            is_nullable: false,
+            column_default: None,
+            ordinal_position: 0,
+            comment: None,
+        };
+        SchemaBuilder::new(IntrospectionConfig::default())
+            .with_tables(vec![TableInfo {
+                name: "Doc".to_string(),
+                schema: "dbo".to_string(),
+                table_type: "BASE TABLE".to_string(),
+                comment: None,
+            }])
+            .with_columns("Doc", vec![column("id"), column("a"), column("b")])
+            .with_constraints(
+                "Doc",
+                vec![ConstraintInfo {
+                    name: "PK_Doc".to_string(),
+                    constraint_type: "PRIMARY KEY".to_string(),
+                    table_name: "Doc".to_string(),
+                    columns: vec!["id".to_string()],
+                    referenced_table: None,
+                    referenced_columns: None,
+                    on_delete: None,
+                    on_update: None,
+                    deferrability: Default::default(),
+                }],
+            )
+            .with_indexes(
+                "Doc",
+                vec![IndexInfo {
+                    name: "doc_ab".to_string(),
+                    table_name: "Doc".to_string(),
+                    columns: vec!["a".to_string(), "b".to_string()],
+                    is_unique: true,
+                    is_constraint,
+                    index_method: "btree".to_string(),
+                    ..Default::default()
+                }],
+            )
+            .build()
+            .expect("introspected schema")
+            .schema
+    }
+
     /// SQL Server refuses `DROP INDEX` on a UNIQUE constraint's index: a
-    /// plain `@@unique` is dropped as a constraint, and comes back as one.
+    /// plain `@@unique` is dropped as a constraint, and comes back as what
+    /// the database had.
     #[test]
     fn mssql_drops_a_plain_unique_as_a_constraint() {
         let drop = "ALTER TABLE [Doc] DROP CONSTRAINT IF EXISTS [doc_ab];";
         let add = "ALTER TABLE [Doc] ADD CONSTRAINT [doc_ab] UNIQUE ([a], [b]);";
-        let plain = doc("@@unique([a, b], map: \"doc_ab\", constraint: true)");
+        let index = "CREATE UNIQUE INDEX [doc_ab] ON [Doc]([a], [b]);";
+        let from = |source: prax_schema::Schema, to: &str| {
+            let diff = SchemaDiffer::new(prax_schema::parse_schema(to).unwrap())
+                .with_source(source)
+                .with_backend(SqlBackend::Mssql)
+                .diff()
+                .expect("diff");
+            MssqlGenerator.generate(&diff)
+        };
         for (to, created) in [
             (doc(""), None),
             (
@@ -10270,12 +10478,14 @@ mod key_order_tests {
                 Some("CREATE UNIQUE INDEX [doc_ab] ON [Doc]([a], [b] DESC);"),
             ),
         ] {
-            let sql = migration(SqlBackend::Mssql, Some(&plain), &to);
-            assert!(sql.up.contains(drop), "{}", sql.up);
-            assert!(sql.down.contains(add), "{}", sql.down);
-            if let Some(created) = created {
-                assert_in_order(&sql.up, &[drop, created]);
-                assert_in_order(&sql.down, &["DROP INDEX [doc_ab] ON [Doc];", add]);
+            for (is_constraint, restored) in [(true, add), (false, index)] {
+                let sql = from(introspected_doc(is_constraint), &to);
+                assert!(sql.up.contains(drop), "{}", sql.up);
+                assert!(sql.down.contains(restored), "{}", sql.down);
+                if let Some(created) = created {
+                    assert_in_order(&sql.up, &[drop, created]);
+                    assert_in_order(&sql.down, &["DROP INDEX [doc_ab] ON [Doc];", restored]);
+                }
             }
         }
         // One that cannot be a constraint's is an index.
@@ -10283,8 +10493,168 @@ mod key_order_tests {
         let sql = migration(SqlBackend::Mssql, Some(&ordered), &doc(""));
         assert_eq!(sql.up, "DROP INDEX [doc_ab] ON [Doc];");
         // One added is a constraint, as in a new table.
+        let plain = doc("@@unique([a, b], map: \"doc_ab\")");
         let sql = migration(SqlBackend::Mssql, Some(&doc("")), &plain);
         assert_eq!(sql.up, add);
+    }
+
+    /// SQL Server creates a field's `@unique`, in a new table and on a new
+    /// column, under the name the differ gives one.
+    #[test]
+    fn mssql_creates_a_field_level_unique() {
+        let user = |extra: &str| format!("model User {{\n  id Int @id\n{extra}}}\n");
+        let unique = "[email] NVARCHAR(450) NOT NULL CONSTRAINT [User_email_key] UNIQUE";
+        let with_email = user("  email String @unique\n");
+        let sql = migration(SqlBackend::Mssql, None, &with_email);
+        assert!(sql.up.contains(unique), "{}", sql.up);
+        let sql = migration(SqlBackend::Mssql, Some(&user("")), &with_email);
+        assert_eq!(sql.up, format!("ALTER TABLE [User] ADD {unique};"));
+        // Dropped with its column, the constraint goes first.
+        let sql = migration(SqlBackend::Mssql, Some(&with_email), &user(""));
+        assert_in_order(
+            &sql.up,
+            &[
+                "DROP CONSTRAINT IF EXISTS [User_email_key]",
+                "DROP COLUMN [email]",
+            ],
+        );
+    }
+
+    /// A `String` in a key, an index or a foreign key is `NVARCHAR(450)` on
+    /// SQL Server, which refuses `NVARCHAR(MAX)` there; one with a type of
+    /// its own keeps it, and any other is `NVARCHAR(MAX)`.
+    #[test]
+    fn mssql_sizes_a_string_in_a_key_or_index() {
+        let schema = "model Org {\n  code String @id\n  name String\n  slug String\n  \
+                      a String\n  sized String @unique @db.VarChar(64)\n  \
+                      max String @unique @db.NVarChar\n  members Member[]\n\n  \
+                      @@unique([slug, a])\n}\n\
+                      model Member {\n  id Int @id\n  tag String\n  orgCode String\n  \
+                      org Org @relation(fields: [orgCode], references: [code])\n\n  \
+                      @@index([tag])\n}\n";
+        let up = migration(SqlBackend::Mssql, None, schema).up;
+        for column in [
+            "[code] NVARCHAR(450)",
+            "[name] NVARCHAR(MAX) NOT NULL",
+            "[slug] NVARCHAR(450) NOT NULL",
+            "[a] NVARCHAR(450) NOT NULL",
+            "[sized] VARCHAR(64) NOT NULL",
+            "[max] NVARCHAR(MAX) NOT NULL",
+            "[tag] NVARCHAR(450) NOT NULL",
+            "[orgCode] NVARCHAR(450) NOT NULL",
+        ] {
+            assert!(up.contains(column), "{column} not in:\n{up}");
+        }
+        // Columns retyped to String.
+        let doc = |ty: &str, index: &str| {
+            format!("model Doc {{\n  id Int @id\n  a {ty}\n  {index}\n}}\n")
+        };
+        for (index, ty) in [("", "NVARCHAR(MAX)"), ("@@index([a])", "NVARCHAR(450)")] {
+            let from = doc("Int", "");
+            let up = migration(SqlBackend::Mssql, Some(&from), &doc("String", index)).up;
+            let alter = format!("ALTER COLUMN [a] {ty} NOT NULL;");
+            assert!(up.contains(&alter), "{up}");
+        }
+    }
+
+    /// An existing `String` column that gets an index is not changed, and the
+    /// warning says how to make it one SQL Server can index. One already
+    /// indexed, one added with its index, and an `Int` are not warned about.
+    #[test]
+    fn mssql_warns_about_an_existing_string_column_put_in_a_key() {
+        let doc = |fields: &str| format!("model Doc {{\n  id Int @id\n{fields}}}\n");
+        let change = |from: &str, to: &str| {
+            let to = prax_schema::parse_schema(&doc(to)).unwrap();
+            let diff = SchemaDiffer::new(to.clone())
+                .with_source(prax_schema::parse_schema(&doc(from)).unwrap())
+                .with_backend(SqlBackend::Mssql)
+                .diff()
+                .expect("diff");
+            let up = MssqlGenerator.generate(&diff).up;
+            (up, mssql_key_column_warnings(&diff, &to))
+        };
+        for (to, null) in [
+            ("  a String @unique\n", "NOT NULL"),
+            ("  a String\n  @@index([a])\n", "NOT NULL"),
+            ("  a String?\n  @@index([a])\n", "NULL"),
+        ] {
+            let from = to.replace(" @unique", "").replace("  @@index([a])\n", "");
+            let (up, warnings) = change(&from, to);
+            assert!(!up.contains("ALTER COLUMN"), "{up}");
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            let fix = format!("`ALTER TABLE [Doc] ALTER COLUMN [a] NVARCHAR(450) {null};`");
+            assert!(warnings[0].contains(&fix), "{warnings:?}");
+        }
+        for (from, to) in [
+            ("  a String @unique\n", "  a String @unique\n  b String\n"),
+            ("", "  a String @unique\n"),
+            ("  a Int\n", "  a Int @unique\n"),
+            (
+                "  a String @db.VarChar(9)\n",
+                "  a String @unique @db.VarChar(9)\n",
+            ),
+        ] {
+            let (_, warnings) = change(from, to);
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+    }
+
+    /// SQL Server renames a unique in place: dropping it fails while a
+    /// foreign key references it.
+    #[test]
+    fn mssql_renames_an_index_in_place() {
+        let schema = |map: &str| {
+            format!(
+                "model Org {{\n  id Int @id\n  a Int\n  b Int\n  members Member[]\n\n  \
+                 @@unique([a, b], map: \"{map}\")\n}}\n\
+                 model Member {{\n  id Int @id\n  x Int\n  y Int\n  org Org \
+                 @relation(fields: [x, y], references: [a, b], map: \"member_org\")\n}}\n"
+            )
+        };
+        let sql = migration(
+            SqlBackend::Mssql,
+            Some(&schema("org_old")),
+            &schema("org_new"),
+        );
+        assert_eq!(
+            sql.up,
+            "EXEC sp_rename N'[Org].[org_old]', N'org_new', N'INDEX';"
+        );
+        assert_eq!(
+            sql.down,
+            "EXEC sp_rename N'[Org].[org_new]', N'org_old', N'INDEX';"
+        );
+    }
+
+    /// SQLite refuses to drop a column an index covers, so the index goes
+    /// first; a column created UNIQUE with its table cannot be dropped at
+    /// all, which is an error once the drop is to be applied.
+    #[test]
+    fn sqlite_drops_a_columns_index_first_or_refuses() {
+        let doc = |a: &str| format!("model Doc {{\n  id Int @id\n{a}}}\n");
+        for a in [
+            "  a Int @unique(map: \"doc_a\")\n",
+            "  a Int\n  @@index([a], map: \"doc_a\")\n",
+        ] {
+            let sql = migration(SqlBackend::Sqlite, Some(&doc(a)), &doc(""));
+            assert_in_order(
+                &sql.up,
+                &["DROP INDEX IF EXISTS \"doc_a\"", "DROP COLUMN \"a\""],
+            );
+        }
+        let inline = doc("  a Int @unique(map: \"sqlite_autoindex_Doc_1\")\n");
+        let diff = SchemaDiffer::new(prax_schema::parse_schema(&doc("")).unwrap())
+            .with_source(prax_schema::parse_schema(&inline).unwrap())
+            .with_backend(SqlBackend::Sqlite)
+            .diff()
+            .expect("diff");
+        let error = crate::diff::check_sqlite_column_drops(&diff)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("column \"a\" of \"Doc\"") && error.contains("rebuild the table"),
+            "{error}"
+        );
     }
 
     /// MySQL refuses to drop an index a foreign key of the table needs, so a
