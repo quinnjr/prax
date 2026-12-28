@@ -20,6 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exists nothing changes. `db pull` and `import`, whose default output is
   `prax/schema.prax`, refuse to create it beside a schema directory (it
   would be read in the directory's place) without `--force` or `--output`.
+  `prax init` beside a schema directory, or over a `prax.toml` that sets
+  `[schema] path`, keeps that schema and creates no `prax/schema.prax`.
+- **codegen**: the query macros (`find_many!` and the others) find the
+  schema as the CLI does when `PRAX_SCHEMA` and `[generator.client] schema`
+  are not set: `[schema] path`, `prax/schema.prax`, then `prax/schema/`. Any
+  of these settings may name a directory. A file added to it is noticed the
+  next time the crate is compiled.
 - **schema/migrate/cli**: a column of `@@index` and `@@unique` can have a
   sort order: `@@index([userId, createdAt(sort: Desc)])`, with `nulls:
   First` or `nulls: Last` on PostgreSQL. It combines with `where:`,
@@ -37,6 +44,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   public fields `IndexField::nulls`, `IndexDiff::orders` and
   `prax_migrate::IndexInfo::orders`: code that matches or builds these
   exhaustively needs updating.
+- **migrate/cli**: an index with a sort order that the schema does not
+  declare is now **dropped** by `migrate dev`, like any other undeclared
+  index. Until 0.18.1 these indexes were reported as never compared, dropped
+  or recreated. Before the first `migrate dev`, declare them, or run `db
+  pull`, which writes them. `migrate dev` and `migrate diff` warn about each
+  one they drop, or recreate without its order, with the `@@index` line that
+  keeps it.
+- **cli**: commands that read the schema now read `prax.toml` for `[schema]
+  path`, so an invalid `prax.toml` fails `validate`, `format` and `import`,
+  which ignored it before.
+- **migrate**: on SQLite, removing or changing a `@unique` or `@@unique` that
+  was created with its table is an error: SQLite cannot drop the constraint,
+  and the SQL generated before failed when it ran.
+- **migrate**: on MySQL and SQL Server, a new table's foreign keys are added
+  after every table and index is created, not in `CREATE TABLE`.
+- **import**: `PrismaModelAttribute::Id` is now a struct variant, and `Id`,
+  `Unique` and `Index` have a `map`; the fields of the last two are
+  `PrismaIndexField`s.
 - **migrate/cli**: an existing descending index column is now compared. On
   PostgreSQL, an `@@index` or `@@unique` declared without the order of the
   database's index of that name (which was taken to be it) is a change:
@@ -46,6 +71,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **import**: a Prisma `@@index` or `@@unique` keeps its fields' `sort:` and
+  its `map:`. A sorted field used to be written as `created_at(sort:_desc)`,
+  which prax cannot read, and the name was lost. `@@id` with `map:`, and all
+  three with `fields:`, are no longer left out.
+- **cli**: importing a Prisma directory writes `[schema] path` by default,
+  and refuses `prax/schema/` when `prax/schema.prax` would be read in its
+  place. `import` creates the directory of the file it writes. `import` and
+  `db pull` refuse a `[schema] path` that does not exist and does not end in
+  `.prax`.
+- **migrate**: on SQL Server, a plain `@@unique` or `@unique` removed or
+  changed is dropped as the constraint it is; `DROP INDEX` fails on one.
+- **migrate**: on SQLite, a `@@unique` with `map:` created with its table no
+  longer shows as renamed on every diff.
+- **migrate**: on MySQL, a changed index is replaced in one statement, so one
+  that a foreign key of the table needs can change.
 - **cli**: a schema path that cannot be read says why (`failed to read
   file: prax/schema (No such file or directory (os error 2))`).
 

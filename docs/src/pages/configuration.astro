@@ -207,15 +207,17 @@ max_lifetime = "30m"`;
 
 // Schema configuration
 const schemaConfig = `[schema]
-# Path to your schema file (relative to project root)
-# Default: "schema.prax"
+# Your schema file, or a directory of .prax files (relative to prax.toml)
 path = "prax/schema.prax"
 
-# Prax looks for schema files in these locations (in order):
-# 1. Path specified in prax.toml
-# 2. prax/schema.prax (default)
-# 3. schema.prax
-# 4. prisma/schema.prax`;
+# The schema is, in order:
+# 1. --schema, for a command given it
+# 2. this path; it is an error if it does not exist
+# 3. prax/schema.prax
+# 4. the directory prax/schema/, when prax/schema.prax does not exist
+#
+# The query macros (find_many! and the others) follow 2 to 4 too, after the
+# PRAX_SCHEMA environment variable and [generator.client] schema.`;
 
 // Generator configuration
 const generatorConfig = `[generator.client]
@@ -804,8 +806,8 @@ max_lifetime = "1h"      # hours`;
               <tr class="border-b border-border/50">
                 <td class="py-2 px-3"><code class="text-primary-400">path</code></td>
                 <td class="py-2 px-3">string</td>
-                <td class="py-2 px-3"><code>"schema.prax"</code></td>
-                <td class="py-2 px-3">Path to your schema file (relative to project root)</td>
+                <td class="py-2 px-3"><code>prax/schema.prax</code>, else <code>prax/schema/</code></td>
+                <td class="py-2 px-3">Your schema file, or a directory of <code>.prax</code> files (relative to <code>prax.toml</code>)</td>
               </tr>
             </tbody>
           </table>
