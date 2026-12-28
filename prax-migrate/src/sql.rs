@@ -3684,8 +3684,10 @@ impl SqliteGenerator {
     /// - adding or dropping foreign keys (SQLite has no ADD/DROP CONSTRAINT;
     ///   generate() warns on FK additions).
     ///
-    /// Each statement comes with its inverse. An added column is undone by `DROP COLUMN` (SQLite 3.35+), except a UNIQUE or
-    /// PRIMARY KEY column, which SQLite refuses to drop.
+    /// Each statement comes with its inverse. An added column is undone by
+    /// `DROP COLUMN` (SQLite 3.35+), except a PRIMARY KEY column, which
+    /// SQLite refuses to drop. SQLite refuses `ADD COLUMN ... UNIQUE` too: a
+    /// unique column is added plain, then given a unique index.
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let table = &alter.table_name;
         let mut stmts = Vec::new();
@@ -3695,9 +3697,12 @@ impl SqliteGenerator {
             let add = format!(
                 "ALTER TABLE \"{}\" ADD COLUMN {};",
                 table,
-                self.column_definition(field)
+                self.column_definition(&FieldDiff {
+                    is_unique: false,
+                    ..field.clone()
+                })
             );
-            if field.is_unique || field.is_primary_key {
+            if field.is_primary_key {
                 stmts.push(Paired::irreversible(add));
             } else {
                 stmts.push(Paired::reversible(
@@ -3706,6 +3711,17 @@ impl SqliteGenerator {
                         "ALTER TABLE \"{}\" DROP COLUMN \"{}\";",
                         table, field.column_name
                     ),
+                ));
+            }
+            if field.is_unique {
+                // Named as the differ names a field's `@unique`.
+                let column = &field.column_name;
+                let name = crate::diff::pg_object_name(table, Some(column), "key");
+                let mut index = IndexDiff::new(name, table, vec![column.clone()]);
+                index.unique = true;
+                stmts.push(Paired::reversible(
+                    self.create_index(&index),
+                    self.drop_index(&index.name),
                 ));
             }
         }
@@ -10113,11 +10129,11 @@ mod down_inverse_tests {
                 "DROP TABLE IF EXISTS \"tags\";",
             ]
         );
-        // SQLite cannot drop a UNIQUE column.
+        // SQLite cannot drop a PRIMARY KEY column.
         let mut diff = SchemaDiff::default();
         let mut users = alter("users");
         let mut email = field("email", "TEXT");
-        email.is_unique = true;
+        email.is_primary_key = true;
         users.add_fields.push(email);
         diff.alter_models.push(users);
         let sql = SqliteGenerator.generate(&diff);
@@ -10667,6 +10683,33 @@ mod key_order_tests {
         let sql = migration(SqlBackend::Mssql, Some(&with_default), &user(""));
         assert_in_order(&sql.up, &[default, column]);
         assert_eq!(sql.irreversible, ["ALTER TABLE [User] DROP COLUMN [code];"]);
+    }
+
+    /// SQLite refuses `ADD COLUMN ... UNIQUE`: the column is added plain, and
+    /// its unique index created after. The rollback drops them in reverse.
+    #[test]
+    fn sqlite_adds_a_unique_column_with_an_index() {
+        let user = |extra: &str| format!("model User {{\n  id Int @id\n{extra}}}\n");
+        let sql = migration(
+            SqlBackend::Sqlite,
+            Some(&user("")),
+            &user("  code Int? @unique\n"),
+        );
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE \"User\" ADD COLUMN \"code\" INTEGER;\n\n\
+             CREATE UNIQUE INDEX \"User_code_key\" ON \"User\"(\"code\");"
+        );
+        assert_in_order(
+            &sql.down,
+            &[
+                "DROP INDEX IF EXISTS \"User_code_key\";",
+                "ALTER TABLE \"User\" DROP COLUMN \"code\";",
+            ],
+        );
+        // A new table has it inline.
+        let sql = migration(SqlBackend::Sqlite, None, &user("  code Int? @unique\n"));
+        assert!(sql.up.contains("\"code\" INTEGER UNIQUE"), "{}", sql.up);
     }
 
     /// SQLite refuses to drop a column an index covers, so the index goes

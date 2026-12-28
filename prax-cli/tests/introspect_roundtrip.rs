@@ -568,6 +568,72 @@ mod sqlite {
         check_descending("sq_desc", &db);
     }
 
+    /// A `@unique` column added to a table with rows, rolled back, added
+    /// again and dropped.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn a_unique_column_is_added_and_dropped() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("add.db").display());
+        let pool = SqlitePool::builder()
+            .url(&url)
+            .build()
+            .await
+            .expect("open sqlite");
+        let eng = SqliteRawEngine::new(pool);
+        let schema = |field: &str| {
+            let text = format!("model T {{\n  id Int @id\n  {field}\n  @@map(\"sq_add\")\n}}\n");
+            prax_schema::parse_schema(&text).unwrap()
+        };
+        let run = async |sql: &str| {
+            for stmt in sql.split(';').filter(|s| !s.trim().is_empty()) {
+                eng.raw_sql_execute(stmt, &[])
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}: {stmt}"));
+            }
+        };
+        let migrate = async |target: &prax_schema::Schema| {
+            let opts = IntrospectionOptions {
+                table_filter: Some("sq_add*".to_string()),
+                ..Default::default()
+            };
+            let db = introspect_database("sqlite", &url, &opts)
+                .await
+                .expect("introspect");
+            let source = schema_from_database(&db, IntrospectionConfig::default())
+                .expect("map")
+                .schema;
+            let diff = SchemaDiffer::new(target.clone())
+                .with_source(source)
+                .with_backend(prax_migrate::SqlBackend::Sqlite)
+                .diff()
+                .expect("diff");
+            prax_migrate::check_sqlite_column_drops(&diff).expect("the drop is allowed");
+            prax_migrate::SqliteGenerator.generate(&diff)
+        };
+        let (plain, unique) = (schema(""), schema("code Int? @unique"));
+        run(&migrate(&plain).await.up).await;
+        run("INSERT INTO sq_add (id) VALUES (1); INSERT INTO sq_add (id) VALUES (2)").await;
+        let added = migrate(&unique).await;
+        run(&added.up).await;
+        assert_eq!(migrate(&unique).await.up, "");
+        run(&added.down).await;
+        assert_eq!(migrate(&plain).await.up, "");
+        run(&added.up).await;
+        run("UPDATE sq_add SET code = 1 WHERE id = 1").await;
+        assert!(
+            eng.raw_sql_execute("UPDATE sq_add SET code = 1 WHERE id = 2", &[])
+                .await
+                .is_err()
+        );
+        run(&migrate(&plain).await.up).await;
+        assert_eq!(migrate(&plain).await.up, "");
+    }
+
     /// A `@@unique` of CREATE TABLE is a constraint SQLite cannot drop:
     /// removing it, or giving it an order, is refused. Its name, which
     /// SQLite does not report, is no difference.

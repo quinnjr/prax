@@ -84,6 +84,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: on SQLite, adding a `@unique` column to an existing table
+  works: the column is added plain and given a unique index, as SQLite refuses
+  `ADD COLUMN ... UNIQUE`. It can be rolled back.
 - **migrate**: on SQL Server, a dropped column's default constraint is dropped
   first; the migration failed on it. Adding a column with a default or
   `@unique` can now be rolled back.
