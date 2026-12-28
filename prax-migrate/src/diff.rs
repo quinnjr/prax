@@ -2307,7 +2307,7 @@ pub fn relation_reference_problems(schema: &Schema) -> Vec<String> {
                 problems.push(format!(
                     "relation {}.{} references {}, which no index of model {} covers: MySQL \
                      needs an index whose first columns are the referenced ones; add \
-                     `@@index([{}])` to {}, or reference its primary key",
+                     `@@unique([{}])` to {}, or reference its primary key",
                     model.name(),
                     field.name(),
                     referenced.join(", "),
@@ -4242,11 +4242,26 @@ pub fn lost_index_order_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<Stri
                 )
             });
         for (index, what) in dropped.chain(reordered).filter(|(i, _)| i.has_order()) {
-            let declaration = index_declaration(index, model);
-            warnings.push(format!(
-                "index \"{}\" on \"{}\" {what}. To keep it, declare `{declaration}` on model {}",
-                index.name, index.table_name, alter.name
-            ));
+            let mut warning = format!(
+                "index \"{}\" on \"{}\" {what}",
+                index.name, index.table_name
+            );
+            // Without one of its columns the schema cannot declare it.
+            let declarable = index.columns.iter().all(|column| {
+                model.is_none_or(|m| {
+                    m.fields
+                        .values()
+                        .any(|f| !f.is_relation() && field_column_name(f) == column)
+                })
+            });
+            if declarable {
+                warning.push_str(&format!(
+                    ". To keep it, declare `{}` on model {}",
+                    index_declaration(index, model),
+                    alter.name
+                ));
+            }
+            warnings.push(warning);
         }
     }
     warnings
@@ -4308,12 +4323,11 @@ fn is_sqlite_constraint(index: &IndexDiff) -> bool {
 /// Fail when a SQLite UNIQUE constraint is dropped or changed: SQLite can
 /// do neither to an existing table's (`DROP INDEX` on its index fails), and
 /// prax does not rebuild tables.
-fn check_no_sqlite_constraint_changes(
-    drops: &[IndexDiff],
-    changes: &[IndexChange],
+fn check_no_sqlite_constraint_changes<'a>(
+    drops: impl Iterator<Item = &'a IndexDiff>,
+    changes: &'a [IndexChange],
 ) -> MigrateResult<()> {
     let dropped = drops
-        .iter()
         .chain(changes.iter().map(|c| &c.old))
         .find(|i| is_sqlite_constraint(i));
     match dropped {
@@ -4328,6 +4342,41 @@ fn check_no_sqlite_constraint_changes(
             index.columns.join(", ")
         ))),
     }
+}
+
+/// Whether `index` is on one column alone, one of `dropped`.
+fn of_dropped_column(index: &IndexDiff, dropped: &[String]) -> bool {
+    matches!(index.columns.as_slice(), [column] if dropped.contains(column))
+}
+
+/// Fail when `diff` drops a SQLite column that was created `UNIQUE` with its
+/// table, which SQLite refuses ("cannot drop UNIQUE column").
+///
+/// Not part of [`SchemaDiffer::diff`]: a column the schema no longer has is
+/// only dropped when the caller allows destructive changes, and one kept is
+/// no error. Call it on the diff that is to be applied.
+///
+/// # Errors
+///
+/// [`MigrationError::InvalidMigration`], naming the table and the column.
+pub fn check_sqlite_column_drops(diff: &SchemaDiff) -> MigrateResult<()> {
+    for alter in &diff.alter_models {
+        let unique = alter
+            .drop_indexes
+            .iter()
+            .find(|i| is_sqlite_constraint(i) && of_dropped_column(i, &alter.drop_fields));
+        if let Some(index) = unique {
+            return Err(MigrationError::InvalidMigration(format!(
+                "column \"{}\" of \"{}\" was created UNIQUE with the table, and SQLite cannot \
+                 drop it: rebuild the table in a migration written by hand (create a new table \
+                 without it, copy the rows, drop the old table, rename the new one), or keep \
+                 the field and its `@unique`",
+                index.columns.join(", "),
+                alter.table_name,
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The first column of `index` (on `model`'s table) whose type prax cannot
@@ -5506,7 +5555,20 @@ fn diff_models(
         .filter(|f| f.is_unique)
         .map(|f| f.column_name.clone())
         .collect();
-    source_indexes.extend(field_unique_indexes(source, &drop_fields));
+    // SQLite and SQL Server do not drop a column's with the column: it is
+    // dropped first.
+    let sqlite = checks.backend == Some(SqlBackend::Sqlite)
+        || (checks.backend.is_none()
+            && target_schema
+                .datasource
+                .as_ref()
+                .is_some_and(|d| d.provider == prax_schema::ast::DatabaseProvider::SQLite));
+    let with_column: &[String] = if sqlite || checks.backend == Some(SqlBackend::Mssql) {
+        &[]
+    } else {
+        &drop_fields
+    };
+    source_indexes.extend(field_unique_indexes(source, with_column));
     target_indexes.extend(field_unique_indexes(target, &added));
     target_indexes.retain(|i| !declared_unmanaged(i, warnings));
 
@@ -5515,7 +5577,12 @@ fn diff_models(
     // SQLite does not report a UNIQUE constraint's own name, so it cannot
     // differ from the schema's.
     rename_indexes.retain(|r| !is_sqlite_constraint(&r.old));
-    check_no_sqlite_constraint_changes(&drop_indexes, &change_indexes)?;
+    // A dropped column's own is checked once it is known to be dropped
+    // ([`check_sqlite_column_drops`]).
+    let drops = drop_indexes
+        .iter()
+        .filter(|i| !of_dropped_column(i, &drop_fields));
+    check_no_sqlite_constraint_changes(drops, &change_indexes)?;
     check_no_foreign_key_depends(&change_indexes, source_schema)?;
 
     // Diff foreign keys on their whole definition (see
@@ -9670,7 +9737,7 @@ mod tests {
             assert!(found[0].contains("Member.org"), "{found:?}");
             assert!(found[0].contains("Org.slug"), "{found:?}");
             assert!(found[0].contains("index"), "{found:?}");
-            assert!(found[0].contains("@@index([slug])"), "{found:?}");
+            assert!(found[0].contains("@@unique([slug])"), "{found:?}");
             assert_eq!(
                 mysql(org_member("  @@index([id, slug])\n", "", "slug")).len(),
                 1
@@ -11092,6 +11159,25 @@ mod tests {
             let last = "@@index([at(sort: Desc, nulls: Last)], map: \"docs_at\")";
             assert!(warnings(desc, last).is_empty());
             assert!(warnings("@@index([at], map: \"docs_at\")", "").is_empty());
+        }
+
+        /// An index on a column the schema no longer has is reported without
+        /// an `@@index` to keep it, which could not name the column.
+        #[test]
+        fn an_index_of_a_dropped_column_has_no_suggestion() {
+            let desc = "@@index([at(sort: Desc)], map: \"docs_at\")";
+            let mut to = doc("");
+            for model in to.models.values_mut() {
+                model.fields.shift_remove("at");
+            }
+            let diff = SchemaDiffer::new(to.clone())
+                .with_source(doc(desc))
+                .diff()
+                .unwrap();
+            let found = lost_index_order_warnings(&diff, &to);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("is dropped"), "{found:?}");
+            assert!(!found[0].contains("@@index"), "{found:?}");
         }
 
         const CONSTRAINT: &str = "@@unique([userId, at], map: \"sqlite_autoindex_docs_1\")";

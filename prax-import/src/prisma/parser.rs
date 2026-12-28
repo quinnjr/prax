@@ -144,9 +144,9 @@ fn parse_models(input: &str) -> ImportResult<Vec<PrismaModel>> {
             }
         }
 
-        let body = &input[brace_start..end];
-        let fields = parse_fields(body)?;
-        let attributes = parse_model_attributes(body)?;
+        let body = joined_lines(&input[brace_start..end]);
+        let fields = parse_fields(&body)?;
+        let attributes = parse_model_attributes(&body)?;
         // `///` lines directly above the `model` keyword document the model.
         let documentation = preceding_docs(input, search_from + m.start());
 
@@ -189,6 +189,46 @@ fn preceding_docs(input: &str, start: usize) -> Option<String> {
     } else {
         Some(docs.join("\n"))
     }
+}
+
+/// `body` with each field or attribute on one line: a line break inside
+/// parentheses or brackets is a space, and `//` comments are left out. `///`
+/// lines are kept.
+fn joined_lines(body: &str) -> String {
+    let mut joined = String::with_capacity(body.len());
+    let mut depth = 0_usize;
+    for line in body.lines() {
+        if line.trim_start().starts_with("///") {
+            if depth == 0 {
+                joined.push_str(line);
+                joined.push('\n');
+            }
+            continue;
+        }
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut end = line.len();
+        for (i, c) in line.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match c {
+                '\\' if in_string => escaped = true,
+                '"' => in_string = !in_string,
+                '/' if !in_string && line[i..].starts_with("//") => {
+                    end = i;
+                    break;
+                }
+                '(' | '[' if !in_string => depth += 1,
+                ')' | ']' if !in_string => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        joined.push_str(line[..end].trim_end());
+        joined.push(if depth == 0 { '\n' } else { ' ' });
+    }
+    joined
 }
 
 /// Parse fields from model body.
@@ -365,7 +405,16 @@ fn parse_field_attributes(line: &str) -> ImportResult<Vec<PrismaFieldAttribute>>
     }
 
     if line.contains("@unique") {
-        attributes.push(PrismaFieldAttribute::Unique);
+        let mut map = None;
+        let mut descending = false;
+        for arg in split_top_level(extract_paren_content(line, "@unique").unwrap_or_default()) {
+            match arg.split_once(':').map(|(k, v)| (k.trim(), v.trim())) {
+                Some(("map", name)) => map = Some(strip_wrapping_quotes(name)),
+                Some(("sort", order)) => descending = order == "Desc",
+                _ => {}
+            }
+        }
+        attributes.push(PrismaFieldAttribute::Unique { map, descending });
     }
 
     if line.contains("@updatedAt") {
@@ -697,8 +746,26 @@ fn convert_model(model: PrismaModel) -> ImportResult<Model> {
         })
         .collect();
 
-    // Convert fields
+    // Convert fields. A field's `@unique(sort: Desc)`, which a Prax field
+    // cannot have, is an `@@unique` of the model.
     for field in model.fields {
+        for attr in &field.attributes {
+            if let PrismaFieldAttribute::Unique {
+                map,
+                descending: true,
+            } = attr
+            {
+                let key = PrismaIndexField {
+                    name: field.name.clone(),
+                    descending: true,
+                };
+                model_builder.add_unique(
+                    index_fields(vec![key], &field_name_map),
+                    None,
+                    map.clone(),
+                );
+            }
+        }
         let prax_field = convert_field(field, &field_name_map)?;
         model_builder.add_field(prax_field);
     }
@@ -782,8 +849,12 @@ fn convert_field(
             PrismaFieldAttribute::Id => {
                 field_builder = field_builder.with_id();
             }
-            PrismaFieldAttribute::Unique => {
-                field_builder = field_builder.with_unique();
+            // One with an order is the model's (see [`convert_model`]).
+            PrismaFieldAttribute::Unique {
+                descending: true, ..
+            } => {}
+            PrismaFieldAttribute::Unique { map, .. } => {
+                field_builder = field_builder.with_unique_named(map);
             }
             PrismaFieldAttribute::Default(default_val) => match default_val {
                 PrismaDefaultValue::Function(ref func)
@@ -1260,6 +1331,79 @@ mod tests {
             !model.has_attribute("unique"),
             "@@id must not be lowered to @@unique"
         );
+    }
+
+    /// A field's `@unique` keeps its `map:`; one with an order, which a
+    /// field cannot have, becomes an `@@unique`. Either may span lines.
+    #[test]
+    fn import_keeps_a_field_uniques_options() {
+        let named = Some("post_title");
+        // (as written, the field's `map:`, the model's, when each has one)
+        for (unique, field, model) in [
+            ("@unique", Some(None), None),
+            ("@unique(sort: Asc)", Some(None), None),
+            ("@unique(map: \"post_title\")", Some(named), None),
+            ("@unique(sort: Desc)", None, Some(None)),
+            (
+                "@unique(map: \"post_title\", sort: Desc)",
+                None,
+                Some(named),
+            ),
+            (
+                "@unique(\n    map: \"post_title\", // the (old name\n    sort: Desc\n  )",
+                None,
+                Some(named),
+            ),
+        ] {
+            let source = format!("model Post {{\n  id Int @id\n  title String {unique}\n}}\n");
+            let schema = import_prisma_schema(&source).expect("import should succeed");
+            let post = first_model(&schema);
+            assert_eq!(post.fields.len(), 2, "{unique}");
+            let map = |attribute: Option<&Attribute>| {
+                attribute.map(|a| {
+                    a.get_arg("map")
+                        .and_then(|v| v.as_string())
+                        .map(str::to_string)
+                })
+            };
+            let expected = |map: Option<Option<&str>>| map.map(|m| m.map(str::to_string));
+            let title = post.get_field("title").unwrap().get_attribute("unique");
+            assert_eq!(map(title), expected(field), "{unique}");
+            let key = post.get_attribute("unique");
+            assert_eq!(map(key), expected(model), "{unique}");
+            if model.is_some() {
+                let AttributeValue::IndexFieldList(fields) = &key_attribute(&source, "unique")[0].1
+                else {
+                    panic!("{key:?}");
+                };
+                assert_eq!(fields[0].order().sort, SortOrder::Desc, "{unique}");
+            }
+        }
+    }
+
+    /// An attribute's arguments may span lines, with comments among them.
+    #[test]
+    fn import_reads_multi_line_attributes() {
+        let source = "model Post {\n  id Int @id // the (key\n  userId Int\n  \
+                      url String @default(\"http://x\") /// not (a doc\n  at DateTime\n  \
+                      user User @relation(\n    fields: [userId],\n    references: [id]\n  )\n\n  \
+                      @@index([\n    userId, // who\n    at(sort: Desc)\n  ], \
+                      map: \"post_recent\")\n  @@map(\"posts\")\n}\n";
+        let schema = import_prisma_schema(source).expect("import should succeed");
+        let post = first_model(&schema);
+        assert_eq!(post.fields.len(), 5, "{:?}", post.fields.keys());
+        assert_eq!(post.table_name(), "posts");
+        let user = post.get_field("user").unwrap().extract_attributes();
+        assert_eq!(user.relation.unwrap().fields, ["user_id"]);
+        assert_eq!(
+            default_attribute_value(post, "url"),
+            AttributeValue::String("http://x".to_string())
+        );
+        let index = key_attribute(source, "index");
+        let AttributeValue::IndexFieldList(fields) = &index[0].1 else {
+            panic!("{index:?}");
+        };
+        assert_eq!(fields.len(), 2);
     }
 
     /// The arguments of model-level attribute `name`, as a schema writes them.

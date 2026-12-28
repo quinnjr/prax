@@ -78,8 +78,8 @@ fn name_sources(error: &prax_schema::LoadError) -> String {
 
 /// Emit a hidden constant with an `include_bytes!` of the schema file, or of
 /// each file of a schema directory, so rustc's dep graph treats them as
-/// inputs to the consuming crate. A file added to the directory is not one
-/// until the crate is next compiled.
+/// inputs to the consuming crate, and of the `prax.toml` that chose it. A
+/// file added to the directory is not one until the crate is next compiled.
 ///
 /// The unstable `proc_macro::tracked_path::path` API would be cleaner
 /// but isn't on stable yet, so phase 3 uses this `include_bytes!`
@@ -87,7 +87,7 @@ fn name_sources(error: &prax_schema::LoadError) -> String {
 #[allow(dead_code)]
 pub fn track_schema_dep(path: &Path) -> proc_macro2::TokenStream {
     // A directory that cannot be read has failed in `resolve_schema`.
-    let files: Vec<PathBuf> = if path.is_dir() {
+    let mut files: Vec<PathBuf> = if path.is_dir() {
         prax_schema::loader::discover(path)
             .unwrap_or_default()
             .into_iter()
@@ -96,12 +96,25 @@ pub fn track_schema_dep(path: &Path) -> proc_macro2::TokenStream {
     } else {
         vec![path.to_path_buf()]
     };
+    // `PRAX_SCHEMA` is read before any `prax.toml`.
+    if std::env::var_os("PRAX_SCHEMA").is_none()
+        && let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR")
+    {
+        files.extend(nearest_prax_toml(Path::new(&manifest_dir)));
+    }
     let files = files.iter().map(|file| file.to_string_lossy().into_owned());
     quote::quote! {
         #[doc(hidden)]
         #[allow(dead_code)]
         const _PRAX_SCHEMA_DEP: &[&[u8]] = &[#(include_bytes!(#files)),*];
     }
+}
+
+/// The `prax.toml` of `dir` or its nearest ancestor with one.
+fn nearest_prax_toml(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .map(|dir| dir.join("prax.toml"))
+        .find(|file| file.is_file())
 }
 
 /// Resolve the schema path to load for the current proc-macro
@@ -139,68 +152,64 @@ pub fn resolve_schema_path() -> Result<PathBuf, syn::Error> {
     }
 
     // 2. Walk up looking for `prax.toml`.
-    let mut current: Option<&Path> = Some(&manifest_dir);
-    while let Some(dir) = current {
-        let candidate = dir.join("prax.toml");
-        if candidate.is_file() {
-            let raw = std::fs::read_to_string(&candidate).map_err(|e| {
-                syn::Error::new(
-                    proc_macro2::Span::call_site(),
-                    format!("failed to read {}: {e}", candidate.display()),
-                )
-            })?;
-            let toml_val: toml::Value = toml::from_str(&raw).map_err(|e| {
-                syn::Error::new(
-                    proc_macro2::Span::call_site(),
-                    format!("failed to parse {}: {e}", candidate.display()),
-                )
-            })?;
-            let setting = |table: Option<&toml::Value>, key: &str| {
-                table
-                    .and_then(|t| t.get(key))
-                    .and_then(|s| s.as_str())
-                    .map(str::to_string)
-            };
-            let client = toml_val.get("generator").and_then(|g| g.get("client"));
-            let declared = setting(client, "schema")
-                .map(|path| ("[generator.client] schema", path))
-                .or_else(|| {
-                    setting(toml_val.get("schema"), "path").map(|path| ("[schema] path", path))
-                });
-            let Some((name, path)) = declared else {
-                let file = dir.join("prax/schema.prax");
-                let directory = dir.join("prax/schema");
-                if file.exists() {
-                    return Ok(file);
-                }
-                if directory.is_dir() {
-                    return Ok(directory);
-                }
-                return Err(syn::Error::new(
-                    proc_macro2::Span::call_site(),
-                    format!(
-                        "prax.toml at {} sets no schema path, and neither '{}' nor the \
-                         directory '{}' exists.",
-                        candidate.display(),
-                        file.display(),
-                        directory.display()
-                    ),
-                ));
-            };
-            let resolved = dir.join(&path);
-            if !resolved.exists() {
-                return Err(syn::Error::new(
-                    proc_macro2::Span::call_site(),
-                    format!(
-                        "prax.toml at {} declares {name} = '{path}', but '{}' does not exist.",
-                        candidate.display(),
-                        resolved.display()
-                    ),
-                ));
+    if let Some(candidate) = nearest_prax_toml(&manifest_dir) {
+        let dir = candidate.parent().unwrap_or(&manifest_dir);
+        let raw = std::fs::read_to_string(&candidate).map_err(|e| {
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!("failed to read {}: {e}", candidate.display()),
+            )
+        })?;
+        let toml_val: toml::Value = toml::from_str(&raw).map_err(|e| {
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!("failed to parse {}: {e}", candidate.display()),
+            )
+        })?;
+        let setting = |table: Option<&toml::Value>, key: &str| {
+            table
+                .and_then(|t| t.get(key))
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+        };
+        let client = toml_val.get("generator").and_then(|g| g.get("client"));
+        let declared = setting(client, "schema")
+            .map(|path| ("[generator.client] schema", path))
+            .or_else(|| {
+                setting(toml_val.get("schema"), "path").map(|path| ("[schema] path", path))
+            });
+        let Some((name, path)) = declared else {
+            let file = dir.join("prax/schema.prax");
+            let directory = dir.join("prax/schema");
+            if file.exists() {
+                return Ok(file);
             }
-            return Ok(resolved);
+            if directory.is_dir() {
+                return Ok(directory);
+            }
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!(
+                    "prax.toml at {} sets no schema path, and neither '{}' nor the \
+                         directory '{}' exists.",
+                    candidate.display(),
+                    file.display(),
+                    directory.display()
+                ),
+            ));
+        };
+        let resolved = dir.join(&path);
+        if !resolved.exists() {
+            return Err(syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!(
+                    "prax.toml at {} declares {name} = '{path}', but '{}' does not exist.",
+                    candidate.display(),
+                    resolved.display()
+                ),
+            ));
         }
-        current = dir.parent();
+        return Ok(resolved);
     }
 
     Err(syn::Error::new(
@@ -445,11 +454,28 @@ mod tests {
         let schema = resolve_schema().unwrap();
         assert!(schema.models.contains_key("M0") && schema.models.contains_key("M1"));
         let tokens = track_schema_dep(&resolved.unwrap()).to_string();
-        assert_eq!(tokens.matches("include_bytes").count(), 2, "{tokens}");
+        assert_eq!(tokens.matches("include_bytes").count(), 3, "{tokens}");
         assert!(
             tokens.contains("a.prax") && tokens.contains("b.prax"),
             "{tokens}"
         );
+    }
+
+    /// The `prax.toml` that chose the schema is tracked with it, so editing
+    /// its `[schema] path` recompiles the crate; one `PRAX_SCHEMA` overrides
+    /// is not.
+    #[test]
+    fn schema_resolve_tracks_prax_toml() {
+        let _lock = lock();
+        let _g = EnvGuard::new();
+        let (tmp, resolved) = resolve_in("", &["prax/schema.prax"]);
+        let schema = resolved.unwrap();
+        assert!(track_schema_dep(&schema).to_string().contains("prax.toml"));
+        // SAFETY: tests hold ENV_LOCK.
+        unsafe {
+            std::env::set_var("PRAX_SCHEMA", tmp.path().join("prax/schema.prax"));
+        }
+        assert!(!track_schema_dep(&schema).to_string().contains("prax.toml"));
     }
 
     /// An error in one file of a schema directory names that file.

@@ -405,7 +405,9 @@ model Order {
           That holds on PostgreSQL, SQLite and SQL Server. On MySQL (InnoDB), which accepts a
           non-unique key, the referenced columns need only be indexed: by an index (the primary
           key, a unique or an <code>@@index</code>) whose first columns are the referenced ones,
-          in order.
+          in order. MySQL 8.4 refuses a non-unique one by default (error 6125) while MariaDB and
+          older MySQL accept it, and both use <code>provider = "mysql"</code>, so prax only warns:
+          add <code>@@unique</code> on the referenced fields.
         </p>
         <CodeBlock code={relationBasics} lang="prax" filename="prax/schema.prax" />
         <div class="mt-6 grid md:grid-cols-3 gap-4">

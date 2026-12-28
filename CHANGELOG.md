@@ -53,6 +53,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **migrate**: on SQL Server, a `String` column in a primary key, unique,
+  index or foreign key is created as `NVARCHAR(450)` instead of
+  `NVARCHAR(MAX)`, which SQL Server refuses there. That is 900 bytes, the
+  most a clustered key can hold. `@db.VarChar(n)` or `@db.NVarChar(n)` sets
+  another length. Existing columns are not changed: `migrate dev` and
+  `migrate diff` warn when one becomes part of a key or index, with the
+  `ALTER COLUMN` to run first if it is `NVARCHAR(MAX)`.
+- **migrate**: on SQL Server, a field's `@unique` is now created. Until
+  0.18.1 it was left out of new tables and columns without a word, so the
+  next `migrate dev` or `migrate diff` adds the missing constraints; it
+  fails if there are duplicates. SQL Server's UNIQUE allows one NULL.
+- **import**: `PrismaFieldAttribute::Unique` is now a struct variant with
+  `map` and `descending`.
 - **schema/migrate**: new variant `AttributeValue::IndexFieldList` and new
   public fields `IndexField::nulls`, `IndexDiff::orders` and
   `prax_migrate::IndexInfo::orders`: code that matches or builds these
@@ -93,6 +106,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: on SQL Server, an index or unique is renamed in place
+  (`sp_rename`) instead of dropped and created again, which fails while a
+  foreign key references it.
+- **migrate**: on SQL Server, a multi-column UNIQUE constraint is read as one,
+  so rolling back its removal restores a constraint, not an index.
+- **migrate**: on SQLite and SQL Server, the indexes on a dropped column are
+  dropped before it. SQLite cannot drop a column that was created `UNIQUE`
+  with its table: `--allow-destructive` now reports that as an error instead
+  of writing a migration that fails.
+- **migrate**: the warning about a sort-ordered index a migration drops no
+  longer suggests an `@@index` on a field the schema does not have.
+- **cli**: `prax init` creates the schema `[schema] path` names when it does
+  not exist, and takes a directory without `.prax` files as no schema. It
+  used to say that the schema was there, and create none.
+- **import**: a Prisma field's `@unique(map: "...")` keeps its name, and one
+  with `sort: Desc` becomes an `@@unique` with that order (it was a syntax
+  error). A field or attribute that spans lines, such as a multi-line
+  `@@index([...])`, is read instead of dropped.
+- **codegen**: a crate that uses the query macros is compiled again when the
+  `prax.toml` that chooses its schema changes, not only the schema files.
+- **cli**: `prax init` keeps an existing `prax/schema.prax`, says so, and
+  creates the rest. It used to replace the file with the example schema,
+  without asking when there was no `prax.toml`.
+- **cli/migrate**: on MySQL, `validate`, `migrate dev` and `migrate diff`
+  warn about a relation that references columns with only a non-unique
+  index, and say to add `@@unique`: MySQL 8.4 refuses that foreign key by
+  default. It is not an error because MariaDB, which also uses `provider =
+  "mysql"`, accepts it. The error for columns with no index at all now
+  suggests `@@unique` too, instead of `@@index`.
 - **import**: a Prisma `@@index` or `@@unique` keeps its fields' `sort:` and
   its `map:`. A sorted field used to be written as `created_at(sort:_desc)`,
   which prax cannot read, and the name was lost. `@@id` with `map:`, and all

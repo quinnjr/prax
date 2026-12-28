@@ -238,8 +238,8 @@ pub struct IndexInfo {
     pub nulls_not_distinct: bool,
     /// Storage parameters (`WITH (...)`), as `name=value`.
     pub options: Vec<String>,
-    /// Whether the index is a UNIQUE constraint's (PostgreSQL), which
-    /// `DROP INDEX` cannot drop.
+    /// Whether the index is a UNIQUE constraint's (PostgreSQL,
+    /// SQL Server), which `DROP INDEX` cannot drop.
     pub is_constraint: bool,
     /// Why a schema cannot declare the index as it is (a key that is an
     /// expression, `INCLUDE` columns), when it cannot:

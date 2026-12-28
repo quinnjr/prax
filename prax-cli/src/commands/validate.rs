@@ -25,14 +25,15 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
     // The project's database (prax.toml's provider) decides whose naming
     // rules apply, as it does for `migrate dev`; without a prax.toml, the
     // schema's provider does.
-    let backend = std::env::current_dir()
+    let provider = std::env::current_dir()
         .ok()
         .map(|cwd| cwd.join(crate::config::CONFIG_FILE_NAME))
         .filter(|path| path.exists())
         .and_then(|path| crate::config::Config::load(&path).ok())
-        .and_then(|config| {
-            crate::commands::migrate::sql_backend_for_provider(&config.database.provider).ok()
-        });
+        .map(|config| config.database.provider);
+    let backend = provider
+        .as_deref()
+        .and_then(|p| crate::commands::migrate::sql_backend_for_provider(p).ok());
     let validation_result = validate_schema(schema, backend);
 
     // Check config
@@ -41,6 +42,13 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
     // A serial column's sequence sharing a relation's name: PostgreSQL
     // works around it in one order only.
     config_warnings.extend(prax_migrate::sequence_name_warnings(schema, backend));
+    // A foreign key MySQL 8.4 refuses and MariaDB accepts.
+    config_warnings.extend(
+        crate::commands::mysql_references::non_unique_reference_warnings(
+            schema,
+            provider.as_deref(),
+        ),
+    );
 
     output::newline();
 

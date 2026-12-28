@@ -1904,6 +1904,148 @@ fn init_does_not_shadow_an_existing_schema() {
         .stdout(predicate::str::contains("Schema: main.prax"));
 }
 
+/// `prax init` keeps an existing `prax/schema.prax`, with or without a
+/// `prax.toml`, says so, and creates the rest.
+#[test]
+fn init_keeps_an_existing_schema_file() {
+    const MINE: &str = "// mine\nmodel Mine {\n  id Int @id\n}\n";
+    for args in [
+        &["init", "--yes"][..],
+        &["init", "--yes", "--no-example"][..],
+    ] {
+        for initialized in [false, true] {
+            let dir = dev_project(None);
+            if !initialized {
+                fs::remove_dir_all(dir.path().join("prax/migrations")).unwrap();
+                fs::remove_file(dir.path().join("prax.toml")).unwrap();
+            }
+            fs::write(dir.path().join("prax/schema.prax"), MINE).unwrap();
+            prax_in(&dir, args)
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(
+                    "prax/schema.prax already exists: it is kept",
+                ))
+                .stdout(predicate::str::contains("Database schema definition").not());
+            assert_eq!(
+                fs::read_to_string(dir.path().join("prax/schema.prax")).unwrap(),
+                MINE
+            );
+            for created in ["prax.toml", "prax/migrations", ".env", ".gitignore"] {
+                assert!(dir.path().join(created).exists(), "{created}");
+            }
+        }
+    }
+}
+
+/// `prax init` creates the schema where it is missing: at the configured
+/// `.prax` file, or in a directory (configured, or `prax/schema/`) without a
+/// `.prax` file. A directory with one is kept.
+#[test]
+fn init_creates_a_missing_schema() {
+    for (configured, directory, created) in [
+        (Some("db/schema.prax"), None, "db/schema.prax"),
+        (Some("prax/schema.prax"), None, "prax/schema.prax"),
+        (Some("db/models"), None, "db/models/schema.prax"),
+        (
+            Some("db/models"),
+            Some("db/models"),
+            "db/models/schema.prax",
+        ),
+        (None, Some("prax/schema"), "prax/schema.prax"),
+    ] {
+        let dir = dev_project(None);
+        fs::remove_file(dir.path().join("prax/schema.prax")).unwrap();
+        if let Some(path) = configured {
+            set_schema_path(&dir, path);
+        }
+        if let Some(directory) = directory {
+            fs::create_dir_all(dir.path().join(directory)).unwrap();
+            fs::write(dir.path().join(directory).join("README.md"), "").unwrap();
+        }
+        prax_in(&dir, &["init", "--yes"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("is not created").not())
+            .stdout(predicate::str::contains(format!("Edit {created}")));
+        assert!(dir.path().join(created).is_file(), "{created}");
+        prax_in(&dir, &["validate"]).assert().success();
+    }
+}
+
+/// A Prisma field's `@unique(map:, sort:)` and a multi-line `@@index` import
+/// as a schema that is valid.
+#[test]
+fn importing_unique_options_and_multi_line_attributes() {
+    let dir = dev_project(None);
+    fs::write(
+        dir.path().join("in.prisma"),
+        "model Post {\n  id Int @id\n  title String @unique(map: \"post_title\", sort: Desc)\n  \
+         slug String @unique(map: \"post_slug\")\n\n  @@index([\n    title,\n    slug\n  ])\n}\n",
+    )
+    .unwrap();
+    prax_in(
+        &dir,
+        &[
+            "import",
+            "--from",
+            "prisma",
+            "--input",
+            "in.prisma",
+            "--force",
+        ],
+    )
+    .assert()
+    .success();
+    let schema = fs::read_to_string(dir.path().join("prax/schema.prax")).unwrap();
+    for line in [
+        "@unique(map: \"post_slug\")",
+        "@@unique([title(sort: Desc)], map: \"post_title\")",
+        "@@index([title, slug])",
+    ] {
+        assert!(schema.contains(line), "{line} not in:\n{schema}");
+    }
+    prax_in(&dir, &["validate"]).assert().success();
+}
+
+/// A MySQL relation to columns with only a non-unique index, which MySQL
+/// 8.4 refuses, is a warning of `validate` and of `migrate diff`, saying to
+/// add `@@unique`; a `prax.toml` that says MariaDB has none.
+#[test]
+fn a_mysql_reference_to_a_plain_index_is_warned_about() {
+    let dir = dev_project(None);
+    fs::write(
+        dir.path().join("prax/schema.prax"),
+        "datasource db {\n  provider = \"mysql\"\n  url = env(\"DATABASE_URL\")\n}\n\
+         model Org {\n  id Int @id\n  slug String @db.VarChar(64)\n  members Member[]\n  \
+         @@index([slug])\n}\n\
+         model Member {\n  id Int @id\n  orgSlug String @db.VarChar(64)\n  \
+         org Org @relation(fields: [orgSlug], references: [slug])\n}\n",
+    )
+    .unwrap();
+    for (provider, warned) in [("mysql", true), ("mariadb", false)] {
+        fs::write(
+            dir.path().join("prax.toml"),
+            format!("[database]\nprovider = \"{provider}\"\n"),
+        )
+        .unwrap();
+        for args in [&["validate"][..], &["migrate", "diff", "--from-empty"][..]] {
+            let output = prax_in(&dir, args).output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{provider} {args:?}: {text}");
+            assert_eq!(
+                text.contains("add `@@unique([slug])` to Org"),
+                warned,
+                "{provider} {args:?}: {text}"
+            );
+        }
+    }
+}
+
 /// `import` of a Prisma directory writes `[schema] path` by default.
 #[test]
 fn importing_a_directory_writes_the_configured_path() {

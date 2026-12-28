@@ -273,8 +273,8 @@ pub struct IndexInfo {
     /// Storage parameters (`WITH (...)`), as `name=value`.
     #[serde(default)]
     pub options: Vec<String>,
-    /// Whether the index is a UNIQUE constraint's (PostgreSQL), which
-    /// `DROP INDEX` cannot drop.
+    /// Whether the index is a UNIQUE constraint's (PostgreSQL,
+    /// SQL Server), which `DROP INDEX` cannot drop.
     #[serde(default)]
     pub is_constraint: bool,
     /// Whether any key of the index is an expression (`lower(name)`,
@@ -806,6 +806,7 @@ pub mod queries {
                         c.name as column_name, \
                         i.is_unique, \
                         i.is_primary_key as is_primary, \
+                        i.is_unique_constraint as is_constraint, \
                         i.type_desc as index_type, \
                         i.filter_definition as filter, \
                         ic.is_descending_key as is_descending \
