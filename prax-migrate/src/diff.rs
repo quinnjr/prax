@@ -1221,6 +1221,9 @@ fn render_attribute_value(value: &prax_schema::ast::AttributeValue) -> String {
         ),
         AttributeValue::Array(items) => list(items.iter().map(render_attribute_value).collect()),
         AttributeValue::FieldRefList(items) => list(items.iter().map(|i| i.to_string()).collect()),
+        AttributeValue::IndexFieldList(items) => {
+            list(items.iter().map(|i| i.to_string()).collect())
+        }
     }
 }
 
@@ -4554,7 +4557,9 @@ fn render_default_sql_ansi(value: &prax_schema::ast::AttributeValue) -> Option<S
             let literal = postgres_array_literal(items)?;
             Some(format!("'{}'", literal.replace('\'', "''")))
         }
-        AttributeValue::FieldRef(_) | AttributeValue::FieldRefList(_) => {
+        AttributeValue::FieldRef(_)
+        | AttributeValue::FieldRefList(_)
+        | AttributeValue::IndexFieldList(_) => {
             // Not valid in DEFAULT clauses
             eprintln!(
                 "Warning: unsupported default value type {:?} - skipping default",

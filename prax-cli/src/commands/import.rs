@@ -325,6 +325,10 @@ fn format_attribute_value(value: &prax_schema::AttributeValue) -> String {
             format!("[{}]", items_str)
         }
         AttributeValue::FieldRef(name) => name.to_string(),
+        AttributeValue::IndexFieldList(fields) => {
+            let columns: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+            format!("[{}]", columns.join(", "))
+        }
         AttributeValue::FieldRefList(names) => {
             let names_str = names
                 .iter()

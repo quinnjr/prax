@@ -258,6 +258,9 @@ pub struct IndexField {
     pub name: SmolStr,
     /// Sort order.
     pub sort: SortOrder,
+    /// Where NULLs sort (`nulls:`); `None` is the database's default.
+    #[serde(default)]
+    pub nulls: Option<NullsOrder>,
 }
 
 impl IndexField {
@@ -266,6 +269,7 @@ impl IndexField {
         Self {
             name: name.into(),
             sort: SortOrder::Asc,
+            nulls: None,
         }
     }
 
@@ -274,12 +278,102 @@ impl IndexField {
         Self {
             name: name.into(),
             sort: SortOrder::Desc,
+            nulls: None,
+        }
+    }
+
+    /// Create a new index field with the given order.
+    pub fn with_order(name: impl Into<SmolStr>, order: IndexOrder) -> Self {
+        Self {
+            name: name.into(),
+            sort: order.sort,
+            nulls: order.nulls,
+        }
+    }
+
+    /// How the index sorts the field.
+    #[must_use]
+    pub fn order(&self) -> IndexOrder {
+        IndexOrder {
+            sort: self.sort,
+            nulls: self.nulls,
         }
     }
 }
 
+/// The field as a schema writes it: `createdAt`, `createdAt(sort: Desc)`,
+/// `createdAt(sort: Desc, nulls: Last)`. An ascending order, the default,
+/// is left out.
+impl std::fmt::Display for IndexField {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sort = (self.sort == SortOrder::Desc).then_some("sort: Desc");
+        let nulls = self.nulls.map(|nulls| match nulls {
+            NullsOrder::First => "nulls: First",
+            NullsOrder::Last => "nulls: Last",
+        });
+        match (sort, nulls) {
+            (None, None) => write!(f, "{}", self.name),
+            (Some(option), None) | (None, Some(option)) => write!(f, "{}({option})", self.name),
+            (Some(sort), Some(nulls)) => write!(f, "{}({sort}, {nulls})", self.name),
+        }
+    }
+}
+
+/// How an index sorts one of its columns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct IndexOrder {
+    /// Sort order.
+    pub sort: SortOrder,
+    /// Where NULLs sort; `None` is the database's default.
+    pub nulls: Option<NullsOrder>,
+}
+
+impl IndexOrder {
+    /// Where NULLs sort in PostgreSQL: `nulls`, else its default, last
+    /// ascending and first descending.
+    #[must_use]
+    pub fn effective_nulls(&self) -> NullsOrder {
+        self.nulls.unwrap_or(match self.sort {
+            SortOrder::Asc => NullsOrder::Last,
+            SortOrder::Desc => NullsOrder::First,
+        })
+    }
+
+    /// The same order with `nulls` only when it is not PostgreSQL's
+    /// default for the sort order, so equal orders compare equal.
+    #[must_use]
+    pub fn normalized(&self) -> Self {
+        let default = Self {
+            sort: self.sort,
+            nulls: None,
+        };
+        Self {
+            nulls: self
+                .nulls
+                .filter(|nulls| *nulls != default.effective_nulls()),
+            ..default
+        }
+    }
+
+    /// Whether this is an index column's order without options: ascending,
+    /// NULLs last.
+    #[must_use]
+    pub fn is_default(&self) -> bool {
+        self.normalized() == Self::default()
+    }
+}
+
+/// Where an index column's NULLs sort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NullsOrder {
+    /// Before every other value.
+    First,
+    /// After every other value.
+    Last,
+}
+
 /// Sort order for index fields.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SortOrder {
     /// Ascending order.
     #[default]

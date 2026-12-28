@@ -520,21 +520,9 @@ impl Validator {
     fn validate_model_attribute(&mut self, attr: &Attribute, model: &Model) {
         match attr.name() {
             "index" | "unique" => {
-                // Validate referenced fields exist
-                if let Some(AttributeValue::FieldRefList(fields)) = attr.first_arg() {
-                    for field_name in fields {
-                        if !model.fields.contains_key(field_name.as_str()) {
-                            self.errors.push(SchemaError::invalid_model(
-                                model.name(),
-                                format!(
-                                    "@@{} references non-existent field '{}'",
-                                    attr.name(),
-                                    field_name
-                                ),
-                            ));
-                        }
-                    }
-                }
+                self.validate_index_columns(attr, model.name(), |field| {
+                    model.fields.contains_key(field)
+                });
             }
             "id" => {
                 // Composite primary key
@@ -689,19 +677,69 @@ impl Validator {
                     ),
                 ));
             }
-            if let Some(AttributeValue::FieldRefList(fields)) = attr.first_arg() {
-                for field_name in fields {
-                    if !v.fields.contains_key(field_name.as_str()) {
-                        self.errors.push(SchemaError::invalid_model(
-                            v.name(),
-                            format!(
-                                "@@{} references non-existent field '{}'",
-                                attr.name(),
-                                field_name
-                            ),
-                        ));
-                    }
+            self.validate_index_columns(attr, v.name(), |field| v.fields.contains_key(field));
+        }
+    }
+
+    /// Validate the column list of `@@index`/`@@unique` `attr` of model or
+    /// view `owner`: its fields exist (`has_field`), and an order (`sort:`,
+    /// `nulls:`) is given only to a B-tree index's, the one method that
+    /// keeps its columns sorted.
+    fn validate_index_columns(
+        &mut self,
+        attr: &Attribute,
+        owner: &str,
+        has_field: impl Fn(&str) -> bool,
+    ) {
+        // `createdAt(Desc)` reads as a function call: a column's options
+        // are named. (An expression, `lower(name)`, names no field.)
+        if let Some(AttributeValue::Array(items)) = attr.first_arg() {
+            for item in items {
+                if let AttributeValue::Function(name, _) = item
+                    && has_field(name)
+                {
+                    self.errors.push(SchemaError::invalid_model(
+                        owner,
+                        format!(
+                            "@@{} column '{name}': write its order as `{name}(sort: Desc)`, \
+                             optionally with `nulls: First` or `nulls: Last`",
+                            attr.name()
+                        ),
+                    ));
                 }
+            }
+        }
+        let Some(fields) = attr.first_arg().and_then(AttributeValue::index_fields) else {
+            return;
+        };
+        let method = match attr.get_arg("type") {
+            Some(AttributeValue::Ident(method)) => Some(method.as_str()),
+            Some(AttributeValue::String(method)) => Some(method.as_str()),
+            _ => None,
+        }
+        .filter(|method| !method.eq_ignore_ascii_case("btree"));
+        for field in fields {
+            if !has_field(&field.name) {
+                self.errors.push(SchemaError::invalid_model(
+                    owner,
+                    format!(
+                        "@@{} references non-existent field '{}'",
+                        attr.name(),
+                        field.name
+                    ),
+                ));
+            }
+            if let Some(method) = method
+                && !field.order().is_default()
+            {
+                self.errors.push(SchemaError::invalid_model(
+                    owner,
+                    format!(
+                        "@@{} column `{field}`: only a B-tree index sorts its columns, not \
+                         `type: {method}`",
+                        attr.name()
+                    ),
+                ));
             }
         }
     }
@@ -1091,6 +1129,49 @@ mod tests {
         .unwrap();
 
         assert_eq!(schema.models.len(), 1);
+    }
+
+    /// An index column's order: its field must exist, only a B-tree index
+    /// has one, and `at(Desc)` is not how it is written. An expression,
+    /// which names no field, is not this check's.
+    #[test]
+    fn index_column_orders_are_validated() {
+        let errors = |attr: &str| {
+            let schema = crate::parse_schema(&format!(
+                "model Doc {{\n  id Int @id\n  at DateTime\n  meta Json\n  {attr}\n}}\n"
+            ))
+            .unwrap();
+            match Validator::new().validate(schema) {
+                Ok(_) => String::new(),
+                Err(e) => format!("{e:?}"),
+            }
+        };
+        for valid in [
+            "@@index([id, at(sort: Desc)])",
+            "@@index([at(sort: Desc, nulls: Last)], type: BTree, where: \"id > 1\")",
+            "@@unique([id, at(nulls: First)], map: \"u\")",
+            "@@index([meta(sort: Asc)], type: Gin)",
+            "@@index([lower(name)])",
+        ] {
+            assert_eq!(errors(valid), "", "{valid}");
+        }
+        for (invalid, message) in [
+            (
+                "@@index([id, gone(sort: Desc)])",
+                "@@index references non-existent field 'gone'",
+            ),
+            (
+                "@@index([meta(sort: Desc)], type: Gin)",
+                "only a B-tree index sorts its columns, not `type: Gin`",
+            ),
+            (
+                "@@unique([at(Desc)])",
+                "@@unique column 'at': write its order as `at(sort: Desc)`",
+            ),
+        ] {
+            let found = errors(invalid);
+            assert!(found.contains(message), "{invalid}: {found}");
+        }
     }
 
     /// A materialized view takes `@@index`/`@@unique` on its fields; a

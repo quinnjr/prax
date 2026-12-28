@@ -447,7 +447,23 @@ fn parse_attribute(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Attrib
     let mut args = vec![];
     for item in inner {
         if item.as_rule() == Rule::attribute_args {
-            args = parse_attribute_args(item)?;
+            args = parse_attribute_args(item.clone())?;
+            // Only an index's column list, its first argument, has columns
+            // with options.
+            let columns = usize::from(matches!(name.as_str(), "index" | "unique"));
+            if args.iter().enumerate().any(|(n, arg)| match &arg.value {
+                AttributeValue::IndexFieldList(_) => n >= columns,
+                value => nests_index_fields(value),
+            }) {
+                return Err(error_at(
+                    &item,
+                    format!(
+                        "a column with options, `column(sort: Desc)`, is allowed only in the \
+                         column list of @@index and @@unique, not in `{}`",
+                        name.as_str()
+                    ),
+                ));
+            }
         }
     }
 
@@ -456,6 +472,16 @@ fn parse_attribute(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Attrib
         args,
         Span::new(span.start(), span.end()),
     ))
+}
+
+/// Whether a list or call `value` has an index column list in it.
+fn nests_index_fields(value: &AttributeValue) -> bool {
+    match value {
+        AttributeValue::Array(items) | AttributeValue::Function(_, items) => items
+            .iter()
+            .any(|i| matches!(i, AttributeValue::IndexFieldList(_)) || nests_index_fields(i)),
+        _ => false,
+    }
 }
 
 /// Parse attribute arguments.
@@ -540,6 +566,10 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
                 .collect();
             Ok(AttributeValue::FieldRefList(refs))
         }
+        Rule::index_field_list => {
+            let fields: SchemaResult<Vec<_>> = pair.into_inner().map(parse_index_field).collect();
+            Ok(AttributeValue::IndexFieldList(fields?))
+        }
         Rule::array_literal => {
             let values: Result<Vec<_>, _> = pair.into_inner().map(parse_attribute_value).collect();
             Ok(AttributeValue::Array(values?))
@@ -553,6 +583,65 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
             Ok(AttributeValue::Ident(SmolStr::new(pair.as_str())))
         }
     }
+}
+
+/// Parse a column of an index column list, `createdAt(sort: Desc, nulls:
+/// Last)`. An unknown option or value, or an option given twice, is an
+/// error at it.
+fn parse_index_field(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<IndexField> {
+    let mut inner = pair.into_inner();
+    let mut field = IndexField::asc(inner.next().unwrap().as_str());
+    let mut sorted = false;
+    for option in inner {
+        let error = |message: String| error_at(&option, message);
+        let mut parts = option.clone().into_inner();
+        let name = parts.next().unwrap().as_str();
+        let value = parts.next().unwrap().as_str().trim();
+        let repeated = match name {
+            "sort" => std::mem::replace(&mut sorted, true),
+            "nulls" => field.nulls.is_some(),
+            _ => {
+                return Err(error(format!(
+                    "unknown option `{name}:` of index column `{}` (expected `sort:` or `nulls:`)",
+                    field.name
+                )));
+            }
+        };
+        if repeated {
+            return Err(error(format!(
+                "index column `{}` has `{name}:` twice",
+                field.name
+            )));
+        }
+        match (name, value.to_ascii_lowercase().as_str()) {
+            ("sort", "asc") => field.sort = SortOrder::Asc,
+            ("sort", "desc") => field.sort = SortOrder::Desc,
+            ("nulls", "first") => field.nulls = Some(NullsOrder::First),
+            ("nulls", "last") => field.nulls = Some(NullsOrder::Last),
+            _ => {
+                let expected = if name == "sort" {
+                    "Asc or Desc"
+                } else {
+                    "First or Last"
+                };
+                return Err(error(format!(
+                    "unknown `{name}: {value}` of index column `{}` (expected {expected})",
+                    field.name
+                )));
+            }
+        }
+    }
+    Ok(field)
+}
+
+/// A syntax error at `pair`, whose message names its line as a parse
+/// error's does (see [`syntax_error`]).
+fn error_at(pair: &pest::iterators::Pair<'_, Rule>, message: String) -> SchemaError {
+    let error = pest::error::Error::new_from_span(
+        pest::error::ErrorVariant::CustomError { message },
+        pair.as_span(),
+    );
+    syntax_error(pair.get_input(), &error)
 }
 
 /// Parse a raw SQL definition.
@@ -3203,5 +3292,108 @@ model User {
             err.to_string().contains("version"),
             "error should mention `version`: {err}"
         );
+    }
+
+    fn index_schema(attr: &str) -> String {
+        format!("model Doc {{\n  id     Int @id\n  userId Int\n  at     DateTime\n\n  {attr}\n}}\n")
+    }
+
+    /// `[userId, at(sort: Desc)]`: a column's order, on `@@index` and
+    /// `@@unique`, with the index's own options after it.
+    #[test]
+    fn index_columns_have_an_order() {
+        use crate::ast::{IndexField, NullsOrder, SortOrder};
+        let field = |name: &str, sort, nulls| IndexField {
+            name: name.into(),
+            sort,
+            nulls,
+        };
+        let plain = |name: &str| field(name, SortOrder::Asc, None);
+        for (columns, expected, written) in [
+            (
+                "[userId, at(sort: Desc)]",
+                vec![plain("userId"), field("at", SortOrder::Desc, None)],
+                "[userId, at(sort: Desc)]",
+            ),
+            (
+                "[ at ( sort : desc , nulls : LAST ) , userId ]",
+                vec![
+                    field("at", SortOrder::Desc, Some(NullsOrder::Last)),
+                    plain("userId"),
+                ],
+                "[at(sort: Desc, nulls: Last), userId]",
+            ),
+            (
+                "[userId(nulls: First), at(sort: Asc)]",
+                vec![
+                    field("userId", SortOrder::Asc, Some(NullsOrder::First)),
+                    plain("at"),
+                ],
+                "[userId(nulls: First), at]",
+            ),
+        ] {
+            for attribute in ["index", "unique"] {
+                let source = index_schema(&format!(
+                    "@@{attribute}({columns}, where: \"id > 0\", type: BTree, map: \"i\")"
+                ));
+                let schema = parse_schema(&source).unwrap();
+                let attr = schema.models["Doc"].get_attribute(attribute).unwrap();
+                let value = attr.first_arg().unwrap();
+                assert_eq!(value, &AttributeValue::IndexFieldList(expected.clone()));
+                assert_eq!(value.index_fields(), Some(expected.clone()));
+                assert_eq!(attr.get_arg("map").and_then(|v| v.as_string()), Some("i"));
+                let shown: Vec<String> = expected.iter().map(ToString::to_string).collect();
+                assert_eq!(format!("[{}]", shown.join(", ")), written);
+            }
+        }
+        // Without options the list is what it always was.
+        let schema = parse_schema(&index_schema("@@index([userId, at])")).unwrap();
+        assert!(matches!(
+            schema.models["Doc"].get_attribute("index").unwrap().first_arg(),
+            Some(AttributeValue::FieldRefList(names)) if names.len() == 2
+        ));
+    }
+
+    /// A unique index on sorted columns is a unique key all the same.
+    #[test]
+    fn a_unique_with_an_order_is_a_unique_key() {
+        let schema = parse_schema(&index_schema("@@unique([userId, at(sort: Desc)])")).unwrap();
+        let keys = schema.models["Doc"].unique_key_sets();
+        assert!(keys.iter().any(|k| k.fields == ["userId", "at"]));
+    }
+
+    /// Mistakes in a column's options name the line and what is expected.
+    #[test]
+    fn index_column_option_errors() {
+        for (attr, message) in [
+            (
+                "@@index([at(sort: Down)])",
+                "unknown `sort: Down` of index column `at` (expected Asc or Desc)",
+            ),
+            (
+                "@@index([at(nulls: NotDistinct)])",
+                "unknown `nulls: NotDistinct` of index column `at` (expected First or Last)",
+            ),
+            (
+                "@@index([at(length: 10)])",
+                "unknown option `length:` of index column `at` (expected `sort:` or `nulls:`)",
+            ),
+            (
+                "@@index([at(sort: Asc, sort: Desc)])",
+                "index column `at` has `sort:` twice",
+            ),
+            (
+                "@@id([id, at(sort: Desc)])",
+                "allowed only in the column list of @@index and @@unique, not in `id`",
+            ),
+            (
+                "@@index([at], ops: [at(sort: Desc)])",
+                "allowed only in the column list",
+            ),
+        ] {
+            let error = parse_schema(&index_schema(attr)).unwrap_err().to_string();
+            assert!(error.contains(message), "{attr}: {error}");
+            assert!(error.contains("line 6"), "{attr}: {error}");
+        }
     }
 }

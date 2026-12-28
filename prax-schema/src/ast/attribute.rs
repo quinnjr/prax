@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use super::{Ident, Span};
+use super::{Ident, IndexField, Span};
 
 /// An attribute argument value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,6 +26,9 @@ pub enum AttributeValue {
     FieldRef(SmolStr),
     /// A list of field references (e.g., `[field1, field2]`).
     FieldRefList(Vec<SmolStr>),
+    /// The columns of an `@@index`/`@@unique`, at least one with options
+    /// (e.g., `[userId, createdAt(sort: Desc)]`).
+    IndexFieldList(Vec<IndexField>),
 }
 
 impl AttributeValue {
@@ -92,15 +95,43 @@ impl AttributeValue {
         }
     }
 
+    /// The columns an `@@index`/`@@unique` lists, each with its order:
+    /// those of a `FieldRef`, `FieldRefList` or `IndexFieldList`, or `None`
+    /// for another shape.
+    #[must_use]
+    pub fn index_fields(&self) -> Option<Vec<IndexField>> {
+        match self {
+            Self::FieldRef(name) => Some(vec![IndexField::asc(name.clone())]),
+            Self::FieldRefList(names) => {
+                Some(names.iter().map(|n| IndexField::asc(n.clone())).collect())
+            }
+            Self::IndexFieldList(fields) => Some(fields.clone()),
+            _ => None,
+        }
+    }
+
+    /// `fields` as an `@@index`/`@@unique` lists them: a `FieldRefList`
+    /// when every one is in the default order, else an `IndexFieldList`.
+    #[must_use]
+    pub fn from_index_fields(fields: Vec<IndexField>) -> Self {
+        if fields.iter().all(|f| f.order().is_default()) {
+            Self::FieldRefList(fields.into_iter().map(|f| f.name).collect())
+        } else {
+            Self::IndexFieldList(fields)
+        }
+    }
+
     /// Try to get the value as a plain list of field names.
     ///
-    /// - `FieldRefList` yields all of its names.
+    /// - `FieldRefList` yields all of its names, and `IndexFieldList` its
+    ///   fields' without their options.
     /// - `Array` yields the names of its `Ident` / `FieldRef` items, or `None`
     ///   if any item has another shape.
     /// - Every other shape yields `None`.
     pub fn as_field_names(&self) -> Option<Vec<&str>> {
         match self {
             Self::FieldRefList(v) => Some(v.iter().map(SmolStr::as_str).collect()),
+            Self::IndexFieldList(v) => Some(v.iter().map(|f| f.name.as_str()).collect()),
             Self::Array(items) => items
                 .iter()
                 .map(|i| match i {

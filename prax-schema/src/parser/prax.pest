@@ -163,6 +163,7 @@ dotted_identifier = @{ identifier ~ "." ~ identifier }
 attribute_value = {
     function_call |
     field_ref_list |
+    index_field_list |
     array_literal |
     string_literal |
     number_literal |
@@ -179,6 +180,21 @@ function_call = {
 // Field reference list: [field1, field2]
 field_ref_list = {
     "[" ~ identifier ~ ("," ~ identifier)* ~ "]"
+}
+
+// Index column list with options on at least one column:
+// [userId, createdAt(sort: Desc, nulls: Last)]
+// (a list of plain names is a field_ref_list, tried first)
+index_field_list = {
+    "[" ~ index_field ~ ("," ~ index_field)* ~ "]"
+}
+
+index_field = {
+    identifier ~ ("(" ~ index_field_option ~ ("," ~ index_field_option)* ~ ")")?
+}
+
+index_field_option = {
+    identifier ~ ":" ~ attribute_value
 }
 
 // Array literal: [value1, value2]
