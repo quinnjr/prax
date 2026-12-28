@@ -2461,8 +2461,12 @@ END
             .iter()
             .zip(opclasses)
             .zip(index.column_orders())
-            .map(|((c, opclass), order)| {
-                let mut key = format!("\"{c}\"");
+            .enumerate()
+            .map(|(i, ((c, opclass), order))| {
+                let mut key = match index.expression(i) {
+                    Some(_) => format!("({c})"),
+                    None => format!("\"{c}\""),
+                };
                 if let Some(opclass) = opclass {
                     key.push(' ');
                     key.push_str(&opclass);

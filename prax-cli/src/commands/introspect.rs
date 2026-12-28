@@ -1007,6 +1007,7 @@ pub mod postgres {
                 let is_key: bool = idx_row.try_get(13).unwrap_or(true);
                 let sort_option: i32 = idx_row.try_get(14).unwrap_or(0);
                 let collation: Option<String> = idx_row.try_get(15).ok().flatten();
+                let expression: Option<String> = idx_row.try_get(16).ok().flatten();
 
                 let idx = idx_map
                     .entry(idx_name.clone())
@@ -1028,15 +1029,18 @@ pub mod postgres {
                         include: Vec::new(),
                     });
 
-                let Some(col_name) = col_name else {
+                // A system column's key is neither.
+                if col_name.is_none() && expression.is_none() {
                     continue;
-                };
+                }
+                let col_name = col_name.unwrap_or_default();
                 if !is_key {
                     idx.include.push(col_name);
                     continue;
                 }
                 idx.columns.push(IndexColumn {
                     name: col_name,
+                    expression,
                     order: if sort_option & 1 != 0 {
                         SortOrder::Desc
                     } else {
@@ -1287,10 +1291,11 @@ pub mod postgres {
             // parameters; whether a UNIQUE constraint owns the index;
             // `NULLS NOT DISTINCT` (PostgreSQL 15+: read through `to_jsonb`
             // so older servers report false); whether a key is an
-            // expression (an index of expressions only has one row, with no
-            // column); whether each column is a key or an INCLUDE one;
+            // expression, and each that is (no column then); whether each
+            // column is a key or an INCLUDE one;
             // its sort options (`indoption`: 1 DESC, 2 NULLS FIRST); and
-            // the collation it uses when that is not the column's own. A
+            // the collation it uses when that is not the column's own (for an
+            // expression, the default: 100). A
             // partition's index attached to its table's (`relispartition`)
             // is part of that one.
             let idx_sql = "SELECT \
@@ -1310,24 +1315,24 @@ pub mod postgres {
                         WHERE co.conindid = ix.indexrelid AND co.conrelid = ix.indrelid \
                           AND co.contype = 'u') as is_constraint, \
                     ix.indexprs IS NOT NULL as has_expressions, \
-                    COALESCE(array_position(ix.indkey, a.attnum) < ix.indnkeyatts, true) \
-                        as is_key, \
-                    COALESCE(ix.indoption[array_position(ix.indkey, a.attnum)], 0)::int4 \
-                        as sort_option, \
+                    k.pos < ix.indnkeyatts as is_key, \
+                    COALESCE(ix.indoption[k.pos], 0)::int4 as sort_option, \
                     (SELECT coll.collname::text FROM pg_collation coll \
-                        WHERE coll.oid = ix.indcollation[array_position(ix.indkey, a.attnum)] \
-                          AND coll.oid <> a.attcollation) as collation \
+                        WHERE coll.oid = ix.indcollation[k.pos] \
+                          AND coll.oid <> COALESCE(a.attcollation, 100)) as collation, \
+                    CASE WHEN ix.indkey[k.pos] = 0 \
+                        THEN pg_get_indexdef(ix.indexrelid, k.pos + 1, false) END as expression \
                  FROM pg_index ix \
                  JOIN pg_class t ON t.oid = ix.indrelid \
                  JOIN pg_class i ON i.oid = ix.indexrelid \
                  JOIN pg_namespace n ON n.oid = t.relnamespace \
                  JOIN pg_am am ON i.relam = am.oid \
+                 CROSS JOIN LATERAL generate_series(0, ix.indnatts - 1) AS k(pos) \
                  LEFT JOIN pg_attribute a \
-                    ON a.attrelid = t.oid AND a.attnum > 0 AND a.attnum = ANY(ix.indkey) \
-                 LEFT JOIN pg_opclass oc \
-                    ON oc.oid = ix.indclass[array_position(ix.indkey, a.attnum)] \
+                    ON a.attrelid = t.oid AND a.attnum > 0 AND a.attnum = ix.indkey[k.pos] \
+                 LEFT JOIN pg_opclass oc ON oc.oid = ix.indclass[k.pos] \
                  WHERE n.nspname = $1 AND NOT i.relispartition \
-                 ORDER BY t.relname, i.relname, array_position(ix.indkey, a.attnum)";
+                 ORDER BY t.relname, i.relname, k.pos";
             let idx_rows = client
                 .query(idx_sql, &[&schema_name])
                 .await

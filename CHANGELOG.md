@@ -48,8 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spelled-out default does not). Until now such an index was left alone
   with a warning, and pulled as a comment. A `@@unique` with an order is a
   unique index, not a constraint. MySQL, SQLite and SQL Server support
-  `sort: Desc` (not `nulls:`); DuckDB refuses both. Indexes on
-  expressions still cannot be declared.
+  `sort: Desc` (not `nulls:`); DuckDB refuses both.
 - **schema/migrate/cli**: CHECK constraints, on PostgreSQL:
   `@@check(iff(state = Merged, mergedAt is not null), map: "merged")`. The
   condition is an expression on the model's fields, checked against their
@@ -64,6 +63,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **schema/migrate/cli**: an index's `where:` can be such an expression too
   (`where: state in [Draft, Open]`), and `db pull` writes one where it can.
   SQL in a string still works, and the two are compared by meaning.
+- **schema/migrate/cli**: a key of `@@index` and `@@unique` can be an
+  expression, on PostgreSQL: `@@unique([lower(email)])`,
+  `@@index([coalesce(sentAt, failedAt)])`, or `@@unique([true])` for a table
+  of at most one row. It is written as in `@@check`, without `now()`, takes
+  no `sort:` or `nulls:`, and mixes with fields, `where:`, `ops:` and `map:`.
+  `migrate dev` and `migrate diff` create, compare and drop such an index,
+  and `db pull` writes it. Such a `@@unique` is a unique index, not a
+  constraint, and is no key a relation can reference.
 
 ### Changed
 
@@ -96,6 +103,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   public fields `IndexField::nulls`, `IndexDiff::orders` and
   `prax_migrate::IndexInfo::orders`: code that matches or builds these
   exhaustively needs updating.
+- **migrate/cli**: an index on an expression that a schema can now declare,
+  and yours does not, is dropped by the next `migrate dev`, which left it
+  alone until now. `migrate dev` and `migrate diff` warn about each, with the
+  `@@index` or `@@unique` line that keeps it.
+- **schema/migrate**: new variant `ast::AttributeValue::IndexKeyList`, and new
+  fields `IndexDiff::expressions`, `prax_migrate::IndexInfo::expressions` and
+  `prax_query`'s `IndexColumn::expression`: code that matches the values
+  exhaustively, or builds these by hand, needs updating.
 - **migrate/cli**: a CHECK constraint that the schema does not declare, and
   could, is now **dropped** by `migrate dev`: until 0.18.1 migrations ignored
   them all. Before the first `migrate dev`, declare them, or run `db pull`,

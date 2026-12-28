@@ -11086,6 +11086,208 @@ model Task {
         p.teardown().await;
     }
 
+    async fn index_list(p: &Project) -> Vec<String> {
+        let rows = p
+            .client()
+            .await
+            .query(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname = $1
+                 AND indexname NOT LIKE '%_pkey' AND tablename <> '_prax_migrations'
+                 ORDER BY indexname",
+                &[&p.schema],
+            )
+            .await
+            .unwrap();
+        rows.iter()
+            .map(|r| r.get::<_, String>(0).replace(&format!("{}.", p.schema), ""))
+            .collect()
+    }
+
+    const KEYED: &str = "enum Mood {\n  Good\n  Bad\n}\n\nmodel User {\n  id Int @id\n  \
+        email String\n  code String @db.VarChar(20)\n  sentAt DateTime? @map(\"sent_at\")\n  \
+        failedAt DateTime? @map(\"failed_at\")\n  mood Mood?\n  INDEXES\n  @@map(\"users\")\n}\n";
+
+    /// Keys that are expressions are created, read back as the same, pulled
+    /// and changed.
+    #[tokio::test]
+    async fn an_index_on_an_expression_is_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let indexes = "@@unique([lower(email)], map: \"a\")
+            @@unique([true], map: \"b\")
+            @@index([coalesce(sentAt, failedAt)], where: sentAt is not null or failedAt is not null, map: \"c\")
+            @@index([id(sort: Desc), lower(code)], map: \"d\")
+            @@index([coalesce(mood, Bad)], map: \"e\")
+            @@index([sentAt is null, id + 1], map: \"f\")
+            @@index([lower(email)], ops: text_pattern_ops, map: \"g\")
+            @@index([lower(email), code])";
+        dev(&p, &KEYED.replace("INDEXES", indexes));
+        assert_eq!(
+            index_list(&p).await,
+            [
+                "CREATE UNIQUE INDEX a ON users USING btree (lower(email))",
+                "CREATE UNIQUE INDEX b ON users USING btree ((true))",
+                "CREATE INDEX c ON users USING btree (COALESCE(sent_at, failed_at)) \
+                 WHERE ((sent_at IS NOT NULL) OR (failed_at IS NOT NULL))",
+                "CREATE INDEX d ON users USING btree (id DESC, lower((code)::text))",
+                "CREATE INDEX e ON users USING btree (COALESCE(mood, 'Bad'::\"Mood\"))",
+                "CREATE INDEX f ON users USING btree (((sent_at IS NULL)), ((id + 1)))",
+                "CREATE INDEX g ON users USING btree (lower(email) text_pattern_ops)",
+                "CREATE INDEX idx_users_lower_email_code ON users USING btree (lower(email), code)",
+            ]
+        );
+        dev_no_op(&p);
+
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        for key in [
+            "@@unique([lower(email)], map: \"a\")",
+            "@@unique([true], map: \"b\")",
+            "[coalesce(sentAt, failedAt)]",
+            "[id(sort: Desc), lower(code)]",
+            "[coalesce(mood, Bad)]",
+            "[sentAt is null, id + 1]",
+        ] {
+            assert!(pulled.contains(key), "{key}:\n{pulled}");
+        }
+        p.schema_file(&pulled);
+        dev_no_op(&p);
+
+        // Another expression under the name, and one no longer declared.
+        let changed = indexes
+            .replace("lower(email)], map: \"a\"", "lower(code)], map: \"a\"")
+            .replace("@@unique([true], map: \"b\")", "");
+        p.schema_file(&KEYED.replace("INDEXES", &changed));
+        p.prax(&["migrate", "dev", "--name", "changed"])
+            .assert()
+            .success()
+            .stdout(
+                predicate::str::contains("@@unique([true], map: \\\"b\\\")")
+                    .or(predicate::str::contains("@@unique([true], map: \"b\")")),
+            );
+        let defs = index_list(&p).await;
+        assert_eq!(
+            defs[0],
+            "CREATE UNIQUE INDEX a ON users USING btree (lower((code)::text))"
+        );
+        assert!(!defs.iter().any(|d| d.contains("INDEX b ")), "{defs:?}");
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        let defs = index_list(&p).await;
+        assert_eq!(
+            defs[0],
+            "CREATE UNIQUE INDEX a ON users USING btree (lower(email))"
+        );
+        assert_eq!(
+            defs[1],
+            "CREATE UNIQUE INDEX b ON users USING btree ((true))"
+        );
+        p.teardown().await;
+    }
+
+    /// A migration that changes a type, drops a column or renames an enum's
+    /// value leaves the indexes on it as the schema has them.
+    #[tokio::test]
+    async fn an_expression_index_follows_its_columns() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let indexes = "@@index([lower(code)], map: \"a\")
+            @@index([coalesce(mood, Bad)], map: \"b\")
+            @@index([coalesce(sentAt, failedAt)], map: \"c\")";
+        let schema = KEYED.replace("INDEXES", indexes);
+        dev(&p, &schema);
+        let next = schema
+            .replace("@db.VarChar(20)", "")
+            .replace("  Bad\n}", "  Bad @map(\"bad_v\")\n}")
+            .replace("  failedAt DateTime? @map(\"failed_at\")\n", "")
+            .replace(
+                "            @@index([coalesce(sentAt, failedAt)], map: \"c\")",
+                "",
+            );
+        p.schema_file(&next);
+        p.prax(&["migrate", "dev", "--name", "next", "--allow-destructive"])
+            .assert()
+            .success();
+        assert_eq!(
+            index_list(&p).await,
+            [
+                "CREATE INDEX a ON users USING btree (lower(code))",
+                "CREATE INDEX b ON users USING btree (COALESCE(mood, 'bad_v'::\"Mood\"))",
+            ]
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// One no schema can declare is left alone, whatever its other keys, and
+    /// a foreign key does not take a unique expression index for a key.
+    #[tokio::test]
+    async fn an_index_with_an_undeclarable_expression_is_left_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(&p, &KEYED.replace("INDEXES", ""));
+        sql(
+            &p,
+            "CREATE INDEX a ON users (id, upper(email));
+             CREATE INDEX b ON users (lower(email) DESC);
+             CREATE INDEX c ON users (lower(email) COLLATE \"C\");
+             CREATE INDEX d ON users (lower(email)) INCLUDE (id);
+             CREATE INDEX e ON users (id, id, (lower(email) || 'x'))",
+        )
+        .await;
+        let before = index_list(&p).await;
+        dev_no_op(&p);
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        for name in ["a", "b", "c", "d", "e"] {
+            assert!(
+                pulled.contains(&format!("// index \"{name}\"")),
+                "{name}:\n{pulled}"
+            );
+        }
+        p.schema_file(&pulled);
+        dev_no_op(&p);
+        assert_eq!(index_list(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// A materialized view's too.
+    #[tokio::test]
+    async fn a_materialized_view_has_expression_indexes() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let view = "\nview V {\n  id Int @unique\n  email String\n  @@materialized\n  \
+            @@sql(\"SELECT id, email FROM users\")\n  @@index([lower(email)], map: \"v\")\n}\n";
+        dev(&p, &(KEYED.replace("INDEXES", "") + view));
+        let defs = index_list(&p).await;
+        assert!(
+            defs.contains(&"CREATE INDEX v ON \"V\" USING btree (lower(email))".to_string()),
+            "{defs:?}"
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// The next migration leaves a constraint `db pull` left out alone.
     #[tokio::test]
     async fn a_check_the_schemas_names_cannot_say_is_left_alone() {
@@ -11988,8 +12190,8 @@ model Task {
             .await
             .batch_execute(&format!(
                 "SET search_path = \"{s}\"; \
-                 CREATE INDEX doc_expr ON \"Doc\" (\"tenantId\", lower(name)); \
-                 CREATE INDEX doc_lower ON \"Doc\" (lower(name)); \
+                 CREATE INDEX doc_expr ON \"Doc\" (\"tenantId\", upper(name)); \
+                 CREATE INDEX doc_lower ON \"Doc\" (upper(name)); \
                  CREATE INDEX doc_include ON \"Doc\" (\"tenantId\") INCLUDE (extra); \
                  CREATE UNIQUE INDEX doc_desc_include ON \"Doc\" (\"tenantId\" DESC, name) \
                  INCLUDE (extra); \
@@ -12484,7 +12686,7 @@ model Task {
                  );
                  CREATE UNIQUE INDEX users_email_live ON users (email) WHERE email <> '';
                  CREATE INDEX users_by_role ON users (role);
-                 CREATE INDEX users_lower_email ON users (lower(email));
+                 CREATE INDEX users_lower_email ON users (upper(email));
                  CREATE INDEX users_embedding_hnsw ON users
                      USING hnsw (embedding vector_cosine_ops);
                  CREATE TABLE transfers (

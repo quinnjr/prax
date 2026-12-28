@@ -48,6 +48,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use prax_schema::Schema;
+use prax_schema::ast::IndexKey;
+
 use crate::checks::{Unread, declared_checks};
 use crate::error::{MigrateResult, MigrationError};
 use crate::expr::normalized;
@@ -1021,6 +1024,19 @@ struct IndexSignature {
     orders: Vec<prax_schema::ast::IndexOrder>,
 }
 
+/// A key of an index as drift compares it.
+fn signature_key(key: &IndexKey, model: &prax_schema::Model, schema: &Schema) -> String {
+    match key {
+        IndexKey::Field(field) => crate::diff::index_column_name(model, &field.name),
+        IndexKey::Expr(expr) => {
+            match crate::diff::index_expression(expr, model, schema, &Default::default()) {
+                Ok((sql, _)) => format!("({sql})"),
+                Err(_) => format!("({expr})"),
+            }
+        }
+    }
+}
+
 /// Extract normalized index signatures from a model's `@@index`/`@@unique`
 /// attributes, in declaration order.
 ///
@@ -1028,7 +1044,7 @@ struct IndexSignature {
 /// attribute via [`crate::diff::index_column_name`] — the same mapping the
 /// differ's `extract_index_diffs` uses — so a `@map`-renamed indexed field
 /// yields the same fallback index name on both paths.
-fn model_index_signatures(model: &prax_schema::Model) -> Vec<IndexSignature> {
+fn model_index_signatures(model: &prax_schema::Model, schema: &Schema) -> Vec<IndexSignature> {
     model
         .attributes
         .iter()
@@ -1042,11 +1058,11 @@ fn model_index_signatures(model: &prax_schema::Model) -> Vec<IndexSignature> {
             )
         })
         .filter_map(|attr| {
-            let fields = attr.first_arg()?.index_fields()?;
+            let keys = attr.first_arg()?.index_keys()?;
 
-            let columns: Vec<String> = fields
+            let columns: Vec<String> = keys
                 .iter()
-                .map(|f| crate::diff::index_column_name(model, &f.name))
+                .map(|key| signature_key(key, model, schema))
                 .collect();
 
             let custom_name = attr
@@ -1057,14 +1073,21 @@ fn model_index_signatures(model: &prax_schema::Model) -> Vec<IndexSignature> {
             let unique = attr.is("unique");
             let name = custom_name.map(|s| s.to_string()).unwrap_or_else(|| {
                 let prefix = if unique { "uq" } else { "idx" };
-                format!("{}_{}_{}", prefix, model.table_name(), columns.join("_"))
+                let keys = crate::diff::index_key_names(model, &keys);
+                format!("{}_{}_{}", prefix, model.table_name(), keys)
             });
 
             Some(IndexSignature {
                 name,
                 unique,
                 fields: columns,
-                orders: fields.iter().map(|f| f.order().normalized()).collect(),
+                orders: keys
+                    .iter()
+                    .map(|key| match key {
+                        IndexKey::Field(field) => field.order().normalized(),
+                        IndexKey::Expr(_) => prax_schema::ast::IndexOrder::default(),
+                    })
+                    .collect(),
             })
         })
         // Declaration order, each signature once.
@@ -1243,8 +1266,8 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
             }
 
             // Compare model-level @@index / @@unique attributes
-            let desired_indexes = model_index_signatures(desired_model);
-            let actual_indexes = model_index_signatures(actual_model);
+            let desired_indexes = model_index_signatures(desired_model, desired);
+            let actual_indexes = model_index_signatures(actual_model, actual);
 
             for sig in desired_indexes
                 .iter()
@@ -1795,7 +1818,7 @@ mod tests {
         .expect("schema should parse");
 
         let model = schema.models.get("User").expect("User model");
-        let sigs = model_index_signatures(model);
+        let sigs = model_index_signatures(model, &schema);
 
         assert_eq!(sigs.len(), 1);
         let sig = sigs.first().unwrap();

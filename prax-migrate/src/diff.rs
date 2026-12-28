@@ -4,13 +4,14 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use prax_schema::Schema;
 use prax_schema::ast::{
-    Field, FieldType, GeneratedAttribute, IndexOrder, IndexType, Model, VectorOps, View,
+    Field, FieldType, GeneratedAttribute, IndexKey, IndexOrder, IndexType, Model, VectorOps, View,
 };
+use prax_schema::expr::SqlExpr;
 
 use crate::canonical::{CanonicalForms, CanonicalKind, CanonicalRequest, TableChange};
 use crate::checks::{
-    CheckDiff, CheckRename, RenamedValues, Unread, compared, declared_checks, pair_checks,
-    uses_column, with_renamed_values,
+    CheckDiff, CheckRename, RenamedValues, Unread, columns_of, compared, declared_checks,
+    key_declaration, pair_checks, uses_column, with_renamed_values,
 };
 use crate::dialect::SqlBackend;
 use crate::error::{MigrateResult, MigrationError};
@@ -741,6 +742,9 @@ pub struct IndexDiff {
     /// `predicate`, read, to be compared by meaning: set by the differ when
     /// it reads it.
     pub condition: Option<IndexCondition>,
+    /// The keys that are expressions, one per column: `None` for one that is
+    /// a column. Empty when all are. `columns` then has the key's SQL.
+    pub expressions: Vec<Option<IndexExpression>>,
     /// `NULLS NOT DISTINCT` (`nulls: NotDistinct`, unique indexes only).
     pub nulls_not_distinct: bool,
     /// Whether the index is a UNIQUE constraint's (a field-level `@unique`,
@@ -758,6 +762,18 @@ pub struct IndexDiff {
     /// `unmanaged: true`, with no columns. It is never compared, dropped or
     /// recreated, and a schema index of the same name is taken to be it.
     pub unmanaged: bool,
+}
+
+/// A key of an index that is an expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexExpression {
+    /// The expression.
+    pub expr: SqlExpr,
+    /// It, as the differ compares it.
+    compared: SqlExpr,
+    /// Whether it uses a column whose type the migration changes: the
+    /// index, made for the old type, is recreated.
+    retyped: bool,
 }
 
 /// An index's predicate as the differ compares it.
@@ -792,6 +808,7 @@ impl IndexDiff {
             default_opclasses: Vec::new(),
             predicate: None,
             condition: None,
+            expressions: Vec::new(),
             nulls_not_distinct: false,
             constraint: false,
             explicit_name: false,
@@ -823,6 +840,38 @@ impl IndexDiff {
         (0..self.columns.len())
             .map(|i| self.orders.get(i).copied().unwrap_or_default().normalized())
             .collect()
+    }
+
+    /// The expression of key `i`, when it is one.
+    pub(crate) fn expression(&self, i: usize) -> Option<&IndexExpression> {
+        self.expressions.get(i)?.as_ref()
+    }
+
+    /// Whether a key is an expression.
+    pub(crate) fn has_expressions(&self) -> bool {
+        self.expressions.iter().any(Option::is_some)
+    }
+
+    /// The columns the keys are or use.
+    fn key_columns(&self) -> Vec<String> {
+        let mut columns = Vec::new();
+        for (i, column) in self.columns.iter().enumerate() {
+            match self.expression(i) {
+                Some(key) => columns_of(&key.expr, &mut columns),
+                None => columns.push(column.clone()),
+            }
+        }
+        columns
+    }
+
+    /// Whether the two have the same keys, apart from their options.
+    fn has_keys_of(&self, other: &Self) -> bool {
+        self.columns.len() == other.columns.len()
+            && (0..self.columns.len()).all(|i| match (self.expression(i), other.expression(i)) {
+                (Some(a), Some(b)) => a.compared == b.compared,
+                (None, None) => self.columns[i] == other.columns[i],
+                _ => false,
+            })
     }
 
     /// Whether a column sorts other than ascending with NULLs last.
@@ -872,11 +921,12 @@ impl IndexDiff {
     }
 
     /// Whether the index has an option beyond its columns and uniqueness:
-    /// a method other than B-tree, an operator class, a column sorted
-    /// other than ascending with NULLs last, a predicate, `NULLS NOT
+    /// a key that is an expression, a method other than B-tree, an operator
+    /// class, a column sorted other than ascending with NULLs last, a predicate, `NULLS NOT
     /// DISTINCT` or a storage parameter.
     pub fn has_options(&self) -> bool {
-        !matches!(self.index_type, None | Some(IndexType::BTree))
+        self.has_expressions()
+            || !matches!(self.index_type, None | Some(IndexType::BTree))
             || self.column_opclasses().iter().any(Option::is_some)
             || self.has_order()
             || self.predicate.is_some()
@@ -1284,6 +1334,7 @@ fn render_attribute_value(value: &prax_schema::ast::AttributeValue) -> String {
         AttributeValue::IndexFieldList(items) => {
             list(items.iter().map(|i| i.to_string()).collect())
         }
+        AttributeValue::IndexKeyList(items) => list(items.iter().map(|i| i.to_string()).collect()),
     }
 }
 
@@ -1304,12 +1355,7 @@ fn render_model_attribute(attr: &prax_schema::ast::Attribute) -> String {
 /// (or `name:`), else `idx_`/`uq_`, the table and the columns; `None` when
 /// it lists no columns.
 fn model_index_name(model: &Model, attr: &prax_schema::ast::Attribute) -> Option<String> {
-    let columns: Vec<String> = attr
-        .first_arg()?
-        .index_fields()?
-        .iter()
-        .map(|f| f.name.to_string())
-        .collect();
+    let keys = attr.first_arg()?.index_keys()?;
     let custom = attr
         .get_arg("map")
         .or_else(|| attr.get_arg("name"))
@@ -1318,13 +1364,32 @@ fn model_index_name(model: &Model, attr: &prax_schema::ast::Attribute) -> Option
         Some(name) => name.to_string(),
         None => {
             let prefix = if attr.name() == "unique" { "uq" } else { "idx" };
-            let column_names: Vec<String> = columns
-                .iter()
-                .map(|field| index_column_name(model, field))
-                .collect();
-            format!("{prefix}_{}_{}", model.table_name(), column_names.join("_"))
+            format!(
+                "{prefix}_{}_{}",
+                model.table_name(),
+                index_key_names(model, &keys)
+            )
         }
     })
+}
+
+/// The keys of an index as its derived name has them: columns, and the
+/// words of expressions (`lower(email)` is `lower_email`).
+pub(crate) fn index_key_names(model: &Model, keys: &[IndexKey]) -> String {
+    let name = |key: &IndexKey| match key {
+        IndexKey::Field(field) => index_column_name(model, &field.name),
+        IndexKey::Expr(expr) => {
+            let mut expr = expr.clone();
+            expr.rename(&|field| Some(index_column_name(model, field)));
+            let text = expr.to_string();
+            let words = text.split(|c: char| !(c.is_alphanumeric() || c == '_'));
+            words
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+                .join("_")
+        }
+    };
+    keys.iter().map(name).collect::<Vec<_>>().join("_")
 }
 
 /// PostgreSQL's longest identifier, in bytes (`NAMEDATALEN - 1`).
@@ -1580,7 +1645,12 @@ fn index_checks(schema: &Schema, rules: NameRules, sequences: bool) -> Vec<Strin
             }
             // A `@@unique` with no method, operator class or predicate is
             // a UNIQUE constraint.
+            let expressions = matches!(
+                attr.first_arg(),
+                Some(prax_schema::ast::AttributeValue::IndexKeyList(_))
+            );
             let constraint = attr.is("unique")
+                && !expressions
                 && ["where", "type", "ops", "m", "ef_construction", "lists"]
                     .iter()
                     .all(|a| attr.get_arg(a).is_none());
@@ -3911,8 +3981,8 @@ fn extract_renamed_index_diffs(
 
         // Extract column list from first positional arg
         let columns = if let Some(first_arg) = attr.first_arg() {
-            match (first_arg.index_fields(), first_arg) {
-                (Some(fields), _) => fields,
+            match (first_arg.index_keys(), first_arg) {
+                (Some(keys), _) => keys,
                 // `[]`, as an unmanaged index is written.
                 (None, prax_schema::ast::AttributeValue::Array(items))
                     if items.is_empty()
@@ -3937,10 +4007,29 @@ fn extract_renamed_index_diffs(
         };
 
         // Map field names to column names (respecting @map)
-        let column_names: Vec<String> = columns
-            .iter()
-            .map(|field| index_column_name(model, &field.name))
-            .collect();
+        let mut column_names = Vec::new();
+        let mut orders = Vec::new();
+        let mut expressions = Vec::new();
+        for key in &columns {
+            let (column, order, expression) = match key {
+                IndexKey::Field(field) => {
+                    (index_column_name(model, &field.name), field.order(), None)
+                }
+                IndexKey::Expr(expr) => {
+                    let (sql, expression) = index_expression(expr, model, schema, renamed)
+                        .map_err(|problem| {
+                            MigrationError::InvalidMigration(format!(
+                                "@@{attr_name} key `{expr}` on model {}: {problem}",
+                                model.name()
+                            ))
+                        })?;
+                    (sql, IndexOrder::default(), Some(expression))
+                }
+            };
+            column_names.push(column);
+            orders.push(order);
+            expressions.push(expression);
+        }
 
         // Look for custom index name via `map` or `name` named arg
         let custom_name = attr
@@ -3954,15 +4043,18 @@ fn extract_renamed_index_diffs(
                 "{}_{}_{}",
                 prefix,
                 model.table_name(),
-                column_names.join("_")
+                index_key_names(model, &columns)
             )
         });
 
         let mut index = IndexDiff::new(index_name, model.table_name(), column_names);
         index.unique = attr_name == "unique";
         index.explicit_name = custom_name.is_some();
-        if columns.iter().any(|f| f.order() != IndexOrder::default()) {
-            index.orders = columns.iter().map(|f| f.order()).collect();
+        if orders.iter().any(|order| *order != IndexOrder::default()) {
+            index.orders = orders;
+        }
+        if expressions.iter().any(Option::is_some) {
+            index.expressions = expressions;
         }
         read_index_options(attr, &mut index)
             .and_then(|()| {
@@ -4008,6 +4100,26 @@ fn extract_renamed_index_diffs(
     }
 
     Ok(indexes)
+}
+
+/// Key `expr` of an index on `model` (of `schema`): its SQL, and what it is
+/// compared as, once the values of enums are `renamed`.
+pub(crate) fn index_expression(
+    expr: &prax_schema::expr::SchemaExpr,
+    model: &Model,
+    schema: &Schema,
+    renamed: &RenamedValues,
+) -> Result<(String, IndexExpression), String> {
+    let expr = expr.resolve_key(&model.fields, schema)?;
+    let expr = with_renamed_values(&expr, model, schema, renamed);
+    let sql = SqlBackend::Postgres.render_condition(&expr)?;
+    let compared = compared(&expr, model, schema).unwrap_or_else(|| normalized(&expr));
+    let expression = IndexExpression {
+        expr,
+        compared,
+        retyped: false,
+    };
+    Ok((sql, expression))
 }
 
 /// Read the options of an `@@index`/`@@unique` attribute into `index`:
@@ -4323,11 +4435,10 @@ fn check_index_support(backend: SqlBackend, model: &str, index: &IndexDiff) -> M
     }
 }
 
-/// A warning for each sort-ordered index `diff` drops because `target` (the
+/// A warning for each index with a sort order or an expression `diff` drops because `target` (the
 /// schema) does not declare it, or creates again without its order because
 /// `target` declares it without one, with the attribute that keeps it.
-/// Before sort orders could be declared, migrations left these indexes
-/// alone.
+/// Before they could be declared, migrations left these indexes alone.
 #[must_use]
 pub fn lost_index_order_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -4350,23 +4461,24 @@ pub fn lost_index_order_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<Stri
                     "is created again without its sort order: the schema declares it without one",
                 )
             });
-        for (index, what) in dropped.chain(reordered).filter(|(i, _)| i.has_order()) {
+        let was_left_alone = |i: &IndexDiff| i.has_order() || i.has_expressions();
+        let reordered = reordered.filter(|(i, _)| i.has_order());
+        for (index, what) in dropped.filter(|(i, _)| was_left_alone(i)).chain(reordered) {
             let mut warning = format!(
                 "index \"{}\" on \"{}\" {what}",
                 index.name, index.table_name
             );
             // Without one of its columns the schema cannot declare it.
-            let declarable = index.columns.iter().all(|column| {
+            let declarable = index.key_columns().iter().all(|column| {
                 model.is_none_or(|m| {
                     m.fields
                         .values()
                         .any(|f| !f.is_relation() && field_column_name(f) == column)
                 })
             });
-            if declarable {
+            if declarable && let Some(declaration) = index_declaration(index, model, target) {
                 warning.push_str(&format!(
-                    ". To keep it, declare `{}` on model {}",
-                    index_declaration(index, model),
+                    ". To keep it, declare `{declaration}` on model {}",
                     alter.name
                 ));
             }
@@ -4378,8 +4490,9 @@ pub fn lost_index_order_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<Stri
 
 /// Index `index` of the database as `model` (its table's, when the schema
 /// has one) declares it: `@@index([userId, createdAt(sort: Desc)], map:
-/// "...")`. Only the options a sort-ordered index can have.
-fn index_declaration(index: &IndexDiff, model: Option<&Model>) -> String {
+/// "...")`. Only the options such an index can have. `None` when a key is an
+/// expression `model` (of `schema`) cannot declare.
+fn index_declaration(index: &IndexDiff, model: Option<&Model>, schema: &Schema) -> Option<String> {
     use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Ident, IndexField, Span};
 
     let span = Span::new(0, 0);
@@ -4393,14 +4506,21 @@ fn index_declaration(index: &IndexDiff, model: Option<&Model>) -> String {
             })
             .map_or_else(|| column.clone(), |f| f.name().to_string())
     };
-    let fields = index
+    let keys = index
         .columns
         .iter()
         .zip(index.column_orders())
-        .map(|(column, order)| IndexField::with_order(field_of(column), order))
-        .collect();
+        .enumerate()
+        .map(|(i, (column, order))| match index.expression(i) {
+            Some(key) => key_declaration(&key.expr, model?, schema).map(IndexKey::Expr),
+            None => Some(IndexKey::Field(IndexField::with_order(
+                field_of(column),
+                order,
+            ))),
+        })
+        .collect::<Option<_>>()?;
     let mut args = vec![AttributeArg::positional(
-        AttributeValue::from_index_fields(fields),
+        AttributeValue::from_index_keys(keys),
         span,
     )];
     match index.opclasses.as_slice() {
@@ -4419,7 +4539,8 @@ fn index_declaration(index: &IndexDiff, model: Option<&Model>) -> String {
     }
     args.push(named("map", AttributeValue::String(index.name.clone())));
     let name = if index.unique { "unique" } else { "index" };
-    render_model_attribute(&Attribute::new(Ident::new(name, span), args, span))
+    let attribute = Attribute::new(Ident::new(name, span), args, span);
+    Some(render_model_attribute(&attribute))
 }
 
 /// Whether `index` is a SQLite UNIQUE constraint's, read from the database:
@@ -4491,7 +4612,7 @@ pub fn check_sqlite_column_drops(diff: &SchemaDiff) -> MigrateResult<()> {
 /// The first column of `index` (on `model`'s table) whose type prax cannot
 /// manage, with that type.
 fn unmanaged_index_column(model: &Model, index: &IndexDiff) -> Option<(String, String)> {
-    index.columns.iter().find_map(|column| {
+    index.key_columns().iter().find_map(|column| {
         let field = model
             .fields
             .values()
@@ -4573,7 +4694,8 @@ fn index_matches(source: &IndexDiff, target: &IndexDiff, canonical: &CanonicalFo
         _ => false,
     };
     source.table_name == target.table_name
-        && source.columns == target.columns
+        && source.has_keys_of(target)
+        && !source.expressions.iter().flatten().any(|key| key.retyped)
         && source.column_orders() == target.column_orders()
         && source.unique == target.unique
         && method(source) == method(target)
@@ -4716,7 +4838,7 @@ fn pair_indexes(
     let mut changes: Vec<IndexChange> = take(&mut sources, &mut targets, |s, t| s.name == t.name)
         .into_iter()
         .chain(take(&mut sources, &mut targets, |s, t| {
-            s.unique == t.unique && s.columns == t.columns
+            s.unique == t.unique && s.has_keys_of(t)
         }))
         .map(|(old, new)| IndexChange {
             old: old.clone(),
@@ -4942,6 +5064,7 @@ fn render_default_sql_ansi(value: &prax_schema::ast::AttributeValue) -> Option<S
         AttributeValue::FieldRef(_)
         | AttributeValue::FieldRefList(_)
         | AttributeValue::IndexFieldList(_)
+        | AttributeValue::IndexKeyList(_)
         | AttributeValue::Expr(_) => {
             // Not valid in DEFAULT clauses
             eprintln!(
@@ -5641,6 +5764,9 @@ fn diff_models(
         .collect();
     let mut source_indexes = extract_renamed_index_diffs(source, source_schema, &renamed_values)?;
     for index in &mut source_indexes {
+        for key in index.expressions.iter_mut().flatten() {
+            key.retyped = uses_column(&key.expr, &retyped);
+        }
         if let Some(condition) = &mut index.condition {
             condition.retyped = match (&condition.expr, &index.predicate) {
                 (Some(expr), _) => uses_column(expr, &retyped),
@@ -5720,8 +5846,29 @@ fn diff_models(
     target_indexes.extend(field_unique_indexes(target, &added));
     target_indexes.retain(|i| !declared_unmanaged(i, warnings));
 
-    let (add_indexes, drop_indexes, change_indexes, mut rename_indexes) =
+    let (add_indexes, mut drop_indexes, change_indexes, mut rename_indexes) =
         pair_indexes(&source_indexes, &target_indexes, canonical);
+    // One the schema has no words for, with the names its fields have, is
+    // not one it leaves out.
+    drop_indexes.retain(|index| {
+        let columns = index.key_columns();
+        let kept = columns
+            .iter()
+            .all(|c| target_fields.contains_key(c.as_str()))
+            && index.expressions.iter().flatten().any(|key| {
+                !key.retyped && key_declaration(&key.expr, target, target_schema).is_none()
+            });
+        if kept {
+            warnings.push(format!(
+                "index \"{}\" on \"{}\" is left as it is: with the names the fields of model {} \
+                 have, its key would mean something else",
+                index.name,
+                target.table_name(),
+                target.name()
+            ));
+        }
+        !kept
+    });
     // SQLite does not report a UNIQUE constraint's own name, so it cannot
     // differ from the schema's.
     rename_indexes.retain(|r| !is_sqlite_constraint(&r.old));
@@ -6211,7 +6358,7 @@ pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<Canoni
             };
             let unchanged = source_indexes.iter().any(|s| {
                 s.unique == index.unique
-                    && s.columns == index.columns
+                    && s.has_keys_of(&index)
                     && (s.predicate.as_ref() == Some(&predicate) || same_index_condition(s, &index))
             });
             if !unchanged {
@@ -12000,5 +12147,115 @@ datasource db {
                 !alter_of("String @default(\"a::text\")", "String @default(\"a\")",).is_empty()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod index_expression_tests {
+    use super::*;
+
+    fn schema(fields: &str, indexes: &str) -> Schema {
+        prax_schema::validate_schema(&format!(
+            "enum Mood {{\n  Good\n  Bad\n}}\n\nmodel T {{\n  id Int @id\n  email String\n  \
+             mood Mood?\n  {fields}\n  {indexes}\n}}\n"
+        ))
+        .unwrap()
+    }
+
+    fn changes(from: &Schema, to: &Schema) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let diff = SchemaDiffer::new(to.clone())
+            .with_source(from.clone())
+            .diff()
+            .unwrap();
+        let alters = diff.alter_models.iter();
+        let mut names = (Vec::new(), Vec::new(), Vec::new());
+        for alter in alters {
+            names
+                .0
+                .extend(alter.add_indexes.iter().map(|i| i.name.clone()));
+            names
+                .1
+                .extend(alter.drop_indexes.iter().map(|i| i.name.clone()));
+            names
+                .2
+                .extend(alter.change_indexes.iter().map(|c| c.new.name.clone()));
+        }
+        names
+    }
+
+    #[test]
+    fn index_expressions_are_compared() {
+        let lower = schema("", "@@index([lower(email)], map: \"i\")");
+        let none = (vec![], vec![], vec![]);
+        assert_eq!(changes(&lower, &lower), none);
+        let i = || vec!["i".to_string()];
+        assert_eq!(changes(&schema("", ""), &lower), (i(), vec![], vec![]));
+        assert_eq!(changes(&lower, &schema("", "")), (vec![], i(), vec![]));
+        for other in ["[email]", "[lower(email), id]", "[coalesce(email, \"\")]"] {
+            let other = schema("", &format!("@@index({other}, map: \"i\")"));
+            assert_eq!(changes(&lower, &other), (vec![], vec![], i()));
+        }
+        // The type it was made for changes.
+        let on_code = |kind: &str| {
+            schema(
+                &format!("code String {kind}"),
+                "@@index([lower(code)], map: \"i\")",
+            )
+        };
+        let other = on_code("@db.VarChar(9)");
+        assert_eq!(changes(&on_code(""), &other), (vec![], vec![], i()));
+    }
+
+    /// A unique one is never a constraint, which has columns only.
+    #[test]
+    fn a_unique_expression_is_an_index_in_a_new_table() {
+        let diff = SchemaDiffer::new(schema("", "@@unique([lower(email)])\n  @@unique([true])"))
+            .diff()
+            .unwrap();
+        let sql =
+            crate::dialect::SqlDialect::for_backend(SqlBackend::Postgres).generate_migration(&diff);
+        for statement in [
+            "CREATE UNIQUE INDEX \"uq_T_lower_email\" ON \"T\"((LOWER(\"email\")));",
+            "CREATE UNIQUE INDEX \"uq_T_true\" ON \"T\"((TRUE));",
+        ] {
+            assert!(sql.up.contains(statement), "{statement}\n{}", sql.up);
+        }
+        assert!(!sql.up.contains("CONSTRAINT \"uq"), "{}", sql.up);
+    }
+
+    /// `coalesce(mood, Bad)` means the field where one is called `Bad`.
+    #[test]
+    fn an_index_the_schemas_names_cannot_say_is_left_alone() {
+        let from = schema("", "@@index([coalesce(mood, Bad)], map: \"i\")");
+        let to = schema("Bad Mood? @map(\"bad\")", "");
+        assert_eq!(changes(&from, &to), (vec![], vec![], vec![]));
+        assert_eq!(changes(&from, &schema("", "")).1, ["i"]);
+    }
+
+    #[test]
+    fn a_dropped_expression_index_is_warned_about() {
+        let from = schema("", "@@unique([id, lower(email)], map: \"i\")");
+        let to = schema("", "");
+        let diff = SchemaDiffer::new(to.clone())
+            .with_source(from)
+            .diff()
+            .unwrap();
+        let warnings = lost_index_order_warnings(&diff, &to);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("`@@unique([id, lower(email)], map: \"i\")`"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn drift_in_an_index_expression_is_reported() {
+        let a = schema("", "@@index([lower(email)], map: \"i\")");
+        let b = schema("", "@@index([coalesce(email, \"\")], map: \"i\")");
+        let drift =
+            |a: &Schema, b: &Schema| crate::shadow::detect_drift(a, b).index_differences.len();
+        assert_eq!(drift(&a, &a), 0);
+        assert_eq!(drift(&a, &b), 2);
+        assert_eq!(drift(&a, &schema("", "")), 1);
     }
 }

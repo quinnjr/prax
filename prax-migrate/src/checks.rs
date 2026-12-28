@@ -55,6 +55,32 @@ pub fn check_attribute(check: &CheckInfo, model: &Model, schema: &Schema) -> Opt
 /// (in `schema`). `None` when no schema can declare it.
 #[must_use]
 pub fn declared_condition(sql: &str, model: &Model, schema: &Schema) -> Option<AttributeValue> {
+    let resolve = |expr: &SchemaExpr| expr.resolve(&model.fields, schema).ok();
+    declared_expression(sql, model, schema, &resolve).map(Into::into)
+}
+
+/// The key `sql` of an index, as PostgreSQL prints it, in the words of
+/// `model` (in `schema`). `None` when no schema can declare it.
+pub(crate) fn declared_key(sql: &str, model: &Model, schema: &Schema) -> Option<SchemaExpr> {
+    let resolve = |expr: &SchemaExpr| expr.resolve_key(&model.fields, schema).ok();
+    declared_expression(sql, model, schema, &resolve)
+}
+
+/// `key`, of an index of the database, as `model` (of `schema`) declares
+/// it. `None` when it cannot.
+pub(crate) fn key_declaration(key: &SqlExpr, model: &Model, schema: &Schema) -> Option<SchemaExpr> {
+    let expr = Declaration { model, schema }.of(key)?;
+    let read = SchemaExpr::parse(&expr.to_string()).ok()?;
+    let read = read.resolve_key(&model.fields, schema).ok()?;
+    (normalized(&read) == normalized(key)).then_some(expr)
+}
+
+fn declared_expression(
+    sql: &str,
+    model: &Model,
+    schema: &Schema,
+    resolve: &dyn Fn(&SchemaExpr) -> Option<SqlExpr>,
+) -> Option<SchemaExpr> {
     let stored = parse_catalog(sql)?;
     let condition = compared(&stored, model, schema)?;
     // PostgreSQL's own casts are all there: without one, an operator is
@@ -69,8 +95,8 @@ pub fn declared_condition(sql: &str, model: &Model, schema: &Schema) -> Option<A
         return None;
     }
     // So must a cast PostgreSQL does not add itself.
-    let declared = expr.resolve(&model.fields, schema).ok()?;
-    (compared(&declared, model, schema)? == condition).then(|| expr.into())
+    let declared = resolve(&expr)?;
+    (compared(&declared, model, schema)? == condition).then_some(expr)
 }
 
 /// `condition` on `model` in the form in which two are the same when
@@ -412,7 +438,7 @@ pub(crate) fn uses_column(condition: &SqlExpr, columns: &HashSet<&str>) -> bool 
     used.iter().any(|c| columns.contains(c.as_str()))
 }
 
-fn columns_of(expr: &SqlExpr, columns: &mut Vec<String>) {
+pub(crate) fn columns_of(expr: &SqlExpr, columns: &mut Vec<String>) {
     match expr {
         SqlExpr::Column(name) => columns.push(name.clone()),
         SqlExpr::Text(_) | SqlExpr::Int(_) | SqlExpr::Bool(_) | SqlExpr::Now => {}

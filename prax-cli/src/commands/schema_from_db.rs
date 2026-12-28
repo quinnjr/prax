@@ -39,6 +39,7 @@
 //!   `@relation(map: ...)` to keep it.
 
 use prax_migrate::checks::{CheckInfo, check_attribute, unmanaged_check_attribute};
+use prax_migrate::introspect::{index_keys_value, unmanaged_index_attribute};
 use prax_migrate::{
     ColumnInfo as MigrateColumn, ConstraintInfo, EnumInfo as MigrateEnum,
     IndexInfo as MigrateIndex, IntrospectionConfig, IntrospectionResult, SchemaBuilder,
@@ -159,6 +160,7 @@ pub fn render_postgres_pull(
     let span = Span::new(0, 0);
     camel_case_fields(&mut schema);
     type_index_conditions(&mut schema);
+    name_index_keys(&mut schema, db);
     let undeclared = name_check_conditions(&mut schema, db);
     let enums: Vec<prax_schema::ast::Enum> = schema.enums.values().cloned().collect();
 
@@ -345,7 +347,10 @@ pub fn render_postgres_pull(
                 .to_string();
             let index = table.and_then(|t| t.indexes.iter().find(|i| i.name == name));
             let reason = index
-                .and_then(|i| i.unsupported_reason())
+                .and_then(|i| {
+                    let expression = i.has_expressions.then_some("a key that is an expression");
+                    i.unsupported_reason().or(expression)
+                })
                 .unwrap_or("a definition");
             let referenced = index.is_some_and(|index| {
                 let mut key: Vec<&str> = index.columns.iter().map(|c| c.name.as_str()).collect();
@@ -583,6 +588,7 @@ pub(crate) fn view_from_database(
     if camel {
         camel_case_fields(&mut built);
         type_index_conditions(&mut built);
+        name_index_keys(&mut built, &as_table);
     }
     let mut view = View::new(Ident::new(name, span), span);
     let mut indexes = Vec::new();
@@ -765,6 +771,34 @@ fn name_check_conditions(schema: &mut prax_schema::Schema, db: &DatabaseSchema) 
         }
     }
     warnings
+}
+
+/// Write the keys of each index with an expression with the names the fields
+/// have now. One a schema can then no longer declare is unmanaged.
+fn name_index_keys(schema: &mut prax_schema::Schema, db: &DatabaseSchema) {
+    let whole = schema.clone();
+    for (key, model) in &mut schema.models {
+        let Some(table) = db.tables.iter().find(|t| t.name == model.table_name()) else {
+            continue;
+        };
+        let indexes = map_indexes(&table.indexes, &table.name);
+        for attr in &mut model.attributes {
+            if !matches!(
+                attr.first_arg(),
+                Some(prax_schema::ast::AttributeValue::IndexKeyList(_))
+            ) {
+                continue;
+            }
+            let name = attr.get_arg("map").and_then(|v| v.as_string());
+            let Some(index) = indexes.iter().find(|i| Some(i.name.as_str()) == name) else {
+                continue;
+            };
+            match index_keys_value(index, &whole.models[key], &whole) {
+                Some(keys) => attr.args[0].value = keys,
+                None => *attr = unmanaged_index_attribute(&index.name),
+            }
+        }
+    }
 }
 
 /// Write each index's `where:` as an expression, where one says it; the
@@ -1320,6 +1354,7 @@ fn map_indexes(indexes: &[IndexInfo], table_name: &str) -> Vec<MigrateIndex> {
                 name: idx.name.clone(),
                 table_name: table_name.to_string(),
                 columns: idx.columns.iter().map(|c| c.name.clone()).collect(),
+                expressions: idx.columns.iter().map(|c| c.expression.clone()).collect(),
                 orders: index_orders(&idx.columns),
                 is_unique: idx.is_unique,
                 is_primary: idx.is_primary,

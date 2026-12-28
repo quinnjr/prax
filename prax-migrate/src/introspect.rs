@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use prax_schema::Schema;
 use prax_schema::ast::{
     Attribute, AttributeArg, AttributeValue, Enum, EnumVariant, Field, FieldType, Ident,
-    IndexField, IndexOrder, Model, ScalarType, Span, TypeModifier, View,
+    IndexField, IndexKey, IndexOrder, Model, ScalarType, Span, TypeModifier, View,
 };
 
 use crate::checks::{CheckInfo, check_attribute, unmanaged_check_attribute};
@@ -215,6 +215,9 @@ pub struct IndexInfo {
     pub table_name: String,
     /// Columns in the index.
     pub columns: Vec<String>,
+    /// The keys that are expressions, as PostgreSQL prints them, one per
+    /// column (`None` for one that is a column); empty when all are.
+    pub expressions: Vec<Option<String>>,
     /// How each column sorts, one per column; empty when every one is
     /// ascending with NULLs last.
     pub orders: Vec<IndexOrder>,
@@ -419,6 +422,7 @@ impl SchemaBuilder {
             }
         }
 
+        self.add_expression_indexes(&mut schema, &mut unmanaged);
         self.add_checks(&mut schema, &mut unmanaged);
         unmanaged.sort();
         warnings.extend(unmanaged.into_iter().map(|(_, warning)| warning));
@@ -428,6 +432,60 @@ impl SchemaBuilder {
             skipped_tables,
             warnings,
         })
+    }
+
+    /// Declare each table's indexes with a key that is an expression on its
+    /// model, once every enum they may name is known. One no schema can
+    /// declare is kept as unmanaged, and reported.
+    fn add_expression_indexes(
+        &self,
+        schema: &mut Schema,
+        unmanaged: &mut Vec<((String, String), String)>,
+    ) {
+        let span = Span::new(0, 0);
+        let mut declared = Vec::new();
+        for (key, model) in &schema.models {
+            let table = model.table_name();
+            let indexes = self.indexes.get(table).into_iter().flatten();
+            for index in indexes.filter(|i| i.expressions.iter().any(Option::is_some)) {
+                let method = index.index_method.to_ascii_lowercase();
+                // Reported with the others.
+                if index.unsupported.is_some()
+                    || prax_schema::ast::IndexType::from_str(&method).is_none()
+                {
+                    continue;
+                }
+                let attribute = match index_keys_value(index, model, schema) {
+                    Some(keys) => {
+                        let name = if index.is_unique { "unique" } else { "index" };
+                        let map = AttributeValue::String(index.name.clone());
+                        let mut args = vec![
+                            AttributeArg::positional(keys, span),
+                            AttributeArg::named(Ident::new("map", span), map, span),
+                        ];
+                        args.extend(index_option_args(index, &method, span));
+                        Attribute::new(Ident::new(name, span), args, span)
+                    }
+                    None => {
+                        unmanaged.push((
+                            (table.to_string(), index.name.clone()),
+                            format!(
+                                "index \"{}\" on \"{table}\" has {EXPRESSION_KEY}, which a prax \
+                                 schema cannot declare: migrations leave it as it is",
+                                index.name
+                            ),
+                        ));
+                        unmanaged_index_attribute(&index.name)
+                    }
+                };
+                declared.push((key.clone(), attribute));
+            }
+        }
+        for (key, attribute) in declared {
+            if let Some(model) = schema.models.get_mut(&key) {
+                model.attributes.push(attribute);
+            }
+        }
     }
 
     /// Declare each table's CHECK constraints on its model, once every enum
@@ -707,23 +765,13 @@ impl SchemaBuilder {
                         index.name, table.name
                     ),
                 ));
-                model.attributes.push(Attribute::new(
-                    Ident::new("index", span),
-                    vec![
-                        AttributeArg::positional(AttributeValue::FieldRefList(Vec::new()), span),
-                        AttributeArg::named(
-                            Ident::new("map", span),
-                            AttributeValue::String(index.name.clone()),
-                            span,
-                        ),
-                        AttributeArg::named(
-                            Ident::new("unmanaged", span),
-                            AttributeValue::Boolean(true),
-                            span,
-                        ),
-                    ],
-                    span,
-                ));
+                model
+                    .attributes
+                    .push(unmanaged_index_attribute(&index.name));
+                continue;
+            }
+            // See [`Self::add_expression_indexes`].
+            if index.expressions.iter().any(Option::is_some) {
                 continue;
             }
 
@@ -1311,6 +1359,54 @@ fn is_numeric_cast(cast: &str) -> bool {
 /// `ops:` naming it matches), `where:`, `nulls: NotDistinct`, `constraint:
 /// true` (a UNIQUE constraint's), and the storage parameters `m:`,
 /// `ef_construction:` and `lists:`.
+/// What an index has that no schema can declare, when it is its key.
+const EXPRESSION_KEY: &str = "a key that is an expression";
+
+/// The key list of the `@@index`/`@@unique` of `model` (in `schema`) that
+/// declares the database's `index`. `None` when no schema can declare it.
+#[must_use]
+pub fn index_keys_value(
+    index: &IndexInfo,
+    model: &Model,
+    schema: &Schema,
+) -> Option<AttributeValue> {
+    let key = |(i, column): (usize, &String)| {
+        if let Some(sql) = index.expressions.get(i).and_then(Option::as_ref) {
+            // One that sorts otherwise has no words.
+            let order = index.orders.get(i).copied().unwrap_or_default();
+            return crate::checks::declared_key(sql, model, schema)
+                .filter(|_| order.is_default())
+                .map(IndexKey::Expr);
+        }
+        let field = model
+            .fields
+            .values()
+            .find(|f| !f.is_relation() && crate::diff::field_column_name(f) == column)?;
+        let order = index.orders.get(i).copied().unwrap_or_default();
+        let known = !matches!(field.field_type, FieldType::Unsupported(_));
+        known.then(|| IndexKey::Field(IndexField::with_order(field.name(), order.normalized())))
+    };
+    let keys: Option<Vec<_>> = index.columns.iter().enumerate().map(key).collect();
+    keys.map(AttributeValue::from_index_keys)
+}
+
+/// What stands for an index no schema can declare, so that the differ leaves
+/// it alone.
+#[must_use]
+pub fn unmanaged_index_attribute(name: &str) -> Attribute {
+    let span = Span::new(0, 0);
+    let named = |name: &str, value| AttributeArg::named(Ident::new(name, span), value, span);
+    Attribute::new(
+        Ident::new("index", span),
+        vec![
+            AttributeArg::positional(AttributeValue::FieldRefList(Vec::new()), span),
+            named("map", AttributeValue::String(name.to_string())),
+            named("unmanaged", AttributeValue::Boolean(true)),
+        ],
+        span,
+    )
+}
+
 fn index_option_args(index: &IndexInfo, method: &str, span: Span) -> Vec<AttributeArg> {
     let named = |name: &str, value: AttributeValue| {
         AttributeArg::named(Ident::new(name, span), value, span)

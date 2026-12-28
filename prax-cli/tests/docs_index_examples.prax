@@ -42,6 +42,11 @@ model SearchDocument {
     @@index([email, createdAt(sort: Desc)], map: "doc_email_recent")
     @@index([email(sort: Desc, nulls: Last)], where: "active", map: "doc_email_desc")
 
+    // Expressions (PostgreSQL): unique whatever the case, and the first of
+    // two columns that has a value
+    @@unique([lower(email), id], map: "doc_email_lower")
+    @@index([coalesce(slug, title)], map: "doc_label")
+
     // Partial unique: unique among active rows only
     @@unique([slug], where: "active", map: "doc_active_slug")
 

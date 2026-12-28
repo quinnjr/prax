@@ -293,7 +293,9 @@ pub struct IndexInfo {
 
 impl IndexInfo {
     /// Why a Prax schema cannot declare this index as it is, when it
-    /// cannot: a key that is an expression, `INCLUDE` columns, a column with
+    /// cannot: a key that is an expression which was not read (whether a
+    /// schema can declare one that was is for its reader to tell), `INCLUDE`
+    /// columns, a column with
     /// a collation other than its own, or storage parameters other than
     /// pgvector's (`m`, `ef_construction`, `lists`), such as `fillfactor`
     /// or `fastupdate`. `None` when its columns, method and options say all
@@ -307,7 +309,7 @@ impl IndexInfo {
                 "m" | "ef_construction" | "lists"
             )
         };
-        if self.has_expressions {
+        if self.has_expressions && self.columns.iter().all(|c| c.expression.is_none()) {
             Some("a key that is an expression")
         } else if !self.include.is_empty() {
             Some("INCLUDE columns")
@@ -324,8 +326,11 @@ impl IndexInfo {
 /// A column in an index.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct IndexColumn {
-    /// Column name.
+    /// Column name; empty for a key that is an expression.
     pub name: String,
+    /// The key, as PostgreSQL prints it, when it is an expression.
+    #[serde(default)]
+    pub expression: Option<String>,
     /// Sort order.
     pub order: SortOrder,
     /// Nulls position. A database whose indexes have no such option (MySQL,
@@ -1490,7 +1495,9 @@ fn generate_model_attributes(table: &TableInfo, all_tables: &[TableInfo]) -> Str
     // columns) is left out with a comment, rather than written as a
     // different index on its plain columns.
     for idx in &table.indexes {
-        if let Some(reason) = idx.unsupported_reason().filter(|_| !idx.is_primary) {
+        let expression = idx.has_expressions.then_some("a key that is an expression");
+        let reason = idx.unsupported_reason().or(expression);
+        if let Some(reason) = reason.filter(|_| !idx.is_primary) {
             // A unique one a foreign key references is declared by its
             // columns all the same (under its name, which migrations take
             // to be it and leave alone), so the relation references a
