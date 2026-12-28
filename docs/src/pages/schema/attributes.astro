@@ -456,8 +456,9 @@ model SearchDocument {
     // BRIN index (large tables in insertion order)
     @@index([createdAt], type: Brin)
 
-    // Partial index: only rows matching the predicate (SQL)
-    @@index([title], where: "active = true", map: "doc_active_title")
+    // Partial index: only rows matching a condition on the fields, or SQL
+    // in a string
+    @@index([title], where: active = true, map: "doc_active_title")
 
     // Newest first per author: a column's order, sort: (Asc, the default,
     // or Desc) and nulls: (First or Last)
@@ -472,6 +473,26 @@ model SearchDocument {
 }`;
 
 // TimescaleDB
+const checkExample = `enum OrderState {
+    Open
+    Shipped
+}
+
+model Order {
+    id        Int        @id @auto
+    state     OrderState
+    quantity  Int
+    channel   String
+    shippedAt DateTime?
+    couponId  Int?
+    discount  Int?
+
+    @@check(quantity >= 1, map: "order_quantity_positive")
+    @@check(channel in ["web", "phone"])
+    @@check(iff(state = Shipped, shippedAt is not null), map: "order_shipped_has_time")
+    @@check(not_both(couponId, discount))
+}`;
+
 const timescaleExample = `datasource db {
     provider   = "postgresql"
     extensions = [timescaledb]
@@ -1340,7 +1361,8 @@ const vectorOpsTable = [
           <code>jsonb_path_ops</code> (a well-known one on a column of another type, such as
           <code>gin_trgm_ops</code> on an <code>Int</code>, is an error naming the column);
           <code>where:</code> a partial index's
-          predicate, in SQL; <code>nulls: NotDistinct</code> (<code>@@unique</code> only);
+          predicate, a condition on the model's fields as in <a href="#check">@@check</a>
+          (without <code>now()</code>) or SQL in a string; <code>nulls: NotDistinct</code> (<code>@@unique</code> only);
           <code>m:</code>, <code>ef_construction:</code> and <code>lists:</code> for vector
           indexes; <code>map:</code> the index name (a new <code>map:</code> on an otherwise unchanged
           index, or <code>@unique(map:)</code>, renames it: <code>ALTER INDEX ... RENAME TO</code>, or
@@ -1389,6 +1411,46 @@ const vectorOpsTable = [
         </p>
 
         <CodeBlock code={indexTypes} lang="prax" filename="prax/schema.prax" />
+      </section>
+
+      <!-- CHECK constraints -->
+      <section id="check">
+        <h2 class="text-2xl font-semibold mb-4">CHECK Constraints</h2>
+        <p class="text-muted mb-4">
+          <code>@@check(condition)</code> declares a CHECK constraint, on PostgreSQL. The condition
+          is an expression on the model's fields, not SQL: fields and enum variants have their
+          schema names, and <code>prax validate</code> reports an unknown name or two types that
+          cannot be compared. Text is in quotes, enum variants are not. <code>map:</code> names the
+          constraint; without it, it has the name PostgreSQL gives it,
+          <code>&lt;table&gt;_&lt;column&gt;_check</code>.
+        </p>
+
+        <CodeBlock code={checkExample} lang="prax" filename="prax/schema.prax" />
+
+        <ul class="text-muted my-4 space-y-1 list-disc list-inside">
+          <li>Comparisons: <code>=</code>, <code>&lt;&gt;</code>, <code>&lt;</code>,
+            <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in [a, b]</code> and
+            <code>not in [a, b]</code></li>
+          <li>Null: <code>is null</code>, <code>is not null</code>,
+            <code>is_distinct_from(a, b)</code>, <code>both_or_neither(a, b)</code>,
+            <code>exactly_one(a, b)</code> and <code>not_both(a, b)</code>, which say how many of
+            two fields have a value</li>
+          <li>Logic: <code>and</code>, <code>or</code>, <code>not</code>, parentheses, a Boolean
+            field on its own, and <code>iff(a, b)</code>: both conditions hold, or neither</li>
+          <li>Values: <code>+</code>, <code>-</code>, <code>lower(text)</code>,
+            <code>coalesce(a, b)</code> and <code>now()</code></li>
+        </ul>
+
+        <p class="text-muted mb-4">
+          As in SQL, a condition that is unknown because a field is null does not fail the
+          constraint. Adding a constraint fails if a row breaks it: correct the rows first.
+          <code>prax migrate dev</code> compares constraints by meaning, renames one whose
+          <code>map:</code> changed, replaces one whose condition changed, and drops one the schema
+          no longer declares, with a warning that shows how to keep it. A constraint whose condition
+          a schema cannot declare (<code>name LIKE 'a%'</code>) is left as it is, and
+          <code>prax db pull</code> notes it in a comment. On other databases
+          <code>@@check</code> is an error.
+        </p>
       </section>
 
       <!-- Vector Indexes -->

@@ -366,7 +366,8 @@ const typeMapping = `// Type mapping from database to Prax types
           types (<code>@db.VarChar(n)</code>, <code>@db.Decimal(p, s)</code>,
           <code>@db.TsVector</code>), defaults, enum columns (an <code>enum</code> block with
           <code>@@map</code>, and <code>@map</code> on values renamed to valid identifiers), index
-          and constraint names (<code>map:</code>), partial indexes (<code>where:</code>), index
+          and constraint names (<code>map:</code>), partial indexes (<code>where:</code>),
+          CHECK constraints (<code>@@check</code>), index
           methods and operator classes, foreign key names and actions, and primary key names.
           Fields are named in camelCase with <code>@map</code> to their columns; a leading acronym
           is lowercased as a word (<code>HTTPCode</code> is <code>httpCode

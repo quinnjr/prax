@@ -33,8 +33,9 @@ model SearchDocument {
     // BRIN index (large tables in insertion order)
     @@index([createdAt], type: Brin)
 
-    // Partial index: only rows matching the predicate (SQL)
-    @@index([title], where: "active = true", map: "doc_active_title")
+    // Partial index: only rows matching a condition on the fields, or SQL
+    // in a string
+    @@index([title], where: active = true, map: "doc_active_title")
 
     // Newest first per author: a column's order, sort: (Asc, the default,
     // or Desc) and nulls: (First or Last)

@@ -45,7 +45,15 @@ pub struct CheckInfo {
 /// `check`. `None` when no schema can declare it.
 #[must_use]
 pub fn check_attribute(check: &CheckInfo, model: &Model, schema: &Schema) -> Option<Attribute> {
-    let condition = parse_catalog(&check.expression)?;
+    let condition = declared_condition(&check.expression, model, schema)?;
+    Some(attribute(&check.name, condition))
+}
+
+/// The condition `sql`, as PostgreSQL prints it, in the words of `model`
+/// (in `schema`). `None` when no schema can declare it.
+#[must_use]
+pub fn declared_condition(sql: &str, model: &Model, schema: &Schema) -> Option<AttributeValue> {
+    let condition = parse_catalog(sql)?;
     let expr = Declaration { model, schema }.of(&condition)?;
     // Written, it must be read back, as the same condition: a field may
     // have the name of a keyword, or of a variant.
@@ -53,7 +61,7 @@ pub fn check_attribute(check: &CheckInfo, model: &Model, schema: &Schema) -> Opt
         return None;
     }
     let declared = expr.resolve(&model.fields, schema).ok()?;
-    (normalized(&declared) == normalized(&condition)).then(|| attribute(&check.name, expr.into()))
+    (normalized(&declared) == normalized(&condition)).then(|| expr.into())
 }
 
 /// What stands for a constraint no schema can declare, so that the differ

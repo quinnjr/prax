@@ -10496,6 +10496,245 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The CHECK constraints of a project's schema (not the event log's), by
+    /// name, as PostgreSQL defines them.
+    async fn check_defs(p: &Project) -> Vec<(String, String)> {
+        p.client()
+            .await
+            .query(
+                "SELECT c.conname::text, pg_get_constraintdef(c.oid) FROM pg_constraint c \
+                 JOIN pg_namespace n ON n.oid = c.connamespace \
+                 WHERE n.nspname = $1 AND c.contype = 'c' \
+                   AND c.conname <> 'valid_event_type' ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                let definition: String = row.get(1);
+                // An enum value's type names the project's own schema.
+                (
+                    row.get(0),
+                    definition.replace(&format!("{}.", p.schema), ""),
+                )
+            })
+            .collect()
+    }
+
+    const CHECKED: &str = r#"
+enum State {
+  Open
+  Done @map("done_state")
+}
+
+model Task {
+  id      Int       @id
+  state   State
+  title   String?
+  kind    String    @db.VarChar(20)
+  doneAt  DateTime? @map("done_at")
+  number  Int
+  big     BigInt
+  price   Decimal
+  flag    Boolean
+
+  @@index([number], where: state in [Open, Done], map: "task_state_idx")
+  @@index([title], where: flag, map: "task_flag_idx")
+  @@check(number >= 1)
+  @@check(number + 1 <> -5, map: "task_sum")
+  @@check(big > 0 and price > 0, map: "task_numbers")
+  @@check(kind in ["it's", "a\\b"], map: "task_kind")
+  @@check(state in [Open], map: "task_one")
+  @@check(state <> Done or doneAt is not null, map: "task_done")
+  @@check(iff(state = Done, doneAt is not null and title is not null), map: "task_iff")
+  @@check(both_or_neither(title, doneAt), map: "task_both")
+  @@check(exactly_one(title, doneAt), map: "task_one_of")
+  @@check(not_both(title, doneAt), map: "task_not_both")
+  @@check(is_distinct_from(title, kind), map: "task_distinct")
+  @@check(flag, map: "task_flag")
+  @@check(coalesce(doneAt, now()) <= now(), map: "task_now")
+  @@check(lower(kind) = kind, map: "task_lower")
+}
+"#;
+
+    /// The documentation's `@@check` example is created and compares as
+    /// unchanged.
+    #[tokio::test]
+    async fn the_docs_check_constraints_converge() {
+        let Some(url) = e2e_url() else { return };
+        let docs = include_str!("../../docs/src/pages/schema/attributes.astro");
+        let example = docs.split("const checkExample = `").nth(1).unwrap();
+        let p = Project::with_search_path(&url);
+        p.schema_file(example.split('`').next().unwrap());
+        p.prax(&["migrate", "dev", "--name", "docs", "--skip-seed"])
+            .assert()
+            .success();
+        dev_no_op(&p);
+        let names: Vec<String> = check_defs(&p).await.into_iter().map(|c| c.0).collect();
+        assert_eq!(
+            names,
+            [
+                "Order_channel_check",
+                "Order_check",
+                "order_quantity_positive",
+                "order_shipped_has_time"
+            ]
+        );
+        p.teardown().await;
+    }
+
+    /// Every form of `@@check` is created, compared as unchanged, pulled,
+    /// and created the same from the pulled schema.
+    #[tokio::test]
+    async fn check_constraints_round_trip() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(CHECKED);
+        let dev = |p: &Project| {
+            p.prax(&["migrate", "dev", "--name", "checks", "--skip-seed"])
+                .assert()
+                .success();
+        };
+        dev(&p);
+        dev_no_op(&p);
+        let expected = check_defs(&p).await;
+        assert_eq!(expected.len(), 14, "{expected:?}");
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        for declared in CHECKED.lines().filter(|l| l.contains("map: \"task_")) {
+            let name = declared.split('"').rev().nth(1).unwrap();
+            assert!(
+                pulled.contains(&format!("map: \"{name}\"")),
+                "{name}: {pulled}"
+            );
+        }
+        assert!(
+            pulled.contains("iff(state = done_state, doneAt is not null and title is not null)"),
+            "{pulled}"
+        );
+        assert!(
+            pulled.contains("where: state in [Open, done_state]") && pulled.contains("where: flag"),
+            "{pulled}"
+        );
+        let fresh = Project::with_search_path(&url);
+        fresh.schema_file(&pulled);
+        dev(&fresh);
+        dev_no_op(&fresh);
+        assert_eq!(check_defs(&fresh).await, expected, "{pulled}");
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// A changed, a renamed, an added and a dropped constraint, one naming
+    /// an enum value added with it, applied and rolled back.
+    #[tokio::test]
+    async fn changed_check_constraints_apply_and_roll_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |values: &str, checks: &str| {
+            format!(
+                "enum Mood {{\n  {values}\n}}\n\nmodel Row {{\n  id Int @id\n  a Int\n  \
+                 mood Mood\n  {checks}\n}}\n"
+            )
+        };
+        let dev = |name: &str| {
+            p.prax(&["migrate", "dev", "--name", name, "--skip-seed"])
+                .assert()
+                .success()
+        };
+        p.schema_file(&schema(
+            "Good",
+            "@@check(a > 0, map: \"changed\")\n  @@check(a > 1, map: \"old\")\n  \
+             @@check(a > 2, map: \"gone\")",
+        ));
+        dev("one");
+        let before = check_defs(&p).await;
+        p.schema_file(&schema(
+            "Good\n  Bad",
+            "@@check(a > 5, map: \"changed\")\n  @@check(a > 1, map: \"new\")\n  \
+             @@check(mood <> Bad, map: \"mood\")",
+        ));
+        dev("two");
+        dev_no_op(&p);
+        let names: Vec<String> = check_defs(&p).await.into_iter().map(|c| c.0).collect();
+        assert_eq!(names, ["changed", "mood", "new"]);
+        let refused = p
+            .client()
+            .await
+            .execute(
+                &format!("INSERT INTO \"{}\".\"Row\" VALUES (1, 5, 'Good')", p.schema),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.code(),
+            Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION)
+        );
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(check_defs(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// A constraint a schema cannot declare is left alone and pulled as a
+    /// comment; one it could, but does not, is dropped with a warning that
+    /// names what keeps it.
+    #[tokio::test]
+    async fn hand_made_check_constraints_are_kept_or_warned_about() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.migration(
+            "20240101000000_raw",
+            &[(
+                "up.sql",
+                "CREATE TABLE \"Row\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL, \
+                 CONSTRAINT like_a CHECK (name LIKE 'a%'), \
+                 CONSTRAINT positive CHECK (id > 0));\n",
+            )],
+        );
+        p.schema_file("model Row {\n  id   Int    @id\n  name String\n}\n");
+        p.prax(&["migrate", "dev", "--name", "next", "--skip-seed"])
+            .assert()
+            .success();
+        let kept: Vec<String> = check_defs(&p).await.into_iter().map(|c| c.0).collect();
+        assert_eq!(kept, ["like_a"]);
+        let migrations = dev_migration_dirs(&p.dir);
+        let up = fs::read_to_string(migrations.last().unwrap().join("up.sql")).unwrap();
+        assert!(
+            up.contains("-- WARNING: ") && up.contains("@@check(id > 0, map: \"positive\")"),
+            "{up}"
+        );
+        dev_no_op(&p);
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(
+            pulled.contains("// check constraint \"like_a\"") && !pulled.contains("@@check"),
+            "{pulled}"
+        );
+        p.teardown().await;
+    }
+
     /// A database built from raw SQL names its foreign keys
     /// `<table>_<column>_fkey`: a schema relation with the same definition
     /// renames it to the schema's name (not a drop and add); the next
@@ -11386,7 +11625,7 @@ model Thing {
         let pulled = fs::read_to_string(p.dir.path().join("prax/schema.prax")).unwrap();
         for index in [
             "@@index([userId, createdAt(sort: Desc)], map: \"notes_recent\", \
-             where: \"(deleted_at IS NULL)\")",
+             where: deletedAt is null)",
             "@@index([createdAt(sort: Desc, nulls: Last)], map: \"notes_last\")",
             "@@index([deletedAt(nulls: First), id], map: \"notes_first\")",
             "@@index([title, id(sort: Desc)], map: \"notes_spelled\")",
@@ -11866,7 +12105,7 @@ model Thing {
             "search String? @db.TsVector",
             "during Unsupported(\"tstzrange\")?",
             "@@unique([email], map: \"users_email_live\"",
-            "where: \"(email <> ''::text)\"",
+            "where: email <> \"\"",
             "@@index([role], map: \"users_by_role\"",
             "// index \"users_lower_email\"",
             "@relation(\"transfers_from_user_fkey\", fields: [fromUser]",

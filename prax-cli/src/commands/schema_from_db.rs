@@ -149,6 +149,7 @@ pub fn render_postgres_pull(
     let mut schema = result.schema;
     let span = Span::new(0, 0);
     camel_case_fields(&mut schema);
+    type_index_conditions(&mut schema);
     let enums: Vec<prax_schema::ast::Enum> = schema.enums.values().cloned().collect();
 
     let mut comments: std::collections::HashMap<String, Vec<String>> =
@@ -718,6 +719,26 @@ fn camel_case_fields(schema: &mut prax_schema::ast::Schema) {
                         Some("references") => rename_list(&mut arg.value, target),
                         _ => {}
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Write each index's `where:` as an expression, where one says it; the
+/// others stay SQL.
+fn type_index_conditions(schema: &mut prax_schema::Schema) {
+    let whole = schema.clone();
+    for (key, model) in &mut schema.models {
+        let indexes = model.attributes.iter_mut();
+        for attr in indexes.filter(|a| a.is("index") || a.is("unique")) {
+            for arg in &mut attr.args {
+                if arg.name.as_ref().is_some_and(|n| n.as_str() == "where")
+                    && let Some(sql) = arg.value.as_string()
+                    && let Some(typed) =
+                        prax_migrate::checks::declared_condition(sql, &whole.models[key], &whole)
+                {
+                    arg.value = typed;
                 }
             }
         }
@@ -2420,7 +2441,7 @@ mod tests {
         .unwrap();
         assert_eq!(warnings, Vec::<String>::new());
         for line in [
-            "@@index([aId, b(sort: Desc)], map: \"t_ab\", where: \"(b > 0)\")",
+            "@@index([aId, b(sort: Desc)], map: \"t_ab\", where: b > 0)",
             "@@index([b(sort: Desc, nulls: Last)], map: \"t_b_last\")",
             "@@unique([b(nulls: First)], map: \"t_b_first\")",
             "@@index([aId], map: \"t_plain\")",

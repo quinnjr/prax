@@ -37,6 +37,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unique index, not a constraint. MySQL, SQLite and SQL Server support
   `sort: Desc` (not `nulls:`); DuckDB refuses both. Indexes on
   expressions still cannot be declared.
+- **schema/migrate/cli**: CHECK constraints, on PostgreSQL:
+  `@@check(iff(state = Merged, mergedAt is not null), map: "merged")`. The
+  condition is an expression on the model's fields, checked against their
+  types: comparisons, `in [...]`, `is null`, `and`/`or`/`not`, `+`/`-`, and
+  `iff`, `both_or_neither`, `exactly_one`, `not_both`, `is_distinct_from`,
+  `coalesce`, `lower` and `now`. `migrate dev` and `migrate diff` create,
+  compare, rename and drop them, and `db pull` writes them. One whose
+  condition a schema cannot declare is left alone, with a warning. On other
+  databases `@@check` is an error.
+- **schema/migrate/cli**: an index's `where:` can be such an expression too
+  (`where: state in [Draft, Open]`), and `db pull` writes one where it can.
+  SQL in a string still works, and the two are compared by meaning.
 
 ### Changed
 
@@ -44,6 +56,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   public fields `IndexField::nulls`, `IndexDiff::orders` and
   `prax_migrate::IndexInfo::orders`: code that matches or builds these
   exhaustively needs updating.
+- **migrate/cli**: a CHECK constraint that the schema does not declare, and
+  could, is now **dropped** by `migrate dev`: until 0.18.1 migrations ignored
+  them all. Before the first `migrate dev`, declare them, or run `db pull`,
+  which writes them. `migrate dev` and `migrate diff` warn about each one
+  they drop, with the `@@check` line that keeps it.
+- **schema/migrate**: new variant `AttributeValue::Expr` and new public
+  fields `ModelDiff::checks`, `ModelAlterDiff::add_checks`, `drop_checks` and
+  `rename_checks`: code that matches or builds these exhaustively needs
+  updating.
 - **migrate/cli**: an index with a sort order that the schema does not
   declare is now **dropped** by `migrate dev`, like any other undeclared
   index. Until 0.18.1 these indexes were reported as never compared, dropped
