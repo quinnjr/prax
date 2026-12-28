@@ -50,7 +50,6 @@ TIER_1=(
 TIER_2=(
     "prax-codegen"
     "prax-import"
-    "prax-migrate"
     "prax-postgres"
     "prax-mysql"
     "prax-sqlite"
@@ -65,9 +64,11 @@ TIER_2=(
 )
 
 # Tier 3: Depends on Tier 1 and/or Tier 2
-# (prax-pgvector is here because it depends on prax-postgres from Tier 2;
-# publishing it in Tier 2 would race crates.io's index of prax-postgres)
+# (prax-migrate and prax-pgvector are here because they depend on prax-postgres
+# from Tier 2; publishing them in Tier 2 would race crates.io's index of
+# prax-postgres. prax-migrate comes first: prax-cli depends on it.)
 TIER_3=(
+    "prax-migrate"
     "prax-armature"
     "prax-axum"
     "prax-actix"
