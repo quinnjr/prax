@@ -73,6 +73,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: the warning about a sort-ordered index a migration drops no
+  longer suggests an `@@index` on a field the schema does not have.
 - **cli**: `prax init` creates the schema `[schema] path` names when it does
   not exist, and takes a directory without `.prax` files as no schema. It
   used to say that the schema was there, and create none.

@@ -4206,11 +4206,26 @@ pub fn lost_index_order_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<Stri
                 )
             });
         for (index, what) in dropped.chain(reordered).filter(|(i, _)| i.has_order()) {
-            let declaration = index_declaration(index, model);
-            warnings.push(format!(
-                "index \"{}\" on \"{}\" {what}. To keep it, declare `{declaration}` on model {}",
-                index.name, index.table_name, alter.name
-            ));
+            let mut warning = format!(
+                "index \"{}\" on \"{}\" {what}",
+                index.name, index.table_name
+            );
+            // Without one of its columns the schema cannot declare it.
+            let declarable = index.columns.iter().all(|column| {
+                model.is_none_or(|m| {
+                    m.fields
+                        .values()
+                        .any(|f| !f.is_relation() && field_column_name(f) == column)
+                })
+            });
+            if declarable {
+                warning.push_str(&format!(
+                    ". To keep it, declare `{}` on model {}",
+                    index_declaration(index, model),
+                    alter.name
+                ));
+            }
+            warnings.push(warning);
         }
     }
     warnings
@@ -5307,7 +5322,7 @@ fn field_type_to_sql(field_type: &prax_schema::ast::FieldType) -> String {
 ///
 /// Mirrors [`index_column_name`], which already resolves `@map` for
 /// `@@index`/`@@unique` column references.
-fn field_column_name(field: &Field) -> &str {
+pub(crate) fn field_column_name(field: &Field) -> &str {
     field
         .get_attribute("map")
         .and_then(|a| a.first_arg())
@@ -11024,6 +11039,25 @@ mod tests {
             let last = "@@index([at(sort: Desc, nulls: Last)], map: \"docs_at\")";
             assert!(warnings(desc, last).is_empty());
             assert!(warnings("@@index([at], map: \"docs_at\")", "").is_empty());
+        }
+
+        /// An index on a column the schema no longer has is reported without
+        /// an `@@index` to keep it, which could not name the column.
+        #[test]
+        fn an_index_of_a_dropped_column_has_no_suggestion() {
+            let desc = "@@index([at(sort: Desc)], map: \"docs_at\")";
+            let mut to = doc("");
+            for model in to.models.values_mut() {
+                model.fields.shift_remove("at");
+            }
+            let diff = SchemaDiffer::new(to.clone())
+                .with_source(doc(desc))
+                .diff()
+                .unwrap();
+            let found = lost_index_order_warnings(&diff, &to);
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("is dropped"), "{found:?}");
+            assert!(!found[0].contains("@@index"), "{found:?}");
         }
 
         const CONSTRAINT: &str = "@@unique([userId, at], map: \"sqlite_autoindex_docs_1\")";
