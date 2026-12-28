@@ -444,3 +444,65 @@ fn types_postgres_has_no_operator_for_are_not_compared() {
         assert_eq!(check(condition), ok, "{condition}");
     }
 }
+
+/// `@@index`/`@@unique` keys that are expressions.
+#[test]
+fn an_index_key_is_a_column_or_an_expression() {
+    let first = |attribute: &str| {
+        let schema = crate::validate_schema(&format!(
+            "enum Mood {{\n  Good\n  Bad\n}}\n\nmodel T {{\n  id Int @id\n  email String\n  \
+             a DateTime?\n  b DateTime? @map(\"b_at\")\n  mood Mood?\n  tags String[]\n  {attribute}\n}}\n"
+        ))
+        .map_err(|e| format!("{e:?}"))?;
+        let attribute = &schema.models["T"].attributes[0];
+        Ok::<_, String>(attribute.first_arg().unwrap().clone())
+    };
+    for keys in [
+        "[lower(email)]",
+        "[true]",
+        "[coalesce(a, b)]",
+        "[id, lower(email)]",
+        "[a(sort: Desc), lower(email)]",
+        "[a is null, email]",
+        "[id + 1]",
+        "[coalesce(mood, Bad)]",
+    ] {
+        let value = first(&format!("@@unique({keys}, map: \"u\")")).unwrap();
+        let crate::ast::AttributeValue::IndexKeyList(list) = &value else {
+            panic!("{keys}: {value:?}");
+        };
+        let written: Vec<String> = list.iter().map(ToString::to_string).collect();
+        assert_eq!(format!("[{}]", written.join(", ")), keys);
+        // It is no list of fields: such an index says nothing of a field.
+        assert_eq!(value.index_fields(), None);
+        assert_eq!(value.as_field_names(), None);
+    }
+    // Lists of fields are what they were.
+    for keys in ["[id, email]", "[id, a(sort: Desc)]"] {
+        let value = first(&format!("@@index({keys})")).unwrap();
+        assert_eq!(value.index_fields().unwrap().len(), 2, "{keys}");
+    }
+    for (keys, problem) in [
+        ("[lower(id)]", "not text"),
+        ("[lower(missing)]", "no field `missing`"),
+        ("[coalesce(a, now())]", "now()"),
+        ("[\"x\"]", "names no field"),
+        ("[tags is null, coalesce(tags, tags)]", "cannot be compared"),
+        ("[a(Desc)]", "a(sort: Desc)"),
+        ("[missing, lower(email)]", "missing"),
+    ] {
+        let error = first(&format!("@@index({keys})")).unwrap_err();
+        assert!(error.contains(problem), "{keys}: {error}");
+    }
+}
+
+#[test]
+fn an_expression_key_needs_postgresql() {
+    for (provider, ok) in [("postgresql", true), ("mysql", false), ("sqlite", false)] {
+        let schema = format!(
+            "datasource db {{\n  provider = \"{provider}\"\n  url = \"x\"\n}}\n\nmodel T {{\n  \
+             id Int @id\n  email String\n  @@index([lower(email)])\n}}\n"
+        );
+        assert_eq!(crate::validate_schema(&schema).is_ok(), ok, "{provider}");
+    }
+}

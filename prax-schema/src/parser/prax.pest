@@ -139,7 +139,23 @@ field_attribute = {
 
 // Model-level attribute: @@name or @@name(args)
 model_attribute = {
-    "@@" ~ (check_name ~ check_args | attribute_name ~ attribute_args?)
+    "@@" ~ (check_name ~ check_args | index_name ~ index_args | attribute_name ~ attribute_args?)
+}
+
+// An index: its keys are columns, with their order, or expressions:
+// @@index([tenantId, lower(email), createdAt(sort: Desc)])
+index_name = @{ ("index" | "unique") ~ !(ASCII_ALPHANUMERIC | "_" | ".") }
+index_args = {
+    "(" ~ (index_arg ~ ("," ~ index_arg)*)? ~ ")"
+}
+index_arg = _{ index_keys | attribute_arg }
+index_keys = { field_ref_list | index_field_list | index_key_list }
+index_key_list = {
+    "[" ~ index_key ~ ("," ~ index_key)* ~ "]"
+}
+index_key = {
+    index_field ~ &("," | "]") |
+    expression
 }
 
 // A CHECK constraint: @@check(number >= 1, map: "issues_number_positive"),

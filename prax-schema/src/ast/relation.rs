@@ -263,6 +263,25 @@ pub struct IndexField {
     pub nulls: Option<NullsOrder>,
 }
 
+/// A key of an index.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum IndexKey {
+    /// A field, with its order.
+    Field(IndexField),
+    /// An expression on the model's fields: `lower(email)`, or `true`, which
+    /// every row shares.
+    Expr(crate::expr::SchemaExpr),
+}
+
+impl std::fmt::Display for IndexKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Field(field) => field.fmt(f),
+            Self::Expr(expr) => expr.fmt(f),
+        }
+    }
+}
+
 impl IndexField {
     /// Create a new index field with ascending order.
     pub fn asc(name: impl Into<SmolStr>) -> Self {

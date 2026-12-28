@@ -526,9 +526,7 @@ impl Validator {
             "check" => self.validate_check(attr, model, schema),
             "index" | "unique" => {
                 self.validate_index_condition(attr, model.name(), &model.fields, schema);
-                self.validate_index_columns(attr, model.name(), |field| {
-                    model.fields.contains_key(field)
-                });
+                self.validate_index_columns(attr, model.name(), &model.fields, schema);
             }
             "id" => {
                 // Composite primary key
@@ -683,7 +681,7 @@ impl Validator {
                     ),
                 ));
             }
-            self.validate_index_columns(attr, v.name(), |field| v.fields.contains_key(field));
+            self.validate_index_columns(attr, v.name(), &v.fields, schema);
             self.validate_index_condition(attr, v.name(), &v.fields, schema);
         }
         if v.attributes.iter().any(|a| a.is("check")) {
@@ -770,44 +768,59 @@ impl Validator {
     }
 
     /// Validate the column list of `@@index`/`@@unique` `attr` of model or
-    /// view `owner`: its fields exist (`has_field`), and an order (`sort:`,
+    /// view `owner`: its fields exist, its expressions can be keys (on
+    /// PostgreSQL), and an order (`sort:`,
     /// `nulls:`) is given only to a B-tree index's, the one method that
     /// keeps its columns sorted.
     fn validate_index_columns(
         &mut self,
         attr: &Attribute,
         owner: &str,
-        has_field: impl Fn(&str) -> bool,
+        fields: &IndexMap<SmolStr, Field>,
+        schema: &Schema,
     ) {
-        // `createdAt(Desc)` reads as a function call: a column's options
-        // are named. (An expression, `lower(name)`, names no field.)
-        if let Some(AttributeValue::Array(items)) = attr.first_arg() {
-            for item in items {
-                if let AttributeValue::Function(name, _) = item
-                    && has_field(name)
-                {
-                    self.errors.push(SchemaError::invalid_model(
-                        owner,
-                        format!(
-                            "@@{} column '{name}': write its order as `{name}(sort: Desc)`, \
-                             optionally with `nulls: First` or `nulls: Last`",
-                            attr.name()
-                        ),
-                    ));
-                }
-            }
-        }
-        let Some(fields) = attr.first_arg().and_then(AttributeValue::index_fields) else {
+        let keys = attr.first_arg().and_then(AttributeValue::index_keys);
+        let Some(keys) = keys else {
             return;
         };
+        let mut expressions = Vec::new();
+        let mut columns = Vec::new();
+        for key in keys {
+            match key {
+                IndexKey::Field(field) => columns.push(field),
+                IndexKey::Expr(expr) => expressions.push(expr),
+            }
+        }
+        for expr in &expressions {
+            if let Err(reason) = expr.resolve_key(fields, schema) {
+                self.errors.push(SchemaError::invalid_model(
+                    owner,
+                    format!("@@{} key `{expr}`: {reason}", attr.name()),
+                ));
+            }
+        }
+        if !expressions.is_empty()
+            && let Some(datasource) = &schema.datasource
+            && datasource.provider != crate::ast::DatabaseProvider::PostgreSQL
+        {
+            self.errors.push(SchemaError::invalid_model(
+                owner,
+                format!(
+                    "@@{} key `{}`: an expression is not supported on {}, only on PostgreSQL",
+                    attr.name(),
+                    expressions[0],
+                    datasource.provider.as_str()
+                ),
+            ));
+        }
         let method = match attr.get_arg("type") {
             Some(AttributeValue::Ident(method)) => Some(method.as_str()),
             Some(AttributeValue::String(method)) => Some(method.as_str()),
             _ => None,
         }
         .filter(|method| !method.eq_ignore_ascii_case("btree"));
-        for field in fields {
-            if !has_field(&field.name) {
+        for field in columns {
+            if !fields.contains_key(&field.name) {
                 self.errors.push(SchemaError::invalid_model(
                     owner,
                     format!(
@@ -1220,13 +1233,12 @@ mod tests {
     }
 
     /// An index column's order: its field must exist, only a B-tree index
-    /// has one, and `at(Desc)` is not how it is written. An expression,
-    /// which names no field, is not this check's.
+    /// has one.
     #[test]
     fn index_column_orders_are_validated() {
         let errors = |attr: &str| {
             let schema = crate::parse_schema(&format!(
-                "model Doc {{\n  id Int @id\n  at DateTime\n  meta Json\n  {attr}\n}}\n"
+                "model Doc {{\n  id Int @id\n  at DateTime\n  meta Json\n  name String\n  {attr}\n}}\n"
             ))
             .unwrap();
             match Validator::new().validate(schema) {
@@ -1240,6 +1252,7 @@ mod tests {
             "@@unique([id, at(nulls: First)], map: \"u\")",
             "@@index([meta(sort: Asc)], type: Gin)",
             "@@index([lower(name)])",
+            "@@index([id, lower(name)], type: BTree)",
         ] {
             assert_eq!(errors(valid), "", "{valid}");
         }
@@ -1251,10 +1264,6 @@ mod tests {
             (
                 "@@index([meta(sort: Desc)], type: Gin)",
                 "only a B-tree index sorts its columns, not `type: Gin`",
-            ),
-            (
-                "@@unique([at(Desc)])",
-                "@@unique column 'at': write its order as `at(sort: Desc)`",
             ),
         ] {
             let found = errors(invalid);

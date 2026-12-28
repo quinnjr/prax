@@ -447,7 +447,10 @@ fn parse_attribute(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Attrib
 
     let mut args = vec![];
     for item in inner {
-        if matches!(item.as_rule(), Rule::attribute_args | Rule::check_args) {
+        if matches!(
+            item.as_rule(),
+            Rule::attribute_args | Rule::check_args | Rule::index_args
+        ) {
             args = parse_attribute_args(item.clone())?;
             // Only an index's column list, its first argument, has columns
             // with options.
@@ -490,9 +493,13 @@ fn parse_attribute_args(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<V
     let mut args = vec![];
 
     for item in pair.into_inner() {
-        if matches!(item.as_rule(), Rule::attribute_arg | Rule::check_arg) {
-            let arg = parse_attribute_arg(item)?;
-            args.push(arg);
+        match item.as_rule() {
+            Rule::attribute_arg | Rule::check_arg => args.push(parse_attribute_arg(item)?),
+            Rule::index_keys => {
+                let span = Span::new(item.as_span().start(), item.as_span().end());
+                args.push(AttributeArg::positional(parse_attribute_value(item)?, span));
+            }
+            _ => {}
         }
     }
 
@@ -567,15 +574,35 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
                 .collect();
             Ok(AttributeValue::FieldRefList(refs))
         }
+        Rule::index_keys => {
+            let keys = parse_attribute_value(pair.into_inner().next().unwrap())?;
+            // `[true]` is the constant, not a field.
+            let constant = |name: &str| matches!(name, "true" | "false");
+            Ok(match keys.index_fields() {
+                Some(fields) if fields.iter().any(|f| constant(&f.name)) => {
+                    let key = |field: IndexField| match field.name.as_str() {
+                        "true" => IndexKey::Expr(SchemaExpr::Bool(true)),
+                        "false" => IndexKey::Expr(SchemaExpr::Bool(false)),
+                        _ => IndexKey::Field(field),
+                    };
+                    AttributeValue::from_index_keys(fields.into_iter().map(key).collect())
+                }
+                _ => keys,
+            })
+        }
         Rule::index_field_list => {
             let fields: SchemaResult<Vec<_>> = pair.into_inner().map(parse_index_field).collect();
             Ok(AttributeValue::IndexFieldList(fields?))
+        }
+        Rule::index_key_list => {
+            let keys: SchemaResult<Vec<_>> = pair.into_inner().map(parse_index_key).collect();
+            Ok(AttributeValue::from_index_keys(keys?))
         }
         Rule::array_literal => {
             let values: Result<Vec<_>, _> = pair.into_inner().map(parse_attribute_value).collect();
             Ok(AttributeValue::Array(values?))
         }
-        Rule::expression => parse_expression(&pair),
+        Rule::expression => parse_expression(&pair).map(Into::into),
         Rule::attribute_value => {
             // Unwrap nested attribute_value
             parse_attribute_value(pair.into_inner().next().unwrap())
@@ -587,10 +614,33 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
     }
 }
 
-/// Parse a condition.
-fn parse_expression(pair: &pest::iterators::Pair<'_, Rule>) -> SchemaResult<AttributeValue> {
+/// Parse a key of an index that is not only columns.
+fn parse_index_key(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<IndexKey> {
+    let key = pair.into_inner().next().unwrap();
+    if key.as_rule() == Rule::index_field {
+        return parse_index_field(key).map(IndexKey::Field);
+    }
+    // `createdAt(Desc)` reads as a call.
+    let call = key.as_str().trim().strip_suffix(')');
+    if let Some((column, order)) = call.and_then(|call| call.split_once('('))
+        && matches!(order.trim().to_ascii_lowercase().as_str(), "asc" | "desc")
+    {
+        return Err(error_at(
+            &key,
+            format!(
+                "write the order of column `{column}` as `{column}(sort: {})`, optionally with \
+                 `nulls: First` or `nulls: Last`",
+                order.trim()
+            ),
+        ));
+    }
+    parse_expression(&key).map(IndexKey::Expr)
+}
+
+/// Parse a condition, or an index's key.
+fn parse_expression(pair: &pest::iterators::Pair<'_, Rule>) -> SchemaResult<SchemaExpr> {
     match SchemaExpr::parse(pair.as_str()) {
-        Ok(expr) => Ok(expr.into()),
+        Ok(expr) => Ok(expr),
         Err(error) => {
             let input = pair.get_input();
             let at = pair.as_span().start() + error.offset;

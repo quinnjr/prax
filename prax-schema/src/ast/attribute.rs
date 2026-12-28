@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use super::{Ident, IndexField, Span};
+use super::{Ident, IndexField, IndexKey, Span};
 use crate::expr::SchemaExpr;
 
 /// An attribute argument value.
@@ -30,6 +30,9 @@ pub enum AttributeValue {
     /// The columns of an `@@index`/`@@unique`, at least one with options
     /// (e.g., `[userId, createdAt(sort: Desc)]`).
     IndexFieldList(Vec<IndexField>),
+    /// The keys of an `@@index`/`@@unique`, at least one an expression
+    /// (e.g., `[tenantId, lower(email)]`).
+    IndexKeyList(Vec<IndexKey>),
     /// A condition: an `@@check`'s, or an index's `where:`. One that is
     /// only a name or a literal is that value instead.
     Expr(SchemaExpr),
@@ -114,7 +117,8 @@ impl AttributeValue {
 
     /// The columns an `@@index`/`@@unique` lists, each with its order:
     /// those of a `FieldRef`, `FieldRefList` or `IndexFieldList`, or `None`
-    /// for another shape.
+    /// for another shape. An index with a key that is an expression has
+    /// none: see [`Self::index_keys`].
     #[must_use]
     pub fn index_fields(&self) -> Option<Vec<IndexField>> {
         match self {
@@ -136,6 +140,34 @@ impl AttributeValue {
         } else {
             Self::IndexFieldList(fields)
         }
+    }
+
+    /// The keys an `@@index`/`@@unique` lists, or `None` for another shape.
+    #[must_use]
+    pub fn index_keys(&self) -> Option<Vec<IndexKey>> {
+        match self {
+            Self::IndexKeyList(keys) => Some(keys.clone()),
+            _ => Some(
+                self.index_fields()?
+                    .into_iter()
+                    .map(IndexKey::Field)
+                    .collect(),
+            ),
+        }
+    }
+
+    /// `keys` as an `@@index`/`@@unique` lists them: an `IndexKeyList` when
+    /// one is an expression, else as [`Self::from_index_fields`] has them.
+    #[must_use]
+    pub fn from_index_keys(keys: Vec<IndexKey>) -> Self {
+        let fields: Option<Vec<_>> = keys
+            .iter()
+            .map(|key| match key {
+                IndexKey::Field(field) => Some(field.clone()),
+                IndexKey::Expr(_) => None,
+            })
+            .collect();
+        fields.map_or(Self::IndexKeyList(keys), Self::from_index_fields)
     }
 
     /// Try to get the value as a plain list of field names.

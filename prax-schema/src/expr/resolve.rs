@@ -71,6 +71,32 @@ impl SchemaExpr {
         }
         Ok(condition)
     }
+
+    /// Check that the expression can be a key of an index on `fields`, and
+    /// translate it.
+    ///
+    /// # Errors
+    ///
+    /// It names something that is not a field, has a value an index cannot
+    /// sort, changes with time, or is a constant other than `true`.
+    pub fn resolve_key(
+        &self,
+        fields: &IndexMap<SmolStr, Field>,
+        schema: &Schema,
+    ) -> Result<SqlExpr, String> {
+        if self.any(&|e| matches!(e, Self::Call(Function::Now, _))) {
+            return Err("`now()` changes, and an index's key must not".to_string());
+        }
+        let (key, kind) = Scope { fields, schema }.value(self, None)?;
+        if kind == Kind::Incomparable {
+            return Err(format!("`{self}` cannot be compared, so not be indexed"));
+        }
+        let constant = matches!(self, Self::Bool(_));
+        if !constant && !self.any(&|e| matches!(e, Self::Name(name) if fields.contains_key(name))) {
+            return Err(format!("`{self}` names no field"));
+        }
+        Ok(key)
+    }
 }
 
 /// What a value is, as far as comparing it goes.
