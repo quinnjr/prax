@@ -57,9 +57,22 @@ fn uses_schema_directory() -> bool {
 /// # Errors
 ///
 /// The project's schema is a directory and `force` is not set: a file beside
-/// it would be read in its place, or never read at all.
+/// it would be read in its place, or never read at all. Or `[schema] path`
+/// does not exist and does not end in `.prax`, so it may be meant as a
+/// directory.
 pub fn default_output(force: bool) -> CliResult<PathBuf> {
     let configured = configured_path()?;
+    if let Some(path) = &configured
+        && !path.exists()
+        && !is_prax_file_name(path)
+    {
+        return Err(CliError::Command(format!(
+            "[schema] path in {CONFIG_FILE_NAME}, {}, does not exist and does not end in .prax: \
+             name a .prax file, create the directory if it is one, or pass --output <path>. \
+             Nothing was written.",
+            path.display()
+        )));
+    }
     let directory = match &configured {
         Some(path) => path.is_dir(),
         None => uses_schema_directory(),
@@ -78,6 +91,38 @@ pub fn default_output(force: bool) -> CliResult<PathBuf> {
         )));
     }
     Ok(configured.unwrap_or_else(|| PathBuf::from(SCHEMA_FILE_PATH)))
+}
+
+/// The directory a command writes a multi-file schema to by default:
+/// `[schema] path`, else `prax/schema/`.
+///
+/// # Errors
+///
+/// `[schema] path` is a file (or a `.prax` name), or it is not set and
+/// `prax/schema.prax` exists, which would be read in the directory's place.
+pub fn default_output_directory() -> CliResult<PathBuf> {
+    match configured_path()? {
+        Some(path) if path.is_file() || (!path.exists() && is_prax_file_name(&path)) => {
+            Err(CliError::Command(format!(
+                "[schema] path in {CONFIG_FILE_NAME}, {}, is a file, and this writes a \
+                 directory: set it to a directory, or pass --output <directory>. Nothing was \
+                 written.",
+                path.display()
+            )))
+        }
+        Some(path) => Ok(path),
+        None if Path::new(SCHEMA_FILE_PATH).exists() => Err(CliError::Command(format!(
+            "{SCHEMA_FILE_PATH} exists and would be read in place of the directory \
+             {SCHEMA_DIR_PATH}/. Remove it, set [schema] path in {CONFIG_FILE_NAME} to \
+             \"{SCHEMA_DIR_PATH}\", or pass --output <directory>. Nothing was written."
+        ))),
+        None => Ok(PathBuf::from(SCHEMA_DIR_PATH)),
+    }
+}
+
+fn is_prax_file_name(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension == "prax")
 }
 
 /// Load the schema from [`resolve_schema_path`].

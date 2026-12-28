@@ -39,10 +39,10 @@ pub async fn run(args: ImportArgs) -> CliResult<()> {
                 "Directory inputs are only supported with --from prisma".to_string(),
             ));
         }
-        let output_dir = args
-            .output
-            .clone()
-            .unwrap_or_else(|| std::path::PathBuf::from("./prax/schema"));
+        let output_dir = match args.output {
+            Some(path) => path,
+            None => crate::schema_loader::default_output_directory()?,
+        };
         let count = prax_import::prisma::import_prisma_directory(
             &args.input,
             &output_dir,
@@ -59,10 +59,20 @@ pub async fn run(args: ImportArgs) -> CliResult<()> {
         output::info("  1. Review the generated schema directory");
         output::info("  2. Run `prax validate` to check the merged schema");
         output::info("  3. Run `prax generate` to generate Rust client code");
-        output::info(
-            "Commands read prax/schema/ when prax/schema.prax does not exist; pass --schema \
-             <directory> for another one.",
-        );
+        // Only said when true: another file may be read instead.
+        let read = crate::schema_loader::resolve_schema_path(None)?;
+        let same = fs::canonicalize(&read)
+            .ok()
+            .zip(fs::canonicalize(&output_dir).ok())
+            .is_some_and(|(read, written)| read == written);
+        if !same {
+            output::info(&format!(
+                "Commands read {} by default: set [schema] path in prax.toml to \"{}\", or \
+                 pass --schema, to read this directory.",
+                read.display(),
+                output_dir.display()
+            ));
+        }
         return Ok(());
     }
 
@@ -102,6 +112,9 @@ pub async fn run(args: ImportArgs) -> CliResult<()> {
         }
 
         // Write the schema to file
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::write(&output_path, schema_text).map_err(|e| {
             CliError::Config(format!(
                 "Failed to write schema to {}: {}",

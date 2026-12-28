@@ -4,8 +4,8 @@ use std::path::Path;
 
 use crate::cli::{DatabaseProvider, InitArgs};
 use crate::config::{
-    CONFIG_FILE_NAME, Config, MIGRATIONS_DIR, PRAX_DIR, SCHEMA_FILE_NAME, SCHEMA_FILE_PATH,
-    SEEDS_DIR,
+    CONFIG_FILE_NAME, Config, MIGRATIONS_DIR, PRAX_DIR, SCHEMA_DIR_PATH, SCHEMA_FILE_NAME,
+    SCHEMA_FILE_PATH, SEEDS_DIR,
 };
 use crate::error::{CliError, CliResult};
 use crate::output::{self, confirm, input, select, success};
@@ -31,6 +31,19 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
             return Ok(());
         }
     }
+
+    // The schema the project has elsewhere, kept: `[schema] path` in the
+    // prax.toml being replaced, or the directory prax/schema/. A
+    // prax/schema.prax would never be read, or be read in its place.
+    let configured_schema = Config::load(&config_path)
+        .ok()
+        .and_then(|config| config.schema.path);
+    let existing_schema = match &configured_schema {
+        Some(path) => Some(path.display().to_string()),
+        None => (!project_path.join(SCHEMA_FILE_PATH).exists()
+            && project_path.join(SCHEMA_DIR_PATH).is_dir())
+        .then(|| format!("{SCHEMA_DIR_PATH}/")),
+    };
 
     // Get database provider
     let provider = if args.yes {
@@ -77,13 +90,18 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
     // only references it.
     let mut config = Config::default_for_provider(&provider.to_string());
     config.database.url = Some(DATABASE_URL_REFERENCE.to_string());
+    config.schema.path = configured_schema;
     std::fs::write(&config_path, config_file(&config)?)?;
 
     output::step(3, 4, "Creating schema file...");
 
     // Create schema file in prax/ directory
     let schema_path = project_path.join(SCHEMA_FILE_PATH);
-    if !args.no_example {
+    if let Some(existing) = &existing_schema {
+        output::list_item(&format!(
+            "The project's schema is {existing}: {SCHEMA_FILE_PATH} is not created"
+        ));
+    } else if !args.no_example {
         create_example_schema(&schema_path, provider)?;
     } else {
         create_minimal_schema(&schema_path, provider)?;
@@ -107,7 +125,10 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
 
     // Print next steps
     output::section("Next steps");
-    output::list_item(&format!("Edit {} to define your schema", SCHEMA_FILE_PATH));
+    output::list_item(&format!(
+        "Edit {} to define your schema",
+        existing_schema.as_deref().unwrap_or(SCHEMA_FILE_PATH)
+    ));
     output::list_item("Set your DATABASE_URL in .env");
     output::list_item("Run `prax generate` to generate Rust code");
     output::list_item("Run `prax migrate dev` to create your first migration");
@@ -117,10 +138,12 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
     output::section("Created files");
     output::kv(CONFIG_FILE_NAME, "Prax configuration (project root)");
     output::kv(&format!("{}/", PRAX_DIR), "Prax directory");
-    output::kv(
-        &format!("  {}", SCHEMA_FILE_NAME),
-        "Database schema definition",
-    );
+    if existing_schema.is_none() {
+        output::kv(
+            &format!("  {}", SCHEMA_FILE_NAME),
+            "Database schema definition",
+        );
+    }
     output::kv("  migrations/", "Migration files");
     output::kv("  seeds/", "Seed files");
     output::kv(".env", "Environment variables");

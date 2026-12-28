@@ -1261,6 +1261,11 @@ fn test_import_prisma_directory_creates_mirrored_prax_directory() {
 
     assert!(output_dir.path().join("schema.prax").exists());
     assert!(output_dir.path().join("models/u.prax").exists());
+    prax_cmd()
+        .args(["validate", "--schema"])
+        .arg(output_dir.path())
+        .assert()
+        .success();
 }
 
 // =============================================================================
@@ -1866,6 +1871,204 @@ fn writing_the_default_schema_file_does_not_shadow_a_schema_directory() {
         );
         assert!(!dir.path().join("prax/schema.prax").exists());
     }
+}
+
+/// `prax init` beside a schema directory, or over a `prax.toml` that sets
+/// `[schema] path`, writes no `prax/schema.prax`, and keeps the setting.
+#[test]
+fn init_does_not_shadow_an_existing_schema() {
+    let dir = schema_dir_project();
+    fs::remove_file(dir.path().join("prax.toml")).unwrap();
+    prax_in(&dir, &["init", "--yes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("schema is prax/schema/"));
+    assert!(!dir.path().join("prax/schema.prax").exists());
+    prax_in(&dir, &["validate"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(r"Schema: prax/schema\n").unwrap());
+
+    let dir = dev_project(None);
+    fs::rename(
+        dir.path().join("prax/schema.prax"),
+        dir.path().join("main.prax"),
+    )
+    .unwrap();
+    set_schema_path(&dir, "main.prax");
+    prax_in(&dir, &["init", "--yes"]).assert().success();
+    assert!(!dir.path().join("prax/schema.prax").exists());
+    prax_in(&dir, &["validate"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Schema: main.prax"));
+}
+
+/// `import` of a Prisma directory writes `[schema] path` by default.
+#[test]
+fn importing_a_directory_writes_the_configured_path() {
+    let import = ["import", "--from", "prisma", "--input", "in"];
+    let project = |schema_path: &str| {
+        let dir = dev_project(None);
+        fs::create_dir(dir.path().join("in")).unwrap();
+        fs::write(
+            dir.path().join("in/u.prisma"),
+            "model U {\n  id Int @id\n}\n",
+        )
+        .unwrap();
+        set_schema_path(&dir, schema_path);
+        dir
+    };
+    let dir = project("db/models");
+    prax_in(&dir, &import)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("by default").not());
+    assert!(dir.path().join("db/models/u.prax").exists());
+    prax_in(&dir, &["validate"]).assert().success();
+
+    let dir = project("db/main.prax");
+    prax_in(&dir, &import)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("db/main.prax").and(predicate::str::contains("--output")));
+    assert!(!dir.path().join("db").exists() && !dir.path().join("prax/schema").exists());
+}
+
+/// `import` of a Prisma directory refuses the default `prax/schema/` when
+/// `prax/schema.prax` would be read in its place, even with `--force`; with
+/// `--output` it says which schema is read.
+#[test]
+fn importing_a_directory_is_not_shadowed_by_the_schema_file() {
+    let import = ["import", "--from", "prisma", "--input", "in", "--force"];
+    let dir = dev_project(None);
+    fs::create_dir(dir.path().join("in")).unwrap();
+    fs::write(
+        dir.path().join("in/u.prisma"),
+        "model U {\n  id Int @id\n}\n",
+    )
+    .unwrap();
+    prax_in(&dir, &import)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("prax/schema.prax exists"));
+    assert!(!dir.path().join("prax/schema").exists());
+    prax_in(
+        &dir,
+        &[&import[..], &["--output", "prax/schema"][..]].concat(),
+    )
+    .assert()
+    .success()
+    .stdout(
+        predicate::str::contains("Commands read prax/schema.prax by default")
+            .and(predicate::str::contains("[schema] path")),
+    );
+    fs::remove_file(dir.path().join("prax/schema.prax")).unwrap();
+    prax_in(&dir, &import)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("by default").not());
+}
+
+/// `import` creates the directory of the file it writes, as `db pull` does,
+/// and refuses a configured path that may be meant as a directory.
+#[test]
+fn import_creates_the_parent_of_the_configured_file() {
+    let import = ["import", "--from", "prisma", "--input", "in.prisma"];
+    let project = |path: &str| {
+        let dir = dev_project(None);
+        fs::write(dir.path().join("in.prisma"), "model U {\n  id Int @id\n}\n").unwrap();
+        set_schema_path(&dir, path);
+        dir
+    };
+    let dir = project("db/main.prax");
+    prax_in(&dir, &import).assert().success();
+    prax_in(&dir, &["validate"]).assert().success();
+
+    let dir = project("db/models");
+    prax_in(&dir, &import)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("db/models").and(predicate::str::contains(".prax")));
+    assert!(!dir.path().join("db").exists());
+}
+
+/// Every schema prax-import's own tests and benchmarks import comes out as a
+/// schema prax reads.
+#[test]
+fn every_schema_the_importer_tests_use_parses() {
+    let importer = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../prax-import");
+    let mut checked = 0;
+    for file in [
+        "src/prisma/parser.rs",
+        "src/diesel/parser.rs",
+        "benches/import_benchmarks.rs",
+    ] {
+        let text = fs::read_to_string(importer.join(file)).unwrap();
+        for literal in text.split("r#\"").skip(1) {
+            let source = literal.split("\"#").next().unwrap();
+            let from = if source.contains("table!") {
+                "diesel"
+            } else if source.contains(" {\n") && !source.contains("sea_orm") {
+                "prisma"
+            } else {
+                continue;
+            };
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join("in"), source).unwrap();
+            prax_in(
+                &dir,
+                &[
+                    "import", "--from", from, "--input", "in", "--output", "out.prax",
+                ],
+            )
+            .assert()
+            .success();
+            let written = fs::read_to_string(dir.path().join("out.prax")).unwrap();
+            if let Err(e) = prax_schema::parse_schema(&written) {
+                panic!("{file}: {e}\n--- from\n{source}\n--- imported\n{written}");
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 20, "{checked}");
+}
+
+/// Sorted Prisma indexes are written in prax's syntax, with their names.
+#[test]
+fn imported_prisma_indexes_keep_their_order_and_name() {
+    let dir = dev_project(None);
+    fs::write(
+        dir.path().join("in.prisma"),
+        "model Post {\n  id        Int      @id\n  userId    Int\n  createdAt DateTime\n\n  \
+         @@index([userId, createdAt(sort: Desc)], map: \"post_recent\")\n  \
+         @@unique([createdAt(sort: Desc)], map: \"post_at\")\n}\n",
+    )
+    .unwrap();
+    prax_in(
+        &dir,
+        &[
+            "import",
+            "--from",
+            "prisma",
+            "--input",
+            "in.prisma",
+            "--force",
+        ],
+    )
+    .assert()
+    .success();
+    prax_in(&dir, &["migrate", "diff", "--from-empty"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains(
+                "CREATE INDEX \"post_recent\" ON \"Post\"(\"user_id\", \"created_at\" DESC);",
+            )
+            .and(predicate::str::contains(
+                "CREATE UNIQUE INDEX \"post_at\" ON \"Post\"(\"created_at\" DESC);",
+            )),
+        );
 }
 
 // =============================================================================
@@ -11261,6 +11464,65 @@ model Thing {
             assert!(def.contains(expected), "{expected}: {def}");
         }
         assert_eq!(defs().await, plain);
+        p.teardown().await;
+    }
+
+    /// A hand-made `DESC` index the schema does not declare is dropped, with
+    /// a warning showing the line that keeps it, which does.
+    #[tokio::test]
+    async fn dropping_an_undeclared_index_order_warns_how_to_keep_it() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |index: &str| {
+            format!(
+                "model Doc {{\n  id     Int      @id @auto\n  userId Int      @map(\"user_id\")\n  \
+                 at     DateTime\n  {index}\n}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE INDEX doc_recent ON \"{}\".\"Doc\" (user_id, at DESC) WHERE id > 0",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let line = "@@index([userId, at(sort: Desc)], where: \"(id > 0)\", map: \"doc_recent\")";
+        p.prax(&["migrate", "diff"]).assert().success().stdout(
+            predicate::str::contains("DROP INDEX IF EXISTS \"doc_recent\"")
+                .and(predicate::str::contains("WARNING: index \"doc_recent\"")),
+        );
+        let output = p
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "keep",
+                "--skip-seed",
+                "--create-only",
+            ])
+            .output()
+            .unwrap();
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            shown.contains(&format!("declare `{line}` on model Doc")),
+            "{shown}"
+        );
+        for dir in p.migration_dirs() {
+            if dir.to_string_lossy().ends_with("_keep") {
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+        p.schema_file(&schema(line));
+        dev_no_op(&p);
         p.teardown().await;
     }
 
