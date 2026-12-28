@@ -8,8 +8,10 @@ use prax_schema::ast::{
 };
 
 use crate::canonical::{CanonicalForms, CanonicalKind, CanonicalRequest, TableChange};
+use crate::checks::{CheckDiff, CheckRename, declared_checks, pair_checks};
 use crate::dialect::SqlBackend;
 use crate::error::{MigrateResult, MigrationError};
+use crate::expr::same_condition;
 use crate::procedure::{
     ProcedureDefinition, ProcedureDiff, ProcedureDiffer, ProcedureLanguage, Volatility,
 };
@@ -355,6 +357,8 @@ pub struct ModelDiff {
     pub unique_constraints: Vec<UniqueConstraint>,
     /// Foreign key constraints.
     pub foreign_keys: Vec<ForeignKeyDiff>,
+    /// CHECK constraints (`@@check`).
+    pub checks: Vec<CheckDiff>,
 }
 
 /// Diff for altering a model.
@@ -402,6 +406,14 @@ pub struct ModelAlterDiff {
     pub alter_foreign_keys: Vec<ForeignKeyRename>,
     /// The primary key, when its columns or its name change.
     pub primary_key: Option<PrimaryKeyChange>,
+    /// CHECK constraints to add. One whose condition changes is in
+    /// `drop_checks` too.
+    pub add_checks: Vec<CheckDiff>,
+    /// CHECK constraints to drop, as the database has them.
+    pub drop_checks: Vec<CheckDiff>,
+    /// CHECK constraints the schema names differently, with the same
+    /// condition.
+    pub rename_checks: Vec<CheckRename>,
 }
 
 /// A table's primary key constraint.
@@ -472,6 +484,9 @@ impl ModelAlterDiff {
             && self.rename_foreign_keys.is_empty()
             && self.alter_foreign_keys.is_empty()
             && self.primary_key.is_none()
+            && self.add_checks.is_empty()
+            && self.drop_checks.is_empty()
+            && self.rename_checks.is_empty()
     }
 }
 
@@ -2690,13 +2705,13 @@ impl SchemaDiffer {
             if !target_view.is_materialized() {
                 continue;
             }
-            view.indexes = view_indexes(target_view)?;
+            view.indexes = view_indexes(target_view, &self.target)?;
             if let (Some(previous), Some(source_view)) = (
                 view.previous.as_mut(),
                 source_views.get(view.view_name.as_str()),
             ) && source_view.is_materialized()
             {
-                previous.indexes = view_indexes(source_view)?;
+                previous.indexes = view_indexes(source_view, self.source_schema())?;
                 let (mut drops, creates) = self.view_index_changes(source_view, target_view)?;
                 view.index_changes = creates
                     .into_iter()
@@ -2707,7 +2722,7 @@ impl SchemaDiffer {
                     .collect();
             }
             if let Some(source_view) = source_views.get(view.view_name.as_str()) {
-                view.lost_indexes = view_indexes(source_view)?
+                view.lost_indexes = view_indexes(source_view, self.source_schema())?
                     .into_iter()
                     .map(|i| i.name)
                     .filter(|name| !view.indexes.iter().any(|i| i.name == *name))
@@ -2741,6 +2756,11 @@ impl SchemaDiffer {
         Ok(())
     }
 
+    /// The schema the source's views are in (only asked for one of them).
+    fn source_schema(&self) -> &Schema {
+        self.source.as_ref().unwrap_or(&self.target)
+    }
+
     /// The indexes to drop from and create on existing materialized view
     /// `source`, kept as it is, to have `target`'s (one whose definition
     /// changes is both).
@@ -2749,8 +2769,8 @@ impl SchemaDiffer {
         source: &View,
         target: &View,
     ) -> MigrateResult<(Vec<IndexDiff>, Vec<IndexDiff>)> {
-        let mut creates = view_indexes(target)?;
-        let mut drops = view_indexes(source)?;
+        let mut creates = view_indexes(target, &self.target)?;
+        let mut drops = view_indexes(source, self.source_schema())?;
         let existing = drops.clone();
         drops.retain(|index| {
             !index.unmanaged
@@ -3073,8 +3093,14 @@ impl SchemaDiffer {
             let mut models: Vec<&Model> = target.models.values().collect();
             models.sort_by_key(|m| m.name());
             for model in models {
-                for index in extract_index_diffs(model)? {
+                for index in extract_index_diffs(model, target)? {
                     check_index_support(backend, model.name(), &index)?;
+                }
+                if backend != SqlBackend::Postgres && model.has_attribute("check") {
+                    return Err(MigrationError::InvalidMigration(format!(
+                        "model {}: @@check is not supported on {backend:?}",
+                        model.name()
+                    )));
                 }
             }
         }
@@ -3671,7 +3697,7 @@ fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
         .map(|f| f.column_name.clone())
         .collect();
     let mut model_indexes = field_unique_indexes(model, &inline);
-    let mut declared = extract_index_diffs(model)?;
+    let mut declared = extract_index_diffs(model, schema)?;
     names_as_kept(&mut declared, schema);
     model_indexes.extend(declared);
     for index in model_indexes {
@@ -3695,6 +3721,7 @@ fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
         indexes,
         unique_constraints,
         foreign_keys,
+        checks: declared_checks(model, schema)?.checks,
     })
 }
 
@@ -3789,7 +3816,7 @@ pub(crate) fn index_column_name(model: &Model, field_name: &str) -> String {
 /// callers that need constraint form (e.g. CREATE TABLE) split on that flag.
 /// The index options are read too (see [`read_index_options`]); one that is
 /// malformed or does not apply is an error naming the model and the index.
-fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
+fn extract_index_diffs(model: &Model, schema: &Schema) -> MigrateResult<Vec<IndexDiff>> {
     let mut indexes = Vec::new();
 
     for attr in &model.attributes {
@@ -3854,7 +3881,13 @@ fn extract_index_diffs(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
             index.orders = columns.iter().map(|f| f.order()).collect();
         }
         read_index_options(attr, &mut index)
-            .and_then(|()| check_opclass_types(model, &index))
+            .and_then(|()| {
+                if let Some(condition) = attr.condition() {
+                    let condition = condition.resolve(&model.fields, schema)?;
+                    index.predicate = Some(SqlBackend::Postgres.render_condition(&condition)?);
+                }
+                check_opclass_types(model, &index)
+            })
             .map_err(|problem| {
                 MigrationError::InvalidMigration(format!(
                     "@@{attr_name} \"{}\" on model {}: {problem}",
@@ -3988,7 +4021,9 @@ fn read_index_options(
         Some(AttributeValue::String(predicate)) if !predicate.trim().is_empty() => {
             index.predicate = Some(predicate.trim().to_string());
         }
-        Some(_) => return Err("`where:` must be a non-empty SQL string".to_string()),
+        // An expression, which names the model's fields: the caller's.
+        Some(_) if attr.condition().is_some() => {}
+        Some(_) => return Err("`where:` must be a condition or a non-empty SQL string".to_string()),
     }
     if let Some(nulls) = word("nulls")? {
         index.nulls_not_distinct = match nulls.to_ascii_lowercase().as_str() {
@@ -4345,7 +4380,7 @@ fn index_matches(source: &IndexDiff, target: &IndexDiff, canonical: &CanonicalFo
             let wanted = canonical
                 .predicate_of(&target.table_name, wanted)
                 .unwrap_or(wanted);
-            have.trim() == wanted.trim()
+            have.trim() == wanted.trim() || same_condition(have, wanted)
         }
         _ => false,
     };
@@ -5309,7 +5344,7 @@ fn field_type_to_sql(field_type: &prax_schema::ast::FieldType) -> String {
 ///
 /// Mirrors [`index_column_name`], which already resolves `@map` for
 /// `@@index`/`@@unique` column references.
-fn field_column_name(field: &Field) -> &str {
+pub(crate) fn field_column_name(field: &Field) -> &str {
     field
         .get_attribute("map")
         .and_then(|a| a.first_arg())
@@ -5409,7 +5444,7 @@ fn diff_models(
     // An index covering a column of a type prax cannot manage is managed
     // on neither side, as the column is not: introspection leaves the
     // database's out, and the schema's is reported, not created.
-    let mut source_indexes = extract_index_diffs(source)?;
+    let mut source_indexes = extract_index_diffs(source, source_schema)?;
     names_as_kept(&mut source_indexes, source_schema);
     source_indexes.retain(|i| unmanaged_index_column(source, i).is_none());
     // An index the database has that a schema cannot declare (see
@@ -5435,7 +5470,7 @@ fn diff_models(
     };
     // A schema's `@@unique` that fits a constraint is created as one, as
     // CREATE TABLE creates it (the database's form is read, not assumed).
-    let mut target_indexes = extract_index_diffs(target)?;
+    let mut target_indexes = extract_index_diffs(target, target_schema)?;
     names_as_kept(&mut target_indexes, target_schema);
     let mut target_indexes: Vec<IndexDiff> = target_indexes
         .into_iter()
@@ -5524,7 +5559,17 @@ fn diff_models(
             new: new_key,
         });
 
+    let (add_checks, drop_checks, rename_checks) = pair_checks(
+        declared_checks(source, source_schema)?,
+        declared_checks(target, target_schema)?,
+        target.table_name(),
+        warnings,
+    );
+
     if add_fields.is_empty()
+        && add_checks.is_empty()
+        && drop_checks.is_empty()
+        && rename_checks.is_empty()
         && drop_fields.is_empty()
         && alter_fields.is_empty()
         && add_indexes.is_empty()
@@ -5554,6 +5599,9 @@ fn diff_models(
             rename_foreign_keys,
             alter_foreign_keys,
             primary_key,
+            add_checks,
+            drop_checks,
+            rename_checks,
         }))
     }
 }
@@ -5685,7 +5733,7 @@ fn pair_foreign_keys(
 /// model's (named, and their fields mapped to columns, the same way). None
 /// is a constraint's: a materialized view has no constraints, so its
 /// indexes are only ever created and dropped as indexes.
-fn view_indexes(view: &View) -> MigrateResult<Vec<IndexDiff>> {
+fn view_indexes(view: &View, schema: &Schema) -> MigrateResult<Vec<IndexDiff>> {
     let mut model = Model::new(view.name.clone(), view.span);
     model.fields = view.fields.clone();
     model.attributes = view
@@ -5694,7 +5742,7 @@ fn view_indexes(view: &View) -> MigrateResult<Vec<IndexDiff>> {
         .filter(|a| a.is("map") || a.is("index") || a.is("unique"))
         .cloned()
         .collect();
-    let mut indexes = extract_index_diffs(&model).map_err(|e| match e {
+    let mut indexes = extract_index_diffs(&model, schema).map_err(|e| match e {
         MigrationError::InvalidMigration(message) => {
             MigrationError::InvalidMigration(message.replace(
                 &format!(" on model {}", view.name()),
@@ -5885,15 +5933,17 @@ pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<Canoni
         }
         // Each partial index predicate that differs, as written, from the
         // database's index of the same shape.
-        let source_indexes = extract_index_diffs(source_model).unwrap_or_default();
-        for index in extract_index_diffs(target_model).unwrap_or_default() {
+        let source_indexes = extract_index_diffs(source_model, source).unwrap_or_default();
+        for index in extract_index_diffs(target_model, target).unwrap_or_default() {
             let Some(predicate) = index.predicate else {
                 continue;
             };
             let unchanged = source_indexes.iter().any(|s| {
                 s.unique == index.unique
                     && s.columns == index.columns
-                    && s.predicate.as_deref() == Some(predicate.as_str())
+                    && s.predicate
+                        .as_deref()
+                        .is_some_and(|have| have == predicate || same_condition(have, &predicate))
             });
             if !unchanged {
                 requests.push(CanonicalRequest {
@@ -6378,6 +6428,9 @@ mod tests {
                 rename_foreign_keys: Vec::new(),
                 alter_foreign_keys: Vec::new(),
                 primary_key: None,
+                add_checks: Vec::new(),
+                drop_checks: Vec::new(),
+                rename_checks: Vec::new(),
             }
         }
 
@@ -7105,6 +7158,7 @@ mod tests {
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
         });
 
         let summary = diff.summary();
@@ -7265,6 +7319,7 @@ mod tests {
                     deferrability: Default::default(),
                 })
                 .collect(),
+            checks: Vec::new(),
         }
     }
 
@@ -10465,14 +10520,15 @@ mod tests {
         }
 
         fn indexes(attrs: &str) -> Vec<IndexDiff> {
-            extract_index_diffs(model(attrs).models.get("T").unwrap()).unwrap()
+            let schema = model(attrs);
+            extract_index_diffs(&schema.models["T"], &schema).unwrap()
         }
 
         fn error(attrs: &str) -> String {
             let target =
                 prax_schema::parse_schema(&format!("model T {{\n {COLUMNS} {attrs}\n}}\n"))
                     .unwrap();
-            extract_index_diffs(target.models.get("T").unwrap())
+            extract_index_diffs(&target.models["T"], &target)
                 .unwrap_err()
                 .to_string()
         }
@@ -10712,7 +10768,7 @@ mod tests {
                     "@@unique([email], nulls: Sometimes)",
                     "unknown `nulls: Sometimes`",
                 ),
-                ("@@index([email], where: active)", "`where:` must be"),
+                ("@@index([email], where: 3)", "not a condition"),
                 ("@@index([email], where: \"\")", "`where:` must be"),
             ] {
                 let err = error(attrs);
@@ -10941,12 +10997,17 @@ mod tests {
 
         #[test]
         fn predicates_compare_in_postgres_form() {
-            let source = "@@index([email], where: \"(active = true)\")";
-            let target = "@@index([email], where: \"active = true\")";
+            // One prax reads itself needs no rendering.
+            let same = "@@index([email], where: \"(active = true)\")";
+            let typed = "@@index([email], where: active = true)";
+            assert!(changes(same, typed, CanonicalForms::new()).is_empty());
+            assert!(canonical_requests(&model(same), &model(typed)).is_empty());
+            let source = "@@index([email], where: \"(email ~~ 'a%'::text)\")";
+            let target = "@@index([email], where: \"email LIKE 'a%'\")";
             assert_eq!(changes(source, target, CanonicalForms::new()).len(), 1);
             let request = CanonicalRequest {
                 kind: CanonicalKind::Predicate { table: "T".into() },
-                expression: "active = true".into(),
+                expression: "email LIKE 'a%'".into(),
             };
             let source_schema =
                 prax_schema::parse_schema(&format!("model T {{\n {COLUMNS} {source}\n}}\n"))
@@ -10956,17 +11017,22 @@ mod tests {
                 vec![request.clone()]
             );
             let mut forms = CanonicalForms::new();
-            forms.insert(&request, "(active = true)");
+            forms.insert(&request, "(email ~~ 'a%'::text)");
             assert!(changes(source, target, forms.clone()).is_empty());
             // A real predicate change is a change.
             let mut other = CanonicalForms::new();
             let request = CanonicalRequest {
-                expression: "active = false".into(),
+                expression: "email LIKE 'b%'".into(),
                 ..request
             };
-            other.insert(&request, "(active = false)");
+            other.insert(&request, "(email ~~ 'b%'::text)");
             assert_eq!(
-                changes(source, "@@index([email], where: \"active = false\")", other).len(),
+                changes(
+                    source,
+                    "@@index([email], where: \"email LIKE 'b%'\")",
+                    other
+                )
+                .len(),
                 1
             );
             // Unchanged as written: nothing to render.

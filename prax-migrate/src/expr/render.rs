@@ -167,7 +167,7 @@ impl SqlBackend {
 }
 
 /// Whether `expr` is an SQL condition rather than a (maybe boolean) value.
-fn is_condition(expr: &SqlExpr) -> bool {
+pub(crate) fn is_condition(expr: &SqlExpr) -> bool {
     match expr {
         SqlExpr::Binary(_, op, _) => !matches!(op, BinaryOp::Add | BinaryOp::Sub),
         SqlExpr::Not(_)

@@ -52,6 +52,46 @@ pub enum SchemaExpr {
     Call(Function, Vec<SchemaExpr>),
 }
 
+impl SchemaExpr {
+    /// The expressions this one is made of.
+    fn operands(&self) -> Vec<&Self> {
+        match self {
+            Self::Name(_) | Self::Text(_) | Self::Int(_) | Self::Bool(_) => Vec::new(),
+            Self::Binary(left, _, right) => vec![left, right],
+            Self::Not(expr) | Self::IsNull { expr, .. } => vec![expr],
+            Self::In { expr, values, .. } => std::iter::once(&**expr).chain(values).collect(),
+            Self::Call(_, args) => args.iter().collect(),
+        }
+    }
+
+    /// Whether this expression or one it is made of satisfies `test`.
+    pub fn any(&self, test: &dyn Fn(&Self) -> bool) -> bool {
+        test(self) || self.operands().into_iter().any(|e| e.any(test))
+    }
+
+    /// Replace each name `rename` has a new one for.
+    pub fn rename(&mut self, rename: &dyn Fn(&str) -> Option<String>) {
+        match self {
+            Self::Name(name) => {
+                if let Some(new) = rename(name) {
+                    *name = new.into();
+                }
+            }
+            Self::Text(_) | Self::Int(_) | Self::Bool(_) => {}
+            Self::Binary(left, _, right) => {
+                left.rename(rename);
+                right.rename(rename);
+            }
+            Self::Not(expr) | Self::IsNull { expr, .. } => expr.rename(rename),
+            Self::In { expr, values, .. } => {
+                expr.rename(rename);
+                values.iter_mut().for_each(|v| v.rename(rename));
+            }
+            Self::Call(_, args) => args.iter_mut().for_each(|a| a.rename(rename)),
+        }
+    }
+}
+
 /// An operator between two operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(missing_docs)]

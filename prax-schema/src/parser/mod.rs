@@ -587,15 +587,10 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
     }
 }
 
-/// Parse a condition. One that is only a name or a literal is that value,
-/// as in any other argument.
+/// Parse a condition.
 fn parse_expression(pair: &pest::iterators::Pair<'_, Rule>) -> SchemaResult<AttributeValue> {
     match SchemaExpr::parse(pair.as_str()) {
-        Ok(SchemaExpr::Name(name)) => Ok(AttributeValue::Ident(name)),
-        Ok(SchemaExpr::Text(text)) => Ok(AttributeValue::String(text)),
-        Ok(SchemaExpr::Int(value)) => Ok(AttributeValue::Int(value)),
-        Ok(SchemaExpr::Bool(value)) => Ok(AttributeValue::Boolean(value)),
-        Ok(expr) => Ok(AttributeValue::Expr(expr)),
+        Ok(expr) => Ok(expr.into()),
         Err(error) => {
             let input = pair.get_input();
             let at = pair.as_span().start() + error.offset;

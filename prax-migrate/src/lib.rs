@@ -154,6 +154,7 @@
 pub mod adopt;
 pub mod bootstrap;
 pub mod canonical;
+pub mod checks;
 pub mod cql;
 pub mod dialect;
 pub mod diff;

@@ -11,6 +11,7 @@ use prax_schema::ast::{
     IndexField, IndexOrder, Model, ScalarType, Span, TypeModifier, View,
 };
 
+use crate::checks::{CheckInfo, check_attribute, unmanaged_check_attribute};
 use crate::error::MigrateResult;
 
 /// Result of introspecting a database.
@@ -278,6 +279,7 @@ pub struct SchemaBuilder {
     columns: HashMap<String, Vec<ColumnInfo>>,
     constraints: HashMap<String, Vec<ConstraintInfo>>,
     indexes: HashMap<String, Vec<IndexInfo>>,
+    checks: HashMap<String, Vec<CheckInfo>>,
     enums: Vec<EnumInfo>,
     postgres_native_types: bool,
 }
@@ -291,6 +293,7 @@ impl SchemaBuilder {
             columns: HashMap::new(),
             constraints: HashMap::new(),
             indexes: HashMap::new(),
+            checks: HashMap::new(),
             enums: Vec::new(),
             postgres_native_types: false,
         }
@@ -332,6 +335,12 @@ impl SchemaBuilder {
     /// Add index information for a table.
     pub fn with_indexes(mut self, table: &str, indexes: Vec<IndexInfo>) -> Self {
         self.indexes.insert(table.to_string(), indexes);
+        self
+    }
+
+    /// Set the CHECK constraints of a table, as PostgreSQL prints them.
+    pub fn with_checks(mut self, table: &str, checks: Vec<CheckInfo>) -> Self {
+        self.checks.insert(table.to_string(), checks);
         self
     }
 
@@ -410,6 +419,7 @@ impl SchemaBuilder {
             }
         }
 
+        self.add_checks(&mut schema, &mut unmanaged);
         unmanaged.sort();
         warnings.extend(unmanaged.into_iter().map(|(_, warning)| warning));
 
@@ -418,6 +428,35 @@ impl SchemaBuilder {
             skipped_tables,
             warnings,
         })
+    }
+
+    /// Declare each table's CHECK constraints on its model, once every enum
+    /// their conditions may name is known. One no schema can declare is
+    /// kept as unmanaged, and reported.
+    fn add_checks(&self, schema: &mut Schema, unmanaged: &mut Vec<((String, String), String)>) {
+        let mut declared = Vec::new();
+        for (key, model) in &schema.models {
+            let table = model.table_name();
+            for check in self.checks.get(table).into_iter().flatten() {
+                let attribute = check_attribute(check, model, schema).unwrap_or_else(|| {
+                    unmanaged.push((
+                        (table.to_string(), check.name.clone()),
+                        format!(
+                            "check constraint \"{}\" on \"{table}\" has a condition a prax \
+                             schema cannot declare: migrations leave it as it is",
+                            check.name
+                        ),
+                    ));
+                    unmanaged_check_attribute(check)
+                });
+                declared.push((key.clone(), attribute));
+            }
+        }
+        for (key, attribute) in declared {
+            if let Some(model) = schema.models.get_mut(&key) {
+                model.attributes.push(attribute);
+            }
+        }
     }
 
     /// The model name of each table the schema gets (not a view, not

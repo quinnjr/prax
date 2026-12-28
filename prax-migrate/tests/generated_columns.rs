@@ -79,6 +79,7 @@ fn make_model(table_name: &str, fields: Vec<FieldDiff>) -> ModelDiff {
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
+        checks: Vec::new(),
     }
 }
 

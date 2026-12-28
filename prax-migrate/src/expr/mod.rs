@@ -8,3 +8,14 @@ mod render;
 mod tests;
 
 pub use catalog::{normalized, parse_catalog};
+pub(crate) use render::is_condition;
+
+/// Whether two conditions, as PostgreSQL prints them or as a schema has
+/// them in a string, are the same one. `false` when either is not read.
+#[must_use]
+pub fn same_condition(left: &str, right: &str) -> bool {
+    match (parse_catalog(left), parse_catalog(right)) {
+        (Some(left), Some(right)) => normalized(&left) == normalized(&right),
+        _ => false,
+    }
+}

@@ -11,6 +11,7 @@ use smol_str::SmolStr;
 
 use crate::ast::*;
 use crate::error::{SchemaError, SchemaResult};
+use crate::expr::{Function, SchemaExpr};
 
 mod timescale;
 
@@ -743,9 +744,16 @@ impl Validator {
         fields: &IndexMap<SmolStr, Field>,
         schema: &Schema,
     ) {
-        if let Some(condition) = attr.condition()
-            && let Err(reason) = condition.resolve(fields, schema)
-        {
+        let Some(condition) = attr.condition() else {
+            return;
+        };
+        let is_now = |e: &SchemaExpr| matches!(e, SchemaExpr::Call(Function::Now, _));
+        let problem = if condition.any(&is_now) {
+            Some("`now()` changes, and an index's condition must not".to_string())
+        } else {
+            condition.resolve(fields, schema).err()
+        };
+        if let Some(reason) = problem {
             self.errors.push(SchemaError::invalid_model(
                 owner,
                 format!("@@{} `where: {condition}`: {reason}", attr.name()),

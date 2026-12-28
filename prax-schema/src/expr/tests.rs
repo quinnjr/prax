@@ -349,6 +349,7 @@ fn invalid_checks_are_schema_errors() {
         ),
         ("@@index([a], where: nope is null)", "no field `nope`"),
         ("@@index([a], where: a)", "not a condition"),
+        ("@@index([a], where: a > 1 and now() is null)", "`now()`"),
     ] {
         let error = crate::validate_schema(&format!("model M {{\n a Int @id\n {body}\n}}"))
             .expect_err(body);

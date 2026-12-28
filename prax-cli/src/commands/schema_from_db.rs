@@ -38,6 +38,7 @@
 //!   renamed to the schema's name; pin the database's name with
 //!   `@relation(map: ...)` to keep it.
 
+use prax_migrate::checks::CheckInfo;
 use prax_migrate::{
     ColumnInfo as MigrateColumn, ConstraintInfo, EnumInfo as MigrateEnum,
     IndexInfo as MigrateIndex, IntrospectionConfig, IntrospectionResult, SchemaBuilder,
@@ -308,6 +309,15 @@ pub fn render_postgres_pull(
         let mut declared = Vec::new();
         let attributes = std::mem::take(&mut model.attributes);
         for attr in attributes {
+            if attr.is("check") && attr.condition().is_none() {
+                let name = attr.get_arg("map").and_then(|v| v.as_string());
+                notes.push(format!(
+                    "    // check constraint \"{}\" has a condition a schema cannot declare: \
+                     left out (migrations leave it as it is)",
+                    name.unwrap_or_default().replace(['\n', '\r'], " ")
+                ));
+                continue;
+            }
             let unmanaged = attr.is("index")
                 && matches!(
                     attr.get_arg("unmanaged"),
@@ -680,6 +690,15 @@ fn camel_case_fields(schema: &mut prax_schema::ast::Schema) {
                     *r = new.as_str().into();
                 }
             }
+            // A condition; `@@check(isActive)` is only a name.
+            AttributeValue::Expr(expr) => {
+                expr.rename(&|name| names.get(name).cloned());
+            }
+            AttributeValue::Ident(r) => {
+                if let Some(new) = names.get(r.as_str()) {
+                    *r = new.as_str().into();
+                }
+            }
             _ => {}
         }
     };
@@ -1003,7 +1022,8 @@ fn build_schema(
         builder = builder
             .with_columns(&table.name, map_columns(&table.columns, udt_name))
             .with_constraints(&table.name, map_constraints(table))
-            .with_indexes(&table.name, map_indexes(&table.indexes, &table.name));
+            .with_indexes(&table.name, map_indexes(&table.indexes, &table.name))
+            .with_checks(&table.name, map_checks(&table.check_constraints));
     }
 
     builder = builder.with_enums(map_enums(db));
@@ -1165,6 +1185,17 @@ fn map_constraints(table: &TableInfo) -> Vec<ConstraintInfo> {
     }
 
     constraints
+}
+
+/// Map CHECK constraints.
+fn map_checks(checks: &[prax_query::introspection::CheckConstraint]) -> Vec<CheckInfo> {
+    checks
+        .iter()
+        .map(|check| CheckInfo {
+            name: check.name.clone(),
+            expression: check.expression.clone(),
+        })
+        .collect()
 }
 
 /// Map a foreign key, translating referential actions to the SQL keyword

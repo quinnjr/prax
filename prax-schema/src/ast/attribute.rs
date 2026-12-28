@@ -35,6 +35,19 @@ pub enum AttributeValue {
     Expr(SchemaExpr),
 }
 
+/// One that is only a name or a literal is that value.
+impl From<SchemaExpr> for AttributeValue {
+    fn from(expr: SchemaExpr) -> Self {
+        match expr {
+            SchemaExpr::Name(name) => Self::Ident(name),
+            SchemaExpr::Text(text) => Self::String(text),
+            SchemaExpr::Int(value) => Self::Int(value),
+            SchemaExpr::Bool(value) => Self::Boolean(value),
+            expr => Self::Expr(expr),
+        }
+    }
+}
+
 impl AttributeValue {
     /// Try to get the value as a string.
     pub fn as_string(&self) -> Option<&str> {

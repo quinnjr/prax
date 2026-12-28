@@ -64,23 +64,10 @@ impl SchemaExpr {
     ) -> Result<SqlExpr, String> {
         let scope = Scope { fields, schema };
         let condition = scope.condition(self)?;
-        if !self.names_field(fields) {
+        if !self.any(&|e| matches!(e, Self::Name(name) if fields.contains_key(name))) {
             return Err(format!("`{self}` names no field"));
         }
         Ok(condition)
-    }
-
-    fn names_field(&self, fields: &IndexMap<SmolStr, Field>) -> bool {
-        let any = |items: &[Self]| items.iter().any(|e| e.names_field(fields));
-        match self {
-            Self::Name(name) => fields.contains_key(name),
-            Self::Text(_) | Self::Int(_) | Self::Bool(_) => false,
-            Self::Binary(left, _, right) => left.names_field(fields) || right.names_field(fields),
-            Self::Not(expr) | Self::IsNull { expr, .. } | Self::In { expr, .. } => {
-                expr.names_field(fields)
-            }
-            Self::Call(_, args) => any(args),
-        }
     }
 }
 

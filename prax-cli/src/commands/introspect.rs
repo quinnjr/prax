@@ -26,7 +26,7 @@ use prax_query::introspection::EnumInfo;
 #[cfg(feature = "mysql")]
 use prax_query::introspection::NormalizedType;
 #[cfg(feature = "postgres")]
-use prax_query::introspection::{ViewDependencyInfo, ViewInfo};
+use prax_query::introspection::{CheckConstraint, ViewDependencyInfo, ViewInfo};
 use prax_query::sql::DatabaseType;
 
 use crate::config::Config;
@@ -1250,6 +1250,35 @@ pub mod postgres {
                 fks_by_table.entry(table_name).or_default().push(fk_row);
             }
 
+            // CHECK constraints of the table's own (a partition's or child
+            // table's inherited ones are the parent's). What a schema's
+            // `@@check` does not say is added to the condition, which makes
+            // it one a schema cannot declare.
+            let check_sql = "SELECT t.relname::text, c.conname::text, \
+                    pg_get_expr(c.conbin, c.conrelid) \
+                        || CASE WHEN c.connoinherit THEN ' NO INHERIT' ELSE '' END \
+                        || CASE WHEN to_jsonb(c) ->> 'conenforced' = 'false' \
+                            THEN ' NOT ENFORCED' ELSE '' END \
+                 FROM pg_constraint c \
+                 JOIN pg_class t ON t.oid = c.conrelid \
+                 JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 WHERE c.contype = 'c' AND n.nspname = $1 AND c.conislocal \
+                 ORDER BY t.relname, c.conname";
+            let check_rows = client
+                .query(check_sql, &[&schema_name])
+                .await
+                .map_err(|e| db_err("check constraints", e))?;
+            let mut checks_by_table: HashMap<String, Vec<CheckConstraint>> = HashMap::new();
+            for row in check_rows {
+                checks_by_table
+                    .entry(row.get(0))
+                    .or_default()
+                    .push(CheckConstraint {
+                        name: row.get(1),
+                        expression: row.get(2),
+                    });
+            }
+
             // Each key column's operator class (`indclass` is indexed like
             // `indkey`) and whether it is its type's default; the storage
             // parameters; whether a UNIQUE constraint owns the index;
@@ -1365,6 +1394,8 @@ pub mod postgres {
                         ..Default::default()
                     });
                 }
+
+                table.check_constraints = checks_by_table.remove(&table.name).unwrap_or_default();
 
                 for pk_row in pks_by_table.remove(&table.name).unwrap_or_default() {
                     let col_name: String = pk_row.get(0);
