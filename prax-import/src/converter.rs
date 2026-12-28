@@ -167,65 +167,64 @@ impl ModelBuilder {
     }
 
     /// Add a @@index attribute.
-    pub fn add_index(&mut self, fields: Vec<String>, name: Option<String>) {
-        let field_refs: Vec<SmolStr> = fields.into_iter().map(SmolStr::from).collect();
-        let mut args = vec![AttributeArg::positional(
-            AttributeValue::FieldRefList(field_refs),
-            dummy_span(),
-        )];
-
-        if let Some(name) = name {
-            args.push(AttributeArg::named(
-                Ident::new("name", dummy_span()),
-                AttributeValue::String(name),
-                dummy_span(),
-            ));
-        }
-
-        let attr = Attribute {
-            name: Ident::new("index", dummy_span()),
-            args,
-            span: dummy_span(),
-        };
-        self.attributes.push(attr);
+    pub fn add_index(
+        &mut self,
+        fields: Vec<IndexField>,
+        name: Option<String>,
+        map: Option<String>,
+    ) {
+        self.add_key(
+            "index",
+            AttributeValue::from_index_fields(fields),
+            name,
+            map,
+        );
     }
 
     /// Add a @@unique attribute.
-    pub fn add_unique(&mut self, fields: Vec<String>, name: Option<String>) {
-        let field_refs: Vec<SmolStr> = fields.into_iter().map(SmolStr::from).collect();
-        let mut args = vec![AttributeArg::positional(
-            AttributeValue::FieldRefList(field_refs),
-            dummy_span(),
-        )];
-
-        if let Some(name) = name {
-            args.push(AttributeArg::named(
-                Ident::new("name", dummy_span()),
-                AttributeValue::String(name),
-                dummy_span(),
-            ));
-        }
-
-        let attr = Attribute {
-            name: Ident::new("unique", dummy_span()),
-            args,
-            span: dummy_span(),
-        };
-        self.attributes.push(attr);
+    pub fn add_unique(
+        &mut self,
+        fields: Vec<IndexField>,
+        name: Option<String>,
+        map: Option<String>,
+    ) {
+        self.add_key(
+            "unique",
+            AttributeValue::from_index_fields(fields),
+            name,
+            map,
+        );
     }
 
     /// Add a @@id attribute (composite primary key).
-    pub fn add_id(&mut self, fields: Vec<String>) {
-        let field_refs: Vec<SmolStr> = fields.into_iter().map(SmolStr::from).collect();
-        let attr = Attribute {
-            name: Ident::new("id", dummy_span()),
-            args: vec![AttributeArg::positional(
-                AttributeValue::FieldRefList(field_refs),
-                dummy_span(),
-            )],
+    pub fn add_id(&mut self, fields: Vec<String>, map: Option<String>) {
+        let fields = fields.into_iter().map(SmolStr::from).collect();
+        self.add_key("id", AttributeValue::FieldRefList(fields), None, map);
+    }
+
+    /// Add model-level `attribute` over `fields`.
+    fn add_key(
+        &mut self,
+        attribute: &str,
+        fields: AttributeValue,
+        name: Option<String>,
+        map: Option<String>,
+    ) {
+        let mut args = vec![AttributeArg::positional(fields, dummy_span())];
+        for (key, value) in [("name", name), ("map", map)] {
+            if let Some(value) = value {
+                args.push(AttributeArg::named(
+                    Ident::new(key, dummy_span()),
+                    AttributeValue::String(value),
+                    dummy_span(),
+                ));
+            }
+        }
+        self.attributes.push(Attribute {
+            name: Ident::new(attribute, dummy_span()),
+            args,
             span: dummy_span(),
-        };
-        self.attributes.push(attr);
+        });
     }
 
     /// Build the final model.

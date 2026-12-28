@@ -39,15 +39,7 @@ static RELATION_FIELDS_RE: Lazy<Regex> =
 static RELATION_REFS_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"references:\s*\[([^\]]+)\]").unwrap());
 
-static MODEL_ID_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"@@id\(\[([^\]]+)\]\)").unwrap());
-
-static MODEL_UNIQUE_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"@@unique\(\[([^\]]+)\]").unwrap());
-
-static MODEL_INDEX_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"@@index\(\[([^\]]+)\]").unwrap());
-
 static MODEL_MAP_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"@@map\("([^"]+)"\)"#).unwrap());
-
-static ATTR_NAME_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r#"name:\s*"([^"]+)""#).unwrap());
 
 static ENUM_RE: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)enum\s+(\w+)\s*\{([^}]+)\}").unwrap());
 
@@ -484,6 +476,91 @@ fn extract_relation_map(args: &str) -> Option<String> {
         .and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()))
 }
 
+/// The arguments of `@@id`, `@@unique` or `@@index`.
+struct KeyArgs {
+    fields: Vec<PrismaIndexField>,
+    name: Option<String>,
+    map: Option<String>,
+}
+
+/// The arguments of `attribute` (`@@index`, ...) when `line` is one:
+/// `@@index([userId, createdAt(sort: Desc)], map: "...")`, the fields first
+/// or as `fields:`.
+fn parse_key_attribute(line: &str, attribute: &str) -> Option<KeyArgs> {
+    if !line.starts_with(attribute) {
+        return None;
+    }
+    let mut fields = None;
+    let mut name = None;
+    let mut map = None;
+    for arg in split_top_level(extract_paren_content(line, attribute)?) {
+        let (key, value) = match arg.split_once(':') {
+            Some((key, value)) if !arg.starts_with('[') => (key.trim(), value.trim()),
+            _ => ("fields", arg),
+        };
+        match key {
+            "fields" => fields = Some(parse_index_fields(value)?),
+            "name" => name = Some(strip_wrapping_quotes(value)),
+            "map" => map = Some(strip_wrapping_quotes(value)),
+            _ => {}
+        }
+    }
+    Some(KeyArgs {
+        fields: fields?,
+        name,
+        map,
+    })
+}
+
+/// The fields of `[a, b(sort: Desc)]`.
+fn parse_index_fields(list: &str) -> Option<Vec<PrismaIndexField>> {
+    let inner = list.strip_prefix('[')?.strip_suffix(']')?;
+    let fields = split_top_level(inner)
+        .into_iter()
+        .map(|field| {
+            let (name, options) = field.split_once('(').unwrap_or((field, ""));
+            let options = options.strip_suffix(')').unwrap_or(options);
+            let descending = split_top_level(options).into_iter().any(|option| {
+                option
+                    .split_once(':')
+                    .is_some_and(|(key, value)| key.trim() == "sort" && value.trim() == "Desc")
+            });
+            PrismaIndexField {
+                name: name.trim().to_string(),
+                descending,
+            }
+        })
+        .collect();
+    Some(fields)
+}
+
+/// `text` split at the commas outside brackets, parentheses and strings,
+/// each part trimmed, empty ones left out.
+fn split_top_level(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0;
+    let mut in_string = false;
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        match c {
+            '"' => in_string = !in_string,
+            '(' | '[' if !in_string => depth += 1,
+            ')' | ']' if !in_string => depth -= 1,
+            ',' if !in_string && depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
 /// Parse model-level attributes.
 fn parse_model_attributes(body: &str) -> ImportResult<Vec<PrismaModelAttribute>> {
     let mut attributes = vec![];
@@ -491,56 +568,15 @@ fn parse_model_attributes(body: &str) -> ImportResult<Vec<PrismaModelAttribute>>
     for line in body.lines() {
         let line = line.trim();
 
-        // Parse @@id
-        if line.starts_with("@@id")
-            && let Some(caps) = MODEL_ID_RE.captures(line)
-        {
-            let fields = caps
-                .get(1)
-                .unwrap()
-                .as_str()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect();
-            attributes.push(PrismaModelAttribute::Id(fields));
+        if let Some(KeyArgs { fields, map, .. }) = parse_key_attribute(line, "@@id") {
+            let fields = fields.into_iter().map(|f| f.name).collect();
+            attributes.push(PrismaModelAttribute::Id { fields, map });
         }
-
-        // Parse @@unique
-        if line.starts_with("@@unique")
-            && let Some(caps) = MODEL_UNIQUE_RE.captures(line)
-        {
-            let fields = caps
-                .get(1)
-                .unwrap()
-                .as_str()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect();
-
-            let name = ATTR_NAME_RE
-                .captures(line)
-                .and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()));
-
-            attributes.push(PrismaModelAttribute::Unique { fields, name });
+        if let Some(KeyArgs { fields, name, map }) = parse_key_attribute(line, "@@unique") {
+            attributes.push(PrismaModelAttribute::Unique { fields, name, map });
         }
-
-        // Parse @@index
-        if line.starts_with("@@index")
-            && let Some(caps) = MODEL_INDEX_RE.captures(line)
-        {
-            let fields = caps
-                .get(1)
-                .unwrap()
-                .as_str()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect();
-
-            let name = ATTR_NAME_RE
-                .captures(line)
-                .and_then(|caps| caps.get(1).map(|m| m.as_str().to_string()));
-
-            attributes.push(PrismaModelAttribute::Index { fields, name });
+        if let Some(KeyArgs { fields, name, map }) = parse_key_attribute(line, "@@index") {
+            attributes.push(PrismaModelAttribute::Index { fields, name, map });
         }
 
         // Parse @@map
@@ -670,36 +706,46 @@ fn convert_model(model: PrismaModel) -> ImportResult<Model> {
     // Convert model attributes, remapping field references to snake_case
     for attr in model.attributes {
         match attr {
-            PrismaModelAttribute::Unique { fields, name } => {
-                let mapped: Vec<String> = fields
-                    .into_iter()
-                    .map(|f| remap_field_name(&f, &field_name_map))
-                    .collect();
-                model_builder.add_unique(mapped, name);
+            PrismaModelAttribute::Unique { fields, name, map } => {
+                model_builder.add_unique(index_fields(fields, &field_name_map), name, map);
             }
-            PrismaModelAttribute::Index { fields, name } => {
-                let mapped: Vec<String> = fields
-                    .into_iter()
-                    .map(|f| remap_field_name(&f, &field_name_map))
-                    .collect();
-                model_builder.add_index(mapped, name);
+            PrismaModelAttribute::Index { fields, name, map } => {
+                model_builder.add_index(index_fields(fields, &field_name_map), name, map);
             }
             PrismaModelAttribute::Map(_) => {
                 // Already handled above
             }
-            PrismaModelAttribute::Id(fields) => {
+            PrismaModelAttribute::Id { fields, map } => {
                 let mapped: Vec<String> = fields
                     .into_iter()
                     .map(|f| remap_field_name(&f, &field_name_map))
                     .collect();
                 // Composite primary key → model-level @@id([...]), not a
                 // @@unique(name: "PRIMARY") stand-in.
-                model_builder.add_id(mapped);
+                model_builder.add_id(mapped, map);
             }
         }
     }
 
     Ok(model_builder.build())
+}
+
+/// `fields` under their Prax names, with their sort order.
+fn index_fields(fields: Vec<PrismaIndexField>, map: &HashMap<String, String>) -> Vec<IndexField> {
+    fields
+        .into_iter()
+        .map(|field| {
+            let order = IndexOrder {
+                sort: if field.descending {
+                    SortOrder::Desc
+                } else {
+                    SortOrder::Asc
+                },
+                nulls: None,
+            };
+            IndexField::with_order(remap_field_name(&field.name, map), order)
+        })
+        .collect()
 }
 
 /// Remap a Prisma field name to its Prax equivalent using the field name map.
@@ -1213,6 +1259,97 @@ mod tests {
         assert!(
             !model.has_attribute("unique"),
             "@@id must not be lowered to @@unique"
+        );
+    }
+
+    /// The arguments of model-level attribute `name`, as a schema writes them.
+    fn key_attribute(source: &str, name: &str) -> Vec<(Option<String>, AttributeValue)> {
+        let schema = import_prisma_schema(source).expect("import should succeed");
+        let attribute = first_model(&schema)
+            .get_attribute(name)
+            .unwrap_or_else(|| panic!("no @@{name}"))
+            .clone();
+        attribute
+            .args
+            .into_iter()
+            .map(|a| (a.name.map(|n| n.as_str().to_string()), a.value))
+            .collect()
+    }
+
+    /// `@@index` and `@@unique` keep a field's sort order and `map:`; the
+    /// field used to become one named `created_at(sort:_desc)`.
+    #[test]
+    fn import_keeps_index_sort_orders_and_map() {
+        for name in ["index", "unique"] {
+            let args = key_attribute(
+                &format!(
+                    "model Post {{\n  id Int @id\n  userId Int\n  createdAt DateTime\n\n  \
+                     @@{name}([userId, createdAt(sort: Desc)], map: \"post_recent\")\n}}\n"
+                ),
+                name,
+            );
+            let AttributeValue::IndexFieldList(fields) = &args[0].1 else {
+                panic!("expected an ordered field list, got {:?}", args[0]);
+            };
+            let shown: Vec<String> = fields.iter().map(ToString::to_string).collect();
+            assert_eq!(shown, ["user_id", "created_at(sort: Desc)"]);
+            assert_eq!(
+                args[1..],
+                [(
+                    Some("map".to_string()),
+                    AttributeValue::String("post_recent".to_string())
+                )]
+            );
+        }
+    }
+
+    /// Other field options are left out, not read as part of the name or as
+    /// fields of their own; `fields:` may be named; a plain list stays one.
+    #[test]
+    fn import_reads_index_fields_in_every_form() {
+        for list in [
+            "([title(length: 100, sort: Asc), body(ops: raw(\"a, b\"))], type: Gin)",
+            "(fields: [title, body])",
+            "([title,body,])",
+        ] {
+            let args = key_attribute(
+                &format!(
+                    "model Post {{\n  id Int @id\n  title String\n  body String\n\n  \
+                     @@index{list}\n}}\n"
+                ),
+                "index",
+            );
+            assert_eq!(
+                args,
+                [(
+                    None,
+                    AttributeValue::FieldRefList(vec!["title".into(), "body".into()])
+                )],
+                "{list}"
+            );
+        }
+    }
+
+    /// `@@id` with `map:` or a sort order is still the primary key; it used
+    /// to be left out.
+    #[test]
+    fn import_keeps_a_named_composite_id() {
+        let args = key_attribute(
+            "model Tag {\n  a Int\n  b Int\n\n  @@id([a, b(sort: Desc)], map: \"tag_key\")\n}\n",
+            "id",
+        );
+        assert_eq!(
+            args,
+            [
+                (
+                    None,
+                    AttributeValue::FieldRefList(vec!["a".into(), "b".into()])
+                ),
+                (
+                    Some("map".to_string()),
+                    AttributeValue::String("tag_key".to_string())
+                ),
+            ]
         );
     }
 
