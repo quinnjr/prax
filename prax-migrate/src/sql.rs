@@ -227,12 +227,29 @@ fn mssql_rename_index(table: &str, from: &str, to: &str) -> String {
     )
 }
 
+/// The MySQL type of a column of `sql_type` (as the differ names it).
+pub(crate) fn mysql_column_type(sql_type: &str) -> String {
+    match sql_type {
+        "INTEGER" => "INT",
+        "TEXT" => "VARCHAR(255)", // Default length for VARCHAR
+        "DOUBLE PRECISION" => "DOUBLE",
+        "TIMESTAMP WITH TIME ZONE" => "DATETIME",
+        "BOOLEAN" => "TINYINT(1)",
+        "BYTEA" => "BLOB",
+        "JSONB" | "JSON" => "JSON",
+        // MySQL has no arrays: a list is stored as a JSON array.
+        t if t.ends_with("[]") => "JSON",
+        other => other,
+    }
+    .to_string()
+}
+
 /// The SQL Server type of a column of `sql_type` (as the differ names it).
 ///
 /// `is_key`: whether the column is in a key or index, which SQL Server
 /// refuses on `NVARCHAR(MAX)`. An unsized `String` is `NVARCHAR(450)` there:
 /// 900 bytes, the most a clustered key can hold.
-fn mssql_column_type(sql_type: &str, is_key: bool) -> String {
+pub(crate) fn mssql_column_type(sql_type: &str, is_key: bool) -> String {
     match sql_type {
         "INTEGER" => "INT",
         "TEXT" if is_key => "NVARCHAR(450)",
@@ -3010,20 +3027,10 @@ impl MySqlGenerator {
 
     /// Generate column definition for MySQL.
     fn column_definition(&self, field: &FieldDiff) -> String {
-        // MySQL type mapping
         let sql_type = match field.sql_type.as_str() {
             "INTEGER" if field.is_auto_increment => "INT AUTO_INCREMENT".to_string(),
-            "INTEGER" => "INT".to_string(),
             "BIGINT" if field.is_auto_increment => "BIGINT AUTO_INCREMENT".to_string(),
-            "TEXT" => "VARCHAR(255)".to_string(), // Default length for VARCHAR
-            "DOUBLE PRECISION" => "DOUBLE".to_string(),
-            "TIMESTAMP WITH TIME ZONE" => "DATETIME".to_string(),
-            "BOOLEAN" => "TINYINT(1)".to_string(),
-            "BYTEA" => "BLOB".to_string(),
-            "JSONB" | "JSON" => "JSON".to_string(),
-            // MySQL has no arrays: a list is stored as a JSON array.
-            t if t.ends_with("[]") => "JSON".to_string(),
-            other => other.to_string(),
+            other => mysql_column_type(other),
         };
 
         // Generated columns use MySQL's `AS (<expr>) STORED|VIRTUAL` syntax.

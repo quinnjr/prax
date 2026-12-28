@@ -78,6 +78,15 @@ fn check_descending(prefix: &str, db: &prax_query::introspection::DatabaseSchema
     assert!(pulled.contains("@@index([a, b(sort: Desc)])"), "{pulled}");
 }
 
+/// A model of table `table` with the columns `fields`.
+#[allow(dead_code)]
+fn sized_schema(table: &str, fields: &[&str]) -> String {
+    format!(
+        "model Sized {{\n  id Int @id\n  {}\n  @@map(\"{table}\")\n}}\n",
+        fields.join("\n  ")
+    )
+}
+
 // ============================================================================
 // PostgreSQL
 // ============================================================================
@@ -440,6 +449,116 @@ mod mysql {
         let same = diff_against_source(&full, introspected().await);
         assert!(same.is_empty(), "{}", same.summary());
         run("DROP TABLE my_fkd_members; DROP TABLE my_fkd_orgs").await;
+    }
+
+    /// A `@db.*` type's length and precision are read back: a schema with
+    /// them diffs empty against the table it created.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn sized_types_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let url = url().expect("MYSQL_URL required");
+        let eng = engine(&url).await;
+        let run = async |sql: &str| {
+            for stmt in sql.split(';').filter(|s| !s.trim().is_empty()) {
+                eng.raw_sql_execute(stmt, &[])
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}: {stmt}"));
+            }
+        };
+        let read = async || {
+            let db_name = url.rsplit('/').next().unwrap().split('?').next().unwrap();
+            let opts = IntrospectionOptions {
+                schema: Some(db_name.to_string()),
+                table_filter: Some("my_sized*".to_string()),
+                ..Default::default()
+            };
+            let db = introspect_database("mysql", &url, &opts)
+                .await
+                .expect("introspect");
+            schema_from_database(&db, IntrospectionConfig::default())
+                .expect("map")
+                .schema
+        };
+        let schema =
+            |fields: &[&str]| prax_schema::parse_schema(&sized_schema("my_sized", fields)).unwrap();
+        let migrate = async |target: &prax_schema::Schema| {
+            let diff = SchemaDiffer::new(target.clone())
+                .with_source(read().await)
+                .with_backend(prax_migrate::SqlBackend::MySql)
+                .diff()
+                .expect("diff");
+            (
+                prax_migrate::MySqlGenerator.generate(&diff).up,
+                diff.warnings.clone(),
+            )
+        };
+        run("DROP TABLE IF EXISTS my_sized").await;
+        let mut fields = vec![
+            "a String @db.VarChar(64)",
+            "b Decimal @db.Decimal(10, 2)",
+            "c Time @db.Time(3)",
+            "d String @db.VarChar(20)",
+            "e String @db.Char(8)",
+            "f Decimal @db.Decimal(12)",
+            "g Bytes @db.Binary(16)",
+            "h Bytes @db.VarBinary(32)",
+            "i Int @db.SmallInt",
+            "j Int @db.TinyInt",
+            "k Float @db.Real",
+            "l String @unique @db.VarChar(40)",
+            "m String",
+            "n String @db.NVarChar(20)",
+            "o DateTime @db.Timestamp(3)",
+            "p String @db.TinyText",
+            "q String @db.MediumText",
+            "r String @db.LongText",
+            "s Int @db.Year",
+            "t Int @db.MediumInt",
+            "u Bytes @db.Bit(8)",
+            "v Boolean @db.Boolean",
+        ];
+        run(&migrate(&schema(&fields)).await.0).await;
+        let (up, warnings) = migrate(&schema(&fields)).await;
+        assert_eq!((up.as_str(), warnings), ("", Vec::new()));
+
+        // Another length, precision or nullability is one change, made once.
+        for (i, field, change) in [
+            (
+                0,
+                "a String @db.VarChar(128)",
+                "ALTER TABLE `my_sized` MODIFY COLUMN `a` VARCHAR(128) NOT NULL;",
+            ),
+            (
+                1,
+                "b Decimal @db.Decimal(12, 4)",
+                "ALTER TABLE `my_sized` MODIFY COLUMN `b` DECIMAL(12, 4) NOT NULL;",
+            ),
+            (
+                2,
+                "c Time @db.Time(6)",
+                "ALTER TABLE `my_sized` MODIFY COLUMN `c` TIME(6) NOT NULL;",
+            ),
+            (
+                3,
+                "d String? @db.VarChar(20)",
+                "ALTER TABLE `my_sized` MODIFY COLUMN `d` varchar(20) NULL;",
+            ),
+        ] {
+            fields[i] = field;
+            let (up, _) = migrate(&schema(&fields)).await;
+            assert_eq!(up, change, "{field}");
+            run(&up).await;
+            assert_eq!(migrate(&schema(&fields)).await.0, "", "{field}");
+        }
+
+        // A plain `String` accepts the column at any length, as before.
+        fields[0] = "a String";
+        assert_eq!(migrate(&schema(&fields)).await.0, "");
+        run("DROP TABLE my_sized").await;
     }
 }
 
@@ -1000,5 +1119,115 @@ mod mssql {
         run(&migrate(&plain).await.up).await;
         assert_eq!(read().await.models["MsDc"].fields.len(), 1);
         run("DROP TABLE ms_dc").await;
+    }
+
+    /// A `@db.*` type's length and precision are read back: a schema with
+    /// them diffs empty against the table it created.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn sized_types_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let url = url().expect("MSSQL_URL required");
+        let pool = MssqlPool::builder()
+            .connection_string(url.clone())
+            .build()
+            .await
+            .expect("connect mssql");
+        let run = async |sql: &str| {
+            let mut conn = pool.get().await.expect("conn");
+            conn.execute(sql, &[])
+                .await
+                .unwrap_or_else(|e| panic!("{e}: {sql}"));
+        };
+        let read = async || {
+            let opts = IntrospectionOptions {
+                schema: Some("dbo".to_string()),
+                table_filter: Some("ms_sized*".to_string()),
+                ..Default::default()
+            };
+            let db = introspect_database("mssql", &url, &opts)
+                .await
+                .expect("introspect");
+            schema_from_database(&db, IntrospectionConfig::default())
+                .expect("map")
+                .schema
+        };
+        let schema =
+            |fields: &[&str]| prax_schema::parse_schema(&sized_schema("ms_sized", fields)).unwrap();
+        let migrate = async |target: &prax_schema::Schema| {
+            let diff = SchemaDiffer::new(target.clone())
+                .with_source(read().await)
+                .with_backend(prax_migrate::SqlBackend::Mssql)
+                .diff()
+                .expect("diff");
+            (
+                prax_migrate::MssqlGenerator.generate(&diff).up,
+                diff.warnings.clone(),
+            )
+        };
+        run("DROP TABLE IF EXISTS ms_sized").await;
+        let mut fields = vec![
+            "a String @db.VarChar(64)",
+            "b Decimal @db.Decimal(10, 2)",
+            "c Time @db.Time(3)",
+            "d String @db.VarChar(20)",
+            "e String @db.Char(8)",
+            "f Decimal @db.Decimal(12)",
+            "g Bytes @db.Binary(16)",
+            "h Bytes @db.VarBinary(32)",
+            "i Int @db.SmallInt",
+            "j Int @db.TinyInt",
+            "k Float @db.Real",
+            "l String @unique @db.VarChar(40)",
+            "m String",
+            "n String @db.NVarChar(20)",
+            "o DateTime @db.DateTime2",
+            "p String @db.NVarChar",
+            "q Decimal @db.Money",
+            "r String @db.Xml",
+            "s String @unique @db.NVarChar(50)",
+            "t Decimal",
+        ];
+        run(&migrate(&schema(&fields)).await.0).await;
+        let (up, warnings) = migrate(&schema(&fields)).await;
+        assert_eq!((up.as_str(), warnings), ("", Vec::new()));
+
+        // Another length, precision or nullability is one change, made once.
+        for (i, field, change) in [
+            (
+                0,
+                "a String @db.VarChar(128)",
+                "ALTER TABLE [ms_sized] ALTER COLUMN [a] VARCHAR(128) NOT NULL;",
+            ),
+            (
+                1,
+                "b Decimal @db.Decimal(12, 4)",
+                "ALTER TABLE [ms_sized] ALTER COLUMN [b] DECIMAL(12, 4) NOT NULL;",
+            ),
+            (
+                2,
+                "c Time @db.Time(6)",
+                "ALTER TABLE [ms_sized] ALTER COLUMN [c] TIME(6) NOT NULL;",
+            ),
+            (
+                3,
+                "d String? @db.VarChar(20)",
+                "ALTER TABLE [ms_sized] ALTER COLUMN [d] varchar(20) NULL;",
+            ),
+        ] {
+            fields[i] = field;
+            let (up, _) = migrate(&schema(&fields)).await;
+            assert_eq!(up, change, "{field}");
+            run(&up).await;
+            assert_eq!(migrate(&schema(&fields)).await.0, "", "{field}");
+        }
+
+        // A plain `String` accepts the column at any length, as before.
+        fields[0] = "a String";
+        assert_eq!(migrate(&schema(&fields)).await.0, "");
+        run("DROP TABLE ms_sized").await;
     }
 }

@@ -41,7 +41,7 @@
 use prax_migrate::{
     ColumnInfo as MigrateColumn, ConstraintInfo, EnumInfo as MigrateEnum,
     IndexInfo as MigrateIndex, IntrospectionConfig, IntrospectionResult, SchemaBuilder,
-    TableInfo as MigrateTable,
+    TableInfo as MigrateTable, record_column_type,
 };
 use prax_query::introspection::{
     ColumnInfo, DatabaseSchema, ForeignKeyInfo, IndexColumn, IndexInfo, NormalizedType,
@@ -63,12 +63,21 @@ pub fn schema_from_database(
     db: &DatabaseSchema,
     config: IntrospectionConfig,
 ) -> CliResult<IntrospectionResult> {
-    build_schema(
+    let mut result = build_schema(
         db,
         SchemaBuilder::new(config),
         |c| udt_name_for(&c.normalized_type),
         &HashSet::new(),
-    )
+    )?;
+    // The types in full, for the fields a schema gives a `@db.*` type.
+    for table in &db.tables {
+        for column in &table.columns {
+            if let Some(sql_type) = &column.column_type {
+                record_column_type(&mut result.schema, &table.name, &column.name, sql_type);
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// [`schema_from_database`] for a database introspected from PostgreSQL:

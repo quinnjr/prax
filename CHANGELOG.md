@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **migrate/query**: `prax_migrate::record_column_type`,
+  `prax_query::introspection::mssql_column_type` and the new public field
+  `ColumnInfo::column_type`, the column's type in full on MySQL and SQL
+  Server.
 - **schema/cli/mysql**: `provider = "mariadb"` is supported wherever `mysql`
   is: in a schema's `datasource`, where it was silently read as PostgreSQL,
   in the runtime `PraxConfig`, which refused it, and in `prax db seed`.
@@ -91,6 +95,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: on MySQL, MariaDB and SQL Server, a column's length and
+  precision are read. A `@db.*` type such as `@db.VarChar(64)` or
+  `@db.Decimal(10, 2)` no longer repeats its `MODIFY COLUMN` or `ALTER
+  COLUMN` on every `migrate dev` and `migrate diff`, and `@db.TinyText` and
+  `@db.Year` are no longer reported as types prax cannot change. A field
+  without a `@db.*` type still accepts a column of any length.
 - **migrate**: on SQLite, adding a `@unique` column to an existing table
   works: the column is added plain and given a unique index, as SQLite refuses
   `ADD COLUMN ... UNIQUE`. It can be rolled back.
