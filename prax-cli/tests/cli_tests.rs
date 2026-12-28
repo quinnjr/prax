@@ -2046,6 +2046,39 @@ fn a_mysql_reference_to_a_plain_index_is_warned_about() {
     }
 }
 
+/// `provider = "mariadb"` in the schema's datasource is MySQL's dialect, and
+/// `format` keeps it.
+#[test]
+fn a_mariadb_datasource_is_supported() {
+    let dir = dev_project(None);
+    let path = dir.path().join("prax/schema.prax");
+    fs::write(
+        &path,
+        "datasource db {\n  provider = \"mariadb\"\n  url = env(\"DATABASE_URL\")\n}\n\
+         model Org {\n  id Int @id\n  slug String @db.VarChar(64)\n  members Member[]\n  \
+         @@index([slug])\n}\n\
+         model Member {\n  id Int @id\n  orgSlug String @db.VarChar(64)\n  \
+         org Org @relation(fields: [orgSlug], references: [slug])\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("prax.toml"),
+        "[database]\nprovider = \"mariadb\"\n",
+    )
+    .unwrap();
+    prax_in(&dir, &["validate"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("not unique").not());
+    prax_in(&dir, &["migrate", "diff", "--from-empty"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("CREATE TABLE `Org`"));
+    prax_in(&dir, &["format"]).assert().success();
+    let formatted = fs::read_to_string(&path).unwrap();
+    assert!(formatted.contains("provider = \"mariadb\""), "{formatted}");
+}
+
 /// `import` of a Prisma directory writes `[schema] path` by default.
 #[test]
 fn importing_a_directory_writes_the_configured_path() {

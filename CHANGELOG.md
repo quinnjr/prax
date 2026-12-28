@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **schema/cli/mysql**: `provider = "mariadb"` is supported wherever `mysql`
+  is: in a schema's `datasource`, where it was silently read as PostgreSQL,
+  in the runtime `PraxConfig`, which refused it, and in `prax db seed`.
+  `prax-mysql` takes `mariadb://` URLs, as the documentation says.
 - **cli**: `[schema] path` in `prax.toml`, a file or a directory, is read by
   every command that reads the schema, and is where `db pull` and `import`
   write by default. The documentation described it, but it was ignored.
@@ -40,6 +44,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **schema**: new variant `ast::DatabaseProvider::MariaDB`: code that matches
+  the provider exhaustively needs updating. `is_mysql()` is true for it and
+  for `MySQL`.
 - **migrate**: on SQL Server, a `String` column in a primary key, unique,
   index or foreign key is created as `NVARCHAR(450)` instead of
   `NVARCHAR(MAX)`, which SQL Server refuses there. That is 900 bytes, the
@@ -116,8 +123,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **cli/migrate**: on MySQL, `validate`, `migrate dev` and `migrate diff`
   warn about a relation that references columns with only a non-unique
   index, and say to add `@@unique`: MySQL 8.4 refuses that foreign key by
-  default. It is not an error because MariaDB, which also uses `provider =
-  "mysql"`, accepts it. The error for columns with no index at all now
+  default. It is not an error because MariaDB, which may also be used with
+  `provider = "mysql"`, accepts it; `provider = "mariadb"` is not warned. The error for columns with no index at all now
   suggests `@@unique` too, instead of `@@index`.
 - **import**: a Prisma `@@index` or `@@unique` keeps its fields' `sort:` and
   its `map:`. A sorted field used to be written as `created_at(sort:_desc)`,

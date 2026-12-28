@@ -12,6 +12,8 @@ pub enum DatabaseProvider {
     PostgreSQL,
     /// MySQL database.
     MySQL,
+    /// MariaDB database: MySQL's dialect and driver, with fewer limits.
+    MariaDB,
     /// SQLite database.
     SQLite,
     /// MongoDB database.
@@ -25,6 +27,7 @@ impl DatabaseProvider {
         match s.to_lowercase().as_str() {
             "postgresql" | "postgres" => Some(Self::PostgreSQL),
             "mysql" => Some(Self::MySQL),
+            "mariadb" => Some(Self::MariaDB),
             "sqlite" => Some(Self::SQLite),
             "mongodb" => Some(Self::MongoDB),
             _ => None,
@@ -36,9 +39,15 @@ impl DatabaseProvider {
         match self {
             Self::PostgreSQL => "postgresql",
             Self::MySQL => "mysql",
+            Self::MariaDB => "mariadb",
             Self::SQLite => "sqlite",
             Self::MongoDB => "mongodb",
         }
+    }
+
+    /// Whether this provider speaks MySQL's dialect: MySQL or MariaDB.
+    pub fn is_mysql(&self) -> bool {
+        matches!(self, Self::MySQL | Self::MariaDB)
     }
 
     /// Check if this provider supports extensions.
@@ -371,6 +380,13 @@ mod tests {
             Some(DatabaseProvider::MongoDB)
         );
         assert_eq!(DatabaseProvider::from_str("unknown"), None);
+    }
+
+    /// MariaDB is a provider of its own: read, and written back as it was.
+    #[test]
+    fn mariadb_is_a_provider() {
+        let provider = DatabaseProvider::from_str("MariaDB").map(|p| p.as_str());
+        assert_eq!(provider, Some("mariadb"));
     }
 
     #[test]

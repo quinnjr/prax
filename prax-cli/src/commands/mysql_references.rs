@@ -9,9 +9,9 @@ use prax_schema::ast::{DatabaseProvider, FieldType, Model, Schema};
 /// MySQL 8.4 refuses such a foreign key by default
 /// (`restrict_fk_on_non_standard_key`, error 6125); older MySQL and MariaDB
 /// accept it. It is a warning, not an error, because prax cannot tell them
-/// apart: MariaDB projects use `provider = "mysql"` (the only name a schema's
-/// `datasource` knows). Only a `prax.toml` with `provider = "mariadb"`, given
-/// as `project_provider`, says which it is, and is not warned about.
+/// apart when a MariaDB project uses `provider = "mysql"`. One that says
+/// `mariadb`, in the schema's `datasource` or in `prax.toml` (given as
+/// `project_provider`), is not warned about.
 ///
 /// References no index covers are errors:
 /// [`prax_migrate::relation_reference_problems`].
@@ -164,5 +164,8 @@ mod tests {
             assert!(warnings("mysql", index, "slug", Some(project)).is_empty());
         }
         assert!(warnings("postgresql", index, "slug", None).is_empty());
+        for project in [None, Some("mysql"), Some("mariadb")] {
+            assert!(warnings("mariadb", index, "slug", project).is_empty());
+        }
     }
 }

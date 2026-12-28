@@ -90,14 +90,15 @@ impl MysqlConfig {
     /// Supported formats:
     /// - `mysql://user:password@host:port/database`
     /// - `mysql://host/database`
+    /// - `mariadb://...`, the same for a MariaDB server
     pub fn from_url(url: impl AsRef<str>) -> MysqlResult<Self> {
         let url_str = url.as_ref();
         let parsed =
             Url::parse(url_str).map_err(|e| MysqlError::config(format!("invalid URL: {}", e)))?;
 
-        if parsed.scheme() != "mysql" {
+        if !matches!(parsed.scheme(), "mysql" | "mariadb") {
             return Err(MysqlError::config(format!(
-                "invalid scheme '{}', expected 'mysql'",
+                "invalid scheme '{}', expected 'mysql' or 'mariadb'",
                 parsed.scheme()
             )));
         }
@@ -280,6 +281,13 @@ mod tests {
         assert_eq!(config.database, "mydb");
         assert!(config.username.is_none());
         assert!(config.password.is_none());
+    }
+
+    #[test]
+    fn test_config_from_url_mariadb_scheme() {
+        let config = MysqlConfig::from_url("mariadb://user@localhost:3307/mydb").unwrap();
+        assert_eq!(config.port, 3307);
+        assert_eq!(config.database, "mydb");
     }
 
     #[test]
