@@ -679,7 +679,12 @@ pub(crate) fn convert_prisma_to_prax(prisma_schema: PrismaSchema) -> ImportResul
     // Convert datasource (with provenance)
     let ds_source = prisma_schema.datasource.as_ref().and_then(|d| d.source_id);
     if let Some(datasource) = prisma_schema.datasource {
-        builder = builder.with_datasource(datasource.provider, datasource.url);
+        // Prax speaks to CockroachDB as PostgreSQL, whose protocol it uses.
+        let provider = match datasource.provider.as_str() {
+            "cockroachdb" => "postgresql".to_string(),
+            _ => datasource.provider,
+        };
+        builder = builder.with_datasource(provider, datasource.url)?;
     }
 
     // Convert models, carrying source provenance
@@ -1602,6 +1607,33 @@ mod tests {
         assert_eq!(
             status.documentation.as_ref().unwrap().text,
             "Lifecycle states."
+        );
+    }
+
+    /// Prisma's providers are read as prax's; one prax does not have is an
+    /// error, not PostgreSQL.
+    #[test]
+    fn the_datasource_provider_is_kept_or_refused() {
+        let import = |provider: &str| {
+            import_prisma_schema(&format!(
+                "datasource db {{\n  provider = \"{provider}\"\n  url = env(\"DB\")\n}}\n"
+            ))
+        };
+        for (prisma, prax) in [
+            ("postgresql", "postgresql"),
+            ("cockroachdb", "postgresql"),
+            ("mysql", "mysql"),
+            ("sqlite", "sqlite"),
+            ("sqlserver", "mssql"),
+            ("mongodb", "mongodb"),
+        ] {
+            let provider = import(prisma).unwrap().datasource.unwrap().provider;
+            assert_eq!(provider.as_str(), prax, "{prisma}");
+        }
+        let error = import("oracle").unwrap_err().to_string();
+        assert!(
+            error.contains("\"oracle\"") && error.contains("\"mssql\""),
+            "{error}"
         );
     }
 }

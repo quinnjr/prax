@@ -105,6 +105,10 @@ pub struct ColumnInfo {
     /// as `json` and `jsonb`.
     #[serde(default)]
     pub udt_name: Option<String>,
+    /// The column's type in full as MySQL, MariaDB or SQL Server spells it
+    /// (`varchar(64)`, `decimal(10,2)`), when the introspector read one.
+    #[serde(default)]
+    pub column_type: Option<String>,
     /// Enum type name (if applicable).
     pub enum_name: Option<String>,
 }
@@ -1108,6 +1112,38 @@ fn normalize_mssql_type(
         "time" => NormalizedType::Time,
         "uniqueidentifier" => NormalizedType::Uuid,
         t => NormalizedType::Unknown(t.to_string()),
+    }
+}
+
+/// The type in full of a SQL Server column of type `type_name`, from the
+/// `max_length` (in bytes; -1 for `max`), `precision` and `scale` of
+/// `sys.columns`: `nvarchar(64)`, `varbinary(max)`, `decimal(10,2)`,
+/// `datetime2(7)`.
+#[must_use]
+pub fn mssql_column_type(
+    type_name: &str,
+    max_length: Option<i32>,
+    precision: Option<i32>,
+    scale: Option<i32>,
+) -> String {
+    let name = type_name.to_lowercase();
+    let length = |unit: i32| match max_length {
+        Some(-1) => format!("{name}(max)"),
+        Some(bytes) => format!("{name}({})", bytes / unit),
+        None => name.clone(),
+    };
+    match name.as_str() {
+        "varchar" | "char" | "varbinary" | "binary" => length(1),
+        "nvarchar" | "nchar" => length(2),
+        "decimal" | "numeric" => match (precision, scale) {
+            (Some(p), Some(s)) => format!("{name}({p},{s})"),
+            _ => name,
+        },
+        "time" | "datetime2" | "datetimeoffset" => match scale {
+            Some(s) => format!("{name}({s})"),
+            None => name,
+        },
+        _ => name,
     }
 }
 
@@ -2120,6 +2156,29 @@ mod tests {
             normalize_postgres_type("uuid", None, None, None),
             NormalizedType::Uuid
         );
+    }
+
+    /// `sys.columns` counts bytes, two a character for the `n` types, and
+    /// says `max` as -1.
+    #[test]
+    fn sql_server_types_are_spelled_in_full() {
+        for (name, length, precision, scale, full) in [
+            ("varchar", 64, 0, 0, "varchar(64)"),
+            ("nvarchar", 128, 0, 0, "nvarchar(64)"),
+            ("nvarchar", -1, 0, 0, "nvarchar(max)"),
+            ("varbinary", -1, 0, 0, "varbinary(max)"),
+            ("nchar", 16, 0, 0, "nchar(8)"),
+            ("decimal", 9, 10, 2, "decimal(10,2)"),
+            ("time", 4, 12, 3, "time(3)"),
+            ("datetime2", 8, 27, 7, "datetime2(7)"),
+            ("int", 4, 10, 0, "int"),
+            ("money", 8, 19, 4, "money"),
+        ] {
+            assert_eq!(
+                mssql_column_type(name, Some(length), Some(precision), Some(scale)),
+                full
+            );
+        }
     }
 
     /// A user-defined Postgres type (enum, domain, composite) keeps the

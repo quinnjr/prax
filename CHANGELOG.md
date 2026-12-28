@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **schema/cli**: SQL Server and DuckDB are providers of a schema's
+  `datasource` and of `PraxConfig`: `provider = "mssql"` (or `"sqlserver"`,
+  `"sql_server"`) and `"duckdb"`. `"pg"`, `"sqlite3"` and `"mongo"` are read
+  in a schema as in `prax.toml`. New: `DatabaseProvider::ALL`, `aliases()`
+  and `accepted_names()`.
+- **migrate/query**: `prax_migrate::record_column_type`,
+  `prax_query::introspection::mssql_column_type` and the new public field
+  `ColumnInfo::column_type`, the column's type in full on MySQL and SQL
+  Server.
 - **schema/cli/mysql**: `provider = "mariadb"` is supported wherever `mysql`
   is: in a schema's `datasource`, where it was silently read as PostgreSQL,
   in the runtime `PraxConfig`, which refused it, and in `prax db seed`.
@@ -58,6 +67,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **schema/import**: an unknown `provider` in a schema's `datasource`, or in
+  an imported Prisma schema, is an error that lists the accepted names. It
+  was read as PostgreSQL without a word. Prisma's `cockroachdb` is still
+  imported as `postgresql`.
+- **schema/import**: new variants `SqlServer` and `DuckDB` of
+  `ast::DatabaseProvider`, and `Mssql` and `DuckDb` of
+  `config::DatabaseProvider`: code that matches these exhaustively needs
+  updating. `prax_import`'s `SchemaBuilder::with_datasource` returns a
+  `Result`.
 - **schema**: new variant `ast::DatabaseProvider::MariaDB`: code that matches
   the provider exhaustively needs updating. `is_mysql()` is true for it and
   for `MySQL`.
@@ -114,6 +132,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: on SQLite, adding a required column without a default warns
+  that it fails if the table has rows, and what to do instead. On an empty
+  table it works, as on PostgreSQL.
+- **migrate/cli**: on MySQL, MariaDB and SQL Server, a column's length and
+  precision are read. A `@db.*` type such as `@db.VarChar(64)` or
+  `@db.Decimal(10, 2)` no longer repeats its `MODIFY COLUMN` or `ALTER
+  COLUMN` on every `migrate dev` and `migrate diff`, and `@db.TinyText` and
+  `@db.Year` are no longer reported as types prax cannot change. A field
+  without a `@db.*` type still accepts a column of any length.
 - **migrate**: on SQLite, adding a `@unique` column to an existing table
   works: the column is added plain and given a unique index, as SQLite refuses
   `ADD COLUMN ... UNIQUE`. It can be rolled back.

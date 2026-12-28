@@ -155,6 +155,7 @@ pub mod adopt;
 pub mod bootstrap;
 pub mod canonical;
 pub mod checks;
+mod column_types;
 pub mod cql;
 pub mod dialect;
 pub mod diff;
@@ -186,6 +187,7 @@ pub use canonical::{
     CanonicalForms, CanonicalKind, CanonicalRequest, TableChange, canonical_comparison_needed,
     canonical_requests, table_changes,
 };
+pub use column_types::record_column_type;
 pub use cql::{
     ClusteringKey, ClusteringOrder, CompactionStrategy, CqlDialect, CqlFieldAlterDiff,
     CqlFieldDiff, CqlIndexDiff, CqlIndexType, CqlMigrationGenerator, CqlSchemaDiff,

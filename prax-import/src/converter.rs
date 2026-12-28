@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 use crate::casing::{Case, Casing};
+use crate::error::{ImportError, ImportResult};
 use prax_schema::ast::*;
 use smol_str::SmolStr;
 
@@ -54,11 +55,15 @@ impl SchemaBuilder {
         }
     }
 
-    /// Set the datasource configuration.
-    pub fn with_datasource(mut self, provider_str: String, url: String) -> Self {
-        // Parse provider
-        let provider =
-            DatabaseProvider::from_str(&provider_str).unwrap_or(DatabaseProvider::PostgreSQL); // Default to PostgreSQL if unknown
+    /// Set the datasource configuration. Fails if `provider_str` names no
+    /// provider prax has.
+    pub fn with_datasource(mut self, provider_str: String, url: String) -> ImportResult<Self> {
+        let provider = DatabaseProvider::from_str(&provider_str).ok_or_else(|| {
+            ImportError::InvalidConfig(format!(
+                "unknown datasource provider \"{provider_str}\"; prax has {}",
+                DatabaseProvider::accepted_names()
+            ))
+        })?;
 
         // Prisma writes the URL either as a literal string or as
         // `env("VAR")`. The importer keeps the env wrapper intact so it can
@@ -90,7 +95,7 @@ impl SchemaBuilder {
             source_id: None,
         };
         self.schema.set_datasource(datasource);
-        self
+        Ok(self)
     }
 
     /// Add a model to the schema.
@@ -502,10 +507,12 @@ mod tests {
     #[test]
     fn test_schema_builder() {
         let builder = SchemaBuilder::new();
-        let builder = builder.with_datasource(
-            "postgresql".to_string(),
-            "postgres://localhost/test".to_string(),
-        );
+        let builder = builder
+            .with_datasource(
+                "postgresql".to_string(),
+                "postgres://localhost/test".to_string(),
+            )
+            .unwrap();
 
         let model = ModelBuilder::new("User").with_db_name("users").build();
 

@@ -1506,8 +1506,22 @@ impl NameRules {
                 None | Some(DatabaseProvider::PostgreSQL) => Self::Postgres,
                 Some(DatabaseProvider::MySQL | DatabaseProvider::MariaDB) => Self::MySql,
                 Some(DatabaseProvider::SQLite) => Self::Sqlite,
+                Some(DatabaseProvider::SqlServer) => Self::Mssql,
+                Some(DatabaseProvider::DuckDB) => Self::DuckDb,
                 Some(DatabaseProvider::MongoDB) => Self::MongoDb,
             },
+        }
+    }
+
+    /// The backend with these rules (none for MongoDB, which has no SQL).
+    fn backend(self) -> Option<SqlBackend> {
+        match self {
+            Self::Postgres => Some(SqlBackend::Postgres),
+            Self::Sqlite => Some(SqlBackend::Sqlite),
+            Self::MySql => Some(SqlBackend::MySql),
+            Self::Mssql => Some(SqlBackend::Mssql),
+            Self::DuckDb => Some(SqlBackend::DuckDb),
+            Self::MongoDb => None,
         }
     }
 
@@ -5604,6 +5618,7 @@ fn diff_models(
                 target.table_name(),
                 (source_field, source_schema),
                 (target_field, target_schema),
+                NameRules::of(target_schema, checks.backend).backend(),
                 canonical,
                 warnings,
             )
@@ -5697,16 +5712,9 @@ fn diff_models(
         .collect();
     // SQLite and SQL Server do not drop a column's with the column: it is
     // dropped first.
-    let sqlite = checks.backend == Some(SqlBackend::Sqlite)
-        || (checks.backend.is_none()
-            && target_schema
-                .datasource
-                .as_ref()
-                .is_some_and(|d| d.provider == prax_schema::ast::DatabaseProvider::SQLite));
-    let with_column: &[String] = if sqlite || checks.backend == Some(SqlBackend::Mssql) {
-        &[]
-    } else {
-        &drop_fields
+    let with_column: &[String] = match NameRules::of(target_schema, checks.backend) {
+        NameRules::Sqlite | NameRules::Mssql => &[],
+        _ => &drop_fields,
     };
     source_indexes.extend(field_unique_indexes(source, with_column));
     target_indexes.extend(field_unique_indexes(target, &added));
@@ -6352,6 +6360,7 @@ fn diff_fields(
     table: &str,
     (source, source_schema): (&Field, &Schema),
     (target, target_schema): (&Field, &Schema),
+    backend: Option<SqlBackend>,
     canonical: &CanonicalForms,
     warnings: &mut Vec<String>,
 ) -> Option<FieldAlterDiff> {
@@ -6363,10 +6372,22 @@ fn diff_fields(
     // An enum column's type is its enum's database type (`"role"`), from
     // the schema that declares it, so retyping a column to or from an enum
     // (or to another enum) is a type change.
-    let source_column =
-        enum_column_type(source, source_schema).unwrap_or_else(|| column_type(source));
     let target_column =
         enum_column_type(target, target_schema).unwrap_or_else(|| column_type(target));
+    // MySQL and SQL Server: the column's own type, when the target gives it
+    // a `@db.*` one, and whether they are the same.
+    let recorded = match (&target_column, native_type(target), backend) {
+        (ColumnType::Sql(declared), Some(_), Some(backend)) => {
+            crate::column_types::recorded(source).and_then(|read| {
+                crate::column_types::is_type(backend, declared, read).map(|same| (read, same))
+            })
+        }
+        _ => None,
+    };
+    let source_column = match recorded {
+        Some((_, true)) => target_column.clone(),
+        _ => enum_column_type(source, source_schema).unwrap_or_else(|| column_type(source)),
+    };
     let (source_type, target_type) = match (&source_column, &target_column) {
         (ColumnType::Sql(s), ColumnType::Sql(t)) => (s.clone(), t.clone()),
         (ColumnType::Unsupported(s), ColumnType::Unsupported(t)) if s.eq_ignore_ascii_case(t) => {
@@ -6431,7 +6452,11 @@ fn diff_fields(
         .and_then(|pg| reparsed_default(target, pg))
         .or_else(|| target_default.clone());
 
-    let type_changed = canonical_sql_type(&source_type) != canonical_sql_type(&target_type);
+    // A declared length or precision is the column's only if it says so (a
+    // `TIME(6)` is a plain `TIME` on PostgreSQL alone).
+    let resized = matches!(recorded, Some((_, false))) && target_type.contains('(');
+    let type_changed =
+        resized || canonical_sql_type(&source_type) != canonical_sql_type(&target_type);
     let nullable_changed = source_nullable != target_nullable;
     let default_changed = source_default.as_deref().map(canonical_default)
         != target_compared.as_deref().map(canonical_default);
@@ -6439,6 +6464,12 @@ fn diff_fields(
     if !type_changed && !nullable_changed && !default_changed {
         return None;
     }
+
+    // MySQL and SQL Server change a column's nullability by restating its
+    // type (and MySQL its default).
+    let reissued = recorded
+        .filter(|_| nullable_changed && !type_changed)
+        .map(|(read, _)| read);
 
     // Get column name from @map attribute or use field name
     let column_name = target
@@ -6454,7 +6485,8 @@ fn diff_fields(
         old_type: if type_changed {
             Some(source_type)
         } else {
-            None
+            // The column's own type, to restate with the nullability.
+            reissued.map(str::to_string)
         },
         new_type: if type_changed {
             Some(target_type)
@@ -6470,12 +6502,12 @@ fn diff_fields(
         // A type change carries the default even when it is unchanged: the
         // PostgreSQL generator drops it before the type change (it cannot
         // be cast to the new type) and sets it again after.
-        old_default: if default_changed || type_changed {
+        old_default: if default_changed || type_changed || reissued.is_some() {
             source_default
         } else {
             None
         },
-        new_default: if default_changed || type_changed {
+        new_default: if default_changed || type_changed || reissued.is_some() {
             target_default
         } else {
             None
@@ -9750,7 +9782,7 @@ mod tests {
         /// are PostgreSQL's; MongoDB has none of these.
         #[test]
         fn other_providers_apply_their_own_rules() {
-            for provider in ["mysql", "sqlite"] {
+            for provider in ["mysql", "sqlite", "sqlserver", "duckdb"] {
                 assert_eq!(
                     problems(&with_provider(provider, TABLE_AND_VIEW)).len(),
                     1,
@@ -9764,7 +9796,7 @@ mod tests {
                 }
             }
             assert!(problems(&with_provider("mongodb", TABLE_AND_VIEW)).is_empty());
-            // A backend the schema cannot name (SQL Server, DuckDB) is
+            // A backend the schema does not name is
             // given.
             for backend in [SqlBackend::Mssql, SqlBackend::DuckDb, SqlBackend::MySql] {
                 let of = |src: &str| {

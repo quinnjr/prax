@@ -3370,6 +3370,31 @@ mod tests {
         assert!(sql_backend_for_provider("duckdb").is_err());
     }
 
+    /// The names the CLI takes from `prax.toml` are those a schema's
+    /// datasource takes, but for the databases migrations do not support.
+    #[test]
+    fn the_cli_and_the_schema_take_the_same_provider_names() {
+        use prax_migrate::SqlBackend;
+        use prax_schema::ast::DatabaseProvider;
+        for provider in DatabaseProvider::ALL {
+            let backend = match provider {
+                DatabaseProvider::PostgreSQL => Some(SqlBackend::Postgres),
+                DatabaseProvider::MySQL | DatabaseProvider::MariaDB => Some(SqlBackend::MySql),
+                DatabaseProvider::SQLite => Some(SqlBackend::Sqlite),
+                DatabaseProvider::SqlServer => Some(SqlBackend::Mssql),
+                DatabaseProvider::DuckDB | DatabaseProvider::MongoDB => None,
+            };
+            for name in std::iter::once(&provider.as_str()).chain(provider.aliases()) {
+                assert_eq!(sql_backend_for_provider(name).ok(), backend, "{name}");
+                assert_eq!(
+                    crate::commands::introspect::get_database_type(name).is_ok(),
+                    backend.is_some(),
+                    "{name}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_mysql_database_from_url() {
         assert_eq!(

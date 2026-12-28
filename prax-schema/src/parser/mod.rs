@@ -920,9 +920,17 @@ fn parse_datasource(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Datas
             match key {
                 "provider" => {
                     let provider_str = extract_datasource_string(&value_pair);
-                    if let Some(provider) = DatabaseProvider::from_str(&provider_str) {
-                        datasource.provider = provider;
-                    }
+                    datasource.provider =
+                        DatabaseProvider::from_str(&provider_str).ok_or_else(|| {
+                            SchemaError::ConfigError {
+                                message: format!(
+                                    "datasource `{}`: unknown provider {}; it must be one of {}",
+                                    datasource.name,
+                                    value_pair.as_str(),
+                                    DatabaseProvider::accepted_names()
+                                ),
+                            }
+                        })?;
                 }
                 "url" => {
                     match value_pair.as_rule() {
@@ -3150,6 +3158,55 @@ model User {
         assert_eq!(ds.provider, crate::ast::DatabaseProvider::PostgreSQL);
         assert_eq!(ds.url_env.as_deref(), Some("DATABASE_URL"));
         assert!(ds.url.is_none());
+    }
+
+    /// SQL Server and DuckDB are providers, under the names `prax.toml`
+    /// takes; `mongo` and `pg` are aliases there too.
+    #[test]
+    fn every_provider_name_is_read() {
+        for (name, provider) in [
+            ("postgresql", "postgresql"),
+            ("Postgres", "postgresql"),
+            ("pg", "postgresql"),
+            ("mysql", "mysql"),
+            ("mariadb", "mariadb"),
+            ("sqlite", "sqlite"),
+            ("sqlite3", "sqlite"),
+            ("mssql", "mssql"),
+            ("sqlserver", "mssql"),
+            ("sql_server", "mssql"),
+            ("duckdb", "duckdb"),
+            ("mongodb", "mongodb"),
+            ("mongo", "mongodb"),
+        ] {
+            let schema = parse_schema(&format!("datasource db {{\n  provider = \"{name}\"\n}}\n"))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let read = schema.datasource.map(|d| d.provider.as_str());
+            assert_eq!(read, Some(provider), "{name}");
+        }
+    }
+
+    /// Any other provider is an error, not PostgreSQL, and names those there
+    /// are. Without `provider`, the datasource is PostgreSQL's.
+    #[test]
+    fn an_unknown_provider_is_an_error() {
+        for value in ["\"oracle\"", "\"\"", "env(\"PROVIDER\")"] {
+            let error = parse_schema(&format!("datasource main {{\n  provider = {value}\n}}\n"))
+                .expect_err(value)
+                .to_string();
+            for needle in [
+                "main",
+                value.trim_matches('"'),
+                "\"postgresql\" (or \"postgres\", \"pg\")",
+                "\"mssql\" (or \"sqlserver\", \"sql_server\")",
+                "\"duckdb\"",
+            ] {
+                assert!(error.contains(needle), "{needle}: {error}");
+            }
+        }
+        let schema = parse_schema("datasource db {\n  url = \"x://y\"\n}\n").unwrap();
+        let provider = schema.datasource.map(|d| d.provider.as_str());
+        assert_eq!(provider, Some("postgresql"));
     }
 
     #[test]

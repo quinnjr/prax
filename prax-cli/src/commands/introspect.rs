@@ -2164,6 +2164,7 @@ pub mod mysql {
             table.columns.push(ColumnInfo {
                 name,
                 db_type: data_type,
+                column_type: json_str(row, "udt_name"),
                 normalized_type: normalized,
                 nullable: json_bool(row, "nullable"),
                 default: json_str(row, "column_default"),
@@ -3027,12 +3028,8 @@ pub mod mssql {
                         continue;
                     };
                     let data_type = row_str(row, "data_type").unwrap_or_default();
-                    // NOTE: sys.columns.max_length is a BYTE length, not a
-                    // character count — nvarchar(255) reports 510 and MAX
-                    // reports -1. Harmless today because VarChar/Char normalize
-                    // to TEXT (length discarded) in the diff-source mapping; if
-                    // length-sensitive types are added, halve for n-types and
-                    // special-case -1 → MAX before comparing.
+                    // A length in bytes, -1 for MAX: `mssql_column_type`
+                    // reads it.
                     let max_length = row_i32(row, "character_maximum_length");
                     let precision = row_i32(row, "numeric_precision");
                     let scale = row_i32(row, "numeric_scale");
@@ -3043,9 +3040,13 @@ pub mod mssql {
                         precision,
                         scale,
                     );
+                    let column_type = prax_query::introspection::mssql_column_type(
+                        &data_type, max_length, precision, scale,
+                    );
                     db_schema.tables[i].columns.push(ColumnInfo {
                         name,
                         db_type: data_type,
+                        column_type: Some(column_type),
                         normalized_type: normalized,
                         nullable: row_bool(row, "nullable"),
                         default: row_str(row, "column_default"),
