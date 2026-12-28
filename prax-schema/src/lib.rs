@@ -243,6 +243,7 @@ pub mod ast;
 pub mod cache;
 pub mod config;
 pub mod error;
+pub mod expr;
 pub mod loader;
 pub mod parser;
 pub mod validator;
