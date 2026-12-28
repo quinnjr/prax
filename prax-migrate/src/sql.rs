@@ -514,8 +514,11 @@ pub(crate) fn sql_names(sql: &str, word: &str) -> bool {
 /// A select list runs, at its parenthesis level, from its `SELECT` (and
 /// `DISTINCT [ON (...)]` or `ALL`) to that level's `FROM`, `WHERE`,
 /// `GROUP`, `HAVING`, `WINDOW`, `ORDER`, `LIMIT`, `OFFSET`, `FETCH`, `FOR`,
-/// set operation, `INTO` or closing parenthesis; a `*` in it counts after
-/// the list's start, a `,` or a `.`.
+/// set operation, `INTO` or closing parenthesis (a clause keyword in a
+/// call's parentheses, `FILTER (WHERE ...)`, `OVER (ORDER BY ...)`, is at
+/// a deeper level; `WITHIN GROUP` is no `GROUP BY`; a word after `.` or
+/// `AS` is an identifier, not a keyword); a `*` in it counts after the
+/// list's start, a `,` or a `.`.
 pub(crate) fn sql_has_star(sql: &str) -> bool {
     /// One parenthesis (or bracket) level.
     #[derive(Default)]
@@ -576,6 +579,12 @@ pub(crate) fn sql_has_star(sql: &str) -> bool {
                 text,
                 quoted: false,
             } => {
+                // A word straight after `.` or `AS` is an identifier (an
+                // attribute or a column label), never a clause keyword.
+                if i > 0 && (matches!(tokens[i - 1], SqlToken::Punct('.')) || keyword(i - 1, "as"))
+                {
+                    continue;
+                }
                 let level = levels.last_mut().expect("a level is always open");
                 match text.as_str() {
                     "select" => {
@@ -591,10 +600,7 @@ pub(crate) fn sql_has_star(sql: &str) -> bool {
                         level.head = Some(i);
                     }
                     // `TABLE name` is `SELECT * FROM name`.
-                    "table"
-                        if !(i > 0 && matches!(tokens[i - 1], SqlToken::Punct('.')))
-                            && matches!(tokens.get(i + 1), Some(SqlToken::Word { .. })) =>
-                    {
+                    "table" if matches!(tokens.get(i + 1), Some(SqlToken::Word { .. })) => {
                         return true;
                     }
                     // `a IS [NOT] DISTINCT FROM b` is an expression.
@@ -602,6 +608,9 @@ pub(crate) fn sql_has_star(sql: &str) -> bool {
                         if i >= 2
                             && keyword(i - 1, "distinct")
                             && (keyword(i - 2, "is") || keyword(i - 2, "not")) => {}
+                    // Only `GROUP BY` and `ORDER BY` are clauses: not
+                    // `WITHIN GROUP (...)`.
+                    "group" | "order" if !keyword(i + 1, "by") => {}
                     word if LIST_ENDS.contains(&word) => {
                         level.in_list = false;
                     }
@@ -7244,6 +7253,27 @@ mod tests {
         assert!(sql_has_star("table people"));
         assert!(sql_has_star("SELECT id, age FROM a UNION ALL TABLE b"));
         assert!(sql_has_star("WITH x AS (TABLE people) SELECT id FROM x"));
+        // A clause keyword inside an aggregate or window call, or after
+        // `WITHIN`, does not end the select list.
+        assert!(sql_has_star(
+            "SELECT mode() WITHIN GROUP (ORDER BY age) AS m, * FROM people GROUP BY id"
+        ));
+        assert!(sql_has_star(
+            "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY age), p.* FROM people p GROUP BY p.id"
+        ));
+        assert!(sql_has_star(
+            "SELECT count(*) FILTER (WHERE age > 1) AS n, p.* FROM people p GROUP BY p.id"
+        ));
+        assert!(sql_has_star(
+            "SELECT rank() OVER (PARTITION BY age ORDER BY id) AS r, * FROM people"
+        ));
+        // A keyword after `.` or `AS` is an identifier, not a clause.
+        assert!(sql_has_star("SELECT p.order AS o, p.* FROM people p"));
+        assert!(sql_has_star("SELECT id AS limit, * FROM people"));
+        assert!(sql_has_star("SELECT id AS from, p.* FROM people p"));
+        assert!(sql_has_star("SELECT t.from, * FROM t"));
+        assert!(sql_has_star("SELECT a.into, b.* FROM a, b"));
+        assert!(sql_has_star("SELECT id AS group, x.where, * FROM x"));
     }
 
     #[test]
@@ -7286,6 +7316,12 @@ mod tests {
         assert!(!sql_has_star("SELECT $q$ (SELECT * FROM t) $q$ AS s"));
         assert!(!sql_has_star("SELECT \"*\" FROM t"));
         assert!(!sql_has_star("SELECT \"table\" FROM t"));
+        // A keyword after `.` or `AS` is an identifier.
+        assert!(!sql_has_star("SELECT 1 AS table FROM t"));
+        assert!(!sql_has_star("SELECT t.table FROM t"));
+        assert!(!sql_has_star("SELECT t.select * 2 AS x FROM t"));
+        assert!(!sql_has_star("SELECT 1 AS select, t.all * 2 AS x FROM t"));
+        assert!(!sql_has_star("SELECT 1 AS distinct, 2 * 3 AS six"));
     }
 
     #[test]
