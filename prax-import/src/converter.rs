@@ -318,10 +318,25 @@ impl FieldBuilder {
     }
 
     /// Mark this field as unique.
-    pub fn with_unique(mut self) -> Self {
+    pub fn with_unique(self) -> Self {
+        self.with_unique_named(None)
+    }
+
+    /// Mark this field as unique, with the constraint's name in the
+    /// database (`map:`).
+    pub fn with_unique_named(mut self, map: Option<String>) -> Self {
         let attr = Attribute {
             name: Ident::new("unique", dummy_span()),
-            args: vec![],
+            args: map
+                .map(|map| {
+                    AttributeArg::named(
+                        Ident::new("map", dummy_span()),
+                        AttributeValue::String(map),
+                        dummy_span(),
+                    )
+                })
+                .into_iter()
+                .collect(),
             span: dummy_span(),
         };
         self.attributes.push(attr);

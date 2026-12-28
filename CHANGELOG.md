@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **import**: `PrismaFieldAttribute::Unique` is now a struct variant with
+  `map` and `descending`.
 - **schema/migrate**: new variant `AttributeValue::IndexFieldList` and new
   public fields `IndexField::nulls`, `IndexDiff::orders` and
   `prax_migrate::IndexInfo::orders`: code that matches or builds these
@@ -71,6 +73,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **import**: a Prisma field's `@unique(map: "...")` keeps its name, and one
+  with `sort: Desc` becomes an `@@unique` with that order (it was a syntax
+  error). A field or attribute that spans lines, such as a multi-line
+  `@@index([...])`, is read instead of dropped.
 - **codegen**: a crate that uses the query macros is compiled again when the
   `prax.toml` that chooses its schema changes, not only the schema files.
 - **cli**: `prax init` keeps an existing `prax/schema.prax`, says so, and

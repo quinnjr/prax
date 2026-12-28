@@ -84,7 +84,12 @@ pub enum PrismaFieldAttribute {
     /// @id attribute.
     Id,
     /// @unique attribute.
-    Unique,
+    Unique {
+        /// Custom constraint name.
+        map: Option<String>,
+        /// Whether `sort: Desc` is given.
+        descending: bool,
+    },
     /// @default attribute.
     Default(PrismaDefaultValue),
     /// @map attribute.

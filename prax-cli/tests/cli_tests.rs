@@ -1938,6 +1938,41 @@ fn init_keeps_an_existing_schema_file() {
     }
 }
 
+/// A Prisma field's `@unique(map:, sort:)` and a multi-line `@@index` import
+/// as a schema that is valid.
+#[test]
+fn importing_unique_options_and_multi_line_attributes() {
+    let dir = dev_project(None);
+    fs::write(
+        dir.path().join("in.prisma"),
+        "model Post {\n  id Int @id\n  title String @unique(map: \"post_title\", sort: Desc)\n  \
+         slug String @unique(map: \"post_slug\")\n\n  @@index([\n    title,\n    slug\n  ])\n}\n",
+    )
+    .unwrap();
+    prax_in(
+        &dir,
+        &[
+            "import",
+            "--from",
+            "prisma",
+            "--input",
+            "in.prisma",
+            "--force",
+        ],
+    )
+    .assert()
+    .success();
+    let schema = fs::read_to_string(dir.path().join("prax/schema.prax")).unwrap();
+    for line in [
+        "@unique(map: \"post_slug\")",
+        "@@unique([title(sort: Desc)], map: \"post_title\")",
+        "@@index([title, slug])",
+    ] {
+        assert!(schema.contains(line), "{line} not in:\n{schema}");
+    }
+    prax_in(&dir, &["validate"]).assert().success();
+}
+
 /// A MySQL relation to columns with only a non-unique index, which MySQL
 /// 8.4 refuses, is a warning of `validate` and of `migrate diff`, saying to
 /// add `@@unique`; a `prax.toml` that says MariaDB has none.
