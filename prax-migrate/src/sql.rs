@@ -2721,8 +2721,20 @@ impl MySqlGenerator {
         // Create enums (MySQL uses ENUM type in column definitions)
         // Enums in MySQL are defined per-column, not as separate types
 
-        // Create models in FK-dependency order (referenced tables first).
-        for model in diff.ordered_create_models() {
+        // Foreign keys dropped, first: the index, key or table one
+        // references may be dropped below.
+        for alter in &diff.alter_models {
+            for step in self.drop_foreign_key_steps(alter) {
+                down.record(&step);
+                up.push(step.up);
+            }
+        }
+
+        // Create models in FK-dependency order (referenced tables first),
+        // without their foreign keys: those are added last, as one may
+        // reference a unique index created below.
+        let created = diff.ordered_create_models();
+        for model in &created {
             up.push(self.create_table(model));
             down.undo(self.drop_table(&model.table_name));
         }
@@ -2789,6 +2801,21 @@ impl MySqlGenerator {
             down.undo(self.create_index(index));
         }
 
+        // Add foreign keys, once every column and index they reference
+        // exists: the altered tables', then the new tables'.
+        for alter in &diff.alter_models {
+            for step in self.add_foreign_key_steps(alter) {
+                down.record(&step);
+                up.push(step.up);
+            }
+        }
+        for model in &created {
+            for fk in &model.foreign_keys {
+                up.push(self.add_foreign_key(&model.table_name, fk));
+                down.undo(self.drop_foreign_key(&model.table_name, &fk.constraint_name));
+            }
+        }
+
         // Create views (after tables they depend on)
         for view in &diff.create_views {
             up.push(self.create_view(view));
@@ -2829,7 +2856,8 @@ impl MySqlGenerator {
         }
     }
 
-    /// Generate CREATE TABLE statement.
+    /// Generate CREATE TABLE statement, without the foreign keys (see
+    /// [`Self::generate`]).
     fn create_table(&self, model: &ModelDiff) -> String {
         let mut columns = Vec::new();
 
@@ -2856,30 +2884,6 @@ impl MySqlGenerator {
                 format!("UNIQUE ({})", cols.join(", "))
             };
             columns.push(constraint);
-        }
-
-        // Add foreign key constraints
-        for fk in &model.foreign_keys {
-            let cols: Vec<String> = fk.columns.iter().map(|c| format!("`{}`", c)).collect();
-            let ref_cols: Vec<String> = fk
-                .referenced_columns
-                .iter()
-                .map(|c| format!("`{}`", c))
-                .collect();
-            let mut clause = format!(
-                "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                fk.constraint_name,
-                cols.join(", "),
-                fk.referenced_table,
-                ref_cols.join(", ")
-            );
-            if let Some(action) = &fk.on_delete {
-                clause.push_str(&format!(" ON DELETE {}", action));
-            }
-            if let Some(action) = &fk.on_update {
-                clause.push_str(&format!(" ON UPDATE {}", action));
-            }
-            columns.push(clause);
         }
 
         format!(
@@ -3023,85 +3027,92 @@ impl MySqlGenerator {
                 self.create_index(index),
             ));
         }
+        // In one statement: MySQL refuses to drop an index a foreign key of
+        // the table needs, unless the statement adds another it can use.
         for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
             stmts.push(Paired::reversible(
-                self.drop_index(&change.old.name, &change.old.table_name),
-                self.create_index(&change.old),
+                self.replace_index(&change.old, &change.new),
+                self.replace_index(&change.new, &change.old),
             ));
-            stmts.push(Paired::reversible(
-                self.create_index(&change.new),
-                self.drop_index(&change.new.name, &change.new.table_name),
-            ));
-        }
-
-        let add_foreign_key = |fk: &ForeignKeyDiff| {
-            let cols: Vec<String> = fk.columns.iter().map(|c| format!("`{}`", c)).collect();
-            let ref_cols: Vec<String> = fk
-                .referenced_columns
-                .iter()
-                .map(|c| format!("`{}`", c))
-                .collect();
-            let mut clause = format!(
-                "ALTER TABLE `{}` ADD CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                table,
-                fk.constraint_name,
-                cols.join(", "),
-                fk.referenced_table,
-                ref_cols.join(", ")
-            );
-            if let Some(action) = &fk.on_delete {
-                clause.push_str(&format!(" ON DELETE {}", action));
-            }
-            if let Some(action) = &fk.on_update {
-                clause.push_str(&format!(" ON UPDATE {}", action));
-            }
-            clause.push(';');
-            clause
-        };
-
-        // Drop foreign keys: added back by the down (`DROP FOREIGN KEY`
-        // leaves the index behind, which the constraint then uses again),
-        // unless one of its columns is dropped too.
-        for fk in &alter.drop_foreign_keys {
-            let drop = format!(
-                "ALTER TABLE `{}` DROP FOREIGN KEY `{}`;",
-                table, fk.constraint_name
-            );
-            stmts.push(if foreign_key_columns_kept(fk, alter) {
-                Paired::reversible(drop, add_foreign_key(fk))
-            } else {
-                Paired::irreversible(drop)
-            });
-        }
-
-        // Renamed foreign keys: MySQL cannot rename one, so it is dropped
-        // and added under its new name. Reversible: the index the old one
-        // used is kept and supports the new one, so adding it creates none.
-        for rename in &alter.rename_foreign_keys {
-            let drop = |name: &str| format!("ALTER TABLE `{table}` DROP FOREIGN KEY `{name}`;");
-            stmts.push(Paired::reversible(
-                drop(&rename.old.constraint_name),
-                add_foreign_key(&rename.old),
-            ));
-            stmts.push(Paired::reversible(
-                add_foreign_key(&rename.new),
-                drop(&rename.new.constraint_name),
-            ));
-        }
-
-        // Add foreign keys
-        for fk in &alter.add_foreign_keys {
-            let clause = add_foreign_key(fk);
-            // Irreversible: unless an index on the table already supports
-            // the foreign key, MySQL creates one (named after the
-            // constraint), and `DROP FOREIGN KEY` leaves it behind. Whether
-            // one did depends on indexes the diff does not see, and MySQL
-            // has no `DROP INDEX IF EXISTS`, so no down can undo exactly
-            // what this did.
-            stmts.push(Paired::irreversible(clause));
         }
 
         stmts
+    }
+
+    /// Add foreign key `fk` to `table`.
+    fn add_foreign_key(&self, table: &str, fk: &ForeignKeyDiff) -> String {
+        let quoted = |columns: &[String]| {
+            let columns: Vec<String> = columns.iter().map(|c| format!("`{c}`")).collect();
+            columns.join(", ")
+        };
+        let mut clause = format!(
+            "ALTER TABLE `{}` ADD CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
+            table,
+            fk.constraint_name,
+            quoted(&fk.columns),
+            fk.referenced_table,
+            quoted(&fk.referenced_columns)
+        );
+        if let Some(action) = &fk.on_delete {
+            clause.push_str(&format!(" ON DELETE {action}"));
+        }
+        if let Some(action) = &fk.on_update {
+            clause.push_str(&format!(" ON UPDATE {action}"));
+        }
+        clause.push(';');
+        clause
+    }
+
+    /// Drop foreign key `name` of `table`.
+    fn drop_foreign_key(&self, table: &str, name: &str) -> String {
+        format!("ALTER TABLE `{table}` DROP FOREIGN KEY `{name}`;")
+    }
+
+    /// Drop the foreign keys `alter` drops, and the old form of those it
+    /// renames (MySQL cannot rename one). Added back by the down (`DROP
+    /// FOREIGN KEY` leaves the index behind, which the constraint then uses
+    /// again), unless one of its columns is dropped too.
+    fn drop_foreign_key_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
+        let renamed = alter.rename_foreign_keys.iter().map(|rename| &rename.old);
+        alter
+            .drop_foreign_keys
+            .iter()
+            .chain(renamed)
+            .map(|fk| {
+                let drop = self.drop_foreign_key(table, &fk.constraint_name);
+                if foreign_key_columns_kept(fk, alter) {
+                    Paired::reversible(drop, self.add_foreign_key(table, fk))
+                } else {
+                    Paired::irreversible(drop)
+                }
+            })
+            .collect()
+    }
+
+    /// Add the new form of the foreign keys `alter` renames, and the ones
+    /// it adds.
+    ///
+    /// A renamed one is reversible: the index the old one used is kept and
+    /// supports the new one, so adding it creates none. An added one is
+    /// not: unless an index on the table already supports it, MySQL creates
+    /// one (named after the constraint), and `DROP FOREIGN KEY` leaves it
+    /// behind. Whether one did depends on indexes the diff does not see, and
+    /// MySQL has no `DROP INDEX IF EXISTS`, so no down can undo exactly what
+    /// this did.
+    fn add_foreign_key_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
+        let renamed = alter.rename_foreign_keys.iter().map(|rename| {
+            Paired::reversible(
+                self.add_foreign_key(table, &rename.new),
+                self.drop_foreign_key(table, &rename.new.constraint_name),
+            )
+        });
+        let added = alter
+            .add_foreign_keys
+            .iter()
+            .map(|fk| Paired::irreversible(self.add_foreign_key(table, fk)));
+        renamed.chain(added).collect()
     }
 
     /// Generate ALTER COLUMN statements.
@@ -3173,28 +3184,45 @@ impl MySqlGenerator {
 
     /// Generate CREATE INDEX statement.
     fn create_index(&self, index: &IndexDiff) -> String {
-        let unique = if index.unique { "UNIQUE " } else { "" };
+        format!(
+            "CREATE {} `{}` ON `{}`({});",
+            Self::index_kind(index),
+            index.name,
+            index.table_name,
+            Self::index_columns(index)
+        )
+    }
 
-        // Handle FULLTEXT index for MySQL
-        let index_type = match &index.index_type {
-            Some(prax_schema::ast::IndexType::FullText) => "FULLTEXT ",
-            _ => "",
-        };
+    /// Replace index `old` with `new`, of the same table, in one statement.
+    fn replace_index(&self, old: &IndexDiff, new: &IndexDiff) -> String {
+        format!(
+            "ALTER TABLE `{}` DROP INDEX `{}`, ADD {} `{}` ({});",
+            old.table_name,
+            old.name,
+            Self::index_kind(new),
+            new.name,
+            Self::index_columns(new)
+        )
+    }
 
-        let cols: Vec<String> = index
+    /// `INDEX`, `UNIQUE INDEX` or `FULLTEXT INDEX`.
+    fn index_kind(index: &IndexDiff) -> &'static str {
+        match (&index.index_type, index.unique) {
+            (Some(prax_schema::ast::IndexType::FullText), _) => "FULLTEXT INDEX",
+            (_, true) => "UNIQUE INDEX",
+            (_, false) => "INDEX",
+        }
+    }
+
+    /// The columns of `index`, each with its sort order.
+    fn index_columns(index: &IndexDiff) -> String {
+        let columns: Vec<String> = index
             .columns
             .iter()
             .zip(index.column_orders())
             .map(|(c, order)| format!("`{c}`{}", desc_suffix(order)))
             .collect();
-        format!(
-            "CREATE {}{}INDEX `{}` ON `{}`({});",
-            unique,
-            index_type,
-            index.name,
-            index.table_name,
-            cols.join(", ")
-        )
+        columns.join(", ")
     }
 
     /// Generate DROP INDEX statement.
@@ -3717,8 +3745,20 @@ impl MssqlGenerator {
         let mut down = DownPlan::default();
         let mut warnings = Vec::new();
 
-        // Create models in FK-dependency order (referenced tables first).
-        for model in diff.ordered_create_models() {
+        // Foreign keys dropped, first: the index, key or table one
+        // references may be dropped below.
+        for alter in &diff.alter_models {
+            for step in self.drop_foreign_key_steps(alter) {
+                down.record(&step);
+                up.push(step.up);
+            }
+        }
+
+        // Create models in FK-dependency order (referenced tables first),
+        // without their foreign keys: those are added last, as one may
+        // reference a unique index created below.
+        let created = diff.ordered_create_models();
+        for model in &created {
             up.push(self.create_table(model));
             down.undo(self.drop_table(&model.table_name));
         }
@@ -3770,8 +3810,23 @@ impl MssqlGenerator {
 
         // Drop indexes
         for index in &diff.drop_indexes {
-            up.push(self.drop_index(&index.name, &index.table_name));
-            down.undo(self.create_index(index));
+            up.push(self.drop_index_of(index));
+            down.undo(self.create_index_of(index));
+        }
+
+        // Add foreign keys, once every column and index they reference
+        // exists: the altered tables', then the new tables'.
+        for alter in &diff.alter_models {
+            for step in self.add_foreign_key_steps(alter) {
+                down.record(&step);
+                up.push(step.up);
+            }
+        }
+        for model in &created {
+            for fk in &model.foreign_keys {
+                up.push(self.add_foreign_key(&model.table_name, fk));
+                down.undo(self.drop_foreign_key(&model.table_name, &fk.constraint_name));
+            }
         }
 
         // Create views (after tables they depend on)
@@ -3814,7 +3869,8 @@ impl MssqlGenerator {
         }
     }
 
-    /// Generate CREATE TABLE statement.
+    /// Generate CREATE TABLE statement, without the foreign keys (see
+    /// [`Self::generate`]).
     fn create_table(&self, model: &ModelDiff) -> String {
         let mut columns = Vec::new();
 
@@ -3848,30 +3904,6 @@ impl MssqlGenerator {
                 name,
                 cols.join(", ")
             ));
-        }
-
-        // Add foreign key constraints
-        for fk in &model.foreign_keys {
-            let cols: Vec<String> = fk.columns.iter().map(|c| format!("[{}]", c)).collect();
-            let ref_cols: Vec<String> = fk
-                .referenced_columns
-                .iter()
-                .map(|c| format!("[{}]", c))
-                .collect();
-            let mut clause = format!(
-                "CONSTRAINT [{}] FOREIGN KEY ({}) REFERENCES [{}] ({})",
-                fk.constraint_name,
-                cols.join(", "),
-                fk.referenced_table,
-                ref_cols.join(", ")
-            );
-            if let Some(action) = &fk.on_delete {
-                clause.push_str(&format!(" ON DELETE {}", action));
-            }
-            if let Some(action) = &fk.on_update {
-                clause.push_str(&format!(" ON UPDATE {}", action));
-            }
-            columns.push(clause);
         }
 
         format!(
@@ -4028,91 +4060,94 @@ impl MssqlGenerator {
         // recreated.
         for index in &alter.add_indexes {
             stmts.push(Paired::reversible(
-                self.create_index(index),
-                self.drop_index(&index.name, &index.table_name),
+                self.create_index_of(index),
+                self.drop_index_of(index),
             ));
         }
         for index in &alter.drop_indexes {
             stmts.push(Paired::reversible(
-                self.drop_index(&index.name, table),
-                self.create_index(index),
+                self.drop_index_of(index),
+                self.create_index_of(index),
             ));
         }
         for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
             stmts.push(Paired::reversible(
-                self.drop_index(&change.old.name, &change.old.table_name),
-                self.create_index(&change.old),
+                self.drop_index_of(&change.old),
+                self.create_index_of(&change.old),
             ));
             stmts.push(Paired::reversible(
-                self.create_index(&change.new),
-                self.drop_index(&change.new.name, &change.new.table_name),
-            ));
-        }
-
-        let add_foreign_key = |fk: &ForeignKeyDiff| {
-            let cols: Vec<String> = fk.columns.iter().map(|c| format!("[{}]", c)).collect();
-            let ref_cols: Vec<String> = fk
-                .referenced_columns
-                .iter()
-                .map(|c| format!("[{}]", c))
-                .collect();
-            let mut clause = format!(
-                "ALTER TABLE [{}] ADD CONSTRAINT [{}] FOREIGN KEY ({}) REFERENCES [{}] ({})",
-                table,
-                fk.constraint_name,
-                cols.join(", "),
-                fk.referenced_table,
-                ref_cols.join(", ")
-            );
-            if let Some(action) = &fk.on_delete {
-                clause.push_str(&format!(" ON DELETE {}", action));
-            }
-            if let Some(action) = &fk.on_update {
-                clause.push_str(&format!(" ON UPDATE {}", action));
-            }
-            clause.push(';');
-            clause
-        };
-
-        // Drop foreign keys: added back by the down, unless one of its
-        // columns is dropped too.
-        for fk in &alter.drop_foreign_keys {
-            let drop = format!(
-                "ALTER TABLE [{}] DROP CONSTRAINT [{}];",
-                table, fk.constraint_name
-            );
-            stmts.push(if foreign_key_columns_kept(fk, alter) {
-                Paired::reversible(drop, add_foreign_key(fk))
-            } else {
-                Paired::irreversible(drop)
-            });
-        }
-
-        // Renamed foreign keys: dropped and added under the new name.
-        for rename in &alter.rename_foreign_keys {
-            let drop = |name: &str| format!("ALTER TABLE [{table}] DROP CONSTRAINT [{name}];");
-            stmts.push(Paired::reversible(
-                drop(&rename.old.constraint_name),
-                add_foreign_key(&rename.old),
-            ));
-            stmts.push(Paired::reversible(
-                add_foreign_key(&rename.new),
-                drop(&rename.new.constraint_name),
-            ));
-        }
-
-        // Add foreign keys
-        for fk in &alter.add_foreign_keys {
-            stmts.push(Paired::reversible(
-                add_foreign_key(fk),
-                format!(
-                    "ALTER TABLE [{}] DROP CONSTRAINT [{}];",
-                    table, fk.constraint_name
-                ),
+                self.create_index_of(&change.new),
+                self.drop_index_of(&change.new),
             ));
         }
 
         stmts
+    }
+
+    /// Add foreign key `fk` to `table`.
+    fn add_foreign_key(&self, table: &str, fk: &ForeignKeyDiff) -> String {
+        let quoted = |columns: &[String]| {
+            let columns: Vec<String> = columns.iter().map(|c| format!("[{c}]")).collect();
+            columns.join(", ")
+        };
+        let mut clause = format!(
+            "ALTER TABLE [{}] ADD CONSTRAINT [{}] FOREIGN KEY ({}) REFERENCES [{}] ({})",
+            table,
+            fk.constraint_name,
+            quoted(&fk.columns),
+            fk.referenced_table,
+            quoted(&fk.referenced_columns)
+        );
+        if let Some(action) = &fk.on_delete {
+            clause.push_str(&format!(" ON DELETE {action}"));
+        }
+        if let Some(action) = &fk.on_update {
+            clause.push_str(&format!(" ON UPDATE {action}"));
+        }
+        clause.push(';');
+        clause
+    }
+
+    /// Drop foreign key `name` of `table`.
+    fn drop_foreign_key(&self, table: &str, name: &str) -> String {
+        format!("ALTER TABLE [{table}] DROP CONSTRAINT [{name}];")
+    }
+
+    /// Drop the foreign keys `alter` drops, and the old form of those it
+    /// renames. Added back by the down, unless one of its columns is
+    /// dropped too.
+    fn drop_foreign_key_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
+        let renamed = alter.rename_foreign_keys.iter().map(|rename| &rename.old);
+        alter
+            .drop_foreign_keys
+            .iter()
+            .chain(renamed)
+            .map(|fk| {
+                let drop = self.drop_foreign_key(table, &fk.constraint_name);
+                if foreign_key_columns_kept(fk, alter) {
+                    Paired::reversible(drop, self.add_foreign_key(table, fk))
+                } else {
+                    Paired::irreversible(drop)
+                }
+            })
+            .collect()
+    }
+
+    /// Add the new form of the foreign keys `alter` renames, and the ones
+    /// it adds.
+    fn add_foreign_key_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
+        let renamed = alter.rename_foreign_keys.iter().map(|rename| &rename.new);
+        renamed
+            .chain(&alter.add_foreign_keys)
+            .map(|fk| {
+                Paired::reversible(
+                    self.add_foreign_key(table, fk),
+                    self.drop_foreign_key(table, &fk.constraint_name),
+                )
+            })
+            .collect()
     }
 
     /// Generate ALTER COLUMN statements.
@@ -4193,6 +4228,36 @@ impl MssqlGenerator {
             index.name,
             index.table_name,
             cols.join(", ")
+        )
+    }
+
+    /// Create `index`: a UNIQUE constraint's (see
+    /// [`IndexDiff::constraint`]) as the constraint, as CREATE TABLE does.
+    fn create_index_of(&self, index: &IndexDiff) -> String {
+        if !(index.constraint && index.fits_a_constraint()) {
+            return self.create_index(index);
+        }
+        let cols: Vec<String> = index.columns.iter().map(|c| format!("[{c}]")).collect();
+        format!(
+            "ALTER TABLE [{}] ADD CONSTRAINT [{}] UNIQUE ({});",
+            index.table_name,
+            index.name,
+            cols.join(", ")
+        )
+    }
+
+    /// Drop `index`: one that can be a UNIQUE constraint's both ways, as
+    /// DROP INDEX fails on a constraint's index and which one it is depends
+    /// on whether the table was created or altered with it.
+    fn drop_index_of(&self, index: &IndexDiff) -> String {
+        if !(index.constraint || index.fits_a_constraint()) {
+            return self.drop_index(&index.name, &index.table_name);
+        }
+        format!(
+            "ALTER TABLE [{table}] DROP CONSTRAINT IF EXISTS [{name}];\n\
+             DROP INDEX IF EXISTS [{name}] ON [{table}];",
+            table = index.table_name,
+            name = index.name
         )
     }
 
@@ -9761,17 +9826,11 @@ mod down_inverse_tests {
         assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
         assert_eq!(
             statements(&sql.up, "\n\n"),
-            vec![
-                "DROP INDEX `users_b` ON `users`;",
-                "CREATE FULLTEXT INDEX `users_b` ON `users`(`b`);",
-            ]
+            vec!["ALTER TABLE `users` DROP INDEX `users_b`, ADD FULLTEXT INDEX `users_b` (`b`);",]
         );
         assert_eq!(
             statements(&sql.down, "\n\n"),
-            vec![
-                "DROP INDEX `users_b` ON `users`;",
-                "CREATE INDEX `users_b` ON `users`(`b`);",
-            ]
+            vec!["ALTER TABLE `users` DROP INDEX `users_b`, ADD INDEX `users_b` (`b`);",]
         );
         for sql in [
             SqliteGenerator.generate(&diff),
@@ -10115,5 +10174,135 @@ mod down_inverse_tests {
         ] {
             assert!(up.contains(expected), "{expected}: {up}");
         }
+    }
+}
+
+/// The statements of indexes, UNIQUE constraints and the foreign keys that
+/// reference them, on MySQL and SQL Server.
+#[cfg(test)]
+mod key_order_tests {
+    use super::*;
+    use crate::dialect::{SqlBackend, SqlDialect};
+    use crate::diff::SchemaDiffer;
+
+    fn migration(backend: SqlBackend, from: Option<&str>, to: &str) -> MigrationSql {
+        let parse = |text: &str| prax_schema::parse_schema(text).expect("schema parses");
+        let mut differ = SchemaDiffer::new(parse(to)).with_backend(backend);
+        if let Some(from) = from {
+            differ = differ.with_source(parse(from));
+        }
+        let diff = differ.diff().expect("diff");
+        SqlDialect::for_backend(backend).generate_migration(&diff)
+    }
+
+    /// `needles` occur in `sql`, in this order.
+    fn assert_in_order(sql: &str, needles: &[&str]) {
+        let mut from = 0;
+        for needle in needles {
+            match sql[from..].find(needle) {
+                Some(at) => from += at + needle.len(),
+                None => panic!("`{needle}` missing or out of order in:\n{sql}"),
+            }
+        }
+    }
+
+    const PARENT: &str = "model Org {\n  id Int @id\n  code Int\n  workers Worker[]\n\n  \
+                          @@unique([code(sort: Desc)], map: \"org_code\")\n}\n";
+    const CHILD: &str = "model Worker {\n  id Int @id\n  code Int\n  org Org \
+                         @relation(fields: [code], references: [code], map: \"worker_org\")\n}\n";
+
+    /// A foreign key referencing an ordered `@@unique` (a unique index, not
+    /// a constraint of CREATE TABLE) is added after the index, and the down
+    /// drops it before, whether the tables are new or not.
+    #[test]
+    fn a_foreign_key_follows_the_unique_index_it_references() {
+        let after = format!("{PARENT}{CHILD}");
+        let old_parent = "model Org {\n  id Int @id\n  code Int\n}\n";
+        let old = format!("{old_parent}model Worker {{\n  id Int @id\n  code Int\n}}\n");
+        for backend in [SqlBackend::MySql, SqlBackend::Mssql] {
+            for from in [None, Some(old_parent), Some(old.as_str())] {
+                let sql = migration(backend, from, &after);
+                assert_in_order(&sql.up, &["CREATE UNIQUE INDEX", "FOREIGN KEY"]);
+                // MySQL's foreign key added to an existing table has no down.
+                if backend == SqlBackend::MySql && from == Some(old.as_str()) {
+                    assert_eq!(sql.irreversible.len(), 1, "{:?}", sql.irreversible);
+                    continue;
+                }
+                assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+                let drop = match backend {
+                    SqlBackend::MySql => "DROP FOREIGN KEY `worker_org`",
+                    _ => "DROP CONSTRAINT [worker_org]",
+                };
+                assert_in_order(&sql.down, &[drop, "DROP INDEX"]);
+            }
+        }
+    }
+
+    /// Both removed: the foreign key goes before the index, and the down
+    /// adds it back after.
+    #[test]
+    fn a_dropped_foreign_key_goes_before_the_unique_index_it_references() {
+        let from = format!("{PARENT}{CHILD}");
+        let to = "model Org {\n  id Int @id\n  code Int\n}\n\
+                  model Worker {\n  id Int @id\n  code Int\n}\n";
+        for backend in [SqlBackend::MySql, SqlBackend::Mssql] {
+            let sql = migration(backend, Some(&from), to);
+            assert_in_order(&sql.up, &["worker_org", "DROP INDEX"]);
+            assert_in_order(&sql.down, &["CREATE UNIQUE INDEX", "FOREIGN KEY"]);
+        }
+    }
+
+    fn doc(attributes: &str) -> String {
+        format!("model Doc {{\n  id Int @id\n  a Int\n  b Int\n\n  {attributes}\n}}\n")
+    }
+
+    /// SQL Server refuses `DROP INDEX` on a UNIQUE constraint's index: a
+    /// plain `@@unique` is dropped as a constraint, and comes back as one.
+    #[test]
+    fn mssql_drops_a_plain_unique_as_a_constraint() {
+        let drop = "ALTER TABLE [Doc] DROP CONSTRAINT IF EXISTS [doc_ab];";
+        let add = "ALTER TABLE [Doc] ADD CONSTRAINT [doc_ab] UNIQUE ([a], [b]);";
+        let plain = doc("@@unique([a, b], map: \"doc_ab\", constraint: true)");
+        for (to, created) in [
+            (doc(""), None),
+            (
+                doc("@@unique([a, b(sort: Desc)], map: \"doc_ab\")"),
+                Some("CREATE UNIQUE INDEX [doc_ab] ON [Doc]([a], [b] DESC);"),
+            ),
+        ] {
+            let sql = migration(SqlBackend::Mssql, Some(&plain), &to);
+            assert!(sql.up.contains(drop), "{}", sql.up);
+            assert!(sql.down.contains(add), "{}", sql.down);
+            if let Some(created) = created {
+                assert_in_order(&sql.up, &[drop, created]);
+                assert_in_order(&sql.down, &["DROP INDEX [doc_ab] ON [Doc];", add]);
+            }
+        }
+        // One that cannot be a constraint's is an index.
+        let ordered = doc("@@unique([a, b(sort: Desc)], map: \"doc_ab\")");
+        let sql = migration(SqlBackend::Mssql, Some(&ordered), &doc(""));
+        assert_eq!(sql.up, "DROP INDEX [doc_ab] ON [Doc];");
+        // One added is a constraint, as in a new table.
+        let sql = migration(SqlBackend::Mssql, Some(&doc("")), &plain);
+        assert_eq!(sql.up, add);
+    }
+
+    /// MySQL refuses to drop an index a foreign key of the table needs, so a
+    /// changed one is replaced in one statement.
+    #[test]
+    fn mysql_replaces_a_changed_index_in_one_statement() {
+        let sql = migration(
+            SqlBackend::MySql,
+            Some(&doc("@@index([a, b], map: \"doc_ab\")")),
+            &doc("@@index([a, b(sort: Desc)], map: \"doc_ab\")"),
+        );
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE `Doc` DROP INDEX `doc_ab`, ADD INDEX `doc_ab` (`a`, `b` DESC);"
+        );
+        assert_eq!(
+            sql.down,
+            "ALTER TABLE `Doc` DROP INDEX `doc_ab`, ADD INDEX `doc_ab` (`a`, `b`);"
+        );
     }
 }

@@ -196,8 +196,8 @@ pub use diff::{
     ForeignKeyDiff, ForeignKeyRename, IndexChange, IndexDiff, ModelAlterDiff, ModelDiff,
     PrimaryKeyChange, PrimaryKeyDiff, SchemaDiff, SchemaDiffer, UniqueConstraint, ViewDefinition,
     ViewDependency, ViewDiff, ViewReach, extensions_created_by, foreign_keys_of,
-    identifier_length_problems, index_name_conflicts, name_conflicts, namespace_conflicts,
-    relation_reference_problems, sequence_name_warnings,
+    identifier_length_problems, index_name_conflicts, lost_index_order_warnings, name_conflicts,
+    namespace_conflicts, relation_reference_problems, sequence_name_warnings,
 };
 pub use engine::{
     DevResult, MigrationConfig, MigrationEngine, MigrationPlan, MigrationResult, MigrationStatus,

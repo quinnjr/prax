@@ -2612,6 +2612,7 @@ pub fn generate_migration_sql(
         ));
     }
     let mut warnings = prax_migrate::sequence_name_warnings(schema, Some(backend));
+    warnings.extend(prax_migrate::lost_index_order_warnings(&diff, schema));
     warnings.extend(migration.warnings.iter().cloned());
     let warnings = one_line_safe(warnings);
     let irreversible = one_line_safe(migration.irreversible.clone());

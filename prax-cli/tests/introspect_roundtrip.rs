@@ -349,6 +349,98 @@ mod mysql {
             .await
             .expect("drop");
     }
+
+    /// A foreign key referencing a descending `@@unique`, which MySQL
+    /// accepts, is created with new tables and on existing ones, is
+    /// enforced, and is undone. So is a changed order of an index the
+    /// foreign key needs, which MySQL refuses to drop on its own.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_foreign_key_to_a_descending_unique_round_trips() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let url = url().expect("MYSQL_URL required");
+        let eng = engine(&url).await;
+        let run = async |sql: &str| {
+            for stmt in sql.split(';').filter(|s| !s.trim().is_empty()) {
+                eng.raw_sql_execute(stmt, &[])
+                    .await
+                    .unwrap_or_else(|e| panic!("{stmt}: {e}"));
+            }
+        };
+        let introspected = async || {
+            let db_name = url.rsplit('/').next().unwrap().split('?').next().unwrap();
+            let opts = IntrospectionOptions {
+                schema: Some(db_name.to_string()),
+                table_filter: Some("my_fkd_*".to_string()),
+                ..Default::default()
+            };
+            let db = introspect_database("mysql", &url, &opts)
+                .await
+                .expect("introspect");
+            schema_from_database(&db, IntrospectionConfig::default())
+                .expect("map")
+                .schema
+        };
+        let migrate = |target: &str, source: Option<prax_schema::Schema>| {
+            let mut differ = SchemaDiffer::new(prax_schema::parse_schema(target).unwrap())
+                .with_backend(prax_migrate::SqlBackend::MySql);
+            if let Some(source) = source {
+                differ = differ.with_source(source);
+            }
+            prax_migrate::MySqlGenerator.generate(&differ.diff().expect("diff"))
+        };
+        let schema = |unique: &str, relation: &str, index: &str| {
+            format!(
+                "model Org {{\n  id Int @id\n  code Int\n  {unique}\n  @@map(\"my_fkd_orgs\")\n}}\n\
+                 model Member {{\n  id Int @id\n  code Int\n  n Int\n  {relation}\n  \
+                 @@index([code, {index}], map: \"my_fkd_idx\")\n  @@map(\"my_fkd_members\")\n}}\n"
+            )
+        };
+        let bare = schema("", "", "n");
+        let unique = "@@unique([code(sort: Desc)], map: \"my_fkd_code\")";
+        let relation = "org Org @relation(fields: [code], references: [code], map: \"my_fkd_fk\")";
+        let full = schema(unique, relation, "n");
+        let reordered = schema(unique, relation, "n(sort: Desc)");
+        run("DROP TABLE IF EXISTS my_fkd_members; DROP TABLE IF EXISTS my_fkd_orgs").await;
+
+        // New tables, and back.
+        let created = migrate(&full, None);
+        run(&created.up).await;
+        let same = diff_against_source(&full, introspected().await);
+        assert!(same.is_empty(), "{}", same.summary());
+        run("INSERT INTO my_fkd_orgs VALUES (1, 7); INSERT INTO my_fkd_members VALUES (1, 7, 0)")
+            .await;
+        let orphan = "INSERT INTO my_fkd_members VALUES (2, 8, 0)";
+        assert!(eng.raw_sql_execute(orphan, &[]).await.is_err());
+
+        // The order of the index the foreign key needs, changed and back.
+        let changed = migrate(&reordered, Some(introspected().await));
+        run(&changed.up).await;
+        let same = diff_against_source(&reordered, introspected().await);
+        assert!(same.is_empty(), "{}", same.summary());
+        run(&changed.down).await;
+        let same = diff_against_source(&full, introspected().await);
+        assert!(same.is_empty(), "{}", same.summary());
+        run(&created.down).await;
+        assert!(introspected().await.models.is_empty());
+
+        // Existing tables, and both removed again, and back.
+        run(&migrate(&bare, None).up).await;
+        run(&migrate(&full, Some(introspected().await)).up).await;
+        let same = diff_against_source(&full, introspected().await);
+        assert!(same.is_empty(), "{}", same.summary());
+        let removed = migrate(&bare, Some(introspected().await));
+        run(&removed.up).await;
+        let same = diff_against_source(&bare, introspected().await);
+        assert!(same.is_empty(), "{}", same.summary());
+        run(&removed.down).await;
+        let same = diff_against_source(&full, introspected().await);
+        assert!(same.is_empty(), "{}", same.summary());
+        run("DROP TABLE my_fkd_members; DROP TABLE my_fkd_orgs").await;
+    }
 }
 
 // ============================================================================
@@ -475,6 +567,70 @@ mod sqlite {
             .expect("introspect");
         check_descending("sq_desc", &db);
     }
+
+    /// A `@@unique` of CREATE TABLE is a constraint SQLite cannot drop:
+    /// removing it, or giving it an order, is refused. Its name, which
+    /// SQLite does not report, is no difference.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn a_unique_constraint_is_kept_or_refused() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("uq.db").display());
+        let pool = SqlitePool::builder()
+            .url(&url)
+            .build()
+            .await
+            .expect("open sqlite");
+        let eng = SqliteRawEngine::new(pool);
+        let schema = |unique: &str| {
+            let text = format!(
+                "model Doc {{\n  id Int @id @auto\n  a Int\n  b Int\n  {unique}\n  \
+                 @@map(\"sq_uq\")\n}}\n"
+            );
+            prax_schema::parse_schema(&text).unwrap()
+        };
+        let backend = prax_migrate::SqlBackend::Sqlite;
+        let plain = "@@unique([a, b], map: \"sq_uq_ab\")";
+        let create = SchemaDiffer::new(schema(plain))
+            .with_backend(backend)
+            .diff()
+            .expect("diff");
+        for stmt in prax_migrate::SqliteGenerator
+            .generate(&create)
+            .up
+            .split(';')
+        {
+            if !stmt.trim().is_empty() {
+                eng.raw_sql_execute(stmt, &[]).await.expect("ddl");
+            }
+        }
+        let opts = IntrospectionOptions {
+            table_filter: Some("sq_uq*".to_string()),
+            ..Default::default()
+        };
+        let db = introspect_database("sqlite", &url, &opts)
+            .await
+            .expect("introspect");
+        let source = schema_from_database(&db, IntrospectionConfig::default())
+            .expect("map")
+            .schema;
+        let diff = |unique: &str| {
+            SchemaDiffer::new(schema(unique))
+                .with_source(source.clone())
+                .with_backend(backend)
+                .diff()
+        };
+        let same = diff(plain).expect("diff");
+        assert!(same.is_empty(), "{}", same.summary());
+        for unique in ["", "@@unique([a, b(sort: Desc)], map: \"sq_uq_ab\")"] {
+            let error = diff(unique).expect_err("refused").to_string();
+            assert!(error.contains("rebuild the table"), "{error}");
+        }
+    }
 }
 
 // ============================================================================
@@ -598,8 +754,9 @@ mod mssql {
             )
             .await
             .expect("drop");
-            for stmt in up.split(';').filter(|s| !s.trim().is_empty()) {
-                conn.execute(stmt, &[]).await.expect("ddl");
+            // `GO` separates batches for the client; the server rejects it.
+            for batch in up.split("\nGO\n").filter(|s| !s.trim().is_empty()) {
+                conn.execute(batch, &[]).await.expect("ddl");
             }
         }
         let opts = IntrospectionOptions {

@@ -4178,6 +4178,122 @@ fn check_index_support(backend: SqlBackend, model: &str, index: &IndexDiff) -> M
     }
 }
 
+/// A warning for each sort-ordered index `diff` drops because `target` (the
+/// schema) does not declare it, or creates again without its order because
+/// `target` declares it without one, with the attribute that keeps it.
+/// Before sort orders could be declared, migrations left these indexes
+/// alone.
+#[must_use]
+pub fn lost_index_order_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for alter in &diff.alter_models {
+        let model = target
+            .models
+            .values()
+            .find(|m| m.table_name() == alter.table_name);
+        let dropped = alter
+            .drop_indexes
+            .iter()
+            .map(|index| (index, "is dropped: the schema does not declare it"));
+        let reordered = alter
+            .change_indexes
+            .iter()
+            .filter(|change| !change.new.has_order())
+            .map(|change| {
+                (
+                    &change.old,
+                    "is created again without its sort order: the schema declares it without one",
+                )
+            });
+        for (index, what) in dropped.chain(reordered).filter(|(i, _)| i.has_order()) {
+            let declaration = index_declaration(index, model);
+            warnings.push(format!(
+                "index \"{}\" on \"{}\" {what}. To keep it, declare `{declaration}` on model {}",
+                index.name, index.table_name, alter.name
+            ));
+        }
+    }
+    warnings
+}
+
+/// Index `index` of the database as `model` (its table's, when the schema
+/// has one) declares it: `@@index([userId, createdAt(sort: Desc)], map:
+/// "...")`. Only the options a sort-ordered index can have.
+fn index_declaration(index: &IndexDiff, model: Option<&Model>) -> String {
+    use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Ident, IndexField, Span};
+
+    let span = Span::new(0, 0);
+    let named = |name: &str, value| AttributeArg::named(Ident::new(name, span), value, span);
+    let field_of = |column: &String| {
+        model
+            .and_then(|m| {
+                m.fields
+                    .values()
+                    .find(|f| !f.is_relation() && field_column_name(f) == column)
+            })
+            .map_or_else(|| column.clone(), |f| f.name().to_string())
+    };
+    let fields = index
+        .columns
+        .iter()
+        .zip(index.column_orders())
+        .map(|(column, order)| IndexField::with_order(field_of(column), order))
+        .collect();
+    let mut args = vec![AttributeArg::positional(
+        AttributeValue::from_index_fields(fields),
+        span,
+    )];
+    match index.opclasses.as_slice() {
+        [] => {}
+        [one] => args.push(named("ops", AttributeValue::Ident(one.as_str().into()))),
+        many => args.push(named(
+            "ops",
+            AttributeValue::FieldRefList(many.iter().map(|o| o.as_str().into()).collect()),
+        )),
+    }
+    if let Some(predicate) = &index.predicate {
+        args.push(named("where", AttributeValue::String(predicate.clone())));
+    }
+    if index.nulls_not_distinct {
+        args.push(named("nulls", AttributeValue::Ident("NotDistinct".into())));
+    }
+    args.push(named("map", AttributeValue::String(index.name.clone())));
+    let name = if index.unique { "unique" } else { "index" };
+    render_model_attribute(&Attribute::new(Ident::new(name, span), args, span))
+}
+
+/// Whether `index` is a SQLite UNIQUE constraint's, read from the database:
+/// SQLite names those itself (`sqlite_autoindex_<table>_<n>`), and reserves
+/// the prefix.
+fn is_sqlite_constraint(index: &IndexDiff) -> bool {
+    index.name.starts_with("sqlite_autoindex_")
+}
+
+/// Fail when a SQLite UNIQUE constraint is dropped or changed: SQLite can
+/// do neither to an existing table's (`DROP INDEX` on its index fails), and
+/// prax does not rebuild tables.
+fn check_no_sqlite_constraint_changes(
+    drops: &[IndexDiff],
+    changes: &[IndexChange],
+) -> MigrateResult<()> {
+    let dropped = drops
+        .iter()
+        .chain(changes.iter().map(|c| &c.old))
+        .find(|i| is_sqlite_constraint(i));
+    match dropped {
+        None => Ok(()),
+        Some(index) => Err(MigrationError::InvalidMigration(format!(
+            "the unique constraint on \"{}\" ({}) was created with the table, and SQLite cannot \
+             drop or change it: rebuild the table in a migration written by hand (create a new \
+             table without it, copy the rows, drop the old table, rename the new one), or keep \
+             the `@unique` or `@@unique` as it was. An index to add beside it needs another \
+             `map:` name",
+            index.table_name,
+            index.columns.join(", ")
+        ))),
+    }
+}
+
 /// The first column of `index` (on `model`'s table) whose type prax cannot
 /// manage, with that type.
 fn unmanaged_index_column(model: &Model, index: &IndexDiff) -> Option<(String, String)> {
@@ -5357,8 +5473,12 @@ fn diff_models(
     target_indexes.extend(field_unique_indexes(target, &added));
     target_indexes.retain(|i| !declared_unmanaged(i, warnings));
 
-    let (add_indexes, drop_indexes, change_indexes, rename_indexes) =
+    let (add_indexes, drop_indexes, change_indexes, mut rename_indexes) =
         pair_indexes(&source_indexes, &target_indexes, canonical);
+    // SQLite does not report a UNIQUE constraint's own name, so it cannot
+    // differ from the schema's.
+    rename_indexes.retain(|r| !is_sqlite_constraint(&r.old));
+    check_no_sqlite_constraint_changes(&drop_indexes, &change_indexes)?;
     check_no_foreign_key_depends(&change_indexes, source_schema)?;
 
     // Diff foreign keys on their whole definition (see
@@ -10849,6 +10969,90 @@ mod tests {
             );
             // Unchanged as written: nothing to render.
             assert!(canonical_requests(&model(target), &model(target)).is_empty());
+        }
+    }
+
+    /// Sort-ordered indexes a migration drops, and UNIQUE constraints SQLite
+    /// cannot.
+    mod lost_indexes {
+        use super::*;
+
+        fn doc(attributes: &str) -> Schema {
+            prax_schema::parse_schema(&format!(
+                "model Doc {{\n  id Int @id\n  userId Int @map(\"user_id\")\n  at DateTime\n\n  \
+                 {attributes}\n  @@map(\"docs\")\n}}\n"
+            ))
+            .unwrap()
+        }
+
+        fn diff(from: &str, to: &str) -> MigrateResult<SchemaDiff> {
+            SchemaDiffer::new(doc(to)).with_source(doc(from)).diff()
+        }
+
+        fn warnings(from: &str, to: &str) -> Vec<String> {
+            lost_index_order_warnings(&diff(from, to).unwrap(), &doc(to))
+        }
+
+        /// The warning names the index, and the line it shows keeps it.
+        #[test]
+        fn a_dropped_sort_order_is_warned_about_with_its_declaration() {
+            for declared in [
+                "@@index([userId, at(sort: Desc)], where: \"id > 0\", map: \"docs_recent\")",
+                "@@unique([at(sort: Desc, nulls: Last)], ops: x_ops, nulls: NotDistinct, map: \
+                 \"docs_recent\")",
+                "@@index([userId, at(nulls: First)], ops: [a_ops, b_ops], map: \"docs_recent\")",
+            ] {
+                let found = warnings(declared, "");
+                assert_eq!(found.len(), 1, "{found:?}");
+                assert!(found[0].contains("\"docs_recent\" on \"docs\" is dropped"));
+                assert!(
+                    found[0].contains(&format!("`{declared}` on model Doc")),
+                    "{found:?}"
+                );
+                assert!(warnings(declared, declared).is_empty());
+            }
+        }
+
+        /// Losing only the order is said too; choosing another is not, nor
+        /// is dropping an index without one.
+        #[test]
+        fn only_a_lost_sort_order_is_warned_about() {
+            let desc = "@@index([at(sort: Desc)], map: \"docs_at\")";
+            let found = warnings(desc, "@@index([at], map: \"docs_at\")");
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert!(found[0].contains("without its sort order"), "{found:?}");
+            let last = "@@index([at(sort: Desc, nulls: Last)], map: \"docs_at\")";
+            assert!(warnings(desc, last).is_empty());
+            assert!(warnings("@@index([at], map: \"docs_at\")", "").is_empty());
+        }
+
+        const CONSTRAINT: &str = "@@unique([userId, at], map: \"sqlite_autoindex_docs_1\")";
+
+        /// SQLite cannot drop or change a UNIQUE constraint of an existing
+        /// table, so the diff fails instead of the migration.
+        #[test]
+        fn a_sqlite_unique_constraint_is_not_dropped_or_changed() {
+            for to in ["", "@@unique([userId, at(sort: Desc)], map: \"docs_ua\")"] {
+                let error = diff(CONSTRAINT, to).unwrap_err().to_string();
+                assert!(
+                    error.contains("\"docs\" (user_id, at)") && error.contains("rebuild the table"),
+                    "{error}"
+                );
+            }
+            // An index created on its own can be.
+            let index = "@@unique([userId, at], map: \"docs_ua\")";
+            assert_eq!(
+                diff(index, "").unwrap().alter_models[0].drop_indexes.len(),
+                1
+            );
+        }
+
+        /// SQLite does not report the constraint's name, so a schema naming
+        /// it changes nothing.
+        #[test]
+        fn a_named_sqlite_unique_constraint_is_not_renamed() {
+            let named = diff(CONSTRAINT, "@@unique([userId, at], map: \"docs_ua\")").unwrap();
+            assert!(named.is_empty(), "{}", named.summary());
         }
     }
 
