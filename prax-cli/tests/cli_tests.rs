@@ -7602,6 +7602,168 @@ model Thing {
         }
     }
 
+    /// A view over a table, with a declared field `nick` its SQL `sql`
+    /// does not produce (`with_nick`) or without it.
+    fn adults_over_new_people(sql: &str, with_nick: bool) -> String {
+        let nick = if with_nick { "  nick String?" } else { "" };
+        people_schema(
+            "Int",
+            "",
+            &format!(
+                "view Adults {{\n  id Int @unique\n  age Int\n{nick}\n  @@map(\"adults\")\n  \
+                 @@sql(\"{sql}\")\n}}\n"
+            ),
+        )
+    }
+
+    /// Whether schema `schema` exists.
+    async fn schema_exists(client: &tokio_postgres::Client, schema: &str) -> bool {
+        client
+            .query_one(
+                "SELECT count(*) FROM pg_namespace WHERE nspname = $1",
+                &[&schema],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+            == 1
+    }
+
+    /// On the first `dev` the migration's schema does not exist yet: the
+    /// field check creates it (and the table) for the check only, so a
+    /// view naming the schema is checked, and neither is left behind.
+    #[tokio::test]
+    async fn a_new_view_check_creates_a_missing_schema_for_the_check_only() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let s = p.schema.clone();
+        let c = p.client().await;
+        assert!(!schema_exists(&c, &s).await);
+        p.schema_file(&adults_over_new_people(
+            &format!("SELECT id, age FROM {s}.people"),
+            true,
+        ));
+        for args in [
+            &["migrate", "dev", "--name", "init", "--skip-seed"][..],
+            &["migrate", "diff"][..],
+        ] {
+            let out = p.prax(args).output().unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(5), "{args:?}: {stderr}");
+            assert!(stderr.contains("declares field \"nick\""), "{stderr}");
+            assert!(
+                !schema_exists(&c, &s).await,
+                "{args:?}: the schema was left"
+            );
+        }
+        assert_eq!(migrations_written(&p), 0);
+        drop(c);
+        p.teardown().await;
+    }
+
+    /// Without `CREATE` on the migration's schema the field check falls
+    /// back to temporary tables: a view over a new table by an unqualified
+    /// name is still checked (exit 5), one naming the schema goes
+    /// unchecked, with no error either way; nothing is left behind.
+    #[tokio::test]
+    async fn without_create_a_new_view_check_falls_back_to_temporary_tables() {
+        let Some(url) = e2e_url() else { return };
+        let roles = Roles::create(&url, 1).await;
+        let role = &roles.names[0];
+        let p = Project::with_search_path(&url);
+        let s = p.schema.clone();
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "CREATE SCHEMA \"{s}\";
+             GRANT USAGE ON SCHEMA \"{s}\" TO \"{role}\";
+             GRANT TEMP ON DATABASE {} TO \"{role}\";",
+            c.query_one("SELECT quote_ident(current_database())", &[])
+                .await
+                .unwrap()
+                .get::<_, String>(0)
+        ))
+        .await
+        .unwrap();
+        let toml = p.dir.path().join("prax.toml");
+        let config = fs::read_to_string(&toml).unwrap();
+        let path = format!("-csearch_path%3D{s}");
+        fs::write(
+            &toml,
+            config.replace(&path, &format!("{path}%20-crole%3D{role}")),
+        )
+        .unwrap();
+
+        p.schema_file(&adults_over_new_people("SELECT id, age FROM people", true));
+        let out = p.prax(&["migrate", "diff"]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(5), "{stderr}");
+        assert!(stderr.contains("declares field \"nick\""), "{stderr}");
+        assert!(!stderr.contains("Could not read"), "{stderr}");
+
+        p.schema_file(&adults_over_new_people(
+            &format!("SELECT id, age FROM {s}.people"),
+            true,
+        ));
+        let out = p.prax(&["migrate", "diff"]).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{stderr}");
+        assert!(!stderr.contains("Could not read"), "{stderr}");
+
+        let left: i64 = c
+            .query_one(
+                "SELECT count(*) FROM pg_class WHERE relnamespace = $1::text::regnamespace",
+                &[&s],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(left, 0, "objects were left in the schema");
+        assert_eq!(migrations_written(&p), 0);
+        drop(c);
+        p.teardown().await;
+        drop(roles);
+    }
+
+    /// Another session creating the same new table (uncommitted) does not
+    /// make the field check wait for its lock and fail as a whole: the
+    /// check falls back to a temporary table at once, so a view over the
+    /// table by an unqualified name is still checked.
+    #[tokio::test]
+    async fn a_new_view_check_falls_back_when_its_table_is_being_created() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let s = p.schema.clone();
+        let c = p.client().await;
+        c.batch_execute(&format!("CREATE SCHEMA \"{s}\";"))
+            .await
+            .unwrap();
+        // The other session: creating `people`, not committed.
+        let holder = p.client().await;
+        holder
+            .batch_execute(&format!("BEGIN; CREATE TABLE \"{s}\".people ();"))
+            .await
+            .unwrap();
+
+        p.schema_file(&adults_over_new_people("SELECT id, age FROM people", true));
+        let started = std::time::Instant::now();
+        let out = p.prax(&["migrate", "diff"]).output().unwrap();
+        let took = started.elapsed();
+        // End the other session first, so a failing assertion cannot leave
+        // it holding the schema the guard drops.
+        holder.batch_execute("ROLLBACK;").await.unwrap();
+        drop(holder);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(5), "{stderr}");
+        assert!(stderr.contains("declares field \"nick\""), "{stderr}");
+        assert!(!stderr.contains("Could not read"), "{stderr}");
+        assert!(
+            took < std::time::Duration::from_secs(4),
+            "waited {took:?} for the other session's lock"
+        );
+        drop(c);
+        p.teardown().await;
+    }
+
     /// A view naming its table's schema whose `*` is not in its select
     /// list (`count(*)`) does not follow its table's columns: a column
     /// added to the table leaves it alone (it keeps its oid).

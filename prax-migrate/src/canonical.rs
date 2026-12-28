@@ -340,6 +340,12 @@ pub const CANONICAL_STATEMENT_TIMEOUT_MS: u32 = 10_000;
 /// long migration or `VACUUM FULL`).
 pub const CANONICAL_LOCK_TIMEOUT_MS: u32 = 5_000;
 
+/// The `lock_timeout` of the batch's attempt to create a table the
+/// migration creates in its schema ([`canonicalization_sql_with`]), in
+/// milliseconds: another session creating the same table (or schema)
+/// makes the attempt fall back to a temporary table instead of waiting.
+const CREATED_TABLE_LOCK_TIMEOUT_MS: u32 = 300;
+
 /// One batch (for a simple-query round trip) rendering every request
 /// through PostgreSQL and rolling back: each request's statements run in
 /// a `DO` block whose failure is caught (an expression PostgreSQL rejects,
@@ -579,21 +585,28 @@ fn table_copies(db_schema: &str, changes: &[TableChange]) -> String {
         // A created table's added columns go to `target`, the relation
         // the block made; a changed table's to its temporary copy.
         let mut body = String::from(if change.created {
-            "DECLARE target text;\nBEGIN\n"
+            "DECLARE target text;\nprevious_lock_timeout text := current_setting('lock_timeout');\n\
+             BEGIN\n"
         } else {
             "BEGIN\n"
         });
         if change.created {
             // The table itself, in its schema (the batch rolls back), so a
-            // schema-qualified name finds it too; else (no `CREATE` on the
-            // schema or database) an empty temporary table, found by an
-            // unqualified name only.
+            // schema-qualified name finds it too; its schema too, when the
+            // migration creates that as well. Any failure (no `CREATE` on
+            // the schema or database, another session creating the same
+            // table or schema: a short lock timeout, 55P03) rolls the
+            // attempt back to its savepoint and an empty temporary table
+            // stands in, found by an unqualified name only. The batch's
+            // own lock timeout is restored either way.
             let real = format!("{}.{}", quote_ident(db_schema), quote_ident(&change.table));
-            // Its schema too, when the migration creates that as well.
+            let restore = "PERFORM set_config('lock_timeout', previous_lock_timeout, true);";
             body.push_str(&format!(
-                "  BEGIN\n    IF to_regnamespace({}) IS NULL THEN\n      {}\n    END IF;\n    \
-                 {}\n    target := {};\n  {rethrow}  WHEN OTHERS THEN\n    {}\n    \
-                 target := {};\n  END;\n",
+                "  BEGIN\n    PERFORM set_config('lock_timeout', \
+                 '{CREATED_TABLE_LOCK_TIMEOUT_MS}', true);\n    \
+                 IF to_regnamespace({}) IS NULL THEN\n      {}\n    END IF;\n    \
+                 {}\n    target := {};\n    {restore}\n  \
+                 EXCEPTION WHEN OTHERS THEN\n    {restore}\n    {}\n    target := {};\n  END;\n",
                 dollar_quote(&quote_ident(db_schema), "prax_canon_schema"),
                 execute(&format!("CREATE SCHEMA {}", quote_ident(db_schema))),
                 execute(&format!("CREATE TABLE {real} ()")),
@@ -976,6 +989,37 @@ mod tests {
             .unwrap();
         assert!(
             real < fallback && fallback < id && id < age && age < again,
+            "{sql}"
+        );
+        // Its schema too, when missing; the attempt waits for no other
+        // session's lock (a few hundred ms), and any failure of it falls
+        // back to the temporary table: no error is re-raised before it.
+        let schema = sql
+            .find("IF to_regnamespace($prax_canon_schema_0$\"app\"$prax_canon_schema_0$) IS NULL")
+            .unwrap_or_else(|| panic!("{sql}"));
+        let create_schema = sql
+            .find("EXECUTE $prax_canon_expr_0$CREATE SCHEMA \"app\"$prax_canon_expr_0$;")
+            .unwrap_or_else(|| panic!("{sql}"));
+        let short = sql
+            .find(&format!(
+                "set_config('lock_timeout', '{CREATED_TABLE_LOCK_TIMEOUT_MS}', true)"
+            ))
+            .unwrap_or_else(|| panic!("{sql}"));
+        assert!(
+            short < schema && schema < create_schema && create_schema < real,
+            "{sql}"
+        );
+        let attempt = &sql[short..fallback];
+        assert!(!attempt.contains("RAISE"), "{sql}");
+        assert!(
+            attempt.contains("WHEN OTHERS THEN"),
+            "lock_not_available (55P03) falls back too: {sql}"
+        );
+        // The previous lock timeout is restored after it, either way.
+        assert_eq!(
+            sql.matches("set_config('lock_timeout', previous_lock_timeout, true)")
+                .count(),
+            2,
             "{sql}"
         );
         // The batch still rolls back: nothing is left.
