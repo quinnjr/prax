@@ -2529,10 +2529,12 @@ impl SchemaDiffer {
     /// reading another view this migration creates or recreates is not
     /// checked (that one's columns may change with it), nor one whose
     /// columns are not known (offline, without `TEMP`, a `*` reading a
-    /// changed table by a schema-qualified name, or a view reading a table
-    /// this migration creates by a schema-qualified name). A view over
-    /// tables this migration creates is checked: it is rendered over
-    /// temporary tables with their columns ([`TableChange::created`]).
+    /// changed table by a schema-qualified name). A view over tables this
+    /// migration creates is checked, whether it names their schema or not:
+    /// it is rendered over the tables, created with their columns in a
+    /// batch that rolls back ([`TableChange::created`]; over temporary
+    /// tables, found by an unqualified name only, without `CREATE` on the
+    /// schema).
     fn check_view_columns(
         &self,
         result: &mut SchemaDiff,
