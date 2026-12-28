@@ -1938,6 +1938,41 @@ fn init_keeps_an_existing_schema_file() {
     }
 }
 
+/// `prax init` creates the schema where it is missing: at the configured
+/// `.prax` file, or in a directory (configured, or `prax/schema/`) without a
+/// `.prax` file. A directory with one is kept.
+#[test]
+fn init_creates_a_missing_schema() {
+    for (configured, directory, created) in [
+        (Some("db/schema.prax"), None, "db/schema.prax"),
+        (Some("prax/schema.prax"), None, "prax/schema.prax"),
+        (Some("db/models"), None, "db/models/schema.prax"),
+        (
+            Some("db/models"),
+            Some("db/models"),
+            "db/models/schema.prax",
+        ),
+        (None, Some("prax/schema"), "prax/schema.prax"),
+    ] {
+        let dir = dev_project(None);
+        fs::remove_file(dir.path().join("prax/schema.prax")).unwrap();
+        if let Some(path) = configured {
+            set_schema_path(&dir, path);
+        }
+        if let Some(directory) = directory {
+            fs::create_dir_all(dir.path().join(directory)).unwrap();
+            fs::write(dir.path().join(directory).join("README.md"), "").unwrap();
+        }
+        prax_in(&dir, &["init", "--yes"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("is not created").not())
+            .stdout(predicate::str::contains(format!("Edit {created}")));
+        assert!(dir.path().join(created).is_file(), "{created}");
+        prax_in(&dir, &["validate"]).assert().success();
+    }
+}
+
 /// A Prisma field's `@unique(map:, sort:)` and a multi-line `@@index` import
 /// as a schema that is valid.
 #[test]

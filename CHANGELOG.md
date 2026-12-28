@@ -73,6 +73,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cli**: `prax init` creates the schema `[schema] path` names when it does
+  not exist, and takes a directory without `.prax` files as no schema. It
+  used to say that the schema was there, and create none.
 - **import**: a Prisma field's `@unique(map: "...")` keeps its name, and one
   with `sort: Desc` becomes an `@@unique` with that order (it was a syntax
   error). A field or attribute that spans lines, such as a multi-line

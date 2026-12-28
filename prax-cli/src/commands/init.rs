@@ -32,22 +32,15 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
         }
     }
 
-    // The schema the project already has, kept: `[schema] path` in the
-    // prax.toml being replaced, prax/schema.prax, or the directory
-    // prax/schema/ (beside the other two a new prax/schema.prax would never
-    // be read, or be read in its place).
+    // Where the project's schema goes: `[schema] path` in the prax.toml
+    // being replaced, prax/schema.prax, or the directory prax/schema/. One
+    // that has a schema is kept (beside another, a new prax/schema.prax
+    // would never be read, or be read in its place); else it is created.
     let configured_schema = Config::load(&config_path)
         .ok()
         .and_then(|config| config.schema.path);
-    let existing_schema = match &configured_schema {
-        Some(path) if path != Path::new(SCHEMA_FILE_PATH) => Some(path.display().to_string()),
-        _ if project_path.join(SCHEMA_FILE_PATH).exists() => Some(SCHEMA_FILE_PATH.to_string()),
-        Some(_) => None,
-        None => project_path
-            .join(SCHEMA_DIR_PATH)
-            .is_dir()
-            .then(|| format!("{SCHEMA_DIR_PATH}/")),
-    };
+    let (schema_file, existing_schema) =
+        project_schema(&project_path, configured_schema.as_deref());
 
     // Get database provider
     let provider = if args.yes {
@@ -99,18 +92,24 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
 
     output::step(3, 4, "Creating schema file...");
 
-    // Create schema file in prax/ directory
-    let schema_path = project_path.join(SCHEMA_FILE_PATH);
-    if existing_schema.as_deref() == Some(SCHEMA_FILE_PATH) {
-        output::list_item(&format!("{SCHEMA_FILE_PATH} already exists: it is kept"));
-    } else if let Some(existing) = &existing_schema {
-        output::list_item(&format!(
-            "The project's schema is {existing}: {SCHEMA_FILE_PATH} is not created"
-        ));
-    } else if !args.no_example {
-        create_example_schema(&schema_path, provider)?;
+    let schema_path = project_path.join(&schema_file);
+    if let Some(existing) = &existing_schema {
+        if existing == SCHEMA_FILE_PATH {
+            output::list_item(&format!("{SCHEMA_FILE_PATH} already exists: it is kept"));
+        } else {
+            output::list_item(&format!(
+                "The project's schema is {existing}: {SCHEMA_FILE_PATH} is not created"
+            ));
+        }
     } else {
-        create_minimal_schema(&schema_path, provider)?;
+        if let Some(parent) = schema_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if args.no_example {
+            create_minimal_schema(&schema_path, provider)?;
+        } else {
+            create_example_schema(&schema_path, provider)?;
+        }
     }
 
     output::step(4, 4, "Creating .env file...");
@@ -133,7 +132,7 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
     output::section("Next steps");
     output::list_item(&format!(
         "Edit {} to define your schema",
-        existing_schema.as_deref().unwrap_or(SCHEMA_FILE_PATH)
+        existing_schema.as_deref().unwrap_or(&schema_file)
     ));
     output::list_item("Set your DATABASE_URL in .env");
     output::list_item("Run `prax generate` to generate Rust code");
@@ -145,10 +144,12 @@ pub async fn run(args: InitArgs) -> CliResult<()> {
     output::kv(CONFIG_FILE_NAME, "Prax configuration (project root)");
     output::kv(&format!("{}/", PRAX_DIR), "Prax directory");
     if existing_schema.is_none() {
-        output::kv(
-            &format!("  {}", SCHEMA_FILE_NAME),
-            "Database schema definition",
-        );
+        let shown = if schema_file == SCHEMA_FILE_PATH {
+            format!("  {SCHEMA_FILE_NAME}")
+        } else {
+            schema_file.clone()
+        };
+        output::kv(&shown, "Database schema definition");
     }
     output::kv("  migrations/", "Migration files");
     output::kv("  seeds/", "Seed files");
@@ -224,6 +225,38 @@ fn create_project_structure(path: &Path) -> CliResult<()> {
     std::fs::write(seeds_gitkeep_path, "")?;
 
     Ok(())
+}
+
+/// The schema file `prax init` writes in `project`, and the schema the
+/// project already has (then nothing is written). A directory without a
+/// `.prax` file is no schema: a configured one gets a `schema.prax`.
+fn project_schema(project: &Path, configured: Option<&Path>) -> (String, Option<String>) {
+    // One that cannot be read may hold a schema.
+    let has_schema = |dir: &Path| {
+        dir.is_dir() && prax_schema::loader::discover(dir).map_or(true, |files| !files.is_empty())
+    };
+    let shown = |path: &Path| path.display().to_string();
+    match configured {
+        Some(path) => {
+            let absolute = project.join(path);
+            if absolute.is_file() || has_schema(&absolute) {
+                (shown(path), Some(shown(path)))
+            } else if !absolute.is_dir() && crate::schema_loader::is_prax_file_name(path) {
+                (shown(path), None)
+            } else {
+                (shown(&path.join(SCHEMA_FILE_NAME)), None)
+            }
+        }
+        None => {
+            let file = SCHEMA_FILE_PATH.to_string();
+            let existing = if project.join(SCHEMA_FILE_PATH).exists() {
+                Some(file.clone())
+            } else {
+                has_schema(&project.join(SCHEMA_DIR_PATH)).then(|| format!("{SCHEMA_DIR_PATH}/"))
+            };
+            (file, existing)
+        }
+    }
 }
 
 /// Create an example schema file

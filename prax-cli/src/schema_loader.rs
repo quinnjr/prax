@@ -120,7 +120,7 @@ pub fn default_output_directory() -> CliResult<PathBuf> {
     }
 }
 
-fn is_prax_file_name(path: &Path) -> bool {
+pub(crate) fn is_prax_file_name(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension == "prax")
 }
