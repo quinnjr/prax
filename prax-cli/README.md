@@ -123,7 +123,7 @@ provider = "postgresql"
 url = "${DATABASE_URL}"
 
 [schema]
-# Schema file location (default: prax/schema.prax)
+# Schema file or directory (default: prax/schema.prax, else prax/schema/)
 path = "prax/schema.prax"
 
 [generator]

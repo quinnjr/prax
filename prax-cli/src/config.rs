@@ -35,6 +35,10 @@ pub struct Config {
     /// Database configuration
     pub database: DatabaseConfig,
 
+    /// Schema location
+    #[serde(skip_serializing_if = "SchemaConfig::is_unset")]
+    pub schema: SchemaConfig,
+
     /// Generator configuration
     pub generator: GeneratorConfig,
 
@@ -101,6 +105,22 @@ impl Default for DatabaseConfig {
             direct_url: None,
             seed_path: None,
         }
+    }
+}
+
+/// Schema location (`[schema]`)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchemaConfig {
+    /// The schema file or directory, relative to `prax.toml`. `--schema`
+    /// overrides it; unset means `prax/schema.prax`, or else `prax/schema/`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+impl SchemaConfig {
+    fn is_unset(&self) -> bool {
+        self.path.is_none()
     }
 }
 

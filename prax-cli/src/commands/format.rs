@@ -18,9 +18,10 @@ pub async fn run(args: FormatArgs) -> CliResult<()> {
     output::header("Format Schema");
 
     let cwd = std::env::current_dir()?;
-    let schema_path = args
-        .schema
-        .unwrap_or_else(|| cwd.join(crate::schema_loader::resolve_schema_path(None)));
+    let schema_path = match args.schema {
+        Some(path) => path,
+        None => cwd.join(crate::schema_loader::resolve_schema_path(None)?),
+    };
 
     if !schema_path.exists() {
         return Err(CliError::Config(format!(

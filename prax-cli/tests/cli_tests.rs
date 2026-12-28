@@ -1758,6 +1758,74 @@ fn an_existing_schema_file_wins_over_the_directory() {
         .stdout(predicate::str::contains("Schema: prax/schema.prax"));
 }
 
+/// Add `[schema] path` to the project's `prax.toml`.
+fn set_schema_path(dir: &TempDir, path: &str) {
+    let config = dir.path().join("prax.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{text}\n[schema]\npath = \"{path}\"\n")).unwrap();
+}
+
+/// `[schema] path` in `prax.toml`, a file or a directory, is read before
+/// the defaults, and `--schema` before it.
+#[test]
+fn the_configured_schema_path_is_read() {
+    let dir = dev_project(None);
+    write_schema_dir(dir.path());
+    set_schema_path(&dir, "prax/schema");
+    for args in [&["validate"][..], &["generate"][..]] {
+        prax_in(&dir, args)
+            .assert()
+            .success()
+            .stdout(predicate::str::is_match(r"Schema: prax/schema\n").unwrap());
+    }
+    prax_in(&dir, &["format"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("2 schema file(s)"));
+    prax_in(&dir, &["migrate", "diff", "--from-empty"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("CREATE TABLE \"Team\""));
+    prax_in(&dir, &["validate", "--schema", "prax/schema.prax"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Schema: prax/schema.prax"));
+}
+
+/// A configured path that does not exist is an error, not a reason to read
+/// the default file.
+#[test]
+fn a_missing_configured_schema_path_is_an_error() {
+    let dir = dev_project(None);
+    set_schema_path(&dir, "db/other.prax");
+    prax_in(&dir, &["validate"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("db/other.prax"));
+}
+
+/// `import` writes the configured file by default, and refuses a configured
+/// directory even with `--force`: it is not a file it could write.
+#[test]
+fn import_writes_the_configured_schema_path() {
+    let import = ["import", "--from", "prisma", "--input", "in.prisma"];
+    let dir = dev_project(None);
+    fs::write(dir.path().join("in.prisma"), "model U {\n  id Int @id\n}\n").unwrap();
+    set_schema_path(&dir, "main.prax");
+    prax_in(&dir, &import).assert().success();
+    let written = fs::read_to_string(dir.path().join("main.prax")).unwrap();
+    assert!(written.contains("model U"), "{written}");
+
+    let dir = schema_dir_project();
+    fs::write(dir.path().join("in.prisma"), "model U {\n  id Int @id\n}\n").unwrap();
+    set_schema_path(&dir, "prax/schema");
+    prax_in(&dir, &[&import[..], &["--force"][..]].concat())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--output"));
+    assert!(!dir.path().join("prax/schema.prax").exists());
+}
+
 /// With neither the file nor the directory, the error names the default
 /// file, and why it could not be read.
 #[test]

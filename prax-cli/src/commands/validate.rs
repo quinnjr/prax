@@ -8,7 +8,7 @@ use crate::output::{self, success, warn};
 pub async fn run(args: ValidateArgs) -> CliResult<()> {
     output::header("Validate Schema");
 
-    let schema_path = crate::schema_loader::resolve_schema_path(args.schema.as_deref());
+    let schema_path = crate::schema_loader::resolve_schema_path(args.schema.as_deref())?;
     output::kv("Schema", &schema_path.display().to_string());
     output::newline();
 

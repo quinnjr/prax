@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **cli**: `[schema] path` in `prax.toml`, a file or a directory, is read by
+  every command that reads the schema, and is where `db pull` and `import`
+  write by default. The documentation described it, but it was ignored.
+  `--schema` and `--output` override it.
 - **cli**: without `--schema`, and when `prax/schema.prax` does not exist,
   every command that reads the schema (`validate`, `format`, `generate`,
   `migrate dev`, `migrate diff`, `db push`) reads the directory

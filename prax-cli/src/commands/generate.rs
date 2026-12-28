@@ -33,7 +33,7 @@ pub async fn run(args: GenerateArgs) -> CliResult<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(&config.generator.output));
 
-    let schema_path = resolve_schema_path(args.schema.as_deref());
+    let schema_path = resolve_schema_path(args.schema.as_deref())?;
     output::kv("Schema", &schema_path.display().to_string());
     output::kv("Output", &output_dir.display().to_string());
     output::newline();

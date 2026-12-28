@@ -1,6 +1,6 @@
 //! `prax db` commands - Direct database operations.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::cli::{DbArgs, OutputFormat};
 use crate::commands::introspect::{
@@ -31,7 +31,7 @@ async fn run_push(args: crate::cli::DbPushArgs) -> CliResult<()> {
     let cwd = std::env::current_dir()?;
     let config = load_config(&cwd)?;
 
-    let schema_path = crate::schema_loader::resolve_schema_path(args.schema.as_deref());
+    let schema_path = crate::schema_loader::resolve_schema_path(args.schema.as_deref())?;
     output::kv("Schema", &schema_path.display().to_string());
     output::kv(
         "Database",
@@ -82,16 +82,22 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
     }
     output::newline();
 
+    let default_prax =
+        if !print && args.output.is_none() && matches!(args.format, OutputFormat::Prax) {
+            crate::schema_loader::default_output(args.force)?
+        } else {
+            PathBuf::from(SCHEMA_FILE_PATH)
+        };
     // Where the schema goes: printed (`--print`, `--output -`), the
-    // `--output` path, or by default the project's schema file
-    // (`prax/schema.prax`, which every other command reads; `schema.json`
+    // `--output` path, or by default the project's schema file (`[schema]
+    // path`, else `prax/schema.prax`, which every other command reads; `schema.json`
     // or `schema.sql` for the other formats). An existing file is
     // overwritten only with `--force`, checked before the database is
     // read.
     let output_path = (!print).then(|| {
         args.output.clone().map_or_else(
             || match args.format {
-                OutputFormat::Prax => cwd.join(SCHEMA_FILE_PATH),
+                OutputFormat::Prax => cwd.join(&default_prax),
                 OutputFormat::Json => cwd.join("schema.json"),
                 OutputFormat::Sql => cwd.join("schema.sql"),
             },
@@ -115,10 +121,6 @@ async fn run_pull(args: crate::cli::DbPullArgs) -> CliResult<()> {
              elsewhere, or --output - to print the schema. Nothing was written.",
             shown.display()
         )));
-    }
-
-    if !print && args.output.is_none() && matches!(args.format, OutputFormat::Prax) && !args.force {
-        crate::schema_loader::check_default_output()?;
     }
 
     // Build introspection options
