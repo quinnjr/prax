@@ -184,6 +184,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: on MySQL and MariaDB, replacing an index that a foreign key
   needs works together with a new type of one of its columns: `DROP INDEX`,
   `MODIFY COLUMN` and `ADD INDEX` are one `ALTER TABLE`.
+- **migrate/cli**: on MariaDB, a `Json` field on a `LONGTEXT` whose `CHECK`
+  asks for more than `json_valid`, and a `@unique` on a `TEXT` column, no
+  longer repeat on every diff. A column changed to `Json` that keeps a `CHECK`
+  of its own is given `json_valid` too.
 - **migrate/cli**: on SQL Server, a column under an index or unique can be
   given another type, a shorter length or precision, or be made `NOT NULL`:
   the index is dropped before and created again after, which takes time and

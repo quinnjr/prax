@@ -664,6 +664,12 @@ mod mysql {
             rows[0].json()["v"].as_str().unwrap_or("NULL").to_string()
         }
 
+        async fn is_mariadb(&self) -> bool {
+            let rows = self.eng.raw_sql_query("SELECT VERSION() AS v", &[]).await;
+            let rows = rows.expect("version");
+            rows[0].json()["v"].as_str().unwrap().contains("MariaDB")
+        }
+
         /// MySQL 5.7, whose text and JSON columns take no default.
         async fn is_5_7(&self) -> bool {
             let rows = self.eng.raw_sql_query("SELECT VERSION() AS v", &[]).await;
@@ -1523,6 +1529,76 @@ mod mysql {
         table.run(&up).await;
         assert_eq!(table.column("c", "column_default").await, "NULL", "{up}");
         table.run("DROP TABLE my_ts;\nDROP TABLE my_ts_u").await;
+    }
+
+    /// A MariaDB `LONGTEXT` whose `CHECK` asks for JSON, and for more, is the
+    /// `Json` a schema says it is, and one that asks for something else
+    /// becomes it, once.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_checked_json_column_round_trips() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_jchk").await;
+        for (check, schema_type) in [
+            ("json_valid(j) AND j <> '1'", "Json"),
+            ("j <> '1' AND json_valid(j)", "Json"),
+            ("json_valid(j)", "Json"),
+            ("j <> '1'", "Json"),
+            ("j <> '1' OR json_valid(j)", "Json"),
+            ("json_valid(j) AND j <> '1'", "String"),
+            ("json_valid(j) AND j <> '1'", "String @db.LongText"),
+            ("json_valid(j) AND j <> '1'", "Json @db.Json"),
+        ] {
+            table.run("DROP TABLE IF EXISTS my_jchk").await;
+            table
+                .run(&format!(
+                    "CREATE TABLE my_jchk (id INT PRIMARY KEY, j LONGTEXT NOT NULL \
+                     CHECK ({check}))"
+                ))
+                .await;
+            let mut fields = format!("j {schema_type}");
+            table.migrate(&[&fields]).await;
+            fields.insert(2 + schema_type.find(' ').unwrap_or(schema_type.len()), '?');
+            table.migrate(&[&fields]).await;
+            let is_maria = table.is_mariadb().await;
+            let bad = "INSERT INTO my_jchk (id, j) VALUES (1, '1')";
+            if is_maria && !check.contains(" OR ") && check != "json_valid(j)" {
+                let refused = table.eng.raw_sql_execute(bad, &[]).await.is_err();
+                assert!(refused, "{check} {schema_type}");
+            }
+            let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+            assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+        }
+        table.run("DROP TABLE my_jchk").await;
+    }
+
+    /// A unique key on a MariaDB `TEXT` column, which it makes with a hash,
+    /// is the one a plain `String @unique` declares, as the error for
+    /// `@db.Text` there says.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_unique_text_column_is_a_plain_string() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_utext").await;
+        if !table.is_mariadb().await {
+            return;
+        }
+        table
+            .run(
+                "CREATE TABLE my_utext (id INT PRIMARY KEY, a TEXT NOT NULL, \
+                 b VARCHAR(2000) NOT NULL, UNIQUE KEY my_utext_a_key (a), UNIQUE KEY u (b, id))",
+            )
+            .await;
+        for fields in [["a String @unique", "b String", "@@unique([b, id])"]] {
+            assert_eq!(table.up(&fields).await, "");
+        }
+        table.run("DROP TABLE my_utext").await;
     }
 
     /// A text column's default, which MySQL 5.7 does not take, is refused

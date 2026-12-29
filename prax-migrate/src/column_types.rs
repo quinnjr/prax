@@ -320,6 +320,22 @@ pub(crate) fn split_check(definition: &str) -> (&str, Option<&str>) {
     (definition, None)
 }
 
+/// `definition`, of a column to be MariaDB's `JSON`, whose `CHECK`, if it has
+/// one, asks for JSON too: `JSON` alone brings that check, but not to a
+/// column that states one.
+pub(crate) fn with_json_check(definition: &str, column: &str) -> String {
+    match split_check(definition) {
+        (rest, Some(check)) => {
+            let condition = check.strip_prefix("CHECK ").unwrap_or(check);
+            let column = column.replace('`', "``");
+            format!("{rest} CHECK (json_valid(`{column}`) and {condition})")
+                .trim_start()
+                .to_string()
+        }
+        (_, None) => definition.to_string(),
+    }
+}
+
 /// The options of [`record_column_type`] one by one: `COMMENT`, whose text
 /// may hold any of the others, comes last but for `CHECK`.
 fn split_options(options: &str) -> Vec<&str> {
@@ -1014,6 +1030,24 @@ mod tests {
             let got = canonical_default(SqlBackend::MySql, default.to_string(), sql_type);
             assert_eq!(got, completed, "{sql_type}");
         }
+    }
+
+    /// A column made `JSON` asks for JSON in its own `CHECK`.
+    #[test]
+    fn a_json_column_with_a_check_asks_for_json() {
+        let mut source = schema("a String");
+        let options = "CHECK (`a` <> 'x' or `a` = 'y')";
+        record_column_type(&mut source, "T", "a", "longtext", Some(options));
+        let diff = SchemaDiffer::new(schema("a Json"))
+            .with_backend(SqlBackend::MySql)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert_eq!(
+            crate::MySqlGenerator.generate(&diff).up,
+            "ALTER TABLE `T` MODIFY COLUMN `a` JSON NOT NULL \
+             CHECK (json_valid(`a`) and (`a` <> 'x' or `a` = 'y'));"
+        );
     }
 
     /// The changes SQL Server refuses, by what depends on the column.

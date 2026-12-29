@@ -2169,7 +2169,8 @@ pub mod mysql {
         used_enum_names: &mut HashSet<String>,
     ) -> CliResult<Vec<EnumInfo>> {
         use prax_query::introspection::{
-            is_implicit_mysql_default, mysql_column_default, mysql_column_options,
+            is_implicit_mysql_default, mariadb_check_is_json, mysql_column_default,
+            mysql_column_options,
         };
 
         // Columns
@@ -2189,14 +2190,19 @@ pub mod mysql {
                 .get(&(table.name.clone(), name.clone()));
             let is_json = check.is_some_and(|check| {
                 json_str(row, "data_type").as_deref() == Some("longtext")
-                    && *check == format!("json_valid(`{}`)", name.replace('`', "``"))
+                    && mariadb_check_is_json(check, &name)
             });
+            // What `JSON` alone makes; else it is told as the `longtext` it is.
+            let is_plain_json = is_json
+                && check
+                    .is_some_and(|c| *c == format!("json_valid(`{}`)", name.replace('`', "``")))
+                && json_str(row, "column_collation").as_deref() == Some("utf8mb4_bin");
             let data_type = if is_json {
                 "json".to_string()
             } else {
                 json_str(row, "data_type").unwrap_or_default()
             };
-            let column_type = if is_json {
+            let column_type = if is_plain_json {
                 Some(prax_migrate::MARIADB_JSON.to_string())
             } else {
                 json_str(row, "udt_name")
@@ -2216,11 +2222,11 @@ pub mod mysql {
             let column_options = mysql_column_options(
                 &extra,
                 collation.as_deref().filter(|c| {
-                    !is_json && json_str(row, "table_collation").as_deref() != Some(*c)
+                    !is_plain_json && json_str(row, "table_collation").as_deref() != Some(*c)
                 }),
                 json_str(row, "comment").as_deref(),
                 // `JSON` brings its own.
-                check.filter(|_| !is_json).map(String::as_str),
+                check.filter(|_| !is_plain_json).map(String::as_str),
             );
             let max_length = json_i32(row, "character_maximum_length");
             let precision = json_i32(row, "numeric_precision");
@@ -2340,6 +2346,9 @@ pub mod mysql {
             .collect();
 
         // Indexes (grouped by name, columns in order)
+        let is_memory = col_rows.first().is_some_and(|row| {
+            json_str(row, "table_engine").is_some_and(|e| e.eq_ignore_ascii_case("memory"))
+        });
         let idx_rows = MysqlIntrospector::rows(
             engine,
             &queries::indexes_query(DatabaseType::MySQL, &table.name, schema),
@@ -2359,7 +2368,14 @@ pub mod mysql {
                     columns: Vec::new(),
                     is_unique: json_bool(row, "is_unique"),
                     is_primary: json_bool(row, "is_primary"),
-                    index_type: json_str(row, "index_type"),
+                    index_type: json_str(row, "index_type").filter(|method| {
+                        // MariaDB's own way to make a unique key of a `TEXT`
+                        // or a long column, not one it was asked for.
+                        !(server.is_mariadb
+                            && json_bool(row, "is_unique")
+                            && method.eq_ignore_ascii_case("hash")
+                            && !is_memory)
+                    }),
                     filter: json_str(row, "filter"),
                     ..Default::default()
                 }

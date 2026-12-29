@@ -6508,8 +6508,14 @@ fn diff_fields(
         _ => None,
     };
     // MariaDB's JSON is text, and may be declared as such.
-    let json_as_text = target_column == ColumnType::Sql("TEXT".to_string())
-        && recorded.is_some_and(|r| r.sql_type == crate::column_types::MARIADB_JSON);
+    let is_json = |column: &ColumnType| matches!(column, ColumnType::Sql(sql) if sql == "JSON" || sql == "JSONB");
+    let json_as_text = rules == NameRules::MySql
+        && is_json(&column_type(source))
+        && recorded.is_some_and(|r| {
+            r.sql_type == crate::column_types::MARIADB_JSON
+                || r.sql_type.eq_ignore_ascii_case("longtext")
+        })
+        && (target_column == ColumnType::Sql("TEXT".to_string()) || is_json(&target_column));
     // MySQL's boolean is a `tinyint(1)`, read as the number it is.
     let number_as_boolean = target_column == ColumnType::Sql("BOOLEAN".to_string())
         && rules == NameRules::MySql
@@ -6647,7 +6653,7 @@ fn diff_fields(
 
     Some(FieldAlterDiff {
         name: target.name().to_string(),
-        column_name,
+        column_name: column_name.clone(),
         old_type: if type_changed {
             Some(source_type)
         } else {
@@ -6656,7 +6662,14 @@ fn diff_fields(
         new_type: if type_changed {
             // MySQL and SQL Server take what is not said again away.
             Some(match (recorded, rules.backend()) {
-                (Some(r), Some(backend)) => r.retyped(backend, &target_type, !is_implicit),
+                (Some(r), Some(backend)) => {
+                    let retyped = r.retyped(backend, &target_type, !is_implicit);
+                    if rules == NameRules::MySql && is_json(&target_column) {
+                        crate::column_types::with_json_check(&retyped, &column_name)
+                    } else {
+                        retyped
+                    }
+                }
                 _ => target_type,
             })
         } else {

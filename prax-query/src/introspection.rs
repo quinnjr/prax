@@ -632,7 +632,10 @@ pub mod queries {
                         collation_name as column_collation, \
                         (SELECT t.table_collation FROM information_schema.tables t \
                          WHERE t.table_schema = columns.table_schema \
-                         AND t.table_name = columns.table_name) as table_collation \
+                         AND t.table_name = columns.table_name) as table_collation, \
+                        (SELECT t.engine FROM information_schema.tables t \
+                         WHERE t.table_schema = columns.table_schema \
+                         AND t.table_name = columns.table_name) as table_engine \
                      FROM information_schema.columns \
                      WHERE table_name = '{}' {} \
                      ORDER BY ordinal_position",
@@ -1360,6 +1363,43 @@ pub fn mysql_column_default(
     } else {
         quoted(default)
     }
+}
+
+/// Whether `check`, the condition of the `CHECK` of MariaDB column `column`,
+/// lets nothing but JSON in: it is `json_valid(...)` of the column, as
+/// MariaDB's `JSON` has it, or that and more.
+#[must_use]
+pub fn mariadb_check_is_json(check: &str, column: &str) -> bool {
+    let is_json = format!("json_valid(`{}`)", column.replace('`', "``"));
+    let mut terms = Vec::new();
+    let (mut start, mut depth) = (0, 0);
+    let mut quote = None;
+    let mut chars = check.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match (quote, c) {
+            (Some('\''), '\\') => {
+                chars.next();
+            }
+            (Some(q), _) if q == c => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '`') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            (None, ' ') if depth == 0 => {
+                let rest = check[at..].to_ascii_lowercase();
+                if rest.starts_with(" or ") || rest.starts_with(" xor ") {
+                    return false;
+                }
+                if rest.starts_with(" and ") {
+                    terms.push(&check[start..at]);
+                    start = at + " and ".len();
+                }
+            }
+            _ => {}
+        }
+    }
+    terms.push(&check[start..]);
+    terms.iter().any(|term| term.trim() == is_json)
 }
 
 /// Whether a MySQL or MariaDB server of `version` (`SELECT VERSION()`) takes
@@ -2526,6 +2566,25 @@ mod tests {
     }
 
     /// A default as each server reports it is read as the SQL that wrote it.
+    #[test]
+    fn a_mariadb_check_is_json_if_nothing_else_passes() {
+        for (check, is_json) in [
+            ("json_valid(`j`)", true),
+            ("json_valid(`j`) and `j` <> '1'", true),
+            ("`j` <> 'a or b' and json_valid(`j`) and `j` > 1", true),
+            (r"`j` <> 'it\'s or' and json_valid(`j`)", true),
+            ("json_valid(`j`) and (`j` = 1 or `j` = 2)", true),
+            ("json_valid(`j`) or `j` = ''", false),
+            ("json_valid(`j`) and `j` = 1 or `j` = 2", false),
+            ("(json_valid(`j`) or `j` = 1) and `j` <> 2", false),
+            ("json_valid(`k`) and `j` <> 1", false),
+            ("`j` = ' and json_valid(`j`)'", false),
+        ] {
+            assert_eq!(mariadb_check_is_json(check, "j"), is_json, "{check}");
+        }
+        assert!(mariadb_check_is_json("json_valid(`a``b`)", "a`b"));
+    }
+
     #[test]
     fn mysql_defaults_are_read_as_sql() {
         for (maria, extra, column_type, reported, sql) in [
