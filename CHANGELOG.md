@@ -69,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **migrate**: on MySQL, MariaDB, SQL Server and SQLite, the default of a list
+  is the JSON array it is stored as (`'["a"]'`), not PostgreSQL's `'{a}'`. The
+  next migration changes the default of existing columns (on SQLite, which
+  cannot, it warns); rows that got the old one keep it, and have to be
+  updated by hand.
 - **migrate**: on MySQL before 8.0.13, a default it cannot take, that is
   `@default(uuid())` or any on a text or JSON column, is an error that says
   what to declare instead; the migration failed with a syntax error (1064). A
@@ -81,7 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   column; it was created as `VARCHAR(255)`. The next migration changes
   existing ones to `TEXT` (a `MEDIUMTEXT` or `LONGTEXT` is left alone). In a
   primary key, unique, index or foreign key, where MySQL refuses `TEXT`, it
-  is an error: declare `@db.VarChar(255)`, which changes nothing.
+  is an error. Remove `@db.Text` there: a plain `String` keeps an existing
+  column as it is, whatever its type. Or declare `@db.VarChar(n)`, with `n` no
+  less than the longest value: the migration fails on a longer one.
 - **migrate/cli**: on MySQL and SQL Server, a change of nullability alone is
   applied; it was a comment in the migration. The next migration makes the
   changes left out until now, and one to `NOT NULL` fails if there are NULLs.
@@ -143,6 +150,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: on MySQL and MariaDB, a variant added to an enum is added to a
+  native `ENUM` column of it; the diff reported no changes, and a default of
+  the new variant failed (error 1067). Variants the schema lacks stay. One
+  that differs from an existing one in case only is warned about.
+- **migrate**: on MySQL and MariaDB, a time default such as
+  `@default("2020-01-01")` no longer repeats on every diff: it is compared as
+  the server completes it, `2020-01-01 00:00:00`.
+- **migrate**: `Json` and list fields such as `String[]` no longer repeat on
+  every diff on SQL Server, nor lists on MySQL, MariaDB and SQLite.
 - **migrate/cli**: on MySQL and MariaDB, a foreign key with `onDelete` or
   `onUpdate` is no longer dropped and added again on every diff: its actions
   are read, where `NO ACTION` was assumed. `db pull` writes them. A schema

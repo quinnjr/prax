@@ -350,6 +350,52 @@ fn split_options(options: &str) -> Vec<&str> {
     split
 }
 
+/// The type of an `ENUM` column of MySQL type `sql_type` that also takes
+/// `values`, its own staying first, if it does not already; and those of
+/// `values` it has in another case, which are left out: most collations take
+/// the two for one. `None` for a column of another type.
+pub(crate) fn enum_with(sql_type: &str, values: &[&str]) -> Option<(Option<String>, Vec<String>)> {
+    let is_enum = sql_type
+        .get(..5)
+        .is_some_and(|name| name.eq_ignore_ascii_case("enum("));
+    let end = sql_type.rfind(')').filter(|_| is_enum)?;
+    // Each value as the type spells it, quotes and backslashes doubled.
+    let mut existing = Vec::new();
+    let mut rest = &sql_type[5..end];
+    while let Some(start) = rest.find('\'') {
+        let mut close = start + 1;
+        while let Some(at) = rest[close..].find('\'') {
+            close += at + 1;
+            if !rest[close..].starts_with('\'') {
+                break;
+            }
+            close += 1;
+        }
+        existing.push(&rest[start..close]);
+        rest = &rest[close..];
+    }
+    let mut added = String::new();
+    let mut other_case = Vec::new();
+    for value in values {
+        let quoted = format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"));
+        if existing.contains(&quoted.as_str()) {
+            continue;
+        }
+        if existing
+            .iter()
+            .any(|e| e.to_lowercase() == quoted.to_lowercase())
+        {
+            other_case.push((*value).to_string());
+        } else {
+            added.push(',');
+            added.push_str(&quoted);
+        }
+    }
+    let widened =
+        (!added.is_empty()).then(|| format!("{}{added}{}", &sql_type[..end], &sql_type[end..]));
+    Some((widened, other_case))
+}
+
 /// What [`record_column_type`] recorded of a column.
 #[derive(Clone, Copy)]
 pub(crate) struct Recorded<'a> {
@@ -409,7 +455,7 @@ fn retyped(created: &str, options: &str, on_update: bool) -> String {
     let mut parts = vec![created.to_string()];
     for option in split_options(options) {
         if option.starts_with("COLLATE ") {
-            if name.ends_with("char") || name.ends_with("text") {
+            if name.ends_with("char") || name.ends_with("text") || name == "enum" {
                 parts.push(option.to_string());
             }
         } else if option.starts_with("ON UPDATE ") {
@@ -523,9 +569,61 @@ pub(crate) fn canonical_default(backend: SqlBackend, default: String, sql_type: 
         "true" => "1",
         "false" => "0",
         "uuid()" | "newid()" | "gen_random_uuid()" => "gen_random_uuid()",
+        _ if backend == SqlBackend::MySql => {
+            return mysql_time_literal(text, sql_type).unwrap_or_else(|| text.to_string());
+        }
         _ => text,
     }
     .to_string()
+}
+
+/// `default`, a string literal, as MySQL completes it for a column of type
+/// `sql_type`, if that holds a time: `'2020-1-1'` is `'2020-01-01
+/// 00:00:00'`. Zeros that end a fraction are left out. `None` for another
+/// column, or a literal of another form (with a time zone, say).
+fn mysql_time_literal(default: &str, sql_type: &str) -> Option<String> {
+    let text = default.strip_prefix('\'')?.strip_suffix('\'')?;
+    let created = crate::sql::mysql_column_type(sql_type).to_ascii_lowercase();
+    let name = created.split(['(', ' ']).next().unwrap_or_default();
+    let numbers = |text: &str, separator: char, widths: [usize; 3]| {
+        let mut parts = text.split(separator);
+        let padded: Option<Vec<String>> = widths
+            .iter()
+            .map(|width| {
+                let part = parts.next().unwrap_or("0");
+                let is_number = !part.is_empty()
+                    && part.len() <= *width
+                    && part.bytes().all(|b| b.is_ascii_digit());
+                is_number.then(|| format!("{part:0>width$}"))
+            })
+            .collect();
+        padded
+            .filter(|_| parts.next().is_none())
+            .map(|p| p.join(&separator.to_string()))
+    };
+    let time = |text: &str| {
+        let (time, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let fraction = fraction.trim_end_matches('0');
+        if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let time = numbers(time, ':', [2, 2, 2])?;
+        Some(if fraction.is_empty() {
+            time
+        } else {
+            format!("{time}.{fraction}")
+        })
+    };
+    match name {
+        "datetime" | "timestamp" => {
+            let (date, clock) = text.split_once([' ', 'T']).unwrap_or((text, "0:0"));
+            let date = numbers(date, '-', [4, 2, 2])?;
+            Some(format!("'{date} {}'", time(clock)?))
+        }
+        // `10` alone is ten seconds.
+        "time" if text.contains(':') => Some(format!("'{}'", time(text)?)),
+        _ => None,
+    }
 }
 
 /// `NAME(args) rest` in lower case, as `(name, args, rest)`.
@@ -743,6 +841,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_enum_type_gets_the_values_it_lacks() {
+        for (sql_type, values, widened, other_case) in [
+            ("enum('a','b')", &["b"][..], None, &[][..]),
+            (
+                "enum('a')",
+                &["a", "it's", r"x\y"],
+                Some(r"enum('a','it''s','x\\y')"),
+                &[],
+            ),
+            ("enum('it''s',',)')", &["it's", ",)"], None, &[]),
+            (
+                "ENUM('a') COLLATE x",
+                &["A", "c"],
+                Some("ENUM('a','c') COLLATE x"),
+                &["A"],
+            ),
+        ] {
+            let (got, case) = enum_with(sql_type, values).unwrap();
+            assert_eq!(got.as_deref(), widened, "{sql_type}");
+            assert_eq!(case, other_case, "{sql_type}");
+        }
+        assert_eq!(enum_with("varchar(9)", &["a"]), None);
+    }
+
     /// A MariaDB statement asks for no default of the server's own, where it
     /// can; MySQL and an older MariaDB get the plain one.
     #[test]
@@ -797,6 +920,36 @@ mod tests {
                 refused,
                 "{version}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn a_time_literal_is_compared_as_mysql_completes_it() {
+        for (default, sql_type, completed) in [
+            (
+                "'2020-1-1'",
+                "TIMESTAMP WITH TIME ZONE",
+                "'2020-01-01 00:00:00'",
+            ),
+            ("'2020-01-01T10:00'", "DATETIME", "'2020-01-01 10:00:00'"),
+            (
+                "'2020-01-01 10:00:00.500'",
+                "TIMESTAMP(3)",
+                "'2020-01-01 10:00:00.5'",
+            ),
+            ("'10:00'", "TIME", "'10:00:00'"),
+            ("'10'", "TIME", "'10'"),
+            ("'2020-01-01'", "DATE", "'2020-01-01'"),
+            ("'2020-01-01'", "TEXT", "'2020-01-01'"),
+            (
+                "'2020-01-01 10:00:00Z'",
+                "DATETIME",
+                "'2020-01-01 10:00:00Z'",
+            ),
+            ("CURRENT_TIMESTAMP", "DATETIME", "CURRENT_TIMESTAMP"),
+        ] {
+            let got = canonical_default(SqlBackend::MySql, default.to_string(), sql_type);
+            assert_eq!(got, completed, "{sql_type}");
         }
     }
 
@@ -1045,7 +1198,9 @@ mod tests {
              references: [k])\n}\nmodel U {\n  k String @id\n}\n",
         ] {
             let error = diff(SqlBackend::MySql, model).unwrap_err().to_string();
-            assert!(error.contains("@db.VarChar(255)"), "{error}");
+            // Not `@db.VarChar(255)`, which fails on a longer value.
+            assert!(error.contains("Remove `@db.Text`"), "{error}");
+            assert!(!error.contains("@db.VarChar(255)"), "{error}");
             assert!(diff(SqlBackend::Postgres, model).is_ok(), "{model}");
         }
         let full_text =

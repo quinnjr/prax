@@ -1224,6 +1224,109 @@ mod mysql {
         table.run("DROP TABLE my_edef").await;
     }
 
+    /// A variant a schema adds is added to an `ENUM` column, whose own stay;
+    /// one it removes is left in it.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn an_enum_column_gets_new_variants() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_venum").await;
+        table
+            .run(
+                "CREATE TABLE my_venum (id INT PRIMARY KEY, \
+                 a ENUM('A','it''s') COLLATE utf8mb4_bin NOT NULL DEFAULT 'A' COMMENT 'a', \
+                 b ENUM('A','B','x\\\\y') NULL) DEFAULT CHARSET=utf8mb4",
+            )
+            .await;
+        table
+            .run("INSERT INTO my_venum VALUES (1, 'it''s', 'B')")
+            .await;
+        let schema = |variants: &str, default: &str| {
+            format!(
+                "enum E {{\n  A\n  {variants}\n}}\n{}",
+                sized_schema("my_venum", &[&format!("a E @default({default})"), "b E?"])
+            )
+        };
+        let same = schema("Its @map(\"it's\")\n  B\n  Xy @map(\"x\\\\y\")", "A");
+        let up = table.up_to(&same).await;
+        table.run(&up).await;
+        assert_eq!(table.up_to(&same).await, "", "after {up}");
+        assert_eq!(
+            table.column("a", "column_type").await,
+            r"enum('A','it''s','B','x\\y')"
+        );
+        assert_eq!(table.column("a", "collation_name").await, "utf8mb4_bin");
+        assert_eq!(table.column("a", "column_comment").await, "a");
+        assert_eq!(
+            table.column("b", "column_type").await,
+            r"enum('A','B','x\\y','it''s')"
+        );
+        let more = schema("Its @map(\"it's\")\n  B\n  C\n  Xy @map(\"x\\\\y\")", "C");
+        let up = table.up_to(&more).await;
+        table.run(&up).await;
+        assert_eq!(table.up_to(&more).await, "", "after {up}");
+        assert_eq!(
+            table.column("a", "column_default").await.replace('\'', ""),
+            "C"
+        );
+        assert_eq!(table.up_to(&schema("C", "C")).await, "");
+        let rows = "SELECT a, b FROM my_venum";
+        let rows = table.eng.raw_sql_query(rows, &[]).await.expect("rows");
+        assert_eq!(
+            (&rows[0].json()["a"], &rows[0].json()["b"]),
+            (&"it's".into(), &"B".into())
+        );
+        table.run("DROP TABLE my_venum").await;
+    }
+
+    /// Lists, stored as JSON, and dates and times, which the server
+    /// completes, are read back as declared.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn lists_and_times_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_list").await;
+        let mut fields = vec![
+            "a String[]",
+            "b Int[]",
+            "c Status[]",
+            "d Json",
+            "e DateTime @default(\"2020-01-01\")",
+            "f DateTime @default(\"2020-01-01 10:00\") @db.Timestamp(3)",
+            "g Time @default(\"10:00\")",
+            "h Date @default(\"2020-01-01\")",
+            "i DateTime @default(\"2020-01-01T10:00:00.5\") @db.Timestamp(3)",
+            "j Decimal @default(1.5) @db.Decimal(10, 4)",
+            "k BigInt @default(9007199254740993)",
+        ];
+        if !table.is_5_7().await {
+            fields.extend([
+                "l String[] @default([\"a\", \"it's\"])",
+                "m Int[] @default([1, 2])",
+                "n Status[] @default([Open])",
+                "o String[] @default([])",
+                "p Json @default(\"{}\")",
+            ]);
+        }
+        table.migrate(&fields).await;
+        if !table.is_5_7().await {
+            table
+                .run("INSERT INTO my_list (id, a, b, c, d) VALUES (1, '[]', '[]', '[]', '1')")
+                .await;
+            let row = "SELECT CONCAT(l, m, n, o) AS v FROM my_list";
+            let row = table.eng.raw_sql_query(row, &[]).await.expect("row");
+            let row = row[0].json()["v"].as_str().unwrap().replace(' ', "");
+            assert_eq!(row, "[\"a\",\"it's\"][1,2][\"Open\"][]");
+        }
+        table.run("DROP TABLE my_list").await;
+    }
+
     /// The actions of a foreign key are read: it is no change, and another
     /// action is one.
     #[tokio::test]
@@ -1759,6 +1862,32 @@ mod sqlite {
             let same = migration(&url, "sq_enum", &fields).await;
             assert_eq!((same.up.as_str(), same.warnings), ("", Vec::new()));
         }
+    }
+
+    /// `Json` and lists, stored as text, are read back as declared.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn lists_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("list.db").display());
+        let pool = SqlitePool::builder().url(&url).build().await.expect("open");
+        let eng = SqliteRawEngine::new(pool);
+        let fields = [
+            "a String[]",
+            "b Int[] @default([1, 2])",
+            "c Status[]",
+            "d Json",
+            "e Status[] @default([Open])",
+        ];
+        let created = migration(&url, "sq_list", &fields).await;
+        assert!(created.up.contains("DEFAULT '[1, 2]'"), "{}", created.up);
+        eng.raw_sql_execute(&created.up, &[]).await.expect("create");
+        let same = migration(&url, "sq_list", &fields).await;
+        assert_eq!((same.up.as_str(), same.warnings), ("", Vec::new()));
     }
 
     /// A column is dropped with an index that keeps its name but loses it.
@@ -2586,6 +2715,39 @@ mod mssql {
             .run("INSERT INTO ms_enum VALUES (1, 'Open', 'Open', 'Closed')")
             .await;
         table.run("DROP TABLE ms_enum").await;
+    }
+
+    /// `Json` and lists, stored as text, and a number too large for an
+    /// `INT` are read back as declared.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn lists_and_large_numbers_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_list").await;
+        let mut fields = vec![
+            "a String[]",
+            "b Int[]",
+            "c Status[]",
+            "d Json",
+            "e Json?",
+            "f BigInt @default(9007199254740993)",
+            "g BigInt @default(-9007199254740993)",
+            "h DateTime @default(\"2020-01-01\")",
+            "i String[] @default([\"a\", \"it's\"])",
+            "j Json @default(\"{}\")",
+            "k String @default(\"5.\")",
+            "l Decimal @default(1.5) @db.Decimal(10, 4)",
+        ];
+        table.migrate(&fields).await;
+        let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+        assert!(pulled.contains("@default(9007199254740993)"), "{pulled}");
+        assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+        fields[3] = "d Json?";
+        assert!(!table.migrate(&fields).await.is_empty());
+        table.run("DROP TABLE ms_list").await;
     }
 
     /// A column is dropped with an index that keeps its name but loses it.

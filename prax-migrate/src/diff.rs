@@ -4956,6 +4956,34 @@ fn json_text(value: &prax_schema::ast::AttributeValue) -> Option<String> {
     })
 }
 
+/// [`field_default_sql`] of a target's `field` on a database with `rules`:
+/// one without arrays stores a list as JSON, and so its default.
+fn target_default_sql(field: &Field, rules: NameRules) -> Option<String> {
+    use prax_schema::ast::AttributeValue;
+    let has_no_arrays = matches!(
+        rules,
+        NameRules::MySql | NameRules::Mssql | NameRules::Sqlite
+    );
+    if has_no_arrays
+        && field.is_list()
+        && let Some(items) = field
+            .get_attribute("default")
+            .and_then(|a| a.first_arg())
+            .and_then(AttributeValue::list_items)
+    {
+        let items = items
+            .iter()
+            .map(|item| match item {
+                AttributeValue::Ident(name) => AttributeValue::String(name.to_string()),
+                other => other.clone(),
+            })
+            .collect();
+        let json = json_text(&AttributeValue::Array(items))?;
+        return Some(format!("'{}'", json.replace('\'', "''")));
+    }
+    field_default_sql(field)
+}
+
 /// Convert a field to a diff.
 fn field_to_diff(field: &Field, rules: NameRules) -> FieldDiff {
     // A `@db.*` native type overrides the scalar's default SQL type — e.g.
@@ -4972,7 +5000,7 @@ fn field_to_diff(field: &Field, rules: NameRules) -> FieldDiff {
     let is_auto_increment = is_auto_increment(field);
     let is_unique = unique_is_inline(field);
 
-    let default = field_default_sql(field);
+    let default = target_default_sql(field, rules);
 
     // Column name resolves `@map`; shared with the diff field-keying so an
     // added column is named identically to how it is matched.
@@ -6118,14 +6146,18 @@ pub(crate) fn table_changes(source: &Schema, target: &Schema) -> Vec<TableChange
     changes
 }
 
+/// The enum of `schema` that `field` is of.
+fn field_enum<'a>(field: &Field, schema: &'a Schema) -> Option<&'a prax_schema::ast::Enum> {
+    match &field.field_type {
+        FieldType::Enum(name) | FieldType::Model(name) => schema.enums.get(name.as_str()),
+        _ => None,
+    }
+}
+
 /// The column type of an enum field: its enum's quoted database name
 /// (`"role"`, `"role"[]` for a list), or `None` for a field of another type.
 fn enum_column_type(field: &Field, schema: &Schema) -> Option<ColumnType> {
-    let name = match &field.field_type {
-        FieldType::Enum(name) | FieldType::Model(name) => name,
-        _ => return None,
-    };
-    let db_name = schema.enums.get(name.as_str())?.database_name();
+    let db_name = field_enum(field, schema)?.database_name();
     let sql = format!("\"{}\"", db_name.replace('"', "\"\""));
     Some(ColumnType::Sql(if field.is_list() {
         format!("{sql}[]")
@@ -6168,7 +6200,9 @@ fn mysql_text_key_problems(model: &Model, schema: &Schema) -> MigrateResult<Vec<
         .map(|f| {
             format!(
                 "{}.{}: a `@db.Text` column cannot be in a primary key, unique, index or \
-                 foreign key on MySQL; use `@db.VarChar(255)`, the type prax gave it until now",
+                 foreign key on MySQL. Remove `@db.Text`: a plain `String` keeps an existing \
+                 column as it is, and creates a new one as VARCHAR(255). Or declare \
+                 `@db.VarChar(n)`, `n` no less than the longest value, or the migration fails",
                 model.name(),
                 f.name()
             )
@@ -6392,13 +6426,33 @@ fn diff_fields(
     );
     let target_enum = enum_column_type(target, target_schema);
     let text_enum = !enum_types && target_enum.is_some();
+    // A list, of enums too, is stored as JSON there, and JSON as text but on
+    // MySQL.
+    let stored = |column: ColumnType| match column {
+        ColumnType::Sql(sql) if !enum_types && sql.ends_with("[]") => ColumnType::Sql(
+            if rules == NameRules::MySql {
+                "JSONB"
+            } else {
+                "TEXT"
+            }
+            .to_string(),
+        ),
+        ColumnType::Sql(sql)
+            if matches!(rules, NameRules::Mssql | NameRules::Sqlite)
+                && matches!(sql.as_str(), "JSON" | "JSONB") =>
+        {
+            ColumnType::Sql("TEXT".to_string())
+        }
+        other => other,
+    };
     let target_column = match target_enum {
+        Some(column) if text_enum && target.is_list() => stored(column),
         Some(_) if text_enum => ColumnType::Sql("TEXT".to_string()),
         Some(column) => column,
         None if is_mysql_text(target, rules) => {
             ColumnType::Sql(crate::column_types::MYSQL_TEXT.to_string())
         }
-        None => column_type(target),
+        None => stored(column_type(target)),
     };
     // The column's own type, where it is recorded, and whether it is the
     // `@db.*` one the target gives it.
@@ -6420,8 +6474,29 @@ fn diff_fields(
         _ if declared == Some(true) || json_as_text || number_as_boolean => target_column.clone(),
         Some(_) if text_enum => ColumnType::Sql("TEXT".to_string()),
         Some(column) => column,
-        None => column_type(source),
+        None => stored(column_type(source)),
     };
+    // An `ENUM` column that lacks a variant gets it; it keeps those the
+    // schema does not have.
+    let new_variants = recorded
+        .filter(|_| text_enum && rules == NameRules::MySql && !target.is_list())
+        .zip(field_enum(target, target_schema))
+        .and_then(|(r, e)| {
+            let values: Vec<&str> = e.variants.iter().map(|v| v.db_value()).collect();
+            crate::column_types::enum_with(r.sql_type, &values)
+        });
+    let widened_enum = new_variants.and_then(|(widened, other_case)| {
+        if !other_case.is_empty() {
+            warnings.push(format!(
+                "column \"{table}\".\"{}\" has the variants {} of the schema's enum in \
+                 another case only, which most collations do not tell apart: they are not added \
+                 (change the column by hand, or give the variants its spelling with `@map`)",
+                field_column_name(target),
+                other_case.join(", "),
+            ));
+        }
+        widened
+    });
     let (source_type, target_type) = match (&source_column, &target_column) {
         (ColumnType::Sql(s), ColumnType::Sql(t)) => (s.clone(), t.clone()),
         (ColumnType::Unsupported(s), ColumnType::Unsupported(t)) if s.eq_ignore_ascii_case(t) => {
@@ -6476,7 +6551,7 @@ fn diff_fields(
 
     // A sequence default on the database side is the target's
     // auto-increment (a serial column), not a default to drop.
-    let target_default = field_default_sql(target);
+    let target_default = target_default_sql(target, rules);
     // Nor is one MySQL gave the column on its own.
     let is_implicit = target_default.is_none() && crate::column_types::has_implicit_default(source);
     let source_default = comparable_source_default(source, target).filter(|_| !is_implicit);
@@ -6493,8 +6568,10 @@ fn diff_fields(
     // `TEXT`.
     let resized = declared == Some(false)
         && (target_type.contains('(') || target_type == crate::column_types::MYSQL_TEXT);
-    let type_changed =
-        resized || canonical_sql_type(&source_type) != canonical_sql_type(&target_type);
+    let type_changed = widened_enum.is_some()
+        || resized
+        || canonical_sql_type(&source_type) != canonical_sql_type(&target_type);
+    let target_type = widened_enum.unwrap_or(target_type);
     let nullable_changed = source_nullable != target_nullable;
     let comparable = |default: &Option<String>| {
         let default = canonical_default(default.as_deref()?);
