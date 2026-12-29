@@ -38,6 +38,10 @@ use super::store::{PgMigrationStore, quote_ident};
 #[async_trait]
 pub trait AdoptionVerifier: Send + Sync {
     /// Problems found; empty means the database may be adopted.
+    ///
+    /// Adopting calls it twice: before anything is changed, and again with
+    /// the legacy table locked. Read through `engine`: another connection
+    /// would wait for that lock.
     async fn verify(
         &self,
         engine: &PgEngine,
@@ -276,6 +280,21 @@ async fn run_verifiers(
     baseline: &MigrationFile,
     verifiers: &[Arc<dyn AdoptionVerifier>],
 ) -> MigrateResult<Vec<String>> {
+    in_transaction(store.engine(), |tx| async move {
+        verify_in(&tx, store, config, baseline, verifiers).await
+    })
+    .await
+}
+
+/// Run every verifier in `tx`, which can only read until they are done and
+/// keeps its settings; collect all problems.
+async fn verify_in(
+    tx: &PgEngine,
+    store: &PgMigrationStore,
+    config: &AdoptionConfig,
+    baseline: &MigrationFile,
+    verifiers: &[Arc<dyn AdoptionVerifier>],
+) -> MigrateResult<Vec<String>> {
     // The schema name as a string literal holding a quoted identifier. The
     // path is only the migrator's schema plus the system schemas: nothing
     // from the session's own path can shadow the legacy table, and
@@ -283,20 +302,20 @@ async fn run_verifiers(
     // would be searched first).
     let path_head = quote_ident(store.schema()).replace('\'', "''");
     let setup = format!(
-        "SET TRANSACTION READ ONLY; \
+        "SAVEPOINT prax_verify; SET TRANSACTION READ ONLY; \
          SELECT set_config('search_path', '{path_head}, pg_catalog, pg_temp', true);"
     );
-    in_transaction(store.engine(), |tx| async move {
-        tx.batch_execute(&setup)
-            .await
-            .map_err(MigrationError::from)?;
-        let mut problems = Vec::new();
-        for verifier in verifiers {
-            problems.extend(verifier.verify(&tx, config, baseline).await?);
-        }
-        Ok(problems)
-    })
-    .await
+    tx.batch_execute(&setup)
+        .await
+        .map_err(MigrationError::from)?;
+    let mut problems = Vec::new();
+    for verifier in verifiers {
+        problems.extend(verifier.verify(tx, config, baseline).await?);
+    }
+    tx.batch_execute("ROLLBACK TO SAVEPOINT prax_verify; RELEASE SAVEPOINT prax_verify")
+        .await
+        .map_err(MigrationError::from)?;
+    Ok(problems)
 }
 
 /// Whether the event log already records adopting `baseline_id`.
@@ -325,18 +344,19 @@ pub(super) fn adoption_reason(config: &AdoptionConfig, entries: usize) -> String
 /// transaction is rolled back and retried per `policy`, like a migration
 /// step; after the last retry the error is returned and nothing has changed.
 ///
-/// The entries are read again after the rename, under its lock: a legacy
-/// runner that committed between verification and the rename aborts the
-/// adoption instead of being lost.
+/// Every verifier runs again under the legacy table's lock: a legacy runner
+/// that committed between verification and the lock, or any other change the
+/// verifiers see, aborts the adoption instead of being lost.
 pub(super) async fn adopt(
     store: &PgMigrationStore,
     config: &AdoptionConfig,
     baseline: &MigrationFile,
+    verifiers: &[Arc<dyn AdoptionVerifier>],
     policy: &LockRetryPolicy,
 ) -> MigrateResult<()> {
     let mut retries_left = policy.retries;
     loop {
-        let err = match adopt_once(store, config, baseline, policy).await {
+        let err = match adopt_once(store, config, baseline, verifiers, policy).await {
             Ok(()) => {
                 return Ok(());
             }
@@ -354,24 +374,36 @@ async fn adopt_once(
     store: &PgMigrationStore,
     config: &AdoptionConfig,
     baseline: &MigrationFile,
+    verifiers: &[Arc<dyn AdoptionVerifier>],
     policy: &LockRetryPolicy,
 ) -> MigrateResult<()> {
     let renamed = store.qualify(&config.rename_to);
-    let rename = format!(
-        "{};\nALTER TABLE {} RENAME TO {}",
+    let lock = format!(
+        "{};\nLOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
         policy.lock_timeout_sql(),
+        store.qualify(&config.legacy_table),
+    );
+    let rename = format!(
+        "ALTER TABLE {} RENAME TO {}",
         store.qualify(&config.legacy_table),
         quote_ident(&config.rename_to)
     );
     in_transaction(store.engine(), |tx| async move {
+        tx.batch_execute(&lock)
+            .await
+            .map_err(MigrationError::from)?;
+        let mut problems = verify_in(&tx, store, config, baseline, verifiers).await?;
         tx.batch_execute(&rename)
             .await
             .map_err(MigrationError::from)?;
         let keys = read_keys(&tx, &renamed, &config.key_column).await?;
-        let problems = entry_set_problems(config, &keys);
+        if problems.is_empty() {
+            problems = entry_set_problems(config, &keys);
+        }
         if !problems.is_empty() {
             return Err(refuse(format!(
-                "legacy table {} changed during adoption; rolled back. Problems:\n  - {}",
+                "legacy table {} or the database changed during adoption; rolled back. \
+                 Problems:\n  - {}",
                 store.qualify(&config.legacy_table),
                 problems.join("\n  - ")
             )));

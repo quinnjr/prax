@@ -404,7 +404,14 @@ impl PgMigrator {
                         "adoption planned without an adoption config",
                     ));
                 };
-                adopt(&self.store, config, &baseline, &self.lock_retry).await?;
+                adopt(
+                    &self.store,
+                    config,
+                    &baseline,
+                    &self.adoption_verifiers,
+                    &self.lock_retry,
+                )
+                .await?;
                 Ok(Some(baseline.id))
             }
         }

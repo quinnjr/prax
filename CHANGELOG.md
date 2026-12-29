@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **migrate/cli**: adopting a legacy tracking table compares the database with
-  what the baseline builds, and refuses with every difference listed.
+  what the baseline builds, and refuses with every difference listed. It does
+  so again with the legacy table locked, as every `AdoptionVerifier` now does.
   `prax migrate snapshot` writes that to `catalog.txt` in the baseline's
   directory. New in `prax_migrate::postgres`: `Catalog`, `CatalogVerifier`
   and `CATALOG_FILE`; new `[migrate.adopt]` key and public field of
