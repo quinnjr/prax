@@ -379,9 +379,12 @@ pub mod postgres {
     use std::collections::HashMap;
 
     use super::*;
-    use prax_migrate::expr::without_schema;
+    use prax_migrate::expr::{expression_columns, without_schema};
     use tokio_postgres::types::{FromSql, ToSql};
     use tokio_postgres::{Client, IsolationLevel, NoTls, Row, Transaction};
+
+    /// The oid of PostgreSQL's collation `default`.
+    const DEFAULT_COLLATION: i64 = 100;
 
     /// Upper bound on reading the extension list and the TimescaleDB
     /// catalog (after connecting), so a stuck catalog query cannot hang the CLI.
@@ -1014,6 +1017,30 @@ pub mod postgres {
                 let expression: Option<String> = idx_row.try_get(16).ok().flatten();
                 let expression = expression.map(|sql| without_schema(&sql, schema));
                 let is_exclusion: bool = idx_row.try_get(17).unwrap_or(false);
+                // PostgreSQL gives an expression the one collation of its
+                // columns that is not the default.
+                let collation = match &expression {
+                    Some(sql) => {
+                        let names: Vec<String> = idx_row.try_get(19).unwrap_or_default();
+                        let collations: Vec<i64> = idx_row.try_get(20).unwrap_or_default();
+                        let columns = expression_columns(sql).unwrap_or_default();
+                        let mut own: Vec<i64> = names
+                            .iter()
+                            .zip(collations)
+                            .filter(|(name, _)| columns.contains(name))
+                            .map(|(_, collation)| collation)
+                            .collect();
+                        own.sort_unstable();
+                        own.dedup();
+                        let expected = match own.as_slice() {
+                            [one] => *one,
+                            _ => DEFAULT_COLLATION,
+                        };
+                        let used: i64 = idx_row.try_get(18).unwrap_or(0);
+                        collation.filter(|_| used != expected)
+                    }
+                    None => collation,
+                };
 
                 let idx = idx_map
                     .entry(idx_name.clone())
@@ -1311,8 +1338,8 @@ pub mod postgres {
             // column is a key or an INCLUDE one;
             // its sort options (`indoption`: 1 DESC, 2 NULLS FIRST); and
             // the collation it uses when that is not the column's own (for an
-            // expression, that of the columns in it: the one that is not the
-            // default, 100). A
+            // expression, any: `index_infos` compares it with that of the
+            // columns in it, of which the collated ones are read). A
             // partition's index attached to its table's (`relispartition`)
             // is part of that one.
             let idx_sql = "SELECT \
@@ -1336,13 +1363,21 @@ pub mod postgres {
                     COALESCE(ix.indoption[k.pos], 0)::int4 as sort_option, \
                     (SELECT coll.collname::text FROM pg_collation coll \
                         WHERE coll.oid = ix.indcollation[k.pos] \
-                          AND coll.oid <> COALESCE(a.attcollation, own.collation, 100)) \
-                        as collation, \
+                          AND coll.oid IS DISTINCT FROM a.attcollation) as collation, \
                     CASE WHEN ix.indkey[k.pos] = 0 \
                         THEN pg_get_indexdef(ix.indexrelid, k.pos + 1, false) END as expression, \
                     EXISTS (SELECT 1 FROM pg_constraint co \
                         WHERE co.conindid = ix.indexrelid AND co.conrelid = ix.indrelid \
-                          AND co.contype = 'x') as is_exclusion \
+                          AND co.contype = 'x') as is_exclusion, \
+                    ix.indcollation[k.pos]::int8 as collation_oid, \
+                    CASE WHEN ix.indkey[k.pos] = 0 THEN ARRAY(SELECT c.attname::text \
+                        FROM pg_attribute c WHERE c.attrelid = t.oid AND c.attnum > 0 \
+                          AND c.attcollation NOT IN (0, 100) ORDER BY c.attnum) END \
+                        as collated_columns, \
+                    CASE WHEN ix.indkey[k.pos] = 0 THEN ARRAY(SELECT c.attcollation::int8 \
+                        FROM pg_attribute c WHERE c.attrelid = t.oid AND c.attnum > 0 \
+                          AND c.attcollation NOT IN (0, 100) ORDER BY c.attnum) END \
+                        as column_collations \
                  FROM pg_index ix \
                  JOIN pg_class t ON t.oid = ix.indrelid \
                  JOIN pg_class i ON i.oid = ix.indexrelid \
@@ -1352,16 +1387,6 @@ pub mod postgres {
                  LEFT JOIN pg_attribute a \
                     ON a.attrelid = t.oid AND a.attnum > 0 AND a.attnum = ix.indkey[k.pos] \
                  LEFT JOIN pg_opclass oc ON oc.oid = ix.indclass[k.pos] \
-                 LEFT JOIN LATERAL (SELECT CASE WHEN count(DISTINCT c.attcollation) = 1 \
-                            THEN min(c.attcollation) END AS collation \
-                        FROM pg_attribute c \
-                        WHERE ix.indkey[k.pos] = 0 AND c.attrelid = t.oid AND c.attnum > 0 \
-                          AND NOT c.attisdropped AND c.attcollation NOT IN (0, 100) \
-                          AND pg_get_indexdef(ix.indexrelid, k.pos + 1, false) ~ \
-                            ('(^|[^[:alnum:]_$\"])' \
-                             || regexp_replace(quote_ident(c.attname), \
-                                '([^[:alnum:]_])', '\\\\\\1', 'g') \
-                             || '([^[:alnum:]_$\"]|$)')) own ON true \
                  WHERE n.nspname = $1 AND NOT i.relispartition \
                  ORDER BY t.relname, i.relname, k.pos";
             let idx_rows = client

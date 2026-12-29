@@ -96,11 +96,7 @@ fn indexes(model: &Model) -> Vec<(Vec<&str>, bool)> {
         if !(attr.is("id") || attr.is("unique") || attr.is("index")) {
             continue;
         }
-        if let Some(names) = attr
-            .get_arg("fields")
-            .or_else(|| attr.first_arg())
-            .and_then(|v| v.as_field_names())
-        {
+        if let Some(names) = attr.index_key_list().and_then(|v| v.as_field_names()) {
             let key = !attr.is("index") && attr.get_arg("where").is_none();
             indexes.push((names, key));
         }

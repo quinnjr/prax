@@ -11380,6 +11380,77 @@ model Task {
         p.teardown().await;
     }
 
+    /// Only the columns in an expression give it a collation, not a literal,
+    /// type or function with the name of one.
+    #[tokio::test]
+    async fn a_collated_columns_name_elsewhere_is_not_the_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TABLE t (id int PRIMARY KEY, b text, text text COLLATE \"C\",
+                 lower text COLLATE \"C\", code text COLLATE \"C\");
+             CREATE INDEX i1 ON t (COALESCE(b, 'z'));
+             CREATE INDEX i2 ON t (lower(b));
+             CREATE INDEX i3 ON t (COALESCE(b, 'no code'));
+             CREATE INDEX i4 ON t (lower(code));
+             CREATE INDEX n1 ON t (COALESCE(b, 'no code') COLLATE \"C\")",
+        )
+        .await;
+        let before = index_list(&p).await;
+        let pulled = pull(&p);
+        for name in ["i1", "i2", "i3", "i4"] {
+            assert!(
+                pulled.contains(&format!("map: \"{name}\"")),
+                "{name}: {pulled}"
+            );
+        }
+        assert!(pulled.contains("// index \"n1\""), "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        assert_eq!(index_list(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// A relation finds the unique key it references after its other
+    /// arguments.
+    #[tokio::test]
+    async fn a_relation_references_a_key_given_last() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(
+            &p,
+            "model P {\n  id Int @id\n  a Int\n  b Int\n  cs C[]\n  @@unique(map: \"u\", [a, b])\n}\n\n\
+             model C {\n  id Int @id\n  a Int\n  b Int\n  \
+             p P @relation(fields: [a, b], references: [a, b])\n}\n",
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// An index that uses a removed value cannot be kept.
+    #[tokio::test]
+    async fn no_advice_to_keep_an_index_on_a_removed_value() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let index = "@@index([lower(email)], where: mood = Bad, map: \"i\")";
+        dev(&p, &KEYED.replace("INDEXES", index));
+        p.schema_file(&KEYED.replace("INDEXES", "").replace("  Bad\n}", "}"));
+        let output = p
+            .prax(&["migrate", "diff", "--allow-destructive"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            text.contains("index \"i\" on \"users\" is dropped"),
+            "{text}"
+        );
+        assert!(!text.contains("To keep it"), "{text}");
+        p.teardown().await;
+    }
+
     /// Dropping a materialized view's says how to keep it.
     #[tokio::test]
     async fn a_views_undeclared_expression_index_says_how_to_keep_it() {

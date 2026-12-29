@@ -564,6 +564,21 @@ fn the_keys_of_an_index_can_be_named() {
     }
 }
 
+/// One list of keys, which a relation can reference wherever it is.
+#[test]
+fn an_index_has_one_list_of_keys() {
+    for attribute in [
+        "@@unique([lower(email)], [id])",
+        "@@unique([id], fields: [email])",
+    ] {
+        let error = keyed("email String", attribute).unwrap_err();
+        assert!(error.contains("one list"), "{attribute}: {error}");
+    }
+    let model = keyed("email String", "@@unique(map: \"u\", [id, email])").unwrap();
+    let sets = model.unique_key_sets();
+    assert!(sets.iter().any(|s| s.fields == ["id", "email"]), "{sets:?}");
+}
+
 /// Whether two times are the same, one with a time zone and one without,
 /// depends on the session's.
 #[test]
@@ -588,4 +603,14 @@ fn an_index_does_not_depend_on_the_sessions_time_zone() {
     }
     // A constraint can.
     keyed(fields, "@@check(a > c)").unwrap();
+    let fields = "a DateTime?\n  f Date? @db.Timestamptz\n  d Date?\n  t DateTime? @db.TIMESTAMP";
+    for (key, ok) in [
+        ("f > d", false),
+        ("coalesce(f, a)", true),
+        ("a > t", false),
+        ("d > t", true),
+    ] {
+        let found = keyed(fields, &format!("@@index([{key}])"));
+        assert_eq!(found.is_ok(), ok, "{key}: {found:?}");
+    }
 }

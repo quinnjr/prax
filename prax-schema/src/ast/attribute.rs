@@ -277,7 +277,7 @@ impl Attribute {
         self.args.first().map(|a| &a.value)
     }
 
-    /// What an `@@index` or `@@unique` gives as its keys: the list without
+    /// What an `@@index`, `@@unique` or `@@id` gives as its keys: the list without
     /// a name, or `fields:`.
     #[must_use]
     pub fn index_key_list(&self) -> Option<&AttributeValue> {

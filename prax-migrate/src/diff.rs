@@ -10,8 +10,9 @@ use prax_schema::expr::SqlExpr;
 
 use crate::canonical::{CanonicalForms, CanonicalKind, CanonicalRequest, TableChange};
 use crate::checks::{
-    CheckDiff, CheckRename, Misread, RenamedValues, Unread, columns_of, compared, declared_checks,
-    keep_unsayable_checks, key_declaration, pair_checks, uses_column, with_renamed_values,
+    CheckDiff, CheckRename, Misread, RenamedValues, Unread, columns_of, compared,
+    condition_declaration, declared_checks, keep_unsayable_checks, key_declaration, pair_checks,
+    uses_column, with_renamed_values,
 };
 use crate::dialect::SqlBackend;
 use crate::error::{MigrateResult, MigrationError};
@@ -2367,11 +2368,7 @@ pub fn relation_reference_problems(schema: &Schema) -> Vec<String> {
             if !(attr.is("id") || (attr.is("unique") && !partial)) {
                 continue;
             }
-            if let Some(names) = attr
-                .get_arg("fields")
-                .or_else(|| attr.first_arg())
-                .and_then(|v| v.as_field_names())
-            {
+            if let Some(names) = attr.index_key_list().and_then(|v| v.as_field_names()) {
                 keys.push(sorted(names.into_iter().map(str::to_string).collect()));
             }
         }
@@ -2405,11 +2402,7 @@ pub fn relation_reference_problems(schema: &Schema) -> Vec<String> {
             if !(attr.is("id") || attr.is("unique") || attr.is("index")) {
                 continue;
             }
-            if let Some(names) = attr
-                .get_arg("fields")
-                .or_else(|| attr.first_arg())
-                .and_then(|v| v.as_field_names())
-            {
+            if let Some(names) = attr.index_key_list().and_then(|v| v.as_field_names()) {
                 indexes.push(names.into_iter().map(str::to_string).collect());
             }
         }
@@ -4531,6 +4524,12 @@ fn index_declaration(index: &IndexDiff, model: Option<&Model>, schema: &Schema) 
         })
     });
     if !declarable {
+        return None;
+    }
+    // Nor can its condition be declared with a value an enum has lost.
+    if let Some(condition) = index.condition.as_ref().and_then(|c| c.expr.as_ref())
+        && condition_declaration(condition, model?, schema).is_none()
+    {
         return None;
     }
     let field_of = |column: &String| {

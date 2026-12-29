@@ -538,7 +538,7 @@ pub(crate) fn keep_unsayable_checks(
             && !named.contains(&check.name)
             && !declared.iter().any(same)
             && matches!(
-                declaration(&check.condition, model, schema),
+                condition_declaration(&check.condition, model, schema),
                 Some(Err(Misread))
             );
         if unsayable {
@@ -562,7 +562,7 @@ pub(crate) struct Misread;
 
 /// `condition` as `model` (of `schema`) declares it. `None` when it uses
 /// what the schema no longer has.
-fn declaration(
+pub(crate) fn condition_declaration(
     condition: &SqlExpr,
     model: &Model,
     schema: &Schema,
@@ -601,7 +601,7 @@ pub fn dropped_check_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<String>
                 continue;
             }
             let declaration = model
-                .and_then(|model| declaration(&check.condition, model, target)?.ok())
+                .and_then(|model| condition_declaration(&check.condition, model, target)?.ok())
                 .map(|condition| {
                     format!(
                         ". To keep it, declare `@@check({condition}, map: \"{}\")` on model {}",
@@ -862,7 +862,7 @@ mod tests {
         }
     }
 
-    fn declaration(expression: &str) -> Option<String> {
+    fn condition_declaration(expression: &str) -> Option<String> {
         let schema = schema("");
         let attr = check_attribute(&info(expression), &schema.models["Task"], &schema)?;
         assert_eq!(attr.get_arg("map").unwrap().as_string(), Some("c"));
@@ -898,7 +898,11 @@ mod tests {
             ("(flag = true)", "flag = true"),
             ("flag", "flag"),
         ] {
-            assert_eq!(declaration(stored).as_deref(), Some(declared), "{stored}");
+            assert_eq!(
+                condition_declaration(stored).as_deref(),
+                Some(declared),
+                "{stored}"
+            );
         }
     }
 
@@ -910,7 +914,7 @@ mod tests {
             "(state = 'Unknown'::state)",
             "(title = 1)",
         ] {
-            assert_eq!(declaration(stored), None, "{stored}");
+            assert_eq!(condition_declaration(stored), None, "{stored}");
         }
     }
 

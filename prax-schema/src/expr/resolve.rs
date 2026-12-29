@@ -144,14 +144,18 @@ impl SchemaExpr {
                     .attributes
                     .iter()
                     .find_map(|a| a.name().strip_prefix("db."));
-                match (&field.field_type, native) {
-                    (FieldType::Scalar(ScalarType::Date), _)
-                    | (FieldType::Scalar(ScalarType::DateTime), Some("Date" | "Timestamp")) => {
-                        Some(Moment::Plain)
-                    }
-                    (FieldType::Scalar(ScalarType::DateTime), None | Some("Timestamptz")) => {
-                        Some(Moment::Zoned)
-                    }
+                let native = native.map(str::to_ascii_lowercase);
+                match (&field.field_type, native.as_deref()) {
+                    (
+                        FieldType::Scalar(ScalarType::Date | ScalarType::DateTime),
+                        Some("date" | "timestamp"),
+                    )
+                    | (FieldType::Scalar(ScalarType::Date), None) => Some(Moment::Plain),
+                    (
+                        FieldType::Scalar(ScalarType::Date | ScalarType::DateTime),
+                        Some("timestamptz"),
+                    )
+                    | (FieldType::Scalar(ScalarType::DateTime), None) => Some(Moment::Zoned),
                     _ => None,
                 }
             }

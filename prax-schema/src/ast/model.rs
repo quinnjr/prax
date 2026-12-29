@@ -91,11 +91,7 @@ impl Model {
                 "unique" => KeyKind::Unique,
                 _ => continue,
             };
-            let Some(names) = a
-                .get_arg("fields")
-                .or_else(|| a.first_arg())
-                .and_then(|v| v.as_field_names())
-            else {
+            let Some(names) = a.index_key_list().and_then(|v| v.as_field_names()) else {
                 continue;
             };
             sets.push(UniqueKeySet {

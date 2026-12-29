@@ -801,6 +801,15 @@ impl Validator {
             }
             return;
         };
+        let lists = attr.args.iter().filter(|a| {
+            a.name.as_ref().is_none_or(|n| n.as_str() == "fields") && a.value.index_keys().is_some()
+        });
+        if lists.count() > 1 {
+            self.errors.push(SchemaError::invalid_model(
+                owner,
+                format!("@@{} takes one list of fields", attr.name()),
+            ));
+        }
         let mut expressions = Vec::new();
         let mut columns = Vec::new();
         for key in keys {

@@ -24,6 +24,15 @@ pub fn parse_catalog(text: &str) -> Option<SqlExpr> {
     (parser.next == parser.tokens.len()).then_some(expr)
 }
 
+/// The columns in an expression as PostgreSQL writes it. `None` when it is
+/// not read ([`parse_catalog`]).
+#[must_use]
+pub fn expression_columns(text: &str) -> Option<Vec<String>> {
+    let mut columns = Vec::new();
+    crate::checks::columns_of(&parse_catalog(text)?, &mut columns);
+    Some(columns)
+}
+
 /// `condition` in the one form two spellings PostgreSQL does not tell
 /// apart share, to be compared: `a AND (b AND c)` is `a AND b AND c`, and
 /// a set of one value is that value.
