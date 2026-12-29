@@ -1733,7 +1733,7 @@ mod mysql {
     /// The indexes of table `T`, `$t` in what follows, before each migration
     /// and after its down.
     struct Settling {
-        /// The keys the table is created with.
+        /// The keys the table is created with; it is not there if none.
         keys: String,
         /// The relations, indexes and primary key it is migrated to, in turn.
         schemas: Vec<String>,
@@ -1755,12 +1755,18 @@ mod mysql {
             .run(&format!(
                 "CREATE TABLE {name}_u (id INT PRIMARY KEY) STATS_PERSISTENT=0;\n\
                  CREATE TABLE {name}_v (id INT PRIMARY KEY, x INT NOT NULL, \
-                 UNIQUE KEY {name}_vk (id, x)) STATS_PERSISTENT=0;\n\
-                 CREATE TABLE {name} (id INT NOT NULL, uId INT NOT NULL, d INT NOT NULL, \
-                 e INT NOT NULL, s VARCHAR(20) NOT NULL, z VARCHAR(20) NOT NULL, {keys}) \
-                 STATS_PERSISTENT=0"
+                 UNIQUE KEY {name}_vk (id, x)) STATS_PERSISTENT=0"
             ))
             .await;
+        if !keys.is_empty() {
+            table
+                .run(&format!(
+                    "CREATE TABLE {name} (id INT NOT NULL, uId INT NOT NULL, d INT NOT NULL, \
+                     e INT NOT NULL, s VARCHAR(20) NOT NULL, z VARCHAR(20) NOT NULL, {keys}) \
+                     STATS_PERSISTENT=0"
+                ))
+                .await;
+        }
         let table = &*table;
         let sql = async |rest: &str| {
             let list = |to: &str| match rest.contains(&format!("{to} @relation")) {
@@ -1840,7 +1846,7 @@ mod mysql {
             }
         }
         for t in ["", "_u", "_v"] {
-            table.run(&format!("DROP TABLE {name}{t}")).await;
+            table.run(&format!("DROP TABLE IF EXISTS {name}{t}")).await;
         }
         wrong
     }
@@ -1956,6 +1962,180 @@ mod mysql {
                     true,
                     UNNAMED,
                     vec![format!("{id}{column}"), format!("{id}{column}\n  {wide}")],
+                ),
+            ],
+        )
+        .await;
+    }
+
+    /// The server makes no index for a foreign key that one added before it
+    /// has one for, keeps those somebody made, and lets one go with whatever
+    /// takes its place.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn the_indexes_of_several_foreign_keys_settle() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let id = "@@id([id])\n  ";
+        let own = "@@index([uId], map: \"$t_f\")\n  ";
+        let own_g = "@@index([uId], map: \"$t_g\")\n  ";
+        let column = "@@index([uId], map: \"uId\")\n  ";
+        let wide = "@@index([uId, d], map: \"x\")\n  ";
+        let wider = "@@index([uId, d, e], map: \"y\")\n  ";
+        let (f, g) = (relation_to("U", "f"), relation_to("V", "g"));
+        let unnamed = relation_to("U", "ibfk_1");
+        let cascade = |relation: &str| relation.replace(")\n", ", onDelete: Cascade)\n");
+        let text = |name: &str| format!("@@index([s], map: \"{name}\", type: FullText)\n  ");
+        let first_wide = "v V @relation(fields: [uId, d], references: [id, x], map: \"$t_a\")\n  ";
+        let narrow = relation_to("U", "g");
+        let taken = "@@index([d], map: \"$t_g\")\n  ";
+        let keys =
+            |keys: &str| format!("{keys}, CONSTRAINT $t_f FOREIGN KEY (uId) REFERENCES $t_u (id)");
+        let made = keys("PRIMARY KEY (id), KEY uId (uId), KEY x (uId, d)");
+        let made_f = keys("PRIMARY KEY (id), KEY $t_f (uId), KEY x (uId, d)");
+        let made_key = keys("PRIMARY KEY (uId, d), KEY uId (uId)");
+        let descending = keys("PRIMARY KEY (id), KEY x (uId DESC, d)");
+        let plain = keys("PRIMARY KEY (id), KEY c (s)");
+        let full_text = keys("PRIMARY KEY (id), FULLTEXT KEY c (s)");
+        let unique = keys("PRIMARY KEY (id), UNIQUE KEY c (s)");
+        let other = "PRIMARY KEY (id), KEY x (e), FOREIGN KEY (uId) REFERENCES $t_u (id)";
+        let second = "CONSTRAINT $t_g FOREIGN KEY (uId) REFERENCES $t_v (id)";
+        let two = format!("{NAMED}, {second}");
+        let two_made = format!("{made_f}, KEY $t_g (uId), {second}");
+        let both = |key: &str| format!("{key}{f}{g}");
+        let two_unnamed = format!("{UNNAMED}, FOREIGN KEY (uId) REFERENCES $t_v (id)");
+        let unnamed_second = relation_to("V", "ibfk_2");
+        settle_all(
+            "my_fkmany",
+            vec![
+                // The index of the first new one is the second's, too.
+                (
+                    false,
+                    "PRIMARY KEY (id)",
+                    vec![format!("{id}{first_wide}{narrow}{taken}")],
+                ),
+                (true, "", vec![format!("{id}{first_wide}{narrow}{taken}")]),
+                // Somebody made the index.
+                (false, &made, vec![format!("{}{column}{wide}", both(id))]),
+                (
+                    true,
+                    &made,
+                    vec![
+                        format!("{id}{column}{wide}"),
+                        format!("{id}{column}{wide}{wider}"),
+                    ],
+                ),
+                (false, &made_f, vec![format!("{}{own}{wide}", both(id))]),
+                (
+                    true,
+                    &made_f,
+                    vec![
+                        format!("{id}{own}{wide}"),
+                        format!("{id}{own}{wide}{wider}"),
+                    ],
+                ),
+                (
+                    true,
+                    &made,
+                    vec![format!("{id}{column}"), format!("{id}{column}{wider}")],
+                ),
+                (
+                    false,
+                    &made_key,
+                    vec![format!("{}{column}", both("@@id([uId, d])\n  "))],
+                ),
+                (
+                    true,
+                    &made_key,
+                    vec![
+                        format!("@@id([uId, d])\n  {column}"),
+                        format!("@@id([uId, d])\n  {column}{wider}"),
+                    ],
+                ),
+                // A descending one does not show it.
+                (
+                    false,
+                    &descending,
+                    vec![format!(
+                        "{}{own}@@index([uId(sort: Desc), d], map: \"x\")",
+                        both(id)
+                    )],
+                ),
+                // A full-text index takes the name of the server's.
+                (
+                    true,
+                    UNNAMED,
+                    vec![format!("{id}{unnamed}{}{wide}", text("uId"))],
+                ),
+                (true, UNNAMED, vec![format!("{id}{unnamed}{}", text("uId"))]),
+                (
+                    true,
+                    UNNAMED,
+                    vec![format!("@@id([uId, d])\n  {unnamed}{}", text("uId"))],
+                ),
+                (
+                    true,
+                    other,
+                    vec![format!("{id}{unnamed}{}{wide}", text("uId"))],
+                ),
+                (true, UNNAMED, vec![format!("{id}{}{wide}", text("uId"))]),
+                (true, &plain, vec![format!("{id}{f}{}{wide}", text("$t_f"))]),
+                (
+                    true,
+                    &full_text,
+                    vec![format!("{id}{f}{}{wide}", text("$t_f"))],
+                ),
+                (
+                    true,
+                    &full_text,
+                    vec![format!("{id}{f}@@index([s], map: \"$t_f\")\n  {wide}")],
+                ),
+                (
+                    true,
+                    &unique,
+                    vec![format!("{id}{f}@@index([s], map: \"$t_f\")\n  {wide}")],
+                ),
+                (true, &plain, vec![format!("{id}{}", text("$t_f"))]),
+                (
+                    true,
+                    &format!("{made_f}, KEY c (s)"),
+                    vec![format!("{id}{f}{}{wide}", text("$t_f"))],
+                ),
+                // The foreign key the index is named after goes, not the other.
+                (
+                    true,
+                    &two,
+                    vec![format!("{id}{f}{own_g}"), format!("{id}{f}{own_g}{wider}")],
+                ),
+                (true, &two, vec![format!("{id}{f}")]),
+                (
+                    true,
+                    &two_unnamed,
+                    vec![format!("{id}{unnamed}{unnamed_second}")],
+                ),
+                (
+                    true,
+                    &two_unnamed,
+                    vec![
+                        format!("{id}{unnamed_second}{column}"),
+                        format!("{id}{unnamed_second}{column}{wider}"),
+                    ],
+                ),
+                (
+                    true,
+                    &two,
+                    vec![format!("{id}{g}{own_g}"), format!("{id}{g}{own_g}{wider}")],
+                ),
+                (false, &two, vec![format!("{id}{f}{}{own_g}", cascade(&g))]),
+                (
+                    true,
+                    &two_made,
+                    vec![
+                        format!("{id}{f}{own}{own_g}{wide}"),
+                        format!("{id}{f}{own}{own_g}{wide}{wider}"),
+                    ],
                 ),
             ],
         )

@@ -364,15 +364,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   server drops one it made for a foreign key by itself when the index of
   another foreign key, or the primary key, begins with the same columns, so the
   next diff was not empty. The migration now drops and adds such an index
-  first, which builds it again; so does one that drops the foreign key and
-  keeps its index. The down of a primary key that takes the place of such an
-  index works (errors 1553 and 1025).
+  first, which builds it again; so does one that drops a foreign key on those
+  columns and keeps the index. An index beside another that begins with the
+  same columns is not built again, for the server did not make it. The down of
+  a primary key that takes the place of such an index works (errors 1553 and
+  1025).
 - **migrate**: on MySQL and MariaDB, a new foreign key whose name an index on
-  other columns has is an error of the diff that says which `@@index` to add;
-  the migration failed halfway (error 1061).
+  other columns has is an error of the diff that says which `@@index` to add,
+  unless a foreign key added before it has an index for both; the migration
+  failed halfway (error 1061).
 - **migrate**: on MySQL and MariaDB, an index can take the name of a full-text
   index that is renamed in the same migration (error 1061), and a migration
   that turns several full-text indexes into others has a down.
+- **migrate**: on MySQL and MariaDB, a full-text index can take the name of the
+  index the server made for a foreign key, if the foreign key can use another;
+  if not, the diff says which `@@index` to add. The migration failed halfway
+  (errors 1091 and 1061).
 - **migrate**: on SQL Server, MySQL and MariaDB, computed columns are dropped
   before the columns they read; the server refused it (errors 5074, 3108 and
   1054).

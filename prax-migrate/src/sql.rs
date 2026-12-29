@@ -3659,15 +3659,24 @@ impl MySqlGenerator {
         let is_retyped = |i: &IndexDiff| alter.alter_fields.iter().any(|field| covers(i, field));
         // What is replaced by a full-text index is so on its own, unless it
         // is in the way of a new type, or another index has or gets one of the
-        // two names.
+        // two names, or can take its place for a foreign key.
+        let new_key = key_change.and_then(|c| c.new.as_ref());
+        let takes_over = |new: &IndexDiff, old: &IndexDiff| {
+            !is_full_text(new) && new.columns.first() == old.columns.first()
+        };
         let is_alone = |c: &crate::diff::IndexChange| {
             let mut others = changes().filter(|other| !std::ptr::eq(*other, c));
             let mut added = alter.add_indexes.iter();
             let mut gone = alter.drop_indexes.iter();
             is_full_text(&c.new)
                 && !is_retyped(&c.old)
-                && !others.any(|o| o.new.name == c.old.name || o.old.name == c.new.name)
-                && !added.any(|i| i.name == c.old.name)
+                && !new_key.is_some_and(|key| key.columns.first() == c.old.columns.first())
+                && !others.any(|o| {
+                    o.new.name == c.old.name
+                        || o.old.name == c.new.name
+                        || takes_over(&o.new, &c.old)
+                })
+                && !added.any(|i| i.name == c.old.name || takes_over(i, &c.old))
                 && !gone.any(|i| i.name == c.new.name)
         };
         let is_wanted = |name: &str| {
@@ -3698,7 +3707,6 @@ impl MySqlGenerator {
             stmts.extend(altered.into_iter().map(Paired::irreversible));
         }
         // The new primary key, once its columns exist.
-        let new_key = key_change.and_then(|c| c.new.as_ref());
         let (key_with, key_alone) = match new_key {
             Some(key)
                 if dropped
