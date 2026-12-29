@@ -181,7 +181,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate/cli**: on SQL Server, a column under an index or unique can be
   given another type, a shorter length or precision, or be made `NOT NULL`:
   the index is dropped before and created again after, which takes time and
-  locks on a large table. SQL Server refused the change (error 5074). What
+  locks on a large table. SQL Server refused the change (error 5074). Where an
+  index or primary key is replaced, all changes of the table are one
+  transaction, so one that fails leaves the table as it was. What
   prax cannot create again as it was (a clustered, filtered or compressed
   index, one with `INCLUDE`, statistics, a primary key, a foreign key, a
   `CHECK`, a computed column, a schema-bound view) is named in a warning: drop

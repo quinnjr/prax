@@ -237,6 +237,26 @@ fn mssql_drop_default(table: &str, column: &str) -> String {
     )
 }
 
+/// One T-SQL batch that runs `statements` in a transaction, all or none: an
+/// error rolls it back and ends the batch (`XACT_ABORT`), whatever the
+/// client does with the batches after it.
+fn mssql_transaction<'a>(statements: impl Iterator<Item = &'a str>) -> String {
+    let mut batch = vec![
+        "SET XACT_ABORT ON;".to_string(),
+        "BEGIN TRANSACTION;".to_string(),
+    ];
+    for (i, statement) in statements.filter(|s| !s.is_empty()).enumerate() {
+        // A variable is declared once in a batch.
+        batch.push(
+            statement
+                .replace("@prax_drop_default", &format!("@prax_drop_default_{i}"))
+                .replace("@prax_drop_pk", &format!("@prax_drop_pk_{i}")),
+        );
+    }
+    batch.push("COMMIT TRANSACTION;".to_string());
+    batch.join("\n")
+}
+
 /// A T-SQL statement renaming index `from` of `table`, and the UNIQUE
 /// constraint it is of, if any, to `to`.
 fn mssql_rename_index(table: &str, from: &str, to: &str) -> String {
@@ -4090,9 +4110,27 @@ impl MssqlGenerator {
                 }
             }
 
-            for step in self.alter_table_steps(alter) {
-                down.record(&step);
-                up.push(step.up);
+            let steps = self.alter_table_steps(alter);
+            // An index, or a primary key, that is dropped to be created
+            // again: all of it is done, or none.
+            let is_replaced = !alter.change_indexes.is_empty()
+                || alter
+                    .primary_key
+                    .as_ref()
+                    .is_some_and(|c| !c.is_rename() && c.old.is_some() && c.new.is_some());
+            if !is_replaced {
+                for step in steps {
+                    down.record(&step);
+                    up.push(step.up);
+                }
+                continue;
+            }
+            up.push(mssql_transaction(steps.iter().map(|step| step.up.as_str())));
+            if steps.iter().all(|step| step.down.is_some()) {
+                let inverses = steps.iter().rev().filter_map(|step| step.down.as_deref());
+                down.undo(mssql_transaction(inverses));
+            } else {
+                steps.iter().for_each(|step| down.record(step));
             }
         }
 
@@ -10556,6 +10594,54 @@ mod key_order_tests {
                 None => panic!("`{needle}` missing or out of order in:\n{sql}"),
             }
         }
+    }
+
+    /// SQL Server drops an index to create it again in a transaction, both
+    /// ways, and so a primary key; one that only goes, or comes, is not.
+    #[test]
+    fn mssql_replaces_an_index_in_a_transaction() {
+        let model = |rest: &str| format!("model T {{\n  id Int @id\n  a Int\n  b Int\n{rest}}}\n");
+        let (one, two) = (
+            model("  @@index([a], map: \"x\")\n"),
+            model("  @@index([a, b], map: \"x\")\n"),
+        );
+        let batch = |drop: &str, create: &str| {
+            format!("SET XACT_ABORT ON;\nBEGIN TRANSACTION;\n{drop}\n{create}\nCOMMIT TRANSACTION;")
+        };
+        let sql = migration(SqlBackend::Mssql, Some(&one), &two);
+        assert_eq!(
+            sql.up,
+            batch(
+                "DROP INDEX [x] ON [T];",
+                "CREATE INDEX [x] ON [T]([a], [b]);"
+            )
+        );
+        assert_eq!(
+            sql.down,
+            batch("DROP INDEX [x] ON [T];", "CREATE INDEX [x] ON [T]([a]);")
+        );
+        for sql in [
+            migration(SqlBackend::Mssql, Some(&one), &model("")),
+            migration(SqlBackend::Mssql, Some(&model("")), &one),
+        ] {
+            assert!(!sql.up.contains("TRANSACTION"), "{}", sql.up);
+        }
+
+        // Each variable is declared once, and what is lost is still named.
+        let from = "model T {\n  id Int @id\n  a Int @default(1)\n  b Int @default(1)\n  \
+                    c Int\n  @@index([c, a], map: \"x\")\n}\n";
+        let to = "model T {\n  id Int\n  c Int @id\n  @@index([c], map: \"x\")\n}\n";
+        let sql = migration(SqlBackend::Mssql, Some(from), to);
+        let declared: Vec<&str> = sql
+            .up
+            .split("DECLARE ")
+            .skip(1)
+            .filter_map(|s| s.split(' ').next())
+            .collect();
+        let distinct: std::collections::HashSet<_> = declared.iter().collect();
+        assert_eq!((declared.len(), distinct.len()), (3, 3), "{}", sql.up);
+        assert!(!sql.up.contains("\nGO\n"), "{}", sql.up);
+        assert_eq!(sql.irreversible.len(), 2, "{:?}", sql.irreversible);
     }
 
     /// An index that keeps its name but loses a column that is dropped goes

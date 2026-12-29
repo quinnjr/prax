@@ -2778,6 +2778,137 @@ mod mssql {
         table.run("DROP TABLE ms_dropix").await;
     }
 
+    /// A change SQL Server refuses leaves the table as it was, its indexes
+    /// and primary key too, and works once what is in the way is gone.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_failed_change_keeps_the_indexes() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_fail").await;
+        let names = "SELECT STRING_AGG(CONCAT(name, is_unique, is_unique_constraint), ',') \
+                     WITHIN GROUP (ORDER BY name) FROM sys.indexes \
+                     WHERE object_id = OBJECT_ID('ms_fail')";
+        let unique = "CONSTRAINT ms_fail_a_key UNIQUE (a)";
+        for (case, stops) in [
+            (
+                format!("a VARCHAR(20) NOT NULL CONSTRAINT ms_fail_c CHECK (a <> 'q'), {unique}"),
+                "id Int @id",
+                "a String @unique @db.NVarChar(20)",
+                "ALTER TABLE ms_fail DROP CONSTRAINT ms_fail_c",
+            ),
+            (
+                format!("a INT NULL, {unique}"),
+                "id Int @id",
+                "a Int @unique @default(3)",
+                "UPDATE ms_fail SET a = id",
+            ),
+            // The new index is refused: the values are not unique.
+            (
+                "a INT NOT NULL, b INT NOT NULL DEFAULT 1, CONSTRAINT x UNIQUE (a, b)".to_string(),
+                "id Int @id",
+                "a Int\n  b Int @default(2)\n  @@unique([b], map: \"x\")",
+                "DELETE FROM ms_fail WHERE id = 2",
+            ),
+            (
+                format!("a INT NOT NULL, {unique}"),
+                "id Int",
+                "a Int @unique\n  n Int? @id",
+                "",
+            ),
+        ]
+        .into_iter()
+        .flat_map(|case| [(case.clone(), true), (case, false)])
+        {
+            let (create, id, field, undo) = case;
+            table.run("DROP TABLE IF EXISTS ms_fail").await;
+            table
+                .run(&format!(
+                    "CREATE TABLE ms_fail (id INT NOT NULL CONSTRAINT ms_fail_pk PRIMARY KEY, \
+                     {create})\nGO\nINSERT INTO ms_fail (id, a) VALUES (1, NULLIF(2, \
+                     COLUMNPROPERTY(OBJECT_ID('ms_fail'), 'a', 'AllowsNull') * 2)), (2, 3)"
+                ))
+                .await;
+            let schema = format!("model T {{\n  {id}\n  {field}\n  @@map(\"ms_fail\")\n}}\n");
+            let before = table.value(names).await;
+            let source = schema_from_database(&table.read().await, IntrospectionConfig::default());
+            let Ok(diff) = SchemaDiffer::new(prax_schema::parse_schema(&schema).unwrap())
+                .with_source(source.expect("map").schema)
+                .with_backend(prax_migrate::SqlBackend::Mssql)
+                .diff()
+            else {
+                panic!("{schema}");
+            };
+            let up = prax_migrate::MssqlGenerator.generate(&diff).up;
+            // `sqlcmd` goes on after an error, unless it is told not to.
+            let mut conn = table.pool.get().await.expect("conn");
+            let mut failed = false;
+            for batch in up.split("\nGO\n").filter(|b| !b.trim().is_empty()) {
+                if !(failed && stops) {
+                    failed |= conn.execute(batch, &[]).await.is_err();
+                }
+            }
+            drop(conn);
+            if undo.is_empty() {
+                // A nullable column made the primary key.
+                assert!(failed, "{up}");
+                assert_eq!(table.value(names).await, before, "{up}");
+                continue;
+            }
+            assert!(failed, "{up}");
+            assert_eq!(table.value(names).await, before, "{up}");
+            table.run(undo).await;
+            table.run(&up).await;
+            assert_eq!(table.up_to(&schema).await, "", "{up}");
+        }
+        table.run("DROP TABLE ms_fail").await;
+    }
+
+    /// An index is replaced by one on a column the same migration adds, in
+    /// one transaction, and back.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_replaced_index_takes_a_new_column() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_ixnew").await;
+        let schema = |fields: &[&str]| sized_schema("ms_ixnew", fields);
+        let old = schema(&["a Int", "@@index([a], map: \"ms_ixnew_x\")"]);
+        let new = schema(&[
+            "a Int",
+            "z Int @default(2)",
+            "y Int? @unique",
+            "@@index([a, z], map: \"ms_ixnew_x\")",
+        ]);
+        let other = schema(&["a BigInt", "@@index([a], map: \"ms_ixnew_x\")"]);
+        table.run(&table.up_to(&old).await).await;
+        table
+            .run("INSERT INTO ms_ixnew (id, a) VALUES (1, 1)")
+            .await;
+        let source = schema_from_database(&table.read().await, IntrospectionConfig::default());
+        let diff = SchemaDiffer::new(prax_schema::parse_schema(&new).unwrap())
+            .with_source(source.expect("map").schema)
+            .with_backend(prax_migrate::SqlBackend::Mssql)
+            .diff()
+            .expect("diff");
+        let sql = prax_migrate::MssqlGenerator.generate(&diff);
+        assert!(sql.up.contains("BEGIN TRANSACTION"), "{}", sql.up);
+        table.run(&sql.up).await;
+        assert_eq!(table.up_to(&new).await, "", "{}", sql.up);
+        table.run(&sql.down).await;
+        assert_eq!(table.up_to(&old).await, "", "{}", sql.down);
+        // Two columns with a default go, and one is changed.
+        table.run(&sql.up).await;
+        let up = table.up_to(&other).await;
+        table.run(&up).await;
+        assert_eq!(table.up_to(&other).await, "", "{up}");
+        table.run("DROP TABLE ms_ixnew").await;
+    }
+
     /// A column SQL Server refuses to change under its indexes changes:
     /// they are dropped first and created again as they were.
     #[tokio::test]
