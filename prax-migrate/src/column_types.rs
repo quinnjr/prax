@@ -1175,7 +1175,7 @@ mod tests {
         let indexed = format!("{id}\n  @@index([uId, d], map: \"x\")");
         assert_eq!(
             up(false, &indexed, id).unwrap(),
-            "CREATE INDEX `f` ON `T`(`u_id`);\n\nDROP INDEX `x` ON `T`;"
+            "ALTER TABLE `T` DROP INDEX `x`, ADD INDEX `f` (`u_id`);"
         );
         assert_eq!(up(true, &indexed, id).unwrap(), "DROP INDEX `x` ON `T`;");
         let kept = format!("{indexed}\n  @@index([uId], map: \"y\")");
@@ -1186,7 +1186,7 @@ mod tests {
                 &kept.replacen("@@index([uId, d], map: \"x\")", "", 1)
             )
             .unwrap(),
-            "CREATE INDEX `y` ON `T`(`u_id`);\n\nDROP INDEX `x` ON `T`;"
+            "ALTER TABLE `T` DROP INDEX `x`, ADD INDEX `y` (`u_id`);"
         );
 
         // The name of its own index is taken.
@@ -1201,6 +1201,33 @@ mod tests {
         assert!(up(true, &key("uId, d"), &key("uId, id")).is_ok());
     }
 
+    /// What a schema of `U` and `T`, whose foreign key `f` is on `u_id`, does
+    /// to a MySQL database that has `own` as the index of `f` itself.
+    fn foreign_key_migration(
+        own: bool,
+        source: &str,
+        target: &str,
+    ) -> Result<crate::MigrationSql, String> {
+        let parse = |rest: &str| {
+            let text = format!(
+                "model U {{\n  id Int @id\n  t T[]\n}}\nmodel T {{\n  id Int @id\n  \
+                 uId Int @map(\"u_id\")\n  d Int\n  e Int\n  {rest}\n}}\n"
+            );
+            prax_schema::parse_schema(&text).unwrap()
+        };
+        let mut source = parse(source);
+        if own {
+            record_foreign_key_index(&mut source, "T", "f");
+        }
+        record_server_version(&mut source, "8.4.3");
+        SchemaDiffer::new(parse(target))
+            .with_backend(SqlBackend::MySql)
+            .with_source(source)
+            .diff()
+            .map(|diff| crate::MySqlGenerator.generate(&diff))
+            .map_err(|e| e.to_string())
+    }
+
     /// Fails with every pair of `cases` that is not equal, each with its name.
     fn assert_all_eq<T: PartialEq + std::fmt::Debug>(cases: Vec<(String, T, T)>) {
         let wrong: Vec<String> = cases
@@ -1209,6 +1236,258 @@ mod tests {
             .map(|(case, found, expected)| format!("{case}\n  {found:?}\n  {expected:?}"))
             .collect();
         assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+
+    /// The relation of `T` whose foreign key is `name`.
+    fn relation(name: &str) -> String {
+        format!("u U @relation(fields: [uId], references: [id], map: \"{name}\")")
+    }
+
+    /// Indexes that go and come are one statement: the server drops the one
+    /// it made for a foreign key by itself when another can take its place,
+    /// and refuses to drop one before its replacement is there.
+    #[test]
+    fn indexes_are_replaced_in_one_statement() {
+        let f = relation("f");
+        let mut cases = Vec::new();
+        for (source, target, up, down) in [
+            (
+                "@@index([uId], map: \"uId\")",
+                "",
+                "DROP INDEX `uId`, ADD INDEX `f` (`u_id`)",
+                "DROP INDEX `f`, ADD INDEX `uId` (`u_id`)",
+            ),
+            (
+                "@@index([d], map: \"f\")\n  @@index([uId, d], map: \"old\")",
+                "",
+                "DROP INDEX `old`, DROP INDEX `f`, ADD INDEX `f` (`u_id`)",
+                "DROP INDEX `f`, ADD INDEX `old` (`u_id`, `d`), ADD INDEX `f` (`d`)",
+            ),
+            (
+                "@@index([uId, d], map: \"a\")\n  @@index([d], map: \"b\")",
+                "@@index([d, e], map: \"a\")\n  @@index([uId, e], map: \"b\")",
+                "DROP INDEX `a`, DROP INDEX `b`, ADD INDEX `a` (`d`, `e`), \
+                 ADD INDEX `b` (`u_id`, `e`)",
+                "DROP INDEX `a`, DROP INDEX `b`, ADD INDEX `a` (`u_id`, `d`), \
+                 ADD INDEX `b` (`d`)",
+            ),
+        ] {
+            let of = |rest: &str| format!("{f}\n  {rest}");
+            let sql = foreign_key_migration(false, &of(source), &of(target)).unwrap();
+            cases.push((source.into(), sql.up, format!("ALTER TABLE `T` {up};")));
+            cases.push((source.into(), sql.down, format!("ALTER TABLE `T` {down};")));
+        }
+        // With a new type of a column one of them covers, too.
+        let sql = foreign_key_migration(
+            false,
+            &format!("{f}\n  z Int\n  @@index([e], map: \"f\")\n  @@index([uId, z], map: \"old\")"),
+            &format!("{f}\n  z String @db.Text"),
+        )
+        .unwrap();
+        let up = "ALTER TABLE `T` DROP INDEX `old`, DROP INDEX `f`, \
+             MODIFY COLUMN `z` TEXT NOT NULL, ADD INDEX `f` (`u_id`);";
+        cases.push(("a new type".into(), sql.up, up.into()));
+        assert_all_eq(cases);
+    }
+
+    /// MySQL adds one full-text index in a statement: each has its own.
+    #[test]
+    fn full_text_indexes_are_added_alone() {
+        let text = "s String @db.Text\n  z String @db.Text";
+        let sql = foreign_key_migration(
+            false,
+            &format!("{text}\n  @@index([d], map: \"old\")"),
+            &format!(
+                "{text}\n  @@index([e], map: \"new\")\n  @@index([s], map: \"s1\", type: \
+                 FullText)\n  @@index([z], map: \"z1\", type: FullText)"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE `T` DROP INDEX `old`, ADD INDEX `new` (`e`);\n\n\
+             CREATE FULLTEXT INDEX `s1` ON `T`(`s`);\n\n\
+             CREATE FULLTEXT INDEX `z1` ON `T`(`z`);"
+        );
+    }
+
+    /// Nor does the statement that drops them for a new type of their column
+    /// add them again.
+    #[test]
+    fn full_text_indexes_of_a_changed_column_are_added_alone() {
+        let text = "s String @db.Text\n  z String @db.Text";
+        let indexes = "@@index([s], map: \"s1\", type: FullText)\n  \
+                       @@index([z, s], map: \"z1\", type: FullText)";
+        let retyped = "s String @db.LongText\n  z String @db.Text";
+        let swapped = "@@index([s, z], map: \"s1\", type: FullText)\n  \
+                       @@index([z], map: \"z1\", type: FullText)";
+        let mut source = prax_schema::parse_schema(&format!(
+            "model T {{\n  id Int @id\n  {text}\n  {indexes}\n}}\n"
+        ))
+        .unwrap();
+        record_column_type(&mut source, "T", "s", "text", Some(""));
+        record_server_version(&mut source, "8.4.3");
+        let target = format!("model T {{\n  id Int @id\n  {retyped}\n  {swapped}\n}}\n");
+        let diff = SchemaDiffer::new(prax_schema::parse_schema(&target).unwrap())
+            .with_backend(SqlBackend::MySql)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        let up = crate::MySqlGenerator.generate(&diff).up;
+        for statement in up.split("\n\n") {
+            assert!(statement.matches("FULLTEXT").count() <= 1, "{up}");
+        }
+        assert_eq!(up.matches("FULLTEXT").count(), 2, "{up}");
+    }
+
+    /// The index the server made for a foreign key is the schema's when that
+    /// declares one of its name.
+    #[test]
+    fn a_foreign_keys_own_index_can_be_declared() {
+        let f = relation("f");
+        let up =
+            |target: &str| foreign_key_migration(true, &f, target).map(|sql| (sql.up, sql.down));
+        let of = |rest: &str| format!("{f}\n  {rest}");
+        let same = "@@index([uId], map: \"f\")";
+        let mut cases = Vec::new();
+        for (target, statement, down) in [
+            (of(same), "", ""),
+            (
+                of("@@index([uId, d], map: \"f\")"),
+                "ALTER TABLE `T` DROP INDEX `f`, ADD INDEX `f` (`u_id`, `d`);",
+                "ALTER TABLE `T` DROP INDEX `f`, ADD INDEX `f` (`u_id`);",
+            ),
+            (
+                of("@@index([uId(sort: Desc)], map: \"f\")"),
+                "ALTER TABLE `T` DROP INDEX `f`, ADD INDEX `f` (`u_id` DESC);",
+                "ALTER TABLE `T` DROP INDEX `f`, ADD INDEX `f` (`u_id`);",
+            ),
+            // Another takes over: as the server does, but undone by the down.
+            (
+                of("@@index([uId, d], map: \"x\")"),
+                "ALTER TABLE `T` DROP INDEX `f`, ADD INDEX `x` (`u_id`, `d`);",
+                "ALTER TABLE `T` DROP INDEX `x`, ADD INDEX `f` (`u_id`);",
+            ),
+            // Declared, it stays beside the other.
+            (
+                of(&format!("{same}\n  @@index([uId, d], map: \"x\")")),
+                "ALTER TABLE `T` DROP INDEX `f`, ADD INDEX `x` (`u_id`, `d`), \
+                 ADD INDEX `f` (`u_id`);",
+                "ALTER TABLE `T` DROP INDEX `x`, DROP INDEX `f`, ADD INDEX `f` (`u_id`);",
+            ),
+            // The foreign key goes: its index does with it, unless declared.
+            (
+                "@@index([uId], map: \"f\")".to_string(),
+                "ALTER TABLE `T` DROP FOREIGN KEY `f`;",
+                "ALTER TABLE `T` ADD CONSTRAINT `f` FOREIGN KEY (`u_id`) REFERENCES `U` (`id`);",
+            ),
+            (
+                String::new(),
+                "ALTER TABLE `T` DROP FOREIGN KEY `f`;\n\nDROP INDEX `f` ON `T`;",
+                "CREATE INDEX `f` ON `T`(`u_id`);\n\n\
+                 ALTER TABLE `T` ADD CONSTRAINT `f` FOREIGN KEY (`u_id`) REFERENCES `U` (`id`);",
+            ),
+        ] {
+            let expected = (statement.to_string(), down.to_string());
+            cases.push((target.clone(), up(&target).unwrap(), expected));
+        }
+        assert_all_eq(cases);
+    }
+
+    /// It cannot be on other columns while the foreign key needs it.
+    #[test]
+    fn a_foreign_keys_own_index_is_not_taken() {
+        let f = relation("f");
+        let up = |target: &str| foreign_key_migration(true, &f, target).map(|sql| sql.up);
+        let of = |rest: &str| format!("{f}\n  {rest}");
+        let error = up(&of("@@index([d], map: \"f\")")).unwrap_err();
+        assert!(error.contains("Add `@@index([uId])`"), "{error}");
+    }
+
+    /// Renamed, the foreign key gets another index from the server.
+    #[test]
+    fn a_renamed_foreign_key_leaves_no_index() {
+        let sql = foreign_key_migration(true, &relation("f"), &relation("g"));
+        let sql = sql.unwrap().up;
+        let statements: Vec<&str> = sql.split("\n\n").collect();
+        assert_eq!(statements.len(), 3, "{sql}");
+        assert_eq!(statements[1], "DROP INDEX `f` ON `T`;");
+    }
+
+    /// The index of one foreign key may be what another uses.
+    #[test]
+    fn foreign_keys_share_an_index() {
+        let parse = |relations: &str, lists: &str| {
+            let text = format!(
+                "model U {{\n  id Int @id\n  {lists}\n}}\n\
+                 model V {{\n  id Int @id\n  t T[]\n}}\n\
+                 model T {{\n  id Int @id\n  uId Int\n  {relations}\n  \
+                 v V @relation(fields: [uId], references: [id], map: \"g\")\n}}\n"
+            );
+            prax_schema::parse_schema(&text).unwrap()
+        };
+        let mut source = parse(&relation("f"), "t T[]");
+        record_foreign_key_index(&mut source, "T", "f");
+        record_server_version(&mut source, "8.4.3");
+        let diff = SchemaDiffer::new(parse("", ""))
+            .with_backend(SqlBackend::MySql)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert_eq!(
+            crate::MySqlGenerator.generate(&diff).up,
+            "ALTER TABLE `T` DROP FOREIGN KEY `f`;\n\n\
+             ALTER TABLE `T` DROP INDEX `f`, ADD INDEX `g` (`uId`);"
+        );
+    }
+
+    /// One that changes takes over from the server's own, too.
+    #[test]
+    fn a_changed_index_takes_over() {
+        let f = relation("f");
+        let sql = foreign_key_migration(
+            true,
+            &format!("{f}\n  @@index([d], map: \"x\")"),
+            &format!("{f}\n  @@index([uId, d], map: \"x\")"),
+        )
+        .unwrap();
+        assert_eq!(
+            (sql.up.as_str(), sql.down.as_str()),
+            (
+                "ALTER TABLE `T` DROP INDEX `f`, DROP INDEX `x`, ADD INDEX `x` (`u_id`, `d`);",
+                "ALTER TABLE `T` DROP INDEX `x`, ADD INDEX `f` (`u_id`), ADD INDEX `x` (`d`);"
+            )
+        );
+    }
+
+    /// Nor does the server drop, unseen, an index the schema has that it
+    /// made for an unnamed foreign key: that is named as the column.
+    #[test]
+    fn an_index_of_an_unnamed_foreign_key_stays() {
+        let f = relation("T_ibfk_1");
+        let mut cases = Vec::new();
+        for name in ["u_id", "u_id_2"] {
+            let index = format!("@@index([uId], map: \"{name}\")");
+            let sql = foreign_key_migration(
+                false,
+                &format!("{f}\n  {index}"),
+                &format!("{f}\n  {index}\n  @@index([uId, d], map: \"x\")"),
+            );
+            let up = format!(
+                "ALTER TABLE `T` DROP INDEX `{name}`, ADD INDEX `x` (`u_id`, `d`), \
+                 ADD INDEX `{name}` (`u_id`);"
+            );
+            cases.push((name.into(), sql.unwrap().up, up));
+        }
+        assert_all_eq(cases);
+        // One somebody made is not touched.
+        let index = "@@index([uId], map: \"mine\")";
+        let sql = foreign_key_migration(
+            false,
+            &format!("{f}\n  {index}"),
+            &format!("{f}\n  {index}\n  @@index([uId, d], map: \"x\")"),
+        );
+        assert_eq!(sql.unwrap().up, "CREATE INDEX `x` ON `T`(`u_id`, `d`);");
     }
 
     /// The rows there get a date that is none, or the server refuses.

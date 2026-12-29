@@ -2574,11 +2574,9 @@ pub mod mysql {
         // Known limitation: `information_schema.statistics` doesn't record
         // whether an index was auto-created. An implicit index on an
         // *unnamed* constraint is column-named rather than
-        // constraint-named, so it survives this filter and still churns —
-        // the same class of inherent reverse-engineering limitation
-        // documented in `schema_from_db.rs`'s module doc for field names
-        // and FK constraint names. Name the constraint (or the index) to
-        // silence it.
+        // constraint-named, so it survives this filter: a schema that does
+        // not declare it has it replaced, once, by one named as the
+        // constraint.
         let (own, declared): (Vec<_>, Vec<_>) = idx_order
             .into_iter()
             .filter_map(|n| idx_map.remove(&n))
@@ -2590,7 +2588,7 @@ pub mod mysql {
     }
 
     /// Whether `idx` is MySQL's implicit FK-backing index for one of
-    /// `foreign_keys`: non-unique, non-primary, covering exactly that FK's
+    /// `foreign_keys`: a plain ascending one, covering exactly that FK's
     /// columns *and named after the FK constraint*.
     ///
     /// MySQL auto-creates such an index when no usable one exists, naming it
@@ -2603,13 +2601,22 @@ pub mod mysql {
     ///
     /// Residual gaps, inherent to reverse-engineering: an implicit index on
     /// an *unnamed* constraint is column-named (`tbl_ibfk_N` constraint vs
-    /// `<column>` index), so it is kept and still churns; a user index
-    /// explicitly named exactly like its FK constraint is dropped and shows
-    /// up as a one-time spurious "add index". The former only affects
-    /// databases created outside Prax — Prax DDL always names its
-    /// `CONSTRAINT`s, so its implicit indexes match by name.
+    /// `<column>` index), so it is kept, and a schema that does not declare
+    /// it has it replaced, once, by one named after the constraint. That only
+    /// affects databases created outside Prax — Prax DDL always names its
+    /// `CONSTRAINT`s, so its implicit indexes match by name. A user index
+    /// named exactly like its FK constraint is left out of a pull; the differ
+    /// knows of it (`TableInfo::foreign_key_indexes`) when a schema declares
+    /// it.
     fn is_fk_backing_index(idx: &IndexInfo, foreign_keys: &[ForeignKeyInfo]) -> bool {
-        if idx.is_unique || idx.is_primary {
+        let is_plain = !idx.is_unique
+            && !idx.is_primary
+            && idx.columns.iter().all(|c| c.order == SortOrder::Asc)
+            && idx
+                .index_type
+                .as_deref()
+                .is_none_or(|method| method.eq_ignore_ascii_case("btree"));
+        if !is_plain {
             return false;
         }
         foreign_keys.iter().any(|fk| {
@@ -2668,6 +2675,22 @@ pub mod mysql {
                 &index("fk_posts_author_id", &["author_id"], true, false),
                 &fks
             ));
+        }
+
+        #[test]
+        fn keeps_descending_index_named_as_the_fk() {
+            let fks = vec![fk("f", &["author_id"])];
+            let mut descending = index("f", &["author_id"], false, false);
+            descending.columns[0].order = SortOrder::Desc;
+            assert!(!is_fk_backing_index(&descending, &fks));
+        }
+
+        #[test]
+        fn keeps_full_text_index_named_as_the_fk() {
+            let fks = vec![fk("f", &["author_id"])];
+            let mut full_text = index("f", &["author_id"], false, false);
+            full_text.index_type = Some("FULLTEXT".to_string());
+            assert!(!is_fk_backing_index(&full_text, &fks));
         }
 
         #[test]

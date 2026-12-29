@@ -3605,29 +3605,38 @@ impl MySqlGenerator {
             ));
         }
 
-        // An index that goes, or changes, cannot stay while one of its
-        // columns gets a type MySQL does not index (`TEXT`), or a value too
-        // long for it; nor go before another takes its place, if a foreign
-        // key needs it. All of it is one statement then.
+        // Where indexes go and others come, all is one statement. MySQL
+        // refuses to drop an index a foreign key needs before another takes
+        // its place, and drops the one it made for a foreign key by itself
+        // once another does. Nor can an index stay while one of its columns
+        // gets a type MySQL does not index (`TEXT`), or a value too long for
+        // it: those columns are changed in the statement too. Full-text
+        // indexes are not in it if they can be left out, for MySQL adds one
+        // in a statement.
+        let is_full_text =
+            |index: &IndexDiff| index.index_type == Some(prax_schema::ast::IndexType::FullText);
         let covers = |index: &IndexDiff, field: &FieldAlterDiff| {
             field.new_type.is_some() && index.columns.contains(&field.column_name)
         };
-        let is_retyped =
-            |index: &IndexDiff| alter.alter_fields.iter().any(|field| covers(index, field));
-        let (dropped_with, dropped_after): (Vec<_>, Vec<_>) =
-            alter.drop_indexes.iter().partition(|i| is_retyped(i));
-        let (changed_with, changed_after): (Vec<_>, Vec<_>) = alter
-            .change_indexes
+        let changes = || alter.change_indexes.iter().chain(&alter.rename_indexes);
+        let is_retyped = |i: &IndexDiff| alter.alter_fields.iter().any(|field| covers(i, field));
+        // What is replaced by a full-text index is so on its own, unless it
+        // is in the way of a new type.
+        let is_alone = |c: &crate::diff::IndexChange| is_full_text(&c.new) && !is_retyped(&c.old);
+        let (dropped_alone, mut dropped): (Vec<_>, Vec<_>) = alter
+            .drop_indexes
             .iter()
-            .partition(|c| is_retyped(&c.old));
-        let leaving = || {
-            let changed = changed_with.iter().map(|c| &c.old);
-            dropped_with.iter().copied().chain(changed)
+            .partition(|i| is_full_text(i) && !is_retyped(i));
+        dropped.extend(changes().filter(|c| !is_alone(c)).map(|c| &c.old));
+        let news = || {
+            let changed = changes().filter(|c| !is_alone(c)).map(|c| &c.new);
+            alter.add_indexes.iter().chain(changed)
         };
+        let added: Vec<&IndexDiff> = news().filter(|i| !is_full_text(i)).collect();
         let (altered_with, altered): (Vec<_>, Vec<_>) = alter
             .alter_fields
             .iter()
-            .partition(|field| leaving().any(|index| covers(index, field)));
+            .partition(|field| dropped.iter().any(|index| covers(index, field)));
 
         // Alter columns
         for field in altered {
@@ -3637,49 +3646,58 @@ impl MySqlGenerator {
             };
             stmts.extend(altered.into_iter().map(Paired::irreversible));
         }
-        let added_after: &[IndexDiff] = if altered_with.is_empty() {
-            &alter.add_indexes
-        } else {
-            let mut clauses: Vec<String> = leaving()
-                .map(|index| format!("DROP INDEX `{}`", index.name))
-                .collect();
-            clauses.extend(altered_with.into_iter().filter_map(|field| {
+        let is_one = !altered_with.is_empty() || (!dropped.is_empty() && !added.is_empty());
+        let drops = |indexes: &[&IndexDiff]| -> Vec<String> {
+            let clause = |index: &&IndexDiff| format!("DROP INDEX `{}`", index.name);
+            indexes.iter().map(clause).collect()
+        };
+        let adds = |indexes: &[&IndexDiff]| -> Vec<String> {
+            indexes.iter().map(|index| self.add_index(index)).collect()
+        };
+        let statement =
+            |clauses: Vec<String>| format!("ALTER TABLE `{table}` {};", clauses.join(", "));
+        if is_one {
+            let modified = altered_with.iter().filter_map(|field| {
                 let sql_type = field.new_type.as_ref()?;
                 Some(self.modify_column(field, sql_type))
-            }));
-            let changed = changed_with.iter().map(|c| &c.new);
-            let added = alter.add_indexes.iter().chain(changed);
-            clauses.extend(added.map(|index| self.add_index(index)));
-            stmts.push(Paired::irreversible(format!(
-                "ALTER TABLE `{table}` {};",
-                clauses.join(", ")
-            )));
-            &[]
-        };
+            });
+            let up = drops(&dropped)
+                .into_iter()
+                .chain(modified)
+                .chain(adds(&added));
+            let up = statement(up.collect());
+            stmts.push(
+                if altered_with.is_empty() && dropped.iter().filter(|i| is_full_text(i)).count() < 2
+                {
+                    let down = drops(&added).into_iter().chain(adds(&dropped));
+                    Paired::reversible(up, statement(down.collect()))
+                } else {
+                    Paired::irreversible(up)
+                },
+            );
+        }
 
         // The new primary key, once its columns exist.
         if let Some(new) = key_change.and_then(|c| c.new.as_ref()) {
             stmts.push(Paired::reversible(add_key(new), drop_key));
         }
 
-        // Indexes: added ones are dropped by the down, dropped ones
-        // recreated from their definition; changed and renamed ones are
-        // recreated.
-        for index in added_after {
+        // The other indexes: added ones are dropped by the down, dropped
+        // ones recreated from their definition.
+        for index in news().filter(|i| !is_one || is_full_text(i)) {
             stmts.push(Paired::reversible(
                 self.create_index(index),
                 self.drop_index(&index.name, &index.table_name),
             ));
         }
-        for index in dropped_after {
+        let others = if is_one { Vec::new() } else { dropped };
+        for index in others.into_iter().chain(dropped_alone) {
             stmts.push(Paired::reversible(
                 self.drop_index(&index.name, table),
                 self.create_index(index),
             ));
         }
-        // In one statement: MySQL refuses to drop an index a foreign key of
-        // the table needs, unless the statement adds another it can use.
-        for change in changed_after.into_iter().chain(&alter.rename_indexes) {
+        for change in changes().filter(|c| is_alone(c)) {
             stmts.push(Paired::reversible(
                 self.replace_index(&change.old, &change.new),
                 self.replace_index(&change.new, &change.old),
@@ -10790,24 +10808,15 @@ mod down_inverse_tests {
         let mut diff = SchemaDiff::default();
         diff.alter_models.push(users);
         let sql = MySqlGenerator.generate(&diff);
-        assert!(
-            sql.up
-                .contains("CREATE INDEX `users_a_idx` ON `users`(`a`);"),
-            "{}",
-            sql.up
-        );
-        assert!(
-            sql.up.contains("DROP INDEX `users_gone_idx` ON `users`;"),
-            "{}",
-            sql.up
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE `users` DROP INDEX `users_gone_idx`, ADD INDEX `users_a_idx` (`a`);"
         );
         // A dropped index is recreated by the down.
         assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
-        assert!(
-            sql.down
-                .contains("CREATE INDEX `users_gone_idx` ON `users`(`g`);"),
-            "{}",
-            sql.down
+        assert_eq!(
+            sql.down,
+            "ALTER TABLE `users` DROP INDEX `users_a_idx`, ADD INDEX `users_gone_idx` (`g`);"
         );
 
         let mut users = alter("users");
@@ -11222,8 +11231,8 @@ mod key_order_tests {
         }
     }
 
-    /// An index is replaced in the statement that gives its column a type,
-    /// for a foreign key may need it; the others follow.
+    /// Indexes are replaced in the statement that gives a column of theirs a
+    /// type, for a foreign key may need one.
     #[test]
     fn mysql_replaces_an_index_with_the_type_of_its_column() {
         let model =
@@ -11236,8 +11245,8 @@ mod key_order_tests {
         let sql = migration(SqlBackend::MySql, Some(&from), &to);
         assert_eq!(
             sql.up,
-            "ALTER TABLE `T` DROP INDEX `y`, DROP INDEX `x`, MODIFY COLUMN `d` BIGINT NOT NULL, \
-             ADD INDEX `w` (`a`, `e`), ADD INDEX `x` (`a`);\n\nDROP INDEX `z` ON `T`;"
+            "ALTER TABLE `T` DROP INDEX `y`, DROP INDEX `z`, DROP INDEX `x`, MODIFY COLUMN `d` \
+             BIGINT NOT NULL, ADD INDEX `w` (`a`, `e`), ADD INDEX `x` (`a`);"
         );
         assert_eq!(sql.irreversible.len(), 1, "{:?}", sql.irreversible);
     }
