@@ -48,7 +48,15 @@ use crate::types::{to_pascal_case, to_snake_case};
 pub fn generate_doc_comment(doc: Option<&str>) -> TokenStream {
     match doc {
         Some(doc) => {
-            let lines: Vec<_> = doc.lines().map(|line| line.trim()).collect();
+            // As rustc reads `/// text`: the line with its leading space, so
+            // that an indented code block or nested list stays indented.
+            let lines: Vec<String> = doc
+                .lines()
+                .map(|line| match line.trim_end() {
+                    "" => String::new(),
+                    line => format!(" {line}"),
+                })
+                .collect();
             let doc_lines = lines.iter().map(|line| {
                 quote! { #[doc = #line] }
             });
@@ -158,6 +166,17 @@ mod tests {
         let code = doc.to_string();
         assert!(code.contains("This is a test"));
         assert!(code.contains("Second line"));
+    }
+
+    #[test]
+    fn test_generate_doc_comment_keeps_indentation() {
+        let doc = generate_doc_comment(Some("Example:\n\n    let x = 1;"));
+        let expected = quote! {
+            #[doc = " Example:"]
+            #[doc = ""]
+            #[doc = "     let x = 1;"]
+        };
+        assert_eq!(doc.to_string(), expected.to_string());
     }
 
     #[test]

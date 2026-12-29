@@ -159,7 +159,14 @@ NL = _{ NEWLINE* }
 // the line is arguments without parens. A `@` is matched only so the parser
 // can say to drop it.
 clause = {
-    at_sigil? ~ attribute_name ~ (attribute_args | bare_args)? ~ named_block?
+    at_sigil? ~ attribute_name ~ (attribute_args | bare_line_args)? ~ named_block?
+}
+
+// Bare arguments run to the end of the line (or to a block). Without the
+// lookahead, `@@fulltext name String` on one line would take the field's
+// name for an argument.
+bare_line_args = _{
+    bare_args ~ &(NEWLINE | "{" | "}" | EOI)
 }
 
 at_sigil = { "@" }

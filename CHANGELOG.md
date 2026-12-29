@@ -52,8 +52,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generated code carried no doc comments from the schema, and
   `prax format` deleted them. The `///` lines directly above an item
   (blank lines between are allowed) are now its documentation, and
-  `prax format` keeps them. Plain `//` comments are still not kept by
-  `prax format`.
+  `prax format` keeps them, indentation included. Plain `//` comments are
+  still not kept by `prax format`.
+- **typegen**: a documentation line containing `*/` no longer ends the
+  generated JSDoc comment early.
+- **codegen**: the GraphQL plugin writes a `@deprecated` reason as an
+  escaped string, and a bare `@deprecated` tag as the directive without a
+  reason instead of `reason: ""`. Generated Rust doc comments keep the
+  indentation of the schema's documentation lines.
 
 ## [0.18.1] - 2026-12-27
 

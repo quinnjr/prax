@@ -143,8 +143,10 @@ model Post {
 ```
 
 - One clause per line, always: everything after the name on a line is that
-  clause's arguments, so `generated "x" stored` on one line is not two
-  attributes. A block holding a single clause may be written on one line
+  clause's arguments, separated by commas, and they must end the line (or
+  be followed by a block): `generated "x" stored` on one line is a syntax
+  error, not two attributes. The same rule keeps `@@fulltext name String`
+  on one line reading as an attribute and a field, as it did before. A block holding a single clause may be written on one line
   (`slug String { unique }`); the formatter never emits that.
 - Mixing the two forms on one field (`slug String @unique { ... }`) is an
   error.
@@ -365,7 +367,11 @@ made three existing defects matter. They are fixed on this branch:
   carried none. Documentation is now read from the source: the nearest run
   of `///` lines above an item, with only blank lines between
   (`leading_documentation` in `parser/mod.rs`), for models, enums, types,
-  views, server groups, policies, fields and variants.
+  views, server groups, policies, fields and variants. A line keeps its
+  indentation past `/// `, through the formatter and into generated
+  rustdoc. Now that documentation reaches them, the TypeScript generator
+  escapes `*/` and the GraphQL plugin writes a `@deprecated` reason as an
+  escaped string.
 - A model field with no attributes was written with trailing padding.
 
 ## 8. Compatibility and release

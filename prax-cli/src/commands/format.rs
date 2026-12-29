@@ -422,9 +422,7 @@ fn format_members(output: &mut String, members: &[Member<'_>]) {
         after_block = as_block[i];
 
         if let Some(doc) = member.documentation {
-            for line in doc.text.lines() {
-                output.push_str(&format!("{pad}/// {line}\n"));
-            }
+            format_documentation(output, &pad, doc);
         }
 
         if as_block[i] {
@@ -458,12 +456,22 @@ fn format_block_attributes(output: &mut String, attributes: &[prax_schema::ast::
     }
 }
 
+/// Write a documentation comment, one `///` line to a line of its text.
+fn format_documentation(output: &mut String, pad: &str, doc: &prax_schema::ast::Documentation) {
+    let mut lines: Vec<&str> = doc.text.split('\n').collect();
+    if lines.is_empty() {
+        lines.push("");
+    }
+    for line in lines {
+        output.push_str(format!("{pad}/// {line}").trim_end());
+        output.push('\n');
+    }
+}
+
 pub(crate) fn format_enum(output: &mut String, enum_def: &prax_schema::ast::Enum) {
     // Documentation
     if let Some(doc) = &enum_def.documentation {
-        for line in doc.text.lines() {
-            output.push_str(&format!("/// {}\n", line));
-        }
+        format_documentation(output, "", doc);
     }
 
     output.push_str(&format!("enum {} {{\n", enum_def.name()));
@@ -490,9 +498,7 @@ pub(crate) fn format_enum(output: &mut String, enum_def: &prax_schema::ast::Enum
 pub(crate) fn format_model(output: &mut String, model: &prax_schema::ast::Model) {
     // Documentation
     if let Some(doc) = &model.documentation {
-        for line in doc.text.lines() {
-            output.push_str(&format!("/// {}\n", line));
-        }
+        format_documentation(output, "", doc);
     }
 
     output.push_str(&format!("model {} {{\n", model.name()));
@@ -507,9 +513,7 @@ pub(crate) fn format_model(output: &mut String, model: &prax_schema::ast::Model)
 pub(crate) fn format_view(output: &mut String, view: &prax_schema::ast::View) {
     // Documentation
     if let Some(doc) = &view.documentation {
-        for line in doc.text.lines() {
-            output.push_str(&format!("/// {}\n", line));
-        }
+        format_documentation(output, "", doc);
     }
 
     output.push_str(&format!("view {} {{\n", view.name()));
@@ -524,9 +528,7 @@ pub(crate) fn format_view(output: &mut String, view: &prax_schema::ast::View) {
 fn format_composite(output: &mut String, composite: &prax_schema::ast::CompositeType) {
     // Documentation
     if let Some(doc) = &composite.documentation {
-        for line in doc.text.lines() {
-            output.push_str(&format!("/// {}\n", line));
-        }
+        format_documentation(output, "", doc);
     }
 
     output.push_str(&format!("type {} {{\n", composite.name()));
@@ -539,9 +541,7 @@ fn format_composite(output: &mut String, composite: &prax_schema::ast::Composite
 
 fn format_server_group(output: &mut String, group: &prax_schema::ast::ServerGroup) {
     if let Some(doc) = &group.documentation {
-        for line in doc.text.lines() {
-            output.push_str(&format!("/// {}\n", line));
-        }
+        format_documentation(output, "", doc);
     }
 
     output.push_str(&format!("serverGroup {} {{\n", group.name.as_str()));
@@ -594,9 +594,7 @@ fn format_policy(output: &mut String, policy: &prax_schema::ast::Policy) {
     use prax_schema::ast::{PolicyCommand, PolicyType};
 
     if let Some(doc) = &policy.documentation {
-        for line in doc.text.lines() {
-            output.push_str(&format!("/// {}\n", line));
-        }
+        format_documentation(output, "", doc);
     }
 
     output.push_str(&format!(
@@ -1319,6 +1317,20 @@ model Doc {
             assert_stable(loose),
             "serverGroup G {\n    @@strategy(ReadReplica)\n}\n\nmodel Doc {\n    id Int @id\n}\n\npolicy P on Doc {\n    using \"a = 1\"\n}\n\n@@sql(\"v\", \"\"\"\nSELECT 1\n\"\"\")\n"
         );
+    }
+
+    #[test]
+    fn test_documentation_keeps_its_indentation_and_blank_lines() {
+        let src = r#"/// Example:
+///
+///     let x = 1;
+///   - nested
+model A {
+    ///
+    id Int @id
+}
+"#;
+        assert_eq!(assert_stable(src), src);
     }
 
     #[test]

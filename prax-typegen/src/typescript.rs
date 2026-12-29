@@ -188,7 +188,10 @@ fn write_jsdoc(out: &mut String, text: &str, indent: usize) {
     let pad = " ".repeat(indent);
     out.push_str(&format!("{pad}/**\n"));
     for line in text.lines() {
-        out.push_str(&format!("{pad} * {line}\n"));
+        // `*/` in the text would end the comment early.
+        let line = line.replace("*/", "*\\/");
+        out.push_str(format!("{pad} * {line}").trim_end());
+        out.push('\n');
     }
     out.push_str(&format!("{pad} */\n"));
 }
@@ -197,6 +200,16 @@ fn write_jsdoc(out: &mut String, text: &str, indent: usize) {
 mod tests {
     use super::*;
     use prax_schema::parse_schema;
+
+    #[test]
+    fn test_jsdoc_cannot_be_closed_by_its_text() {
+        let mut out = String::new();
+        write_jsdoc(&mut out, "Matches a/*/b\n\n  indented", 2);
+        assert_eq!(
+            out,
+            "  /**\n   * Matches a/*\\/b\n   *\n   *   indented\n   */\n"
+        );
+    }
 
     #[test]
     fn test_generate_simple_model() {

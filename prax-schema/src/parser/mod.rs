@@ -165,7 +165,9 @@ pub fn parse_schema(input: &str) -> SchemaResult<Schema> {
 
 /// The `///` lines above the item that starts at `start`, as its
 /// documentation: the nearest run of them, with only blank lines between
-/// it and the item.
+/// it and the item. Blank lines do not detach it, as they do not in Rust:
+/// the alternative is a `///` comment that belongs to nothing, which
+/// `prax format` could only delete.
 ///
 /// Read from the source rather than the grammar, where `//` comments are
 /// skipped before any rule is tried, a `///` line among them.
@@ -185,12 +187,14 @@ fn leading_documentation(input: &str, start: usize) -> Option<Documentation> {
         let previous_start = before[..line_end].rfind('\n').map_or(0, |i| i + 1);
         let line = &before[previous_start..line_end];
         let trimmed = line.trim();
-        if trimmed.starts_with("///") {
+        if let Some(text) = trimmed.strip_prefix("///") {
             span_start = previous_start + (line.len() - line.trim_start().len());
             if texts.is_empty() {
                 span_end = previous_start + line.trim_end().len();
             }
-            texts.push(trimmed.trim_start_matches("///").trim());
+            // Past the `///` and one space, the line is kept as written:
+            // indentation is how a doc marks a code block or a nested list.
+            texts.push(text.strip_prefix(' ').unwrap_or(text));
         } else if !(trimmed.is_empty() && texts.is_empty()) {
             break;
         }
@@ -2044,6 +2048,31 @@ model User {
     }
 
     #[test]
+    fn test_model_attribute_and_field_share_a_line() {
+        // A model body never needed a line break between its members.
+        let schema = parse_schema(
+            "model M { id Int @id @@fulltext name String @@index([name]) tag String }\n\
+             view V { total Int @@materialized count Int }\n",
+        )
+        .unwrap();
+        let m = schema.get_model("M").unwrap();
+        assert_eq!(m.fields.len(), 3);
+        assert_eq!(m.attributes.len(), 2);
+        assert!(m.attributes[0].args.is_empty());
+        let v = schema.get_view("V").unwrap();
+        assert_eq!(v.fields.len(), 2);
+        assert_eq!(v.attributes.len(), 1);
+    }
+
+    #[test]
+    fn test_bare_arguments_end_their_line() {
+        // Unseparated values are not an argument list.
+        assert!(parse_schema("model M {\n id Int {\n map \"a\" \"b\"\n }\n}\n").is_err());
+        let schema = parse_schema("model M {\n id Int @id\n @@map \"m\" // named\n}\n").unwrap();
+        assert_eq!(schema.get_model("M").unwrap().attributes[0].args.len(), 1);
+    }
+
+    #[test]
     fn test_parse_documentation_on_every_kind_of_item() {
         let src = r#"
 /// A header, two lines
@@ -2112,7 +2141,7 @@ policy P on A {
         assert_eq!(text(&a.get_field("name").unwrap().documentation), None);
         assert_eq!(
             text(&a.get_field("slug").unwrap().documentation).as_deref(),
-            Some("The slug,\nindented.")
+            Some("The slug,\n  indented.")
         );
         let slug_doc = a.get_field("slug").unwrap().documentation.as_ref().unwrap();
         assert_eq!(
