@@ -302,11 +302,12 @@ let user = client
     .exec()
     .await?;
 
-// Connect from the side without the foreign key...
+// Connect from the side without the foreign key, along with an update...
 client
     .user()
     .update()
     .where(user::id::equals(1))
+    .set("name", "Alice")
     .with(user::posts::connect(7))
     .exec()
     .await?;

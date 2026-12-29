@@ -169,7 +169,7 @@ use prax::generated::{User, Role, user};
 let admins = client
     .user()
     .find_many()
-    .where(user::role::equals(Role::ADMIN))
+    .where(user::role::equals(Role::Admin))
     .exec()
     .await?;
 
@@ -177,7 +177,7 @@ let admins = client
 let privileged = client
     .user()
     .find_many()
-    .where(user::role::in_(vec![Role::ADMIN, Role::MODERATOR]))
+    .where(user::role::in_(vec![Role::Admin, Role::Moderator]))
     .exec()
     .await?;
 
@@ -186,7 +186,7 @@ let user = client
     .user()
     .update()
     .where(user::id::equals(1))
-    .set("role", Role::ADMIN.to_filter_value()) // prax_query::filter::ToFilterValue
+    .set("role", Role::Admin.to_string())
     .exec()
     .await?;
 

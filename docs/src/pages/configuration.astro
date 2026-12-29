@@ -295,7 +295,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .create()
         .set("email", "admin@example.com")
         .set("name", "Administrator")
-        .set("role", Role::Admin.to_filter_value()) // prax_query::filter::ToFilterValue
+        .set("role", Role::Admin.to_string())
         .exec()
         .await?;
 
