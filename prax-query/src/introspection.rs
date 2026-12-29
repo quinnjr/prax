@@ -119,6 +119,10 @@ pub struct ColumnInfo {
     /// nothing). `None` when it cannot be, as for a generated column.
     #[serde(default)]
     pub column_options: Option<String>,
+    /// What SQL Server refuses to change the column under, and prax cannot
+    /// create again from a schema (see [`queries::dependents_query`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependents: Vec<ColumnDependent>,
     /// Whether [`default`](Self::default) is one MySQL or MariaDB gives a
     /// required `TIMESTAMP` declared with none, while
     /// `explicit_defaults_for_timestamp` is off.
@@ -126,6 +130,18 @@ pub struct ColumnInfo {
     pub implicit_default: bool,
     /// Enum type name (if applicable).
     pub enum_name: Option<String>,
+}
+
+/// Something of a SQL Server database that depends on a column.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnDependent {
+    /// What it is: `index` (one a schema cannot say all of), `statistics`,
+    /// `primary key`, `foreign key` (of the column), `referencing foreign
+    /// key` (to the column), `check`, or `expression` (a computed column, or
+    /// a view or function bound to the table).
+    pub kind: String,
+    /// Its name.
+    pub name: String,
 }
 
 /// Normalized type for cross-database compatibility.
@@ -844,11 +860,80 @@ pub mod queries {
                      JOIN sys.tables t ON i.object_id = t.object_id \
                      JOIN sys.schemas s ON t.schema_id = s.schema_id \
                      WHERE t.name = '{}' AND s.name = '{}' AND i.name IS NOT NULL \
+                       AND ic.is_included_column = 0 \
                      ORDER BY i.name, ic.key_ordinal",
                     table, schema_filter
                 )
             }
         }
+    }
+
+    /// What depends on the columns of a SQL Server table and stands in the
+    /// way of changing them (see [`ColumnDependent`]): a row of
+    /// `column_name`, `kind` and `name` for each. An index is listed when a
+    /// schema cannot say all of it: clustered, filtered, with `INCLUDE`
+    /// columns, or with options other than the default.
+    pub fn dependents_query(table: &str, schema: Option<&str>) -> String {
+        format!(
+            "SELECT DISTINCT c.name AS column_name, d.kind AS kind, d.name AS name \
+             FROM sys.columns c \
+             JOIN sys.tables t ON t.object_id = c.object_id \
+             JOIN sys.schemas s ON s.schema_id = t.schema_id \
+             JOIN ( \
+                SELECT ic.object_id, ic.column_id, N'index' AS kind, i.name AS name \
+                FROM sys.indexes i \
+                JOIN sys.index_columns ic \
+                  ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                WHERE i.is_primary_key = 0 AND (i.type <> 2 OR i.has_filter = 1 \
+                   OR i.is_disabled = 1 OR i.ignore_dup_key = 1 OR i.is_padded = 1 \
+                   OR i.fill_factor <> 0 OR i.allow_row_locks = 0 OR i.allow_page_locks = 0 \
+                   OR EXISTS (SELECT 1 FROM sys.index_columns x \
+                        WHERE x.object_id = i.object_id AND x.index_id = i.index_id \
+                          AND x.is_included_column = 1) \
+                   OR EXISTS (SELECT 1 FROM sys.partitions p \
+                        WHERE p.object_id = i.object_id AND p.index_id = i.index_id \
+                          AND (p.data_compression <> 0 OR p.partition_number > 1)) \
+                   OR NOT EXISTS (SELECT 1 FROM sys.filegroups f \
+                        WHERE f.data_space_id = i.data_space_id AND f.is_default = 1)) \
+                UNION ALL \
+                SELECT ic.object_id, ic.column_id, N'primary key', i.name \
+                FROM sys.indexes i \
+                JOIN sys.index_columns ic \
+                  ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                WHERE i.is_primary_key = 1 \
+                UNION ALL \
+                SELECT st.object_id, sc.column_id, N'statistics', st.name \
+                FROM sys.stats st \
+                JOIN sys.stats_columns sc \
+                  ON sc.object_id = st.object_id AND sc.stats_id = st.stats_id \
+                WHERE st.user_created = 1 \
+                UNION ALL \
+                SELECT k.parent_object_id, k.parent_column_id, N'foreign key', f.name \
+                FROM sys.foreign_key_columns k \
+                JOIN sys.foreign_keys f ON f.object_id = k.constraint_object_id \
+                UNION ALL \
+                SELECT k.referenced_object_id, k.referenced_column_id, \
+                       N'referencing foreign key', f.name \
+                FROM sys.foreign_key_columns k \
+                JOIN sys.foreign_keys f ON f.object_id = k.constraint_object_id \
+                UNION ALL \
+                SELECT e.referenced_id, e.referenced_minor_id, \
+                       CASE WHEN i.name IS NOT NULL THEN N'index' \
+                            WHEN o.type = 'C' THEN N'check' ELSE N'expression' END, \
+                       COALESCE(i.name, cc.name, o.name) \
+                FROM sys.sql_expression_dependencies e \
+                JOIN sys.objects o ON o.object_id = e.referencing_id \
+                LEFT JOIN sys.indexes i ON e.referencing_class = 7 \
+                  AND i.object_id = e.referencing_id AND i.index_id = e.referencing_minor_id \
+                LEFT JOIN sys.columns cc ON e.referencing_class = 1 \
+                  AND cc.object_id = e.referencing_id AND cc.column_id = e.referencing_minor_id \
+                WHERE e.is_schema_bound_reference = 1 AND e.referenced_minor_id > 0 \
+             ) d ON d.object_id = c.object_id AND d.column_id = c.column_id \
+             WHERE t.name = '{}' AND s.name = '{}' \
+             ORDER BY c.name, d.kind, d.name",
+            escape_literal(table),
+            escape_literal(schema.unwrap_or("dbo"))
+        )
     }
 
     /// Get enums query (PostgreSQL only).

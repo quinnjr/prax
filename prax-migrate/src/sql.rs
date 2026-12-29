@@ -356,8 +356,7 @@ fn mssql_key_columns<'a>(
 /// A warning for each existing `String` column that `diff` puts in a key,
 /// index or foreign key on SQL Server, which refuses it if the column is
 /// `NVARCHAR(MAX)`. The column is not changed: shortening it fails on a
-/// longer value. Another for each indexed column that becomes `NOT NULL`,
-/// which SQL Server refuses while the index is there.
+/// longer value.
 #[must_use]
 pub fn mssql_key_column_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -369,26 +368,6 @@ pub fn mssql_key_column_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<Stri
         else {
             continue;
         };
-        for field in alter
-            .alter_fields
-            .iter()
-            .filter(|f| f.new_nullable == Some(false))
-        {
-            let table = &alter.table_name;
-            let column = &field.column_name;
-            for index in crate::diff::model_indexes(model).unwrap_or_default() {
-                if index.columns.contains(column)
-                    && !alter.add_indexes.iter().any(|i| i.name == index.name)
-                {
-                    warnings.push(format!(
-                        "column \"{column}\" of \"{table}\" becomes NOT NULL, which SQL Server \
-                         refuses while \"{}\" covers it. Drop that index first, and create it \
-                         again after",
-                        index.name
-                    ));
-                }
-            }
-        }
         let keys = mssql_key_columns(
             std::iter::empty(),
             alter

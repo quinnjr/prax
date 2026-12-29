@@ -3254,6 +3254,13 @@ impl SchemaDiffer {
             }
         }
 
+        let rules = NameRules::of(target, self.backend);
+        if rules == NameRules::Mssql
+            && let Some(source) = &self.source
+        {
+            make_way_for_alters(&mut result, source);
+        }
+
         // Diff enums by the database type they map to (`@@map`, else the
         // name): introspection names a type `user_role` `UserRole`, while
         // the schema may call it `Role @@map("user_role")`; both are the
@@ -6151,6 +6158,131 @@ fn mysql_text_key_problems(model: &Model, schema: &Schema) -> MigrateResult<Vec<
             )
         })
         .collect())
+}
+
+/// Have the indexes in the way of `diff`'s changes of columns dropped and
+/// created again around them: SQL Server refuses to shorten or retype a
+/// column, or to make it `NOT NULL`, while an index covers it. What else is
+/// in the way, which `source` (the database) records, is reported: a schema
+/// does not say all of it, so prax could not create it again.
+fn make_way_for_alters(diff: &mut SchemaDiff, source: &Schema) {
+    use crate::column_types::{MssqlChange, dependents, recorded};
+    let dropped_foreign_keys: HashSet<String> = diff
+        .alter_models
+        .iter()
+        .flat_map(|a| {
+            let renamed = a.rename_foreign_keys.iter().map(|r| &r.old);
+            a.drop_foreign_keys.iter().chain(renamed)
+        })
+        .map(|fk| fk.constraint_name.clone())
+        .collect();
+    for alter in &mut diff.alter_models {
+        let table = alter.table_name.clone();
+        let Some(model) = source.models.values().find(|m| m.table_name() == table) else {
+            continue;
+        };
+        let field_of = |column: &str| {
+            let mut fields = model.fields.values().filter(|f| !f.is_relation());
+            fields.find(|f| field_column_name(f) == column)
+        };
+        // Those on the column that are still there when it changes.
+        let in_the_way = |column: &str| -> Vec<(&str, &str)> {
+            field_of(column)
+                .into_iter()
+                .flat_map(dependents)
+                .filter(|(kind, name)| match *kind {
+                    "primary key" => alter.primary_key.as_ref().is_none_or(|c| c.is_rename()),
+                    "foreign key" | "referencing foreign key" => {
+                        !dropped_foreign_keys.contains(*name)
+                    }
+                    "index" => {
+                        let changed = alter.change_indexes.iter().map(|c| &c.old);
+                        let mut dropped = alter.drop_indexes.iter().chain(changed);
+                        !dropped.any(|i| i.name == *name)
+                    }
+                    _ => true,
+                })
+                .collect()
+        };
+        let indexes = model_indexes(model).unwrap_or_default();
+        let mut recreated: Vec<IndexDiff> = Vec::new();
+        for field in &alter.alter_fields {
+            let column = field.column_name.as_str();
+            let old_type = field_of(column)
+                .and_then(recorded)
+                .map(|r| r.sql_type)
+                .or(field.old_type.as_deref());
+            let Some(old_type) = old_type else {
+                continue;
+            };
+            let change = MssqlChange::new(old_type, field.new_type.as_deref(), field.new_nullable);
+            let blocking: Vec<(&str, &str)> = in_the_way(column)
+                .into_iter()
+                .filter(|(kind, _)| change.is_refused_under(kind))
+                .collect();
+            if !blocking.is_empty() {
+                let names: Vec<String> = blocking
+                    .iter()
+                    .map(|(kind, name)| format!("{kind} \"{name}\""))
+                    .collect();
+                diff.warnings.push(format!(
+                    "column \"{column}\" of \"{table}\" changes, which SQL Server refuses while \
+                     something depends on it: {}. Drop what is listed before this migration, and \
+                     create it again after",
+                    names.join(", ")
+                ));
+            }
+            if !change.is_refused_under("index") {
+                continue;
+            }
+            for index in &indexes {
+                // One a schema cannot say all of, or a foreign key needs, is
+                // among those reported.
+                let is_kept = index.unmanaged
+                    || in_the_way(column).contains(&("index", index.name.as_str()))
+                    || index.unique && {
+                        let mut keys = in_the_way(column);
+                        keys.retain(|(kind, _)| *kind == "referencing foreign key");
+                        keys.iter().any(|key| {
+                            let mut covered = model
+                                .fields
+                                .values()
+                                .filter(|f| dependents(f).any(|d| d == *key))
+                                .map(field_column_name)
+                                .collect::<Vec<_>>();
+                            let mut columns: Vec<&str> =
+                                index.columns.iter().map(String::as_str).collect();
+                            covered.sort_unstable();
+                            columns.sort_unstable();
+                            covered == columns
+                        })
+                    };
+                let is_dropped = alter
+                    .drop_indexes
+                    .iter()
+                    .chain(alter.change_indexes.iter().map(|c| &c.old))
+                    .chain(&recreated)
+                    .any(|i| i.name == index.name);
+                if !is_kept && !is_dropped && index.columns.iter().any(|c| c == column) {
+                    recreated.push(index.clone());
+                }
+            }
+        }
+        for old in recreated {
+            let renamed = alter
+                .rename_indexes
+                .iter()
+                .position(|r| r.old.name == old.name);
+            let new = match renamed {
+                Some(i) => alter.rename_indexes.remove(i).new,
+                None => old.clone(),
+            };
+            alter.change_indexes.push(IndexChange { old, new });
+        }
+        alter
+            .change_indexes
+            .sort_by(|a, b| a.new.name.cmp(&b.new.name));
+    }
 }
 
 /// A database type name as a `@db.*` attribute name: `interval` is

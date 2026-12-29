@@ -2116,63 +2116,131 @@ mod mssql {
         run("DROP TABLE ms_null").await;
     }
 
-    /// An indexed column is made nullable, but not `NOT NULL` again while
-    /// its index is there, which prax warns about.
+    /// What SQL Server refuses to change a column under, and a schema does
+    /// not say all of, is named in a warning, which comes whenever the
+    /// change fails and never else.
     #[tokio::test]
     #[ignore = "requires running MSSQL via docker-compose"]
-    async fn an_indexed_column_made_required_is_warned_about() {
+    async fn a_refused_change_is_warned_about() {
         if !e2e() {
             eprintln!("skipping: PRAX_E2E not set");
             return;
         }
-        let url = url().expect("MSSQL_URL required");
-        let pool = MssqlPool::builder()
-            .connection_string(url.clone())
-            .build()
-            .await
-            .expect("connect mssql");
-        let run = async |sql: String| {
-            let mut conn = pool.get().await.expect("conn");
-            conn.execute(&sql, &[]).await.map_err(|e| e.to_string())
-        };
-        let migration = async |fields: &[&str]| {
-            let opts = IntrospectionOptions {
-                schema: Some("dbo".to_string()),
-                table_filter: Some("ms_nullx".to_string()),
-                ..Default::default()
-            };
-            let db = introspect_database("mssql", &url, &opts)
-                .await
-                .expect("introspect");
-            let source = schema_from_database(&db, IntrospectionConfig::default())
-                .expect("map")
-                .schema;
-            let target = prax_schema::parse_schema(&sized_schema("ms_nullx", fields)).unwrap();
-            let diff = SchemaDiffer::new(target.clone())
-                .with_source(source)
-                .with_backend(prax_migrate::SqlBackend::Mssql)
-                .diff()
-                .expect("diff");
+        let table = Table::new("ms_dep").await;
+        let clean = "DROP VIEW IF EXISTS ms_dep_v\nGO\nDROP TABLE IF EXISTS ms_dep_f\nGO\n\
+                     DROP TABLE IF EXISTS ms_dep\nGO\nDROP TABLE IF EXISTS ms_dep_p";
+        let index = "@@index([a], map: \"x\")";
+        // Fields of the model, and another model.
+        let parent = "p P? @relation(fields: [a], references: [a], map: \"x\")|\
+                      model P {\n  a String @id @db.VarChar(20)\n  s Sized[]\n  \
+                      @@map(\"ms_dep_p\")\n}\n";
+        let child = "f F[]\n  @@unique([a], map: \"ms_dep_u\")|\
+                     model F {\n  id Int @id\n  a String? @db.VarChar(20)\n  s Sized? \
+                     @relation(fields: [a], references: [a], map: \"x\")\n  \
+                     @@map(\"ms_dep_f\")\n}\n";
+        for (what, declared, setup) in [
+            ("", "", ""),
             (
-                prax_migrate::MssqlGenerator.generate(&diff).up,
-                prax_migrate::mssql_key_column_warnings(&diff, &target),
-            )
-        };
-        let index = "@@index([a], map: \"ms_nullx_a\")";
-        run("DROP TABLE IF EXISTS ms_nullx".to_string())
-            .await
-            .expect("drop");
-        for (field, warned) in [("a Int", false), ("a Int?", false), ("a Int", true)] {
-            let (up, warnings) = migration(&[field, index]).await;
-            let mut refused = false;
-            for batch in up.split("\nGO\n").filter(|b| !b.trim().is_empty()) {
-                refused |= run(batch.to_string()).await.is_err();
+                "index",
+                "@@index([b], map: \"x\")",
+                "CREATE INDEX x ON ms_dep (b) INCLUDE (a)",
+            ),
+            ("index", index, "CREATE CLUSTERED INDEX x ON ms_dep (a)"),
+            (
+                "index",
+                index,
+                "CREATE INDEX x ON ms_dep (a) WITH (DATA_COMPRESSION = PAGE)",
+            ),
+            ("statistics", "", "CREATE STATISTICS x ON ms_dep (a)"),
+            (
+                "check",
+                "",
+                "ALTER TABLE ms_dep ADD CONSTRAINT x CHECK (a <> 'z')",
+            ),
+            ("expression", "", "ALTER TABLE ms_dep ADD x AS (a + 'b')"),
+            (
+                "expression",
+                "",
+                "EXEC('CREATE VIEW ms_dep_v WITH SCHEMABINDING AS SELECT a FROM dbo.ms_dep')",
+            ),
+            (
+                "foreign key",
+                parent,
+                "CREATE TABLE ms_dep_p (a VARCHAR(20) PRIMARY KEY)\nGO\n\
+                 ALTER TABLE ms_dep ADD CONSTRAINT x FOREIGN KEY (a) REFERENCES ms_dep_p (a)",
+            ),
+            (
+                "referencing foreign key",
+                child,
+                "ALTER TABLE ms_dep ADD CONSTRAINT ms_dep_u UNIQUE (a)\nGO\n\
+                 CREATE TABLE ms_dep_f (id INT NOT NULL PRIMARY KEY, a VARCHAR(20) \
+                 CONSTRAINT x REFERENCES ms_dep (a))",
+            ),
+        ] {
+            for (null, field) in [
+                ("NOT NULL", "a String? @db.VarChar(20)"),
+                ("NULL", "a String @db.VarChar(20)"),
+                ("NOT NULL", "a String @db.VarChar(40)"),
+                ("NOT NULL", "a String @db.VarChar(10)"),
+                ("NOT NULL", "a String @db.NVarChar(20)"),
+            ] {
+                table.run(clean).await;
+                table
+                    .run(&format!(
+                        "CREATE TABLE ms_dep (id INT NOT NULL CONSTRAINT ms_dep_pk PRIMARY KEY \
+                         NONCLUSTERED, a VARCHAR(20) {null}, b INT NULL)\nGO\n{setup}"
+                    ))
+                    .await;
+                let opts = IntrospectionOptions {
+                    schema: Some("dbo".to_string()),
+                    table_filter: Some("ms_dep*".to_string()),
+                    ..Default::default()
+                };
+                let read = introspect_database("mssql", &table.url, &opts).await;
+                let source =
+                    schema_from_database(&read.expect("read"), IntrospectionConfig::default());
+                let (declared, other) = declared.split_once('|').unwrap_or((declared, ""));
+                let target = sized_schema("ms_dep", &[field, "b Int?", declared]) + other;
+                let diff = SchemaDiffer::new(prax_schema::parse_schema(&target).unwrap())
+                    .with_source(source.expect("map").schema)
+                    .with_backend(prax_migrate::SqlBackend::Mssql)
+                    .diff()
+                    .expect("diff");
+                let up = prax_migrate::MssqlGenerator.generate(&diff).up;
+                let mut conn = table.pool.get().await.expect("conn");
+                let mut refused = false;
+                for batch in up.split("\nGO\n").filter(|b| !b.trim().is_empty()) {
+                    // A computed column is no change of its own.
+                    let is_change = !batch.contains("DROP COLUMN [x]");
+                    refused |= is_change && conn.execute(batch, &[]).await.is_err();
+                }
+                let case = format!("{what} {null} {field}: {:?}\n{up}", diff.warnings);
+                assert_eq!(refused, !diff.warnings.is_empty(), "{case}");
+                if refused {
+                    assert!(diff.warnings[0].contains(&format!("{what} \"")), "{case}");
+                }
             }
-            assert_eq!(refused, warned, "{up}");
-            let names = warnings.iter().any(|w| w.contains("\"ms_nullx_a\""));
-            assert_eq!(names, warned, "{warnings:?}");
         }
-        run("DROP TABLE ms_nullx".to_string()).await.expect("drop");
+        // The primary key itself.
+        table.run(clean).await;
+        table.migrate(&[]).await;
+        let source = schema_from_database(&table.read().await, IntrospectionConfig::default());
+        let target = sized_schema("ms_dep", &[]).replace("id Int", "id BigInt");
+        let diff = SchemaDiffer::new(prax_schema::parse_schema(&target).unwrap())
+            .with_source(source.expect("map").schema)
+            .with_backend(prax_migrate::SqlBackend::Mssql)
+            .diff()
+            .expect("diff");
+        assert!(
+            diff.warnings[0].contains("primary key \""),
+            "{:?}",
+            diff.warnings
+        );
+        let up = prax_migrate::MssqlGenerator.generate(&diff).up;
+        let mut conn = table.pool.get().await.expect("conn");
+        assert!(conn.execute(&up, &[]).await.is_err(), "{up}");
+        drop(conn);
+        table.run(clean).await;
     }
 
     /// One table of a live database, migrated to one schema after another.
@@ -2392,5 +2460,48 @@ mod mssql {
             ])
             .await;
         table.run("DROP TABLE ms_dropix").await;
+    }
+
+    /// A column SQL Server refuses to change under its indexes changes:
+    /// they are dropped first and created again as they were.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn an_indexed_column_is_changed() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_ixalter").await;
+        let indexes = [
+            "@@index([a(sort: Desc), b], map: \"ms_ixalter_1\")",
+            "@@unique([b, c], map: \"ms_ixalter_2\")",
+        ];
+        let with = |fields: &[&'static str]| [fields, &indexes].concat();
+        let mut types = [
+            "a DateTime @db.DateTime2",
+            "b String @db.VarChar(40)",
+            "c Int?",
+            "d String @unique @db.VarChar(40)",
+        ];
+        table.migrate(&with(&types)).await;
+        let names = "SELECT STRING_AGG(CONCAT(name, is_unique, is_unique_constraint), ',') \
+                     WITHIN GROUP (ORDER BY name) FROM sys.indexes \
+                     WHERE object_id = OBJECT_ID('ms_ixalter') AND is_primary_key = 0";
+        let before = table.value(names).await;
+        for (i, field, recreated) in [
+            (0, "a DateTime @db.DateTime2(3)", 1),
+            (1, "b String @db.VarChar(20)", 2),
+            (1, "b String @db.VarChar(60)", 0),
+            (1, "b String? @db.VarChar(60)", 0),
+            (1, "b String @db.NVarChar(60)", 2),
+            (2, "c Int", 1),
+            (3, "d String @unique @db.VarChar(20)", 1),
+        ] {
+            types[i] = field;
+            let up = table.migrate(&with(&types)).await;
+            assert_eq!(up.matches("DROP INDEX").count(), recreated, "{up}");
+            assert_eq!(table.value(names).await, before, "{up}");
+        }
+        table.run("DROP TABLE ms_ixalter").await;
     }
 }

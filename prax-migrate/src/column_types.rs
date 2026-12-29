@@ -73,6 +73,105 @@ pub(crate) fn has_implicit_default(field: &Field) -> bool {
     field.has_attribute(IMPLICIT_DEFAULT)
 }
 
+/// The attribute of an introspected field that something depends on.
+const DEPENDENT: &str = "prax.dependent";
+
+/// Record that `name`, a `kind` of thing, depends on `column` of `table` in
+/// `schema`, read from a SQL Server database, which refuses some changes of
+/// the column while it is there: an `index` (one a schema cannot say all
+/// of), `statistics`, a `primary key`, a `foreign key`, a `referencing
+/// foreign key`, a `check`, or an `expression` (a computed column, a view, a
+/// function).
+pub fn record_column_dependent(
+    schema: &mut Schema,
+    table: &str,
+    column: &str,
+    kind: &str,
+    name: &str,
+) {
+    if let Some(field) = field_mut(schema, table, column) {
+        let span = Span::new(0, 0);
+        let args = [kind, name]
+            .map(|text| AttributeArg::positional(AttributeValue::String(text.to_string()), span));
+        field.attributes.push(Attribute::new(
+            Ident::new(DEPENDENT, span),
+            args.to_vec(),
+            span,
+        ));
+    }
+}
+
+/// What [`record_column_dependent`] recorded of `field`: kinds and names.
+pub(crate) fn dependents(field: &Field) -> impl Iterator<Item = (&str, &str)> {
+    field
+        .attributes
+        .iter()
+        .filter(|a| a.is(DEPENDENT))
+        .filter_map(|a| {
+            let text = |i: usize| a.args.get(i)?.value.as_string();
+            Some((text(0)?, text(1)?))
+        })
+}
+
+/// A change of a SQL Server column's type or nullability.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MssqlChange {
+    /// To another type than a shorter or longer one of the same.
+    retyped: bool,
+    shortened: bool,
+    lengthened: bool,
+    /// To `NOT NULL`.
+    required: bool,
+    /// To `NULL`.
+    optional: bool,
+}
+
+impl MssqlChange {
+    /// The change of a column of type `old` to `new` (`None`: the same),
+    /// each as the differ or the server spells it, and of its nullability to
+    /// `nullable`, if that changes.
+    pub(crate) fn new(old: &str, new: Option<&str>, nullable: Option<bool>) -> Self {
+        let mut change = Self {
+            required: nullable == Some(false),
+            optional: nullable == Some(true),
+            ..Self::default()
+        };
+        let spelled = |sql_type: &str| {
+            let sql_type = sql_type.split(" COLLATE ").next().unwrap_or(sql_type);
+            mssql_canonical(&crate::sql::mssql_column_type(sql_type, true))
+        };
+        let Some(new) = new.map(spelled).filter(|new| *new != spelled(old)) else {
+            return change;
+        };
+        let ((old_name, old_args, _), (new_name, new_args, _)) =
+            (split(&spelled(old)), split(&new));
+        let length = |args: &[String]| args.first().and_then(|a| a.parse::<u32>().ok());
+        match (length(&old_args), length(&new_args)) {
+            (Some(old), Some(new))
+                if old_name == new_name && old_name.contains("var") && old != new =>
+            {
+                change.shortened = new < old;
+                change.lengthened = new > old;
+            }
+            _ => change.retyped = true,
+        }
+        change
+    }
+
+    /// Whether SQL Server refuses it while a dependent of `kind` (see
+    /// [`record_column_dependent`]) is there.
+    pub(crate) fn is_refused_under(self, kind: &str) -> bool {
+        self.retyped
+            || match kind {
+                "index" | "statistics" => self.shortened || self.required,
+                "primary key" => self.shortened || self.optional,
+                "foreign key" => self.shortened || self.lengthened,
+                "referencing foreign key" => self.shortened || self.lengthened || self.required,
+                "check" => false,
+                _ => self.shortened || self.lengthened || self.required || self.optional,
+            }
+    }
+}
 /// The attribute of an introspected model whose server ignores `DESC`.
 const UNORDERED_INDEXES: &str = "prax.unorderedIndexes";
 
@@ -489,6 +588,84 @@ mod tests {
             );
         }
         assert_eq!(is_type(SqlBackend::Postgres, "TEXT", "text"), None);
+    }
+
+    /// The changes SQL Server refuses, by what depends on the column.
+    #[test]
+    fn mssql_changes_are_told_apart() {
+        const KINDS: [&str; 7] = [
+            "index",
+            "statistics",
+            "primary key",
+            "foreign key",
+            "referencing foreign key",
+            "check",
+            "expression",
+        ];
+        for (old, new, nullable, refused) in [
+            ("varchar(20)", None, None, [false; 7]),
+            ("varchar(20)", Some("VARCHAR(20)"), None, [false; 7]),
+            (
+                "varchar(20)",
+                None,
+                Some(true),
+                [false, false, true, false, false, false, true],
+            ),
+            (
+                "varchar(20)",
+                None,
+                Some(false),
+                [true, true, false, false, true, false, true],
+            ),
+            (
+                "varchar(20)",
+                Some("VARCHAR(40) COLLATE x"),
+                None,
+                [false, false, false, true, true, false, true],
+            ),
+            (
+                "varchar(20)",
+                Some("VARCHAR(10)"),
+                None,
+                [true, true, true, true, true, false, true],
+            ),
+            ("varchar(20)", Some("NVARCHAR(20)"), None, [true; 7]),
+            ("datetime2(7)", Some("DATETIME2(3)"), None, [true; 7]),
+            ("char(10)", Some("CHAR(20)"), None, [true; 7]),
+            ("varchar(20)", Some("VARCHAR(MAX)"), None, [true; 7]),
+        ] {
+            let change = MssqlChange::new(old, new, nullable);
+            let got = KINDS.map(|kind| change.is_refused_under(kind));
+            assert_eq!(got, refused, "{old} to {new:?}, {nullable:?}");
+        }
+    }
+
+    /// An index in the way of a change is recreated around it, unless a
+    /// foreign key needs it, which is reported.
+    #[test]
+    fn mssql_recreates_an_index_around_a_change() {
+        let index = "\n  @@unique([a], map: \"x\")";
+        let field = |n: u32| schema(&format!("a String @db.VarChar({n}){index}"));
+        let diff = |referenced: bool| {
+            let mut source = schema(&format!("a String{index}"));
+            record_column_type(&mut source, "T", "a", "varchar(20)", Some(""));
+            if referenced {
+                let kind = "referencing foreign key";
+                record_column_dependent(&mut source, "T", "a", kind, "f");
+            }
+            SchemaDiffer::new(field(10))
+                .with_backend(SqlBackend::Mssql)
+                .with_source(source)
+                .diff()
+                .unwrap()
+        };
+        let recreated = diff(false);
+        assert!(recreated.warnings.is_empty(), "{:?}", recreated.warnings);
+        assert_eq!(recreated.alter_models[0].change_indexes.len(), 1);
+        let kept = diff(true);
+        assert!(kept.alter_models[0].change_indexes.is_empty());
+        assert_eq!(kept.warnings.len(), 1, "{:?}", kept.warnings);
+        assert!(kept.warnings[0].contains("referencing foreign key \"f\""));
     }
 
     /// A `@db.*` type is compared with the column's: the same one is no

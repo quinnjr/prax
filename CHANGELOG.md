@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **migrate/query**: `prax_migrate::record_column_dependent`, the new public
+  field `ColumnInfo::dependents` with its type `ColumnDependent`, and
+  `prax_query::introspection::queries::dependents_query`: what SQL Server
+  refuses to change a column under.
 - **migrate/query**: `prax_migrate::record_unordered_indexes`, the new public
   field `TableInfo::ignores_index_order`, and
   `prax_query::introspection::mysql_ignores_index_order`.
@@ -73,7 +77,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate/cli**: on MySQL and SQL Server, a change of nullability alone is
   applied; it was a comment in the migration. The next migration makes the
   changes left out until now, and one to `NOT NULL` fails if there are NULLs.
-  SQL Server refuses it on an indexed column, which prax warns about.
 - **cli**: on MariaDB, `db pull` writes `Json` for a `JSON` column, not
   `String`. A schema with `String` there still matches.
 - **schema/import**: an unknown `provider` in a schema's `datasource`, or in
@@ -132,6 +135,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: on SQL Server, a column under an index or unique can be
+  given another type, a shorter length or precision, or be made `NOT NULL`:
+  the index is dropped before and created again after, which takes time and
+  locks on a large table. SQL Server refused the change (error 5074). What
+  prax cannot create again as it was (a clustered, filtered or compressed
+  index, one with `INCLUDE`, statistics, a primary key, a foreign key, a
+  `CHECK`, a computed column, a schema-bound view) is named in a warning: drop
+  it before the migration, and create it again after.
 - **migrate**: dropping a column works when an index that covers it keeps its
   name but loses the column. On SQLite and SQL Server the old index is dropped
   first; on MySQL and MariaDB the column is dropped last, and an index removed

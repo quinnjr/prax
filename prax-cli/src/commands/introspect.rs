@@ -21,6 +21,8 @@ use prax_query::introspection::{
 // are also needed by MySQL, which synthesizes one enum per `enum(...)`
 // column. Import each only when the relevant feature is compiled to keep
 // single-feature builds clean.
+#[cfg(feature = "mssql")]
+use prax_query::introspection::ColumnDependent;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use prax_query::introspection::EnumInfo;
 #[cfg(feature = "mysql")]
@@ -3159,6 +3161,27 @@ pub mod mssql {
                         },
                         ..Default::default()
                     });
+                }
+
+                let dependents = conn
+                    .query(&queries::dependents_query(&table_name, schema_ref), &[])
+                    .await
+                    .map_err(|e| {
+                        CliError::Database(format!("Failed to query column dependents: {}", e))
+                    })?;
+                for row in &dependents {
+                    let (Some(name), Some(kind)) = (row_str(row, "name"), row_str(row, "kind"))
+                    else {
+                        continue;
+                    };
+                    let column = row_str(row, "column_name");
+                    let columns = &mut db_schema.tables[i].columns;
+                    if let Some(c) = columns
+                        .iter_mut()
+                        .find(|c| Some(&c.name) == column.as_ref())
+                    {
+                        c.dependents.push(ColumnDependent { kind, name });
+                    }
                 }
 
                 // Primary key
