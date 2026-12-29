@@ -317,7 +317,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Every statement prax writes for such a table therefore has the prefix; a
   change made without prax needs it too, for prax does not report that the
   default is back. So has the one that creates the table or adds the column,
-  where the first such column of a table was given that default.
+  where the first such column of a table was given that default. The rows
+  already there then get `0000-00-00 00:00:00`, as on MySQL 8, where they got
+  the time of the migration: see the next entry.
+- **migrate**: on MySQL and MariaDB, a migration that adds a required
+  `DateTime` or `Date` without a default to an existing table has a warning.
+  The rows already there get `0000-00-00 00:00:00` in a `TIMESTAMP`, which is
+  no date and cannot be read as one, without an error; in a `DATETIME` or
+  `DATE` MariaDB does the same and MySQL refuses it. Give the column a
+  `@default(...)`, or add it optional, fill it, and make it required later. So
+  does one that makes an optional `TIMESTAMP` required: MariaDB gives the rows
+  where it is `NULL` the time of the migration.
 - **migrate**: on MySQL and MariaDB, replacing an index that a foreign key
   needs works together with a new type of one of its columns: `DROP INDEX`,
   `MODIFY COLUMN` and `ADD INDEX` are one `ALTER TABLE`.
@@ -325,7 +335,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   can use works: the migration adds the one the server would have made for it,
   named as the foreign key. The server refused it (errors 1553 and 1025).
   Where that cannot be done, as for a primary key that changes, the diff is an
-  error that says which `@@index` to add first.
+  error that says which `@@index` to add first. Indexes that go and those that
+  come are one `ALTER TABLE`: the server drops the one it made for an unnamed
+  foreign key by itself as soon as another can take its place, so dropping it
+  afterwards failed (error 1091), and an index could go before its replacement
+  was there (error 1553).
+- **migrate/cli**: on MySQL and MariaDB, a schema can declare the index of a
+  foreign key under the name of the foreign key
+  (`@@index([userId], map: "posts_user_fk")`). `db pull` leaves that index out,
+  as the server makes it, and every diff created it again (error 1061).
+  Dropping or renaming the foreign key drops the index the server made for it
+  in the same migration, not in the next one, and the down migration of an
+  index that takes its place works.
+- **migrate**: on SQL Server, MySQL and MariaDB, computed columns are dropped
+  before the columns they read; the server refused it (errors 5074, 3108 and
+  1054).
 - **migrate/cli**: on MySQL and MariaDB, a time default with a zone, such as
   `@default("2020-01-01T10:00:00Z")` or, of a `Time`, `@default("10:00:00Z")`,
   is written in UTC without it; the server refused it. A `TIMESTAMP` default
