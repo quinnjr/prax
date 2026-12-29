@@ -794,8 +794,9 @@ fn target_has_foreign_key(
         (false, _) => return Some(false),
         (true, true) => {}
     }
-    // Both are: it is not a foreign key if the database makes it up, and it is
-    // one if it may be missing.
+    // Both are. A wrong guess writes over what identifies the target's row, so
+    // only what cannot be otherwise counts: a foreign key is not made up by the
+    // database, and a primary key may be one.
     let any = |model: &Model, names: &[String], is: fn(&Field) -> bool| {
         names.iter().any(|n| model.get_field(n).is_some_and(is))
     };
@@ -807,9 +808,8 @@ fn target_has_foreign_key(
     if near != any(target, &join.far, is_generated) {
         return Some(near);
     }
-    let far = any(target, &join.far, Field::is_optional);
-    if far != any(parent, &join.near, Field::is_optional) {
-        return Some(far);
+    if any(parent, &join.near, Field::is_optional) && !any(target, &join.far, Field::is_optional) {
+        return Some(false);
     }
     let near_is_primary = join.near == primary_key(parent);
     let far_is_primary = join.far == primary_key(target);
@@ -819,9 +819,7 @@ fn target_has_foreign_key(
         ((true, false), Some(_)) => Some(false),
         _ if near_is_primary && far_is_primary => None,
         // A row can do without the one that refers to it.
-        (_, None) => Some(field.is_optional()),
         (_, Some(back)) if back.is_optional() != field.is_optional() => Some(field.is_optional()),
-        _ if near_is_primary != far_is_primary => Some(near_is_primary),
         _ => None,
     }
 }
@@ -1234,14 +1232,12 @@ model Sale {
         };
         for (id, b, key, a) in [
             ("@auto", "B?", "Int? @unique", "A?"),
-            ("", "B?", "Int? @unique", "A?"),
-            ("", "B", "Int? @unique", "A?"),
             ("@auto", "B", "Int @unique", "A"),
-            ("", "B", "Int @unique", "A"),
-            ("", "B?", "Int @unique", "A"),
-            ("", "B?", "Int", "A"),
             ("@auto", "B?", "Int @id", "A"),
             ("@default(autoincrement())", "B?", "Int @id", "A"),
+            ("", "B?", "Int @unique", "A"),
+            ("", "B?", "Int? @unique", "A"),
+            ("", "B?", "Int", "A"),
         ] {
             let schema = schema(id, b, key, a);
             assert_eq!(key_of(&schema, "b").as_deref(), Ok("key"), "{schema}");
@@ -1250,7 +1246,11 @@ model Sale {
             // The generated one is not the foreign key.
             ("", "B?", "Int @id @auto", "A", "set `id`"),
             ("", "B", "Int @unique", "A?", "set `id`"),
-            // A key that both share: nothing tells whose it is.
+            // `B` may be what `A` refers to, by a natural key.
+            ("", "B?", "Int? @unique", "A?", "either may be"),
+            ("", "B", "Int? @unique", "A", "either may be"),
+            ("", "B?", "Int @unique", "A?", "either may be"),
+            ("", "B", "Int @unique", "A", "either may be"),
             ("", "B?", "Int @id", "A", "either may be"),
             ("", "B", "Int @id", "A?", "either may be"),
             ("@auto", "B?", "Int @id @auto", "A", "either may be"),
@@ -1285,7 +1285,7 @@ model Sale {
             ("B[]", "Int", "a A @relation(fields: [key])"),
         ] {
             let schema = format!(
-                "model A {{\n  id Int @id\n  b {b}\n}}\n\n\
+                "model A {{\n  id Int @id @auto\n  b {b}\n}}\n\n\
                  model B {{\n  key {key}\n  {a}\n}}\n"
             );
             assert_eq!(key_of(&schema, "b").as_deref(), Ok("key"), "{schema}");
@@ -1320,6 +1320,30 @@ model Sale {
         let schema = "model A {\n  id Int @id\n  b_id Int?\n  \
                       b B? @relation(references: [id])\n}\n\nmodel B {\n  id Int @id\n}\n";
         assert!(key_of(schema, "b").is_err());
+    }
+
+    /// A foreign key that is a primary key may refer to any unique column:
+    /// writing that would change what the other row is.
+    #[test]
+    fn a_natural_key_is_not_taken_for_a_foreign_key() {
+        for email in ["String @unique", "String? @unique"] {
+            for user in ["User", "User?"] {
+                for back in [
+                    "",
+                    "sub Sub?",
+                    "sub Sub? @relation(fields: [email], references: [email])",
+                    "sub Sub[] @relation(fields: [email], references: [email])",
+                ] {
+                    let schema = format!(
+                        "model A {{\n  email String @id\n  \
+                         user {user} @relation(fields: [email], references: [email])\n}}\n\n\
+                         model User {{\n  id Int @id @auto\n  email {email}\n  {back}\n}}\n"
+                    )
+                    .replace("Sub", "A");
+                    assert!(key_of(&schema, "user").is_err(), "{schema}");
+                }
+            }
+        }
     }
 
     /// Two relations to one model, not told apart.

@@ -254,7 +254,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   It set the primary key of the related row. Set `teamId` instead. Derived
   models have no `connect` and `create` for such a relation any more. Neither
   does writing through a relation whose key is of several columns or does not
-  refer to the primary key: the key got the wrong value.
+  refer to the primary key: the key got the wrong value. Nor does writing
+  through a one-to-one relation that does not tell which side has the key,
+  such as by a primary key that both rows share: mark the generated one
+  `@auto` or `@default(uuid())`, or set the key as a field.
+- **query**: a nested `create` of rows with different columns puts each value
+  in its own column. It went by the columns of the first row.
 - **codegen**: with several relations between two models, a nested write goes
   by the fields that the relation states, or else by its name. It wrote the
   foreign key of the first.
