@@ -76,6 +76,12 @@ pub(crate) fn has_implicit_default(field: &Field) -> bool {
     field.has_attribute(IMPLICIT_DEFAULT)
 }
 
+/// Whether `field`, read from a MySQL or SQL Server database, is a computed
+/// column: [`record_column_type`] was told that it cannot be stated again.
+pub(crate) fn is_computed(field: &Field) -> bool {
+    recorded(field).is_some_and(|r| r.options.is_none())
+}
+
 /// The attribute of an introspected field that something depends on.
 const DEPENDENT: &str = "prax.dependent";
 
@@ -1253,6 +1259,32 @@ mod tests {
             );
             let count = found.iter().filter(|w| w.contains("NULL")).count();
             cases.push((format!("{field}: {found:?}"), count, usize::from(warned)));
+        }
+        assert_all_eq(cases);
+    }
+
+    /// A computed column goes before the columns it may read, and one that
+    /// may read another before that one.
+    #[test]
+    fn a_computed_column_is_dropped_first() {
+        let table = |fields: &str| {
+            let text = format!("model T {{\n  id Int @id\n  {fields}\n}}\n");
+            prax_schema::parse_schema(&text).unwrap()
+        };
+        let mut cases = Vec::new();
+        for backend in [SqlBackend::Mssql, SqlBackend::MySql] {
+            let mut source = table("a Int\n  x Int\n  b Int\n  y Int");
+            for column in ["a", "x", "b", "y"] {
+                let options = (!["x", "y"].contains(&column)).then_some("");
+                record_column_type(&mut source, "T", column, "int", options);
+            }
+            let diff = SchemaDiffer::new(table(""))
+                .with_backend(backend)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            let dropped = diff.alter_models[0].drop_fields.join(" ");
+            cases.push((format!("{backend:?}"), dropped, "y x a b".to_string()));
         }
         assert_all_eq(cases);
     }

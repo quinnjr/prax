@@ -327,6 +327,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   named as the foreign key. The server refused it (errors 1553 and 1025).
   Where that cannot be done, as for a primary key that changes, the diff is an
   error that says which `@@index` to add first.
+- **migrate**: on SQL Server, MySQL and MariaDB, computed columns are dropped
+  before the columns they read; the server refused it (errors 5074, 3108 and
+  1054).
 - **migrate/cli**: on MySQL and MariaDB, a time default with a zone, such as
   `@default("2020-01-01T10:00:00Z")` or, of a `Time`, `@default("10:00:00Z")`,
   is written in UTC without it; the server refused it. A `TIMESTAMP` default

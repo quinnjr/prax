@@ -1618,6 +1618,40 @@ mod mysql {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// Generated columns go before the columns they read.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_generated_column_is_dropped_first() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_gen").await;
+        let mut wrong = Vec::new();
+        for kind in ["VIRTUAL", "STORED"] {
+            table
+                .run(&format!(
+                    "CREATE TABLE my_gen (id INT PRIMARY KEY, a INT, x INT AS (a + 1) {kind}, \
+                     y INT AS (x + a) {kind})"
+                ))
+                .await;
+            let schema = sized_schema("my_gen", &[]);
+            let up = table.up_to(&schema).await;
+            for statement in up.split("\n\n") {
+                let statement = statement.trim_end_matches(';');
+                if let Err(e) = table.eng.raw_sql_execute(statement, &[]).await {
+                    wrong.push(format!("{kind}: {e}: {statement}"));
+                }
+            }
+            let again = table.up_to(&schema).await;
+            if !again.is_empty() {
+                wrong.push(format!("{kind}: again {again}"));
+            }
+            table.run("DROP TABLE my_gen").await;
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// The first required `TIMESTAMP` of a table without a default, in a new
     /// table or added to one, does not get one from MariaDB.
     #[tokio::test]
@@ -3598,6 +3632,35 @@ mod mssql {
             "('it''s @prax_drop_default, @prax_drop_pk')"
         );
         table.run("DROP TABLE ms_dvar").await;
+    }
+
+    /// Computed columns go before the columns they read.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_computed_column_is_dropped_first() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_gone").await;
+        let mut wrong = Vec::new();
+        for kind in ["", " PERSISTED"] {
+            table
+                .run(&format!(
+                    "CREATE TABLE ms_gone (id INT PRIMARY KEY, old INT, x AS (old + 1){kind}, \
+                     b INT, y AS (b + old){kind})"
+                ))
+                .await;
+            let schema = sized_schema("ms_gone", &["b Int?"]);
+            let up = table.up_to(&schema).await;
+            let mut conn = table.pool.get().await.expect("conn");
+            match conn.execute(up.as_str(), &[]).await {
+                Ok(_) => assert_eq!(table.up_to(&schema).await, "", "{up}"),
+                Err(e) => wrong.push(format!("{kind}: {e}")),
+            }
+            table.run("DROP TABLE ms_gone").await;
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// An index is replaced by one on a column the same migration adds, in

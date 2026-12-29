@@ -6151,6 +6151,21 @@ fn diff_models(
         field.is_some_and(|f| source.generated(f).is_some())
     };
     drop_fields.sort_by_key(|name| !is_generated(name));
+    // Nor does introspection say what a MySQL or SQL Server one is, but that
+    // it cannot state it again. MySQL's may read those before it.
+    if matches!(
+        NameRules::of(target_schema, checks.backend),
+        NameRules::MySql | NameRules::Mssql
+    ) {
+        let is_computed = |name: &String| {
+            let field = source_fields.get(name.as_str());
+            field.is_some_and(|f| is_generated(name) || crate::column_types::is_computed(f))
+        };
+        let (mut computed, plain): (Vec<_>, Vec<_>) =
+            drop_fields.into_iter().partition(is_computed);
+        computed.reverse();
+        drop_fields = computed.into_iter().chain(plain).collect();
+    }
 
     // Find fields to alter
     for (name, target_field) in &ordered_target {
