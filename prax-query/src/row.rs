@@ -204,7 +204,11 @@ pub trait RowRef {
     /// bespoke `FromColumn for Option<MyEnum>` (which the orphan rule
     /// would forbid the consumer crate from writing).
     fn is_null(&self, column: &str) -> Result<bool, RowError> {
-        self.get_str_opt(column).map(|opt| opt.is_none())
+        match self.get_str_opt(column) {
+            // A value, only not one that reads as text.
+            Err(RowError::TypeConversion { .. }) => Ok(false),
+            text => text.map(|opt| opt.is_none()),
+        }
     }
 }
 
