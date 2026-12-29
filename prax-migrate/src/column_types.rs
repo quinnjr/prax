@@ -247,6 +247,8 @@ mod tests {
             (SqlBackend::MySql, "JSON", "longtext", false),
             (SqlBackend::MySql, "LONGTEXT", MARIADB_JSON, true),
             (SqlBackend::MySql, "LONGTEXT", "json", false),
+            (SqlBackend::Mssql, "DATETIME2(3)", "datetime2(3)", true),
+            (SqlBackend::Mssql, "DATETIME2(3)", "datetime2(7)", false),
             (SqlBackend::Mssql, "VARCHAR(64)", "varchar(64)", true),
             (SqlBackend::Mssql, "VARCHAR(64)", "nvarchar(64)", false),
             (SqlBackend::Mssql, "NVARCHAR(MAX)", "nvarchar(max)", true),

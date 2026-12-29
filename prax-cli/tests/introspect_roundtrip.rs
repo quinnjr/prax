@@ -1494,13 +1494,16 @@ mod mssql {
             "m String",
             "n String @db.NVarChar(20)",
             "o DateTime @db.DateTime2",
+            "u DateTime @db.DateTime2(3)",
             "p String @db.NVarChar",
             "q Decimal @db.Money",
             "r String @db.Xml",
             "s String @unique @db.NVarChar(50)",
             "t Decimal",
         ];
-        run(&migrate(&schema(&fields)).await.0).await;
+        let created = migrate(&schema(&fields)).await.0;
+        assert!(created.contains("[u] DATETIME2(3) NOT NULL"), "{created}");
+        run(&created).await;
         let (up, warnings) = migrate(&schema(&fields)).await;
         assert_eq!((up.as_str(), warnings), ("", Vec::new()));
 

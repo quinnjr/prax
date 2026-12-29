@@ -56,6 +56,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **migrate**: **breaking** on SQL Server: `@db.DateTime2(n)` creates a
+  `DATETIME2(n)`; the precision was ignored, for 7. The next migration changes
+  existing columns, rounding their values to `n` digits.
 - **migrate**: **breaking** on MySQL and MariaDB: `@db.Text` is a `TEXT`
   column; it was created as `VARCHAR(255)`. The next migration changes
   existing ones to `TEXT` (a `MEDIUMTEXT` or `LONGTEXT` is left alone). In a

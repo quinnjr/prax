@@ -5214,7 +5214,7 @@ fn native_type(field: &Field) -> Option<(String, Result<NativeType, ()>)> {
             None => "NVARCHAR(MAX)".to_string(),
         })
     } else if is("DateTime2") {
-        other("DATETIME2".into())
+        other(with_len("DATETIME2"))
     } else {
         Err(())
     };
