@@ -36,8 +36,9 @@ impl SearchVector {
     /// for each column; `None` for any other expression.
     pub fn from_sql(sql: &str, field_of: impl Fn(&str) -> Option<SmolStr>) -> Option<Self> {
         let mut language: Option<&str> = None;
-        let mut weights = Vec::new();
-        let mut columns = Vec::new();
+        let mut weights: Vec<(SmolStr, SmolStr)> = Vec::new();
+        // As PostgreSQL prints the vector that this one is in SQL.
+        let mut printed = String::new();
         for term in sql.split("setweight(to_tsvector('").skip(1) {
             let (term_language, rest) = term.split_once("'::regconfig,")?;
             if language.is_some_and(|l| l != term_language) {
@@ -45,30 +46,52 @@ impl SearchVector {
             }
             language = Some(term_language);
             let (_, rest) = rest.split_once("COALESCE(")?;
-            let quoted = rest.starts_with('"');
-            let (column, rest) = match rest.strip_prefix('"') {
-                Some(quoted) => quoted.split_once('"')?,
-                None => rest.split_once(',')?,
+            let (name, column, rest) = match rest.strip_prefix('"') {
+                Some(quoted) => {
+                    let (column, rest) = quoted.split_once('"')?;
+                    (format!("\"{column}\""), column, rest)
+                }
+                None => {
+                    let (column, rest) = rest.split_once(',')?;
+                    (column.to_string(), column, rest)
+                }
             };
-            if !quoted && column.contains(|c: char| !c.is_alphanumeric() && c != '_') {
+            if !name.starts_with('"') && column.contains(|c: char| !c.is_alphanumeric() && c != '_')
+            {
                 return None;
             }
             let (_, weight) = rest.split_once("), '")?;
             let weight = weight.get(..1).filter(|w| "ABCD".contains(w))?;
             let field = field_of(column)?;
-            columns.push((field.clone(), column.to_string()));
+            if weights.iter().any(|(f, _)| *f == field) {
+                return None;
+            }
             weights.push((field, SmolStr::new(weight)));
+
+            // A column of another text type is cast to `text`.
+            let texts = ["character varying", "citext", "bpchar"];
+            let cast = texts
+                .iter()
+                .find(|t| rest.contains(&format!("''::{t}))::text")));
+            let text = match cast {
+                Some(cast) => format!("(COALESCE({name}, ''::{cast}))::text"),
+                None => format!("COALESCE({name}, ''::text)"),
+            };
+            let term = format!(
+                "setweight(to_tsvector('{term_language}'::regconfig, {text}), '{weight}'::\"char\")"
+            );
+            printed = if printed.is_empty() {
+                term
+            } else {
+                format!("({printed} || {term})")
+            };
         }
         let found = Self {
             language: language?.replace("''", "'"),
             weights,
         };
-        let column_of = |field: &str| {
-            let column = columns.iter().find(|(f, _)| f == field);
-            column.map(|(_, c)| c.clone()).unwrap_or_default()
-        };
         // Nothing else is in it.
-        (bare(&found.sql(column_of)) == bare(sql)).then_some(found)
+        (printed == sql).then_some(found)
     }
 }
 
@@ -86,18 +109,6 @@ impl std::fmt::Display for SearchVector {
             weights.join(", ")
         )
     }
-}
-
-/// `sql` without what PostgreSQL adds when it prints a search vector: casts
-/// to text types, brackets, the quotes of names and spaces. (Joining
-/// vectors and lists of characters groups either way.)
-fn bare(sql: &str) -> String {
-    let mut sql = sql.to_string();
-    for cast in ["character varying", "text", "citext", "\"char\"", "bpchar"] {
-        sql = sql.replace(&format!("::{cast}"), "");
-    }
-    sql.retain(|c| !matches!(c, '(' | ')' | '"' | ' '));
-    sql.replace("coalesce", "COALESCE")
 }
 
 #[cfg(test)]
@@ -136,6 +147,14 @@ mod tests {
             of("secret", "english", ""),
             of("lower(a)", "english", ""),
             format!("({} || {})", of("a", "english", ""), of("b", "simple", "")),
+            format!("({} || {})", of("a", "english", ""), of("a", "english", "")),
+            of("a", "english", " "),
+            format!(
+                "({} || ({} || {}))",
+                of("a", "english", ""),
+                of("b", "english", ""),
+                of("c", "english", "")
+            ),
             format!("({} || other)", of("a", "english", "")),
             format!("strip({})", of("a", "english", "")),
         ] {

@@ -212,6 +212,7 @@ pub use error::{MigrateResult, MigrationError, is_session_ended_sqlstate, is_tra
 pub use event::{EventData, EventType, MigrationEvent};
 pub use event_store::{InMemoryEventStore, MigrationEventStore};
 pub use executor::MigrationExecutor;
+pub use expr::mentions;
 pub use file::{MigrationFile, MigrationFileManager, normalize_migration_id};
 pub use history::{MigrationHistoryRepository, MigrationLock, MigrationRecord};
 pub use introspect::{

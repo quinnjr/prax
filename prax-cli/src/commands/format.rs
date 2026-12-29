@@ -3,9 +3,8 @@
 //! Bypasses `prax_schema::load` deliberately: formatting is per-file and
 //! syntactic, so cross-file merge/validation would only get in the way.
 //!
-//! Note: plain `//` line comments are not preserved — the schema parser
-//! discards them as trivia, so only `///` documentation comments survive
-//! a round-trip through the formatter.
+//! Comments are written back with the item each is about (see
+//! `prax_schema::parser::with_comments_of`): the schema has none.
 
 use std::path::Path;
 

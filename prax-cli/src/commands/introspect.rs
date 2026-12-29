@@ -1574,8 +1574,8 @@ pub mod postgres {
             db_schema.enums = enum_map.into_values().collect();
             db_schema.enums.sort_by(|a, b| a.name.cmp(&b.name));
 
-            // The sequences of the schema, but a serial or identity
-            // column's and an extension's.
+            // The sequences of the schema, but an identity column's and an
+            // extension's.
             let sequence_rows = client
                 .query(
                     "SELECT c.relname::text, format_type(s.seqtypid, NULL), s.seqstart, \
@@ -1591,12 +1591,19 @@ pub mod postgres {
                             JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum \
                             WHERE d.classid = 'pg_attrdef'::regclass \
                               AND d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid \
-                            ORDER BY ad.adrelid, ad.adnum) \
+                            ORDER BY ad.adrelid, ad.adnum), \
+                        t.relname::text, a.attname::text \
                      FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid \
                      JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     LEFT JOIN pg_depend o ON o.classid = 'pg_class'::regclass \
+                         AND o.objid = c.oid AND o.refclassid = 'pg_class'::regclass \
+                         AND o.deptype = 'a' \
+                     LEFT JOIN pg_class t ON t.oid = o.refobjid \
+                     LEFT JOIN pg_attribute a ON a.attrelid = o.refobjid \
+                         AND a.attnum = o.refobjsubid \
                      WHERE n.nspname = $1 AND NOT EXISTS (SELECT 1 FROM pg_depend d \
                          WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid \
-                           AND d.deptype IN ('a', 'i', 'e')) \
+                           AND d.deptype IN ('i', 'e')) \
                      ORDER BY 1",
                     &[&schema_name],
                 )
@@ -1618,6 +1625,7 @@ pub mod postgres {
                         cache: Some(row.get(6)),
                         cycle: row.get(7),
                         used_by: tables.into_iter().zip(columns).collect(),
+                        owned_by: row.get::<_, Option<String>>(10).zip(row.get(11)),
                     }
                 })
                 .collect();

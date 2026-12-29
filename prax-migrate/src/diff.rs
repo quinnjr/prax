@@ -96,6 +96,13 @@ pub struct SequenceDiff {
     pub options: prax_schema::ast::SequenceOptions,
 }
 
+impl SequenceDiff {
+    /// Whether no value of `old` is one of its own.
+    pub(crate) fn starts_again_after(&self, old: &Self) -> bool {
+        self.options.min > old.options.max || self.options.max < old.options.min
+    }
+}
+
 /// Diff for PostgreSQL extensions.
 #[derive(Debug, Clone)]
 pub struct ExtensionDiff {
@@ -3264,6 +3271,9 @@ impl SchemaDiffer {
                 Some(have) => {
                     let have = read(have)?;
                     if have != wanted {
+                        result
+                            .warnings
+                            .extend(sequence_change_warning(&have, &wanted));
                         result.alter_sequences.push((have, wanted));
                     }
                 }
@@ -3282,7 +3292,27 @@ impl SchemaDiffer {
                 })?;
                 Some(format!("{}.{}", model.name(), field.name()))
             });
+            // An `@auto` column is what it was, whatever fills it.
+            let fills_auto = || {
+                let models = self.source.iter().flat_map(|s| s.models.values());
+                models.into_iter().any(|model| {
+                    let of_table = |m: &&Model| m.table_name() == model.table_name();
+                    let Some(wanted) = target.models.values().find(of_table) else {
+                        return false;
+                    };
+                    let is_auto = |column: &str| {
+                        let mut fields = wanted.fields.values();
+                        fields.any(|f| field_column_name(f) == column && is_auto_increment(f))
+                    };
+                    model.fields.values().any(|f| {
+                        field_default_sql(f).is_some_and(|sql| takes_values_of(&sql, name))
+                            && is_auto(field_column_name(f))
+                    })
+                })
+            };
+            let is_kept = sequence.attributes.iter().any(|a| a.is("kept"));
             match user {
+                None if is_kept || fills_auto() => {}
                 Some(user) => result.warnings.push(format!(
                     "sequence \"{name}\" is not declared, but the default of {user} uses it: it is \
                      left as it is. Declare it (`sequence`), or a new database has none"
@@ -5337,18 +5367,45 @@ const CLIENT_SIDE_DEFAULTS: &[&str] = &["cuid", "cuid2", "ulid", "nanoid", "auto
 
 /// Whether default `sql` takes a value of sequence `name`:
 /// `nextval('name'::regclass)`, `nextval('app."Name"')`.
+///
+/// As PostgreSQL reads it: in any case, and with a name in any case unless
+/// it is quoted.
 fn takes_values_of(sql: &str, name: &str) -> bool {
-    sql.match_indices("nextval(").any(|(at, call)| {
-        let argument = sql[at + call.len()..].trim_start();
-        let Some(text) = argument.strip_prefix('\'') else {
+    let lower = sql.to_ascii_lowercase();
+    lower.match_indices("nextval").any(|(at, call)| {
+        let argument = sql[at + call.len()..].trim_start().strip_prefix('(');
+        let Some(text) = argument.and_then(|a| a.trim_start().strip_prefix('\'')) else {
             return false;
         };
         let text = text.split('\'').next().unwrap_or_default();
-        let quoted = format!("\"{}\"", name.replace('"', "\"\""));
-        [name, quoted.as_str()].iter().any(|name| {
-            text.strip_suffix(name)
-                .is_some_and(|schema| schema.is_empty() || schema.ends_with('.'))
-        })
+        let mut quoted = false;
+        let mut parts = text.rsplit(|c| {
+            quoted ^= c == '"';
+            c == '.' && !quoted
+        });
+        let last = parts.next().unwrap_or_default().trim();
+        match last.strip_prefix('"').and_then(|l| l.strip_suffix('"')) {
+            Some(last) => last.replace("\"\"", "\"") == name,
+            None => last.to_ascii_lowercase() == name,
+        }
+    })
+}
+
+/// What changing sequence `have` to `wanted` does to its value, or needs of
+/// it, when it is not one of the new ones for certain.
+fn sequence_change_warning(have: &SequenceDiff, wanted: &SequenceDiff) -> Option<String> {
+    let (old, new) = (&have.options, &wanted.options);
+    if wanted.starts_again_after(have) {
+        return Some(format!(
+            "sequence \"{}\" starts again at {}: none of its values is one of the new ones",
+            wanted.name, new.start
+        ));
+    }
+    (new.min > old.min || new.max < old.max).then(|| {
+        format!(
+            "changing sequence \"{}\" fails if its current value is not from {} to {}",
+            wanted.name, new.min, new.max
+        )
     })
 }
 
@@ -6003,6 +6060,13 @@ fn diff_models(
             drop_fields.push((*name).to_string());
         }
     }
+    // A generated column can read any other: it goes first, and comes last.
+    add_fields.sort_by_key(|f| f.generated.is_some());
+    let is_generated = |name: &String| {
+        let field = source_fields.get(name.as_str());
+        field.is_some_and(|f| source.generated(f).is_some())
+    };
+    drop_fields.sort_by_key(|name| !is_generated(name));
 
     // Find fields to alter
     for (name, target_field) in &ordered_target {

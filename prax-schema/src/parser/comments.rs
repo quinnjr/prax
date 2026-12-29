@@ -10,6 +10,17 @@ use super::{PraxParser, Rule, syntax_error};
 use crate::ast::{Documentation, Schema, Span};
 use crate::error::{SchemaError, SchemaResult};
 
+/// `source` with each line ended by a line feed, also one ended by only a
+/// carriage return. Everything stays where it was.
+fn unix_lines(source: &str) -> String {
+    let is_alone = |at: usize| !source[at + 1..].starts_with('\n');
+    let unix = source.char_indices().map(|(at, c)| match c {
+        '\r' if is_alone(at) => '\n',
+        c => c,
+    });
+    unix.collect()
+}
+
 /// Where each comment of `source` is (`//` to the end of its line), but
 /// what only looks like one in a string.
 fn comments(source: &str) -> Vec<Range<usize>> {
@@ -47,6 +58,8 @@ pub(super) fn document(schema: &mut Schema, source: &str) {
     if !source.contains("///") {
         return;
     }
+    let source = unix_lines(source);
+    let source = source.as_str();
     let mut documents: HashMap<usize, Range<usize>> = HashMap::new();
     for comment in comments(source) {
         let start = source[..comment.start].rfind('\n').map_or(0, |n| n + 1);
@@ -269,6 +282,8 @@ struct Beside<'a> {
 ///
 /// When either does not parse, or a comment has no place in `formatted`.
 pub fn with_comments_of(source: &str, formatted: &str) -> SchemaResult<String> {
+    let source = unix_lines(source);
+    let source = source.as_str();
     let found = comments(source);
     if found.is_empty() {
         return Ok(formatted.to_string());
@@ -357,7 +372,9 @@ pub fn with_comments_of(source: &str, formatted: &str) -> SchemaResult<String> {
             }
         }
     };
-    for (n, line) in formatted.lines().enumerate() {
+    let lines = formatted.strip_suffix('\n').unwrap_or(formatted);
+    // Not `lines()`: a string can hold other line endings.
+    for (n, line) in lines.split('\n').enumerate() {
         if let Some((item, place)) = above.get(&n) {
             let mut indent = line[..line.len() - line.trim_start().len()].to_string();
             if item.kind == Kind::Close {

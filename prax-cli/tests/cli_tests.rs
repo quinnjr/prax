@@ -12219,6 +12219,290 @@ SELECT 1 // not a comment
         p.teardown().await;
     }
 
+    /// Undo the last migration, and forget it.
+    fn rollback(p: &Project) {
+        p.prax(&["migrate", "rollback"]).assert().success();
+        let migrations = fs::read_dir(p.dir.path().join("prax/migrations")).unwrap();
+        let last = migrations
+            .map(|m| m.unwrap().path())
+            .filter(|m| m.is_dir())
+            .max();
+        fs::remove_dir_all(last.unwrap()).unwrap();
+    }
+
+    /// Each sequence a pulled default needs is pulled with it.
+    #[tokio::test]
+    async fn a_pulled_schema_has_the_sequences_it_uses() {
+        let Some(url) = e2e_url() else { return };
+        let long = "a_table_with_a_name_that_is_rather_long_for_one";
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            &format!(
+                "CREATE TABLE small (id int PRIMARY KEY, n smallserial);
+                 CREATE TABLE old (id int PRIMARY KEY, n serial); ALTER TABLE old RENAME TO renamed;
+                 CREATE TABLE {long} (id int PRIMARY KEY, and_a_column_of_the_same_sort serial);
+                 CREATE TABLE owner (id int PRIMARY KEY); CREATE SEQUENCE owned OWNED BY owner.id;
+                 CREATE TABLE owned_user (id int PRIMARY KEY, n bigint DEFAULT nextval('owned'));
+                 CREATE SEQUENCE shared;
+                 CREATE TABLE shared_a (id bigint PRIMARY KEY DEFAULT nextval('shared'));
+                 CREATE TABLE shared_b (id int PRIMARY KEY, code bigint DEFAULT nextval('shared'));
+                 CREATE TABLE nullable (id int PRIMARY KEY, n serial);
+                 ALTER TABLE nullable ALTER n DROP NOT NULL;
+                 CREATE TABLE tens (id serial PRIMARY KEY);
+                 ALTER SEQUENCE tens_id_seq INCREMENT 10;
+                 CREATE TABLE unused (id serial PRIMARY KEY); ALTER TABLE unused ALTER id DROP DEFAULT"
+            ),
+        )
+        .await;
+        let pulled = pull(&p);
+        assert_eq!(pulled.matches("@auto").count(), 3, "{pulled}");
+        for name in ["owned", "shared", "nullable_n_seq", "tens_id_seq"] {
+            assert!(
+                pulled.contains(&format!("nextval('{name}'")),
+                "{name}: {pulled}"
+            );
+        }
+        assert_eq!(pulled.matches("\nsequence ").count(), 4, "{pulled}");
+        assert!(pulled.contains("increment = 10"), "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        assert_eq!(pull(&fresh), pulled);
+        fresh.teardown().await;
+        // `@auto` is still any column its sequence fills.
+        let auto = pulled
+            .lines()
+            .map(|l| match l.find("@default(dbgenerated(\"nextval") {
+                Some(at) if l.contains("@id") => format!("{}@auto", &l[..at]),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let auto: Vec<&str> = auto
+            .split("\n}\n")
+            .filter(|b| !b.trim_start().starts_with("sequence "))
+            .collect();
+        let auto = &auto.join("\n}\n");
+        assert_eq!(auto.matches("@auto").count(), 5, "{auto}");
+        p.schema_file(auto);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A sequence is in use however the default writes its name.
+    #[tokio::test]
+    async fn a_sequence_in_use_is_kept() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(&p, "CREATE SEQUENCE codes").await;
+        for call in [
+            "nextval('CODES')",
+            "NEXTVAL('codes')",
+            "nextval( ' Codes ')",
+        ] {
+            p.schema_file(&format!(
+                "model T {{\n  id Int @id\n  n BigInt @default(dbgenerated(\"{call}\"))\n  @@map(\"t\")\n}}\n"
+            ));
+            let text = migrate_text(&p, &["--allow-destructive"]);
+            assert!(
+                text.contains("sequence \"codes\" is not declared"),
+                "{call}: {text}"
+            );
+        }
+        assert!(sequence_names(&p).await.contains(&"codes".to_string()));
+        p.teardown().await;
+    }
+
+    /// One that counts the other way starts again: its value is not one of
+    /// the new ones.
+    #[tokio::test]
+    async fn a_sequence_can_change_direction() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(&p, "sequence S {\n  increment = -1\n  @@map(\"s\")\n}\n");
+        assert_eq!(next_value(&p, "s").await, -1);
+        p.schema_file("sequence S {\n  type = SmallInt\n  increment = 2\n  @@map(\"s\")\n}\n");
+        let text = migrate_text(&p, &[]);
+        assert!(text.contains("starts again at 1"), "{text}");
+        assert_eq!(next_value(&p, "s").await, 1);
+        rollback(&p);
+        assert_eq!(next_value(&p, "s").await, -1);
+        p.schema_file("sequence S {\n  increment = -1\n  max = -5\n  @@map(\"s\")\n}\n");
+        let text = p.prax(&["migrate", "dev", "--name", "step", "--skip-seed"]);
+        let output = { text }.output().unwrap();
+        let text =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("fails if its current value"), "{text}");
+        p.teardown().await;
+    }
+
+    /// Search vectors a schema does not say in full stay SQL.
+    #[tokio::test]
+    async fn pulled_search_columns_are_the_same() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let term = |column: &str, empty: &str, weight: &str| {
+            format!("setweight(to_tsvector('english',coalesce({column},'{empty}')),'{weight}')")
+        };
+        let (a, b, c) = (term("a", "", "A"), term("b", "", "B"), term("c", "", "C"));
+        sql(
+            &p,
+            &format!(
+                "CREATE TABLE t (id int PRIMARY KEY, a text, b varchar(9), c text,
+                   twice tsvector GENERATED ALWAYS AS ({a} || {}) STORED,
+                   space tsvector GENERATED ALWAYS AS ({}) STORED,
+                   grouped tsvector GENERATED ALWAYS AS ({a} || ({b} || {c})) STORED,
+                   three tsvector GENERATED ALWAYS AS ({a} || {b} || {c}) STORED,
+                   one tsvector GENERATED ALWAYS AS ({b}) STORED)",
+                term("a", "", "B"),
+                term("a", " ", "A"),
+            ),
+        )
+        .await;
+        let pulled = pull(&p);
+        assert_eq!(pulled.matches("tsvector(language").count(), 2, "{pulled}");
+        p.schema_file(&pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        assert_eq!(generated_columns(&fresh).await, generated_columns(&p).await);
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// A generated column goes before what it reads, and comes after it.
+    #[tokio::test]
+    async fn generated_columns_change_with_what_they_read() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let model = |fields: &str| {
+            format!("model T {{\n  id Int @id\n  a String\n  {fields}\n  @@map(\"t\")\n}}\n")
+        };
+        let steps = [
+            "c Int",
+            // Added with a column it reads.
+            "c Int\n  full String @generated(\"a || zed\") @stored\n  zed String @default(\"z\")",
+            // Added as what it reads changes type.
+            "c BigInt\n  g BigInt @generated(\"c * 2\") @stored",
+            // Dropped with it.
+            "d Int?",
+        ];
+        for (i, fields) in steps.iter().enumerate() {
+            p.schema_file(&model(fields));
+            migrate_text(&p, &["--allow-destructive"]);
+            dev_no_op(&p);
+            // A dropped column's values are gone.
+            if i == 1 {
+                rollback(&p);
+                assert!(generated_columns(&p).await.is_empty());
+                migrate_text(&p, &["--allow-destructive"]);
+            }
+        }
+        p.teardown().await;
+    }
+
+    /// What a generated column that is kept reads keeps its type.
+    #[tokio::test]
+    async fn a_kept_generated_column_holds_back_what_it_reads() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let model =
+            |fields: &str| format!("model T {{\n  id Int @id\n  {fields}\n  @@map(\"t\")\n}}\n");
+        dev(&p, &model("c Int\n  g Int @generated(\"c * 2\") @stored"));
+        p.schema_file(&model("c BigInt"));
+        let dropped = p.prax(&["migrate", "dev", "--name", "a", "--skip-seed"]);
+        let output = { dropped }.output().unwrap();
+        let text =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("Change the type of column \"c\""), "{text}");
+        assert!(!text.contains("cannot alter type"), "{text}");
+        sql(&p, "CREATE VIEW v AS SELECT g FROM t").await;
+        p.schema_file(&model("c BigInt\n  g Int @generated(\"c * 2\") @stored"));
+        let kept = p.prax(&["migrate", "dev", "--name", "b", "--skip-seed"]);
+        let output = { kept }.output().unwrap();
+        let text =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("Change the type of column \"c\""), "{text}");
+        assert!(!text.contains("cannot alter type"), "{text}");
+        p.teardown().await;
+    }
+
+    /// A rebuilt column keeps its comment, its privileges and the policies
+    /// that read it.
+    #[tokio::test]
+    async fn a_rebuilt_column_keeps_what_is_on_it() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let model = |by: i32| {
+            format!(
+                "model T {{\n  id Int @id\n  c Int\n  g Int @generated(\"c * {by}\") @stored\n  \
+                 h Int @generated(\"c + {by}\") @stored\n  @@map(\"t\")\n}}\n"
+            )
+        };
+        dev(&p, &model(2));
+        sql(
+            &p,
+            "COMMENT ON COLUMN t.g IS 'it''s doubled'; GRANT SELECT (g), UPDATE (g) ON t TO PUBLIC;
+             CREATE POLICY \"both of them\" ON t AS RESTRICTIVE FOR UPDATE USING (g > 1) WITH CHECK (h > c);
+             CREATE POLICY other ON t FOR INSERT TO CURRENT_USER WITH CHECK (h > 0)",
+        )
+        .await;
+        let state = async || {
+            let query = "SELECT coalesce(col_description('t'::regclass, a.attnum), '') || \
+                coalesce(a.attacl::text, '') || (SELECT string_agg(p::text, ';' ORDER BY policyname) \
+                FROM pg_policies p WHERE tablename = 't' AND schemaname = current_schema()) \
+                FROM pg_attribute a WHERE attrelid = 't'::regclass AND attname = 'g'";
+            let client = p.client().await;
+            let path = format!("SET search_path TO \"{}\", public", p.schema);
+            client.batch_execute(&path).await.unwrap();
+            client
+                .query_one(query, &[])
+                .await
+                .unwrap()
+                .get::<_, String>(0)
+        };
+        let before = state().await;
+        assert!(
+            before.contains("doubled") && before.contains("both of them"),
+            "{before}"
+        );
+        dev(&p, &model(3));
+        dev_no_op(&p);
+        assert_eq!(state().await, before);
+        rollback(&p);
+        assert_eq!(state().await, before);
+        p.teardown().await;
+    }
+
+    /// Line endings are none of the formatter's business.
+    #[test]
+    fn format_keeps_line_endings_in_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema.prax");
+        let format = |text: &str| {
+            fs::write(&path, text).unwrap();
+            Command::cargo_bin("prax")
+                .unwrap()
+                .args(["format", "--schema", path.to_str().unwrap()])
+                .assert()
+                .success();
+            fs::read_to_string(&path).unwrap()
+        };
+        let formatted = format(
+            "// a\r\nmodel T {\r\n  id Int @id // key\r\n}\r\n@@sql(\"x\", \"\"\"a\r\nb\"\"\")\r\n",
+        );
+        assert!(formatted.contains("a\r\nb"), "{formatted:?}");
+        assert!(formatted.contains("@id // key\n"), "{formatted:?}");
+        assert_eq!(
+            format("// a\r/// T.\rmodel T {\r  id Int @id // key\r}\r"),
+            "// a\n/// T.\nmodel T {\n    id Int @id // key\n}\n"
+        );
+    }
+
     /// The next value of sequence `name`.
     async fn next_value(p: &Project, name: &str) -> i64 {
         let query = format!("SELECT nextval('\"{}\".\"{name}\"')", p.schema);

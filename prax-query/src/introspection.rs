@@ -515,6 +515,9 @@ pub struct SequenceInfo {
     /// The columns whose default uses it: (table, column).
     #[serde(default)]
     pub used_by: Vec<(String, String)>,
+    /// The column it is dropped with: (table, column).
+    #[serde(default)]
+    pub owned_by: Option<(String, String)>,
 }
 
 // ============================================================================

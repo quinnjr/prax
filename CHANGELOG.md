@@ -182,8 +182,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after on its line. It deleted every comment from the file.
 - **schema**: `///` lines are the documentation of the item right below them,
   as documented: they are in the generated code. They were ignored.
-- **cli**: `db pull` writes a serial column that is no key as `@auto`. It
-  wrote its `nextval(...)`, whose sequence a new database does not have.
+- **cli**: `db pull` writes a column as `@auto` when it is what `serial`
+  makes, key or not, and otherwise its `nextval(...)` and the sequence: one
+  that is shared, has other options or fills a nullable column. A new
+  database lacked the sequence, or had another.
+- **migrate**: `@auto` on a `@db.SmallInt` column is a `SMALLSERIAL`. It had
+  no sequence.
+- **migrate**: a generated column is added after the columns it reads and
+  their type changes, and dropped before them. PostgreSQL refused the others.
+- **typegen**: documentation with `*/` in it does not end its comment.
+- **schema**: a whole number that is too large is an error. It panicked.
 - **postgres**: a `String @db.TsVector` field is read, as PostgreSQL prints
   it. Reading a row with one failed.
 - **codegen/typegen**: create and update inputs leave out `@generated` and

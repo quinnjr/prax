@@ -584,7 +584,11 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
             if s.contains('.') {
                 Ok(AttributeValue::Float(s.parse().unwrap()))
             } else {
-                Ok(AttributeValue::Int(s.parse().unwrap()))
+                let (at, message) = (pair.as_span().start(), "is too large a number");
+                let source = pair.as_span().get_input();
+                s.parse()
+                    .map(AttributeValue::Int)
+                    .map_err(|_| SchemaError::syntax(source, at, s.len(), format!("{s} {message}")))
             }
         }
         Rule::boolean_literal => Ok(AttributeValue::Boolean(pair.as_str() == "true")),
@@ -2122,6 +2126,15 @@ mod tests {
     }
 
     // ==================== Documentation Parsing ====================
+
+    #[test]
+    fn a_number_too_large_is_an_error() {
+        let error = parse_schema("sequence S {\n  start = 99999999999999999999\n}\n").unwrap_err();
+        assert!(
+            error.to_string().contains("99999999999999999999"),
+            "{error}"
+        );
+    }
 
     /// Each schema the repository shows is one.
     #[test]

@@ -586,8 +586,8 @@ pub fn without_schema(sql: &str, schema: &str) -> String {
     out
 }
 
-/// Whether a condition that is not read may use one of `columns`.
-pub(crate) fn mentions(sql: &str, columns: &std::collections::HashSet<&str>) -> bool {
+/// Whether SQL that is not read may use one of `columns`.
+pub fn mentions(sql: &str, columns: &std::collections::HashSet<&str>) -> bool {
     let is_column = |piece: &Piece| matches!(piece, Piece::Name(n) if columns.contains(n.as_str()));
     pieces(sql).iter().any(|(piece, _)| is_column(piece))
 }

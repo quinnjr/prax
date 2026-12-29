@@ -379,6 +379,19 @@ fn generate_client_module(
 }
 
 /// Generate a model module
+/// Write what a schema says about an item as its documentation.
+fn write_documentation(
+    code: &mut String,
+    documentation: Option<&prax_schema::ast::Documentation>,
+    indent: &str,
+) {
+    for line in documentation.iter().flat_map(|d| d.text.lines()) {
+        let line = format!("{indent}/// {}", line.replace('\r', " "));
+        code.push_str(line.trim_end());
+        code.push('\n');
+    }
+}
+
 fn generate_model_module(
     model: &prax_schema::ast::Model,
     features: &[String],
@@ -405,12 +418,14 @@ fn generate_model_module(
     }
 
     // Model struct
+    write_documentation(&mut code, model.documentation.as_ref(), "");
     code.push_str("#[allow(dead_code)]\n");
     code.push_str(&format!("#[derive({})]\n", derives.join(", ")));
     code.push_str(&format!("pub struct {} {{\n", model.name()));
 
     for field in model.fields.values() {
         let field_name = to_field_ident(field.name());
+        write_documentation(&mut code, field.documentation.as_ref(), "    ");
 
         // Add serde rename if mapped
         if let Some(attr) = field.get_attribute("map")
@@ -686,6 +701,7 @@ fn generate_enum_module(enum_def: &prax_schema::ast::Enum) -> CliResult<String> 
         enum_def.name()
     ));
 
+    write_documentation(&mut code, enum_def.documentation.as_ref(), "");
     code.push_str("#[allow(dead_code)]\n");
     code.push_str(
         "#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]\n",
@@ -695,6 +711,7 @@ fn generate_enum_module(enum_def: &prax_schema::ast::Enum) -> CliResult<String> 
     for variant in &enum_def.variants {
         let raw_name = variant.name();
         let pascal_name = to_pascal_case(raw_name);
+        write_documentation(&mut code, variant.documentation.as_ref(), "    ");
 
         // Check for explicit @map attribute first
         if let Some(attr) = variant.attributes.iter().find(|a| a.is("map"))
@@ -830,12 +847,14 @@ fn generate_types_module(schema: &prax_schema::ast::Schema) -> CliResult<String>
 
     // Add any custom types from composite types
     for composite in schema.types.values() {
+        write_documentation(&mut code, composite.documentation.as_ref(), "");
         code.push_str("#[allow(dead_code)]\n");
         code.push_str("#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]\n");
         code.push_str(&format!("pub struct {} {{\n", composite.name()));
         for field in composite.fields.values() {
             let rust_type = field_type_to_rust(&field.field_type, field.modifier);
             let field_name = to_field_ident(field.name());
+            write_documentation(&mut code, field.documentation.as_ref(), "    ");
             code.push_str(&format!("    pub {}: {},\n", field_name, rust_type));
         }
         code.push_str("}\n\n");
@@ -1160,6 +1179,27 @@ fn to_pascal_case(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documentation_is_generated() {
+        let schema = prax_schema::parse_schema(
+            "/// A user.\n/// Of the app.\nmodel User {\n  /// Its id.\n  id Int @id\n}\n/// Roles.\nenum \
+             Role {\n  /// Boss.\n  ADMIN\n}\n/// Where.\ntype Place {\n  /// Town.\n  city String\n}\n",
+        )
+        .unwrap();
+        let model = generate_model_module(&schema.models["User"], &[], &HashMap::new()).unwrap();
+        assert!(
+            model.contains("/// A user.\n/// Of the app.\n#["),
+            "{model}"
+        );
+        assert!(model.contains("    /// Its id.\n    pub id"), "{model}");
+        let role = generate_enum_module(&schema.enums["Role"]).unwrap();
+        assert!(role.contains("/// Roles.\n#["), "{role}");
+        assert!(role.contains("    /// Boss.\n"), "{role}");
+        let types = generate_types_module(&schema).unwrap();
+        assert!(types.contains("/// Where.\n#["), "{types}");
+        assert!(types.contains("    /// Town.\n    pub city"), "{types}");
+    }
 
     #[test]
     fn test_to_snake_case() {

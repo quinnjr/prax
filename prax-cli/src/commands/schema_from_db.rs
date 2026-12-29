@@ -277,36 +277,6 @@ pub fn render_postgres_pull(
             }
         }
 
-        // One that is no key is too, when the sequence is its own.
-        for field in model.fields.values_mut() {
-            let column = field
-                .get_attribute("map")
-                .and_then(|a| a.first_arg())
-                .and_then(|v| v.as_string())
-                .unwrap_or_else(|| field.name());
-            let is_serial = |c: &&ColumnInfo| {
-                let own = format!("{table_name}_{column}_seq");
-                let default = c.default.as_deref().unwrap_or_default();
-                c.name == column
-                    && ["int4", "int8"].contains(&c.udt_name.as_deref().unwrap_or_default())
-                    && [
-                        format!("{own}'::regclass)"),
-                        format!("\"{own}\"'::regclass)"),
-                    ]
-                    .iter()
-                    .any(|end| {
-                        let rest = default.strip_suffix(end.as_str());
-                        rest.is_some_and(|r| r.starts_with("nextval('") && r.ends_with(['\'', '.']))
-                    })
-                    && !db.sequences.iter().any(|s| s.name == own)
-            };
-            let has_serial = table.is_some_and(|t| t.columns.iter().find(is_serial).is_some());
-            if has_serial && !field.has_attribute("auto") {
-                let auto = Attribute::simple(Ident::new("auto", span), span);
-                field.attributes.insert(0, auto);
-            }
-        }
-
         // A serial column is `@auto`: its sequence default is what `@auto`
         // makes, not a default of its own.
         for field in model.fields.values_mut() {
@@ -598,6 +568,7 @@ pub fn render_postgres_pull(
             continue;
         }
         let mut sequence = sequence.clone();
+        sequence.attributes.retain(|a| !a.is("kept"));
         let stored = sequence.database_name().to_string();
         let base = prax_query::introspection::pascal_case(&stored);
         let base = if base.is_empty() {
@@ -1399,6 +1370,7 @@ fn build_schema(
     let mut warnings: Vec<String> = unsupported.into_iter().map(|u| u.warning).collect();
     warnings.append(&mut result.warnings);
     result.warnings = warnings;
+    mark_serial_columns(&mut result.schema, db);
     for info in &db.sequences {
         let sequence = sequence_from_database(info, &result.schema);
         result.schema.add_sequence(sequence);
@@ -1406,9 +1378,67 @@ fn build_schema(
     Ok(result)
 }
 
-/// Sequence `info` as the schema declares one. One a column of `schema`
-/// takes its values from, as an `@auto` column does from its own, is marked:
-/// it is the column's, and never pulled or dropped.
+/// The field of column `column`, `(table, column)`, in `schema`.
+fn field_of_column<'a>(
+    schema: &'a prax_schema::ast::Schema,
+    (table, column): &(String, String),
+) -> Option<&'a prax_schema::ast::Field> {
+    let model = schema.models.values().find(|m| m.table_name() == table)?;
+    model.fields.values().find(|f| {
+        let map = f.get_attribute("map").and_then(|a| a.first_arg());
+        map.and_then(|v| v.as_string()).unwrap_or_else(|| f.name()) == column
+    })
+}
+
+/// Make `@auto` each column that is what `serial` makes, and no other that
+/// a sequence fills: a new database would have a different sequence.
+fn mark_serial_columns(schema: &mut prax_schema::ast::Schema, db: &DatabaseSchema) {
+    use prax_schema::ast::{Attribute, Ident, SequenceType, Span};
+
+    let is_serial = |info: &prax_query::introspection::SequenceInfo| {
+        // Its owner, or by its name the one `serial` made it for.
+        let of_column = matches!(info.used_by.as_slice(), [column] if {
+            let is_own = match &info.owned_by {
+                Some(owner) => owner == column,
+                None => info.name == format!("{}_{}_seq", column.0, column.1),
+            };
+            is_own && field_of_column(schema, column).is_some_and(|f| !f.is_optional())
+        });
+        let data_type = info.data_type.as_deref().and_then(SequenceType::from_name);
+        let highest = data_type.unwrap_or_default().range().1;
+        of_column
+            && (info.start, info.increment, info.cycle) == (1, 1, false)
+            && info.min_value.is_none_or(|min| min == 1)
+            && info.max_value.is_none_or(|max| max == highest)
+            && info.cache.is_none_or(|cache| cache == 1)
+    };
+    let (serial, other): (Vec<_>, Vec<_>) = db.sequences.iter().partition(|s| is_serial(s));
+    let columns = |sequences: Vec<&prax_query::introspection::SequenceInfo>| {
+        let used = sequences.into_iter().flat_map(|s| s.used_by.clone());
+        used.collect::<HashSet<(String, String)>>()
+    };
+    let (serial, other) = (columns(serial), columns(other));
+    let span = Span::new(0, 0);
+    for model in schema.models.values_mut() {
+        let table = model.table_name().to_string();
+        for field in model.fields.values_mut() {
+            let map = field.get_attribute("map").and_then(|a| a.first_arg());
+            let column = map.and_then(|v| v.as_string()).unwrap_or(field.name());
+            let key = (table.clone(), column.to_string());
+            if other.contains(&key) {
+                field.attributes.retain(|a| !a.is("auto"));
+            } else if serial.contains(&key) && !field.has_attribute("auto") {
+                let auto = Attribute::simple(Ident::new("auto", span), span);
+                field.attributes.insert(0, auto);
+            }
+        }
+    }
+}
+
+/// Sequence `info` as the schema declares one. One no default needs is
+/// marked `unmanaged`, never pulled or dropped, when it is an `@auto`
+/// column's, another column's or one's that the schema does not have. One a
+/// default needs is only `kept`, not dropped, in the same cases.
 fn sequence_from_database(
     info: &prax_query::introspection::SequenceInfo,
     schema: &prax_schema::ast::Schema,
@@ -1437,19 +1467,14 @@ fn sequence_from_database(
         .into_iter()
         .map(|(name, value)| (Ident::new(name, span), value))
         .collect();
-    let is_auto = |(table, column): &(String, String)| {
-        let model = schema.models.values().find(|m| m.table_name() == table);
-        model.is_some_and(|m| {
-            m.fields.values().any(|f| {
-                let map = f.get_attribute("map").and_then(|a| a.first_arg());
-                let name = map.and_then(|v| v.as_string()).unwrap_or_else(|| f.name());
-                name == column && f.has_attribute("auto")
-            })
-        })
+    let is_declared = |column: &&(String, String)| {
+        field_of_column(schema, column).is_some_and(|f| !f.has_attribute("auto"))
     };
-    if info.used_by.iter().any(is_auto) {
+    let declared = info.used_by.iter().filter(is_declared).count();
+    if info.owned_by.is_some() || declared < info.used_by.len() {
+        let name = if declared == 0 { "unmanaged" } else { "kept" };
         let marker = AttributeArg::positional(AttributeValue::Boolean(true), span);
-        let marker = Attribute::new(Ident::new("unmanaged", span), vec![marker], span);
+        let marker = Attribute::new(Ident::new(name, span), vec![marker], span);
         sequence.attributes.push(marker);
     }
     sequence

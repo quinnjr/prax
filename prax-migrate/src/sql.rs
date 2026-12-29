@@ -1052,8 +1052,8 @@ impl PostgresSqlGenerator {
             ));
         }
         for (from, to) in &diff.alter_sequences {
-            up.push(self.alter_sequence(to));
-            down.undo(self.alter_sequence(from));
+            up.push(self.alter_sequence(from, to));
+            down.undo(self.alter_sequence(to, from));
         }
 
         // Alter enums: a renamed label is renamed back; PostgreSQL cannot
@@ -2044,12 +2044,16 @@ END
     }
 
     /// Give a sequence everything it is to set. It goes on from its last
-    /// value.
-    fn alter_sequence(&self, sequence: &crate::diff::SequenceDiff) -> String {
+    /// value, or starts again when that cannot be one.
+    fn alter_sequence(
+        &self,
+        old: &crate::diff::SequenceDiff,
+        sequence: &crate::diff::SequenceDiff,
+    ) -> String {
         let options = &sequence.options;
         format!(
             "ALTER SEQUENCE {} AS {} INCREMENT BY {} MINVALUE {} MAXVALUE {} START WITH {} \
-             CACHE {} {};",
+             CACHE {} {}{};",
             quoted(&sequence.name),
             options.data_type.sql(),
             options.increment,
@@ -2057,7 +2061,12 @@ END
             options.max,
             options.start,
             options.cache,
-            if options.cycle { "CYCLE" } else { "NO CYCLE" }
+            if options.cycle { "CYCLE" } else { "NO CYCLE" },
+            if sequence.starts_again_after(old) {
+                " RESTART"
+            } else {
+                ""
+            }
         )
     }
 
@@ -2102,6 +2111,8 @@ END
                 parts.push("SERIAL".to_string());
             } else if sql_type == "BIGINT" {
                 parts.push("BIGSERIAL".to_string());
+            } else if sql_type == "SMALLINT" {
+                parts.push("SMALLSERIAL".to_string());
             } else {
                 parts.push(sql_type);
             }
@@ -2415,7 +2426,14 @@ END
             )));
         }
         // One recreated goes first, as a column it reads may change, and
-        // comes back last. An ordinary one's values are gone.
+        // comes back last, with what was on it. An ordinary one's values are
+        // gone.
+        let on_columns: Vec<(String, String)> = (alter.recreate_fields.iter().enumerate())
+            .map(|(i, field)| Self::keep_what_is_on_column(table, &field.new.column_name, i))
+            .collect();
+        for (take, put_back) in &on_columns {
+            stmts.push(Paired::reversible(take.clone(), put_back.clone()));
+        }
         for field in &alter.recreate_fields {
             let drop = drop_column(&field.old);
             stmts.push(match &field.old.generated {
@@ -2425,9 +2443,12 @@ END
         }
 
         // Add columns: undone by dropping them (which drops their inline
-        // UNIQUE constraint and default with them).
-        for field in &alter.add_fields {
-            stmts.push(Paired::reversible(
+        // UNIQUE constraint and default with them). A generated one waits for
+        // the columns it reads.
+        let (generated, plain): (Vec<_>, Vec<_>) =
+            alter.add_fields.iter().partition(|f| f.generated.is_some());
+        let add = |field: &crate::diff::FieldDiff| {
+            Paired::reversible(
                 format!(
                     "ALTER TABLE \"{}\" ADD COLUMN {};",
                     table,
@@ -2437,8 +2458,9 @@ END
                     "ALTER TABLE \"{}\" DROP COLUMN IF EXISTS \"{}\";",
                     table, field.column_name
                 ),
-            ));
-        }
+            )
+        };
+        stmts.extend(plain.into_iter().map(add));
 
         // Drop columns: their data is gone.
         for name in &alter.drop_fields {
@@ -2451,13 +2473,63 @@ END
         for field in &alter.alter_fields {
             stmts.extend(self.alter_column_steps(table, field));
         }
+        stmts.extend(generated.into_iter().map(add));
         for field in &alter.recreate_fields {
             stmts.push(Paired::reversible(
                 add_column(&field.new),
                 drop_column(&field.new),
             ));
         }
+        for (take, put_back) in on_columns {
+            stmts.push(Paired::reversible(put_back, take));
+        }
         stmts
+    }
+
+    /// Take what is lost with column `column` of `table` (its comment and
+    /// privileges) and drop the policies that read it, which PostgreSQL does
+    /// not do; and put it all back once the column is there again. The
+    /// statements wait in setting `prax.column_{slot}` of the session.
+    fn keep_what_is_on_column(table: &str, column: &str, slot: usize) -> (String, String) {
+        let literal = |text: &str| format!("'{}'", text.replace('\'', "''"));
+        let (rel, column) = (literal(&quoted(table)), literal(column));
+        let policies = "FROM pg_policy p WHERE EXISTS (SELECT 1 FROM pg_depend d \
+             WHERE d.classid = 'pg_policy'::regclass AND d.objid = p.oid \
+             AND d.refclassid = 'pg_class'::regclass AND d.refobjid = rel AND d.refobjsubid = col)";
+        let take = format!(
+            "DO $prax_column$ DECLARE rel regclass := {rel}::regclass; col int; policy record; \
+             BEGIN SELECT a.attnum INTO col FROM pg_attribute a \
+             WHERE a.attrelid = rel AND a.attname = {column}; \
+             PERFORM set_config('prax.column_{slot}', coalesce((SELECT string_agg(s, E'\\n') FROM (\
+             SELECT format('COMMENT ON COLUMN %s.%I IS %L;', rel, {column}, \
+             col_description(rel, col)) WHERE col_description(rel, col) IS NOT NULL \
+             UNION ALL SELECT format('GRANT %s (%I) ON %s TO %s%s;', g.privilege_type, a.attname, \
+             rel, CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE g.grantee::regrole::text END, \
+             CASE WHEN g.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END) \
+             FROM pg_attribute a, aclexplode(a.attacl) g WHERE a.attrelid = rel AND a.attnum = col \
+             UNION ALL SELECT format('CREATE POLICY %I ON %s AS %s FOR %s TO %s%s%s;', p.polname, \
+             p.polrelid::regclass, \
+             CASE WHEN p.polpermissive THEN 'PERMISSIVE' ELSE 'RESTRICTIVE' END, \
+             CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' \
+             WHEN 'd' THEN 'DELETE' ELSE 'ALL' END, \
+             (SELECT string_agg(CASE WHEN r = 0 THEN 'PUBLIC' ELSE r::regrole::text END, ', ') \
+             FROM unnest(p.polroles) r), \
+             ' USING (' || pg_get_expr(p.polqual, p.polrelid) || ')', \
+             ' WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')') \
+             || CASE WHEN obj_description(p.oid, 'pg_policy') IS NULL THEN '' ELSE \
+             format(E'\\nCOMMENT ON POLICY %I ON %s IS %L;', p.polname, p.polrelid::regclass, \
+             obj_description(p.oid, 'pg_policy')) END {policies}\
+             ) kept(s)), ''), false); \
+             FOR policy IN SELECT p.polname, p.polrelid::regclass AS on_table {policies} LOOP \
+             EXECUTE format('DROP POLICY %I ON %s', policy.polname, policy.on_table); END LOOP; \
+             END $prax_column$;"
+        );
+        let put_back = format!(
+            "DO $prax_column$ DECLARE kept text := current_setting('prax.column_{slot}', true); \
+             BEGIN IF kept <> '' THEN EXECUTE kept; END IF; \
+             PERFORM set_config('prax.column_{slot}', '', false); END $prax_column$;"
+        );
+        (take, put_back)
     }
 
     /// The fourth phase of `alter`: create the indexes it adds and the

@@ -187,7 +187,7 @@ fn resolve_ts_type(field: &Field, _schema: &Schema) -> String {
 fn write_jsdoc(out: &mut String, text: &str, indent: usize) {
     let pad = " ".repeat(indent);
     out.push_str(&format!("{pad}/**\n"));
-    for line in text.lines() {
+    for line in text.replace("*/", "*\\/").lines() {
         out.push_str(&format!("{pad} * {line}\n"));
     }
     out.push_str(&format!("{pad} */\n"));
@@ -197,6 +197,13 @@ fn write_jsdoc(out: &mut String, text: &str, indent: usize) {
 mod tests {
     use super::*;
     use prax_schema::parse_schema;
+
+    #[test]
+    fn documentation_cannot_end_its_comment() {
+        let schema = parse_schema("/// In src/*/x.\nmodel User {\n  id Int @id\n}\n").unwrap();
+        let output = InterfaceGenerator::generate(&schema);
+        assert!(output.contains(" * In src/*\\/x."), "{output}");
+    }
 
     #[test]
     fn a_generated_column_is_read_only() {

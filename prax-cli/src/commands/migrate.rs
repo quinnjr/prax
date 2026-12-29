@@ -2977,6 +2977,42 @@ fn strip_destructive(
             ));
         }
     }
+    // Nor can what a generated column reads change type while it is there:
+    // one dropped or rebuilt with it, and held back above.
+    for alter in &mut diff.alter_models {
+        let mut models = source.iter().flat_map(|s| s.models.values());
+        let Some(model) = models.find(|m| m.table_name() == alter.table_name) else {
+            continue;
+        };
+        let column_of = |field: &prax_schema::ast::Field| {
+            let map = field.get_attribute("map").and_then(|a| a.first_arg());
+            let map = map.and_then(|v| v.as_string());
+            map.unwrap_or_else(|| field.name()).to_string()
+        };
+        let kept: Vec<(String, String)> = (model.fields.values())
+            .filter_map(|f| Some((column_of(f), model.generated(f)?.expression)))
+            .filter(|(column, _)| {
+                !alter.drop_expressions.contains(column)
+                    && !(alter.recreate_fields.iter()).any(|f| f.old.column_name == *column)
+            })
+            .collect();
+        let table = alter.table_name.clone();
+        alter.alter_fields.retain(|field| {
+            let column = std::collections::HashSet::from([field.column_name.as_str()]);
+            let reader = kept
+                .iter()
+                .find(|(_, sql)| field.new_type.is_some() && prax_migrate::mentions(sql, &column));
+            let Some((reader, _)) = reader else {
+                return true;
+            };
+            notes.push(format!(
+                "Change the type of column \"{}\" of table \"{table}\" (generated column \
+                 \"{reader}\", which is kept, reads it)",
+                field.column_name
+            ));
+            false
+        });
+    }
     // An alter that now carries no changes would still be harmless (the
     // generator emits nothing for it), but drop the empties for a clean diff.
     diff.alter_models.retain(|a| !a.is_empty());
