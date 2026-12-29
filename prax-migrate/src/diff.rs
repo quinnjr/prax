@@ -1058,7 +1058,8 @@ pub struct ViewDiff {
     /// after it.
     pub indexes: Vec<IndexDiff>,
     /// The indexes the database has on a materialized view this recreates
-    /// that the schema does not declare: lost with the old view
+    /// that the schema does not declare, or cannot (it may have another of
+    /// that name in [`Self::indexes`]): lost with the old view
     /// (destructive).
     pub lost_indexes: Vec<String>,
     /// For an existing materialized view recreated only because a change
@@ -2862,8 +2863,8 @@ impl SchemaDiffer {
             if let Some(source_view) = source_views.get(view.view_name.as_str()) {
                 view.lost_indexes = view_indexes(source_view, self.source_schema(), &renamed)?
                     .into_iter()
+                    .filter(|i| i.unmanaged || !view.indexes.iter().any(|d| d.name == i.name))
                     .map(|i| i.name)
-                    .filter(|name| !view.indexes.iter().any(|i| i.name == *name))
                     .collect();
             }
         }
@@ -4479,6 +4480,8 @@ pub fn lost_index_order_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<Stri
                     "is created again without its sort order: the schema declares it without one",
                 )
             });
+        let dropped_columns: HashSet<&str> = alter.drop_fields.iter().map(String::as_str).collect();
+        let lost = |sql: &str| mentions(sql, &dropped_columns) || uses_enum(sql, &diff.drop_enums);
         let was_left_alone = |i: &IndexDiff| i.has_order() || i.has_expressions();
         let reordered = reordered.filter(|(i, _)| i.has_order());
         for (index, what) in dropped.filter(|(i, _)| was_left_alone(i)).chain(reordered) {
@@ -4486,7 +4489,7 @@ pub fn lost_index_order_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<Stri
                 "index \"{}\" on \"{}\" {what}",
                 index.name, index.table_name
             );
-            if let Some(declaration) = index_declaration(index, model, target) {
+            if let Some(declaration) = index_declaration(index, model, target, &lost) {
                 warning.push_str(&format!(
                     ". To keep it, declare `{declaration}` on model {}",
                     alter.name
@@ -4520,7 +4523,7 @@ pub fn view_index_declaration(index: &IndexDiff, target: &Schema) -> Option<Stri
         .views
         .values()
         .find(|v| v.view_name() == index.table_name)?;
-    let declaration = index_declaration(index, Some(&view_model(view)), target)?;
+    let declaration = index_declaration(index, Some(&view_model(view)), target, &|_| false)?;
     Some(format!("declare `{declaration}` on view {}", view.name()))
 }
 
@@ -4528,7 +4531,14 @@ pub fn view_index_declaration(index: &IndexDiff, target: &Schema) -> Option<Stri
 /// has one) declares it: `@@index([userId, createdAt(sort: Desc)], map:
 /// "...")`. Only the options such an index can have. `None` when `model` (of
 /// `schema`) has not all of its columns, or cannot declare a key.
-fn index_declaration(index: &IndexDiff, model: Option<&Model>, schema: &Schema) -> Option<String> {
+/// `lost` tells whether a condition that is not read uses something else
+/// the schema loses.
+fn index_declaration(
+    index: &IndexDiff,
+    model: Option<&Model>,
+    schema: &Schema,
+    lost: &dyn Fn(&str) -> bool,
+) -> Option<String> {
     use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Ident, IndexField, Span};
 
     let span = Span::new(0, 0);
@@ -4544,13 +4554,16 @@ fn index_declaration(index: &IndexDiff, model: Option<&Model>, schema: &Schema) 
         return None;
     }
     // Nor can its condition be declared with a value an enum has lost.
-    let loses_value = match index.condition.as_ref().and_then(|c| c.expr.as_ref()) {
-        Some(condition) => condition_declaration(condition, model?, schema).is_none(),
-        None => index
+    let declared = match index.condition.as_ref().and_then(|c| c.expr.as_ref()) {
+        Some(condition) => Some(condition_declaration(condition, model?, schema)?),
+        None => None,
+    };
+    // Declared as SQL, it is the database's.
+    let loses_value = !matches!(declared, Some(Ok(_)))
+        && index
             .predicate
             .as_deref()
-            .is_some_and(|sql| uses_lost_value(sql, schema)),
-    };
+            .is_some_and(|sql| uses_lost_value(sql, schema) || lost(sql));
     if loses_value {
         return None;
     }
@@ -4590,8 +4603,10 @@ fn index_declaration(index: &IndexDiff, model: Option<&Model>, schema: &Schema) 
             AttributeValue::FieldRefList(many.iter().map(|o| o.as_str().into()).collect()),
         )),
     }
-    if let Some(predicate) = &index.predicate {
-        args.push(named("where", AttributeValue::String(predicate.clone())));
+    match (declared, &index.predicate) {
+        (Some(Ok(condition)), _) => args.push(named("where", condition.into())),
+        (_, Some(sql)) => args.push(named("where", AttributeValue::String(sql.clone()))),
+        (_, None) => {}
     }
     if index.nulls_not_distinct {
         args.push(named("nulls", AttributeValue::Ident("NotDistinct".into())));
@@ -4695,6 +4710,19 @@ fn uses_lost_value(sql: &str, schema: &Schema) -> bool {
         None
     });
     lost.get()
+}
+
+/// Whether `sql`, a condition of the database that is not read, has a value
+/// of one of `enums`.
+fn uses_enum(sql: &str, enums: &[String]) -> bool {
+    let found = std::cell::Cell::new(false);
+    with_renamed_literals(sql, |name, _| {
+        if enums.iter().any(|e| e == name) {
+            found.set(true);
+        }
+        None
+    });
+    found.get()
 }
 
 /// Whether the predicates of two indexes, both read, mean the same.
@@ -11633,7 +11661,7 @@ mod tests {
         #[test]
         fn a_dropped_sort_order_is_warned_about_with_its_declaration() {
             for declared in [
-                "@@index([userId, at(sort: Desc)], where: \"id > 0\", map: \"docs_recent\")",
+                "@@index([userId, at(sort: Desc)], where: id > 0, map: \"docs_recent\")",
                 "@@unique([at(sort: Desc, nulls: Last)], ops: x_ops, nulls: NotDistinct, map: \
                  \"docs_recent\")",
                 "@@index([userId, at(nulls: First)], ops: [a_ops, b_ops], map: \"docs_recent\")",

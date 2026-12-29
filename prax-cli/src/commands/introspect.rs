@@ -1019,11 +1019,13 @@ pub mod postgres {
                 let is_exclusion: bool = idx_row.try_get(17).unwrap_or(false);
                 // PostgreSQL gives an expression the one collation of its
                 // columns that is not the default.
-                let collation = match &expression {
-                    Some(sql) => {
+                let read = expression.as_deref().and_then(expression_columns);
+                let collation = match (&expression, read) {
+                    // Not read, it is left alone for that.
+                    (Some(_), None) => None,
+                    (Some(_), Some(columns)) => {
                         let names: Vec<String> = idx_row.try_get(19).unwrap_or_default();
                         let collations: Vec<i64> = idx_row.try_get(20).unwrap_or_default();
-                        let columns = expression_columns(sql).unwrap_or_default();
                         let mut own: Vec<i64> = names
                             .iter()
                             .zip(collations)
@@ -1039,7 +1041,7 @@ pub mod postgres {
                         let used: i64 = idx_row.try_get(18).unwrap_or(0);
                         collation.filter(|_| used != expected)
                     }
-                    None => collation,
+                    (None, _) => collation,
                 };
 
                 let idx = idx_map

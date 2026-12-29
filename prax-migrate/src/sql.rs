@@ -1338,11 +1338,19 @@ impl PostgresSqlGenerator {
         }
         for view in &diff.alter_views {
             for index in &view.lost_indexes {
-                warnings.push(format!(
-                    "Recreating materialized view '{}' drops its index '{index}', which the \
-                     schema does not declare",
-                    view.view_name
-                ));
+                warnings.push(if view.indexes.iter().any(|i| i.name == *index) {
+                    format!(
+                        "Recreating materialized view '{}' replaces its index '{index}', which a \
+                         schema cannot declare, with the schema's of that name",
+                        view.view_name
+                    )
+                } else {
+                    format!(
+                        "Recreating materialized view '{}' drops its index '{index}', which the \
+                         schema does not declare",
+                        view.view_name
+                    )
+                });
             }
         }
 

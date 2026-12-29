@@ -34,6 +34,19 @@ impl Validator {
         Self { errors: vec![] }
     }
 
+    /// Whether `value` can be the `@default` of `field`, whose type is one
+    /// of `schema`'s.
+    #[must_use]
+    pub fn accepts_default(value: &AttributeValue, field: &Field, schema: &Schema) -> bool {
+        // Written, `NaN` is a name, and an infinity nothing.
+        let is_written =
+            |v: &AttributeValue| !matches!(v, AttributeValue::Float(f) if !f.is_finite());
+        let items_are_written = |v: &AttributeValue| !matches!(v, AttributeValue::Array(i) if !i.iter().all(is_written));
+        let mut validator = Self::new();
+        validator.validate_default_value(value, field, "", schema);
+        validator.errors.is_empty() && is_written(value) && items_are_written(value)
+    }
+
     /// Validate a schema and return the validated schema or errors.
     pub fn validate(&mut self, mut schema: Schema) -> SchemaResult<Schema> {
         self.errors.clear();

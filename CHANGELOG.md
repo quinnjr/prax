@@ -168,6 +168,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@@index([], ..., unmanaged: true)`, from which `migrate dev` made invalid SQL.
 - **migrate**: a materialized view with such an index can be changed and rolled
   back. The view is recreated without the index, and a warning says so.
+- **cli**: `db pull` writes a list's default as a list (`@default([])`, not
+  `"{}"`), and one that a schema has no value for (`NaN`, an infinity, `money`,
+  a list with a NULL) as `dbgenerated("...")`. `prax validate` refused them.
 - **migrate**: an index's `where:` can end in a `--` comment.
 - **migrate/cli**: a partial index of a materialized view is no longer dropped
   and created again by every `migrate dev` when PostgreSQL writes its `where:`

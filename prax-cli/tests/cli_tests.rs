@@ -11395,6 +11395,7 @@ model Task {
              CREATE INDEX i2 ON t (lower(b));
              CREATE INDEX i3 ON t (COALESCE(b, 'no code'));
              CREATE INDEX i4 ON t (lower(code));
+             CREATE INDEX u1 ON t (upper(code));
              CREATE INDEX n1 ON t (COALESCE(b, 'no code') COLLATE \"C\")",
         )
         .await;
@@ -11407,6 +11408,10 @@ model Task {
             );
         }
         assert!(pulled.contains("// index \"n1\""), "{pulled}");
+        assert!(
+            pulled.contains("// index \"u1\" has a key that is an expression"),
+            "{pulled}"
+        );
         dev(&p, &pulled);
         dev_no_op(&p);
         assert_eq!(index_list(&p).await, before);
@@ -11437,19 +11442,43 @@ model Task {
         let index = "@@index([lower(email)], where: mood = Bad, map: \"i\")
             @@index([lower(email)], where: \"mood = 'Bad' and id % 2 = 0\", map: \"j\")";
         dev(&p, &KEYED.replace("INDEXES", index));
-        p.schema_file(&KEYED.replace("INDEXES", "").replace("  Bad\n}", "}"));
-        let output = p
-            .prax(&["migrate", "diff", "--allow-destructive"])
-            .assert()
-            .success()
-            .get_output()
-            .clone();
-        let text = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert!(
-            text.contains("index \"i\" on \"users\" is dropped"),
-            "{text}"
-        );
-        assert!(!text.contains("To keep it"), "{text}");
+        let without = KEYED.replace("INDEXES", "");
+        let enum_def = "enum Mood {\n  Good\n  Bad\n}\n\n";
+        // The value, the column with its enum, and the enum alone.
+        for (schema, i) in [
+            (without.replace("  Bad\n}", "}"), ""),
+            (
+                without.replace(enum_def, "").replace("  mood Mood?\n", ""),
+                "",
+            ),
+            (
+                without
+                    .replace(enum_def, "")
+                    .replace("mood Mood?", "mood String?"),
+                // It is a text's condition now.
+                "where: mood = \"Bad\"",
+            ),
+        ] {
+            assert_ne!(schema, without);
+            p.schema_file(&schema);
+            let output = p
+                .prax(&["migrate", "diff", "--allow-destructive"])
+                .assert()
+                .success()
+                .get_output()
+                .clone();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            assert!(
+                text.contains("index \"j\" on \"users\" is dropped"),
+                "{text}"
+            );
+            assert_eq!(
+                text.matches("To keep it").count(),
+                usize::from(!i.is_empty()),
+                "{text}"
+            );
+            assert!(text.contains(i), "{text}");
+        }
         p.teardown().await;
     }
 
@@ -11785,6 +11814,19 @@ model Task {
         assert_eq!(index_names(&fresh, "mv").await, ["m1"]);
         fresh.prax(&["migrate", "rollback"]).assert().success();
         assert_eq!(index_names(&fresh, "mv").await, ["m1"]);
+        // One it loses to the schema's of the same name, too.
+        sql(&fresh, "CREATE INDEX m2 ON mv (span)").await;
+        let replaced = own.replace(", map: \"m1\"", ", map: \"m2\"");
+        assert_ne!(replaced, own);
+        fresh.schema_file(&replaced.replace("FROM t;", "FROM t WHERE id > 1;"));
+        let output = fresh
+            .prax(&["migrate", "diff", "--allow-destructive"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(text.contains("replaces its index 'm2'"), "{text}");
         fresh.teardown().await;
         p.teardown().await;
     }
@@ -11802,6 +11844,70 @@ model Task {
             .unwrap()
             .iter()
             .map(|r| r.get(0))
+            .collect()
+    }
+
+    /// Each default `db pull` reads is one its field can have.
+    #[tokio::test]
+    async fn pulled_defaults_validate() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            r#"CREATE TABLE t (id int PRIMARY KEY,
+                 a text[] DEFAULT '{}', b text[] DEFAULT '{x,"y z","q\"r","NULL"}',
+                 c int[] DEFAULT '{1,2}', d boolean[] DEFAULT '{t,f}',
+                 e numeric(6,2)[] DEFAULT '{1.50}', f text[] DEFAULT '{a,NULL}',
+                 g int[] DEFAULT '{{1,2},{3,4}}', h bit(3)[] DEFAULT '{101}',
+                 i text[] DEFAULT ARRAY['a', 'b'], j uuid[] DEFAULT '{}',
+                 k money DEFAULT '5', l float8 DEFAULT 'NaN', m float8 DEFAULT '-Infinity',
+                 n numeric DEFAULT 'NaN', o bit(3) DEFAULT 5::bit(3), q "char" DEFAULT 65::"char",
+                 r float8[] DEFAULT '{NaN,1.5}', s jsonb[] DEFAULT '{}', u date[] DEFAULT '{2020-01-01}',
+                 v varchar(5)[] DEFAULT '{}', w timestamptz DEFAULT '-infinity')"#,
+        )
+        .await;
+        let pulled = pull(&p);
+        p.schema_file(&pulled);
+        let validated = p.prax(&["validate"]).output().unwrap();
+        assert!(
+            validated.status.success(),
+            "{pulled}\n{}{}",
+            String::from_utf8_lossy(&validated.stdout),
+            String::from_utf8_lossy(&validated.stderr)
+        );
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "a String[]? @default([])",
+            r#"b String[]? @default(["x", "y z", "q\"r", "NULL"])"#,
+            "c Int[]? @default([1, 2])",
+            "d Boolean[]? @default([true, false])",
+        ] {
+            assert!(flat.contains(expected), "{expected}: {pulled}");
+        }
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        // A new database has the same ones.
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        assert_eq!(column_defaults(&fresh).await, column_defaults(&p).await);
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// The default of each column of table `t`.
+    async fn column_defaults(p: &Project) -> Vec<(String, Option<String>)> {
+        p.client()
+            .await
+            .query(
+                "SELECT column_name::text, column_default::text FROM information_schema.columns
+                 WHERE table_schema = $1 AND table_name = 't' ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
             .collect()
     }
 
@@ -12968,7 +13074,7 @@ model Task {
             ))
             .await
             .unwrap();
-        let line = "@@index([userId, at(sort: Desc)], where: \"(id > 0)\", map: \"doc_recent\")";
+        let line = "@@index([userId, at(sort: Desc)], where: id > 0, map: \"doc_recent\")";
         p.prax(&["migrate", "diff"]).assert().success().stdout(
             predicate::str::contains("DROP INDEX IF EXISTS \"doc_recent\"")
                 .and(predicate::str::contains("WARNING: index \"doc_recent\"")),

@@ -163,6 +163,7 @@ pub fn render_postgres_pull(
     name_index_keys(&mut schema, db);
     let undeclared = name_check_conditions(&mut schema, db);
     let enums: Vec<prax_schema::ast::Enum> = schema.enums.values().cloned().collect();
+    let known = schema.clone();
 
     let mut comments: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
@@ -288,6 +289,42 @@ pub fn render_postgres_pull(
                                         .is_some_and(|e| e.starts_with("nextval("))
                         ))
                 });
+            }
+        }
+
+        // A list's default is a list, and one that a schema cannot write as
+        // a value of the field's type is the database's expression.
+        for field in model.fields.values_mut() {
+            let column = field
+                .get_attribute("map")
+                .and_then(|a| a.first_arg())
+                .and_then(|v| v.as_string())
+                .unwrap_or_else(|| field.name());
+            let stored = table
+                .and_then(|t| t.columns.iter().find(|c| c.name == column))
+                .and_then(|c| c.default.clone());
+            let (Some(stored), Some(value)) = (
+                stored,
+                field
+                    .get_attribute("default")
+                    .and_then(|a| a.first_arg())
+                    .cloned(),
+            ) else {
+                continue;
+            };
+            let value = match (&value, &field.field_type) {
+                (AttributeValue::String(text), FieldType::Scalar(scalar)) if field.is_list() => {
+                    list_default(text, scalar).unwrap_or(value)
+                }
+                _ => value,
+            };
+            let value = if prax_schema::Validator::accepts_default(&value, field, &known) {
+                value
+            } else {
+                AttributeValue::Function("dbgenerated".into(), vec![AttributeValue::String(stored)])
+            };
+            if let Some(default) = field.attributes.iter_mut().find(|a| a.is("default")) {
+                default.args = vec![AttributeArg::positional(value, span)];
             }
         }
 
@@ -874,6 +911,42 @@ fn type_index_conditions(schema: &mut prax_schema::Schema) {
             }
         }
     }
+}
+
+/// Array literal `text`, the default of a list of `scalar`s, as a list of
+/// values. `None` unless they are the ones stored, digit for digit.
+fn list_default(
+    text: &str,
+    scalar: &prax_schema::ast::ScalarType,
+) -> Option<prax_schema::ast::AttributeValue> {
+    use prax_schema::ast::{AttributeValue, ScalarType};
+
+    // An element that is NULL, not the text.
+    let inner = text.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let is_null = |item: &str| item.trim().eq_ignore_ascii_case("null");
+    if inner.split(',').any(is_null) {
+        return None;
+    }
+    let same =
+        |value: AttributeValue, printed: String, item: &str| (printed == item).then_some(value);
+    let items = postgres_array_elements(text)?;
+    let items = items.iter().map(|item| match scalar {
+        ScalarType::Int | ScalarType::BigInt => {
+            let value: i64 = item.parse().ok()?;
+            same(AttributeValue::Int(value), value.to_string(), item)
+        }
+        ScalarType::Float | ScalarType::Decimal => {
+            let value: f64 = item.parse().ok()?;
+            same(AttributeValue::Float(value), value.to_string(), item)
+        }
+        ScalarType::Boolean => match item.as_str() {
+            "t" => Some(AttributeValue::Boolean(true)),
+            "f" => Some(AttributeValue::Boolean(false)),
+            _ => None,
+        },
+        _ => Some(AttributeValue::String(item.clone())),
+    });
+    Some(AttributeValue::Array(items.collect::<Option<_>>()?))
 }
 
 /// The elements of a PostgreSQL array literal (`{a,"b c"}`), unquoted;
