@@ -308,7 +308,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Every statement prax writes for such a table therefore has the prefix; a
   change made without prax needs it too, for prax does not report that the
   default is back. So has the one that creates the table or adds the column,
-  where the first such column of a table was given that default.
+  where the first such column of a table was given that default. The rows
+  already there then get `0000-00-00 00:00:00`, as on MySQL 8, where they got
+  the time of the migration: see the next entry.
+- **migrate**: on MySQL and MariaDB, a migration that adds a required
+  `DateTime` or `Date` without a default to an existing table has a warning.
+  The rows already there get `0000-00-00 00:00:00` in a `TIMESTAMP`, which is
+  no date and cannot be read as one, without an error; in a `DATETIME` or
+  `DATE` MariaDB does the same and MySQL refuses it. Give the column a
+  `@default(...)`, or add it optional, fill it, and make it required later. So
+  does one that makes an optional `TIMESTAMP` required: MariaDB gives the rows
+  where it is `NULL` the time of the migration.
 - **migrate**: on MySQL and MariaDB, replacing an index that a foreign key
   needs works together with a new type of one of its columns: `DROP INDEX`,
   `MODIFY COLUMN` and `ADD INDEX` are one `ALTER TABLE`.

@@ -1565,6 +1565,59 @@ mod mysql {
         assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     }
 
+    /// A required time without a default is added to a table with rows: what
+    /// the server does with them is said before.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_required_time_is_warned_about() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_zero").await;
+        let mut wrong = Vec::new();
+        for (before, after, text) in [
+            ("", "c DateTime @db.Timestamp(0)", "0000-00-00"),
+            ("", "c DateTime", "0000-00-00"),
+            ("", "c Date", "0000-00-00"),
+            (
+                "c DateTime? @db.Timestamp(0)",
+                "c DateTime @db.Timestamp(0)",
+                "NULL",
+            ),
+        ] {
+            let schema = |fields: &str| sized_schema("my_zero", &[fields, "z Int?"]);
+            table.run(&table.up_to(&schema(before)).await).await;
+            table.run("INSERT INTO my_zero (id) VALUES (1)").await;
+            let source = schema_from_database(&table.read().await, IntrospectionConfig::default());
+            let diff = SchemaDiffer::new(prax_schema::validate_schema(&schema(after)).unwrap())
+                .with_source(source.expect("map").schema)
+                .with_backend(prax_migrate::SqlBackend::MySql)
+                .diff()
+                .expect("diff");
+            let sql = prax_migrate::MySqlGenerator.generate(&diff);
+            let statement = sql.up.trim_end_matches(';');
+            let done = table.eng.raw_sql_execute(statement, &[]).await;
+            let value = match done {
+                Ok(_) => {
+                    let rows = table
+                        .eng
+                        .raw_sql_query("SELECT CAST(c AS CHAR) AS v FROM my_zero", &[])
+                        .await
+                        .expect("query");
+                    rows[0].json()["v"].to_string()
+                }
+                Err(e) => e.to_string(),
+            };
+            eprintln!("{after}: {value}");
+            if !sql.warnings.iter().any(|w| w.contains(text)) {
+                wrong.push(format!("{after}: {value}: {:?}", sql.warnings));
+            }
+            table.run("DROP TABLE my_zero").await;
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// The first required `TIMESTAMP` of a table without a default, in a new
     /// table or added to one, does not get one from MariaDB.
     #[tokio::test]

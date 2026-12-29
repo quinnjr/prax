@@ -1195,6 +1195,68 @@ mod tests {
         assert!(up(true, &key("uId, d"), &key("uId, id")).is_ok());
     }
 
+    /// Fails with every pair of `cases` that is not equal, each with its name.
+    fn assert_all_eq<T: PartialEq + std::fmt::Debug>(cases: Vec<(String, T, T)>) {
+        let wrong: Vec<String> = cases
+            .into_iter()
+            .filter(|(_, found, expected)| found != expected)
+            .map(|(case, found, expected)| format!("{case}\n  {found:?}\n  {expected:?}"))
+            .collect();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+
+    /// The rows there get a date that is none, or the server refuses.
+    #[test]
+    fn a_required_time_without_a_default_is_warned_about() {
+        let warnings = |source: &str, target: &str| {
+            let parse = |text: &str| prax_schema::parse_schema(text).unwrap();
+            let mut read = parse(source);
+            let sql_type = match source.contains("@db.Timestamp") {
+                true => "timestamp",
+                false => "datetime(3)",
+            };
+            record_column_type(&mut read, "T", "a", sql_type, Some(""));
+            let diff = SchemaDiffer::new(parse(target))
+                .with_backend(SqlBackend::MySql)
+                .with_source(read)
+                .diff()
+                .unwrap();
+            crate::MySqlGenerator.generate(&diff).warnings
+        };
+        let table = |field: &str| format!("model T {{\n  id Int @id\n  {field}\n}}\n");
+        let mut cases = Vec::new();
+        for (field, warned) in [
+            ("a DateTime @db.Timestamp(0)", true),
+            ("a DateTime @db.Timestamp", true),
+            ("a DateTime", true),
+            ("a Date", true),
+            ("a DateTime? @db.Timestamp(0)", false),
+            ("a DateTime @default(now()) @db.Timestamp(0)", false),
+            ("a Time", false),
+            ("a Int", false),
+        ] {
+            let found = warnings(&table(""), &table(field));
+            cases.push((
+                format!("{field}: {found:?}"),
+                found.len(),
+                usize::from(warned),
+            ));
+            assert!(found.iter().all(|w| w.contains("0000-00-00")), "{found:?}");
+            assert!(warnings("", &table(field)).is_empty(), "{field}");
+        }
+        // One that was optional: MariaDB fills in the time of the migration.
+        for (field, warned) in [("DateTime @db.Timestamp(0)", true), ("DateTime", false)] {
+            let optional = field.replacen("DateTime", "DateTime?", 1);
+            let found = warnings(
+                &table(&format!("a {optional}")),
+                &table(&format!("a {field}")),
+            );
+            let count = found.iter().filter(|w| w.contains("NULL")).count();
+            cases.push((format!("{field}: {found:?}"), count, usize::from(warned)));
+        }
+        assert_all_eq(cases);
+    }
+
     /// MySQL before 8.0.13 takes no expression as a default.
     #[test]
     fn an_expression_default_is_refused_on_old_mysql() {

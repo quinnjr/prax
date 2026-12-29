@@ -3339,6 +3339,52 @@ impl MySqlGenerator {
                 }
             }
 
+            // The rows there have no value for a required column added
+            // without a default. MySQL fills in a zero for most types, which
+            // for a date is none that can be read again.
+            let date_type = |sql_type: &str| {
+                let sql_type = mysql_column_type(sql_type).to_ascii_uppercase();
+                let base = sql_type.split(['(', ' ']).next().unwrap_or_default();
+                match base {
+                    "TIMESTAMP" | "DATETIME" => Some("0000-00-00 00:00:00"),
+                    "DATE" => Some("0000-00-00"),
+                    _ => None,
+                }
+            };
+            for field in &alter.add_fields {
+                if let Some(zero) = date_type(&field.sql_type)
+                    && !field.nullable
+                    && field.default.is_none()
+                    && field.generated.is_none()
+                {
+                    warnings.push(format!(
+                        "Adding required column '{}' to table '{}' without a default: the rows \
+                         already there may get '{zero}', which is no date, or the server refuses \
+                         the change, depending on its version and settings. Give it a \
+                         `@default(...)`, or add it optional, fill it, and make it required in a \
+                         later migration",
+                        field.column_name, alter.table_name
+                    ));
+                }
+            }
+            for field in &alter.alter_fields {
+                let sql_type = field.new_type.as_ref().or(field.old_type.as_ref());
+                if field.new_nullable == Some(false)
+                    && sql_type.is_some_and(|t| {
+                        mysql_column_type(t)
+                            .to_ascii_uppercase()
+                            .starts_with("TIMESTAMP")
+                    })
+                {
+                    warnings.push(format!(
+                        "Making column '{}' of table '{}' required: MariaDB gives the rows where \
+                         it is NULL the time of the migration, and MySQL refuses the change while \
+                         there are any. Fill them first",
+                        field.column_name, alter.table_name
+                    ));
+                }
+            }
+
             // An added foreign key makes MySQL create an index for it unless
             // one already supports it; see `alter_table_steps`.
             for fk in &alter.add_foreign_keys {
