@@ -140,7 +140,7 @@ objects (kind, schema, name, definition, relation, oid) AS (
                      'compression ' || nullif(to_jsonb(a) ->> 'attcompression', ''),
                      'statistics ' || nullif(attstattarget, -1),
                      'with (' || (SELECT string_agg(o, ', ' ORDER BY o) FROM unnest(attoptions) o
-                                -- Newer servers keep a version of their own there.
+                                -- The server may keep one of its own there.
                                 WHERE o LIKE 'n\_distinct%') || ')'),
            name, rel.oid
     FROM rel

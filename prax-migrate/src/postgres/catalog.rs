@@ -29,6 +29,7 @@ use prax_query::traits::{Model, QueryEngine};
 use crate::adopt::AdoptionConfig;
 use crate::error::{MigrateResult, MigrationError};
 use crate::file::MigrationFile;
+use crate::retry::is_retryable_sql_state;
 use crate::shadow::{ShadowConfig, ShadowDatabase};
 use crate::step::{LegacyObject, MigrationStep};
 
@@ -55,9 +56,13 @@ const SETTINGS: [(&str, &str); 7] = [
     ("extra_float_digits", "1"),
     ("quote_all_identifiers", "off"),
     // Less than `deadlock_timeout`: of a reader and a session changing the
-    // schema that wait for each other, the reader gives way.
+    // schema that wait for each other, the reader gives way (see `objects`).
     ("lock_timeout", "300ms"),
 ];
+
+/// First in a transaction that reads the catalog: with a snapshot of its own
+/// it would find what has been dropped since each time it asks.
+pub(super) const READ_COMMITTED: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
 
 /// Every object: `kind`, `schema`, `name`, `definition`, the `relation` it
 /// is part of (its own name for a table), and its `oid`.
@@ -143,8 +148,9 @@ async fn set(engine: &PgEngine, values: &[(&str, String)]) -> MigrateResult<()> 
 /// The objects of `schemas`, or of all.
 ///
 /// PostgreSQL writes definitions from the present state, and fails when an
-/// object the query found has been dropped since, or is being changed by a
-/// session that waits for this one: then it is asked again.
+/// object the query found has been dropped since, or is locked by a session
+/// that changes it: then it is asked again. Not while this transaction holds
+/// a lock that session may wait for: only the caller can let go of it.
 async fn objects(
     engine: &PgEngine,
     schemas: Option<&BTreeSet<&str>>,
@@ -174,12 +180,38 @@ async fn objects(
             error.sqlstate(),
             Some("40P01" | "55P03" | "XX000" | "42P01" | "42703" | "42704" | "42883" | "3F000")
         );
-        if !changing || retries_left == 0 {
+        if !changing {
             return Err(error);
         }
-        retries_left -= 1;
         run("ROLLBACK TO SAVEPOINT prax_catalog").await?;
+        let is_locked = is_retryable_sql_state(error.sqlstate());
+        if retries_left == 0 || (is_locked && holds_lock(engine).await?) {
+            return Err(if is_locked { locked(error) } else { error });
+        }
+        retries_left -= 1;
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Whether the transaction keeps every other session from a table.
+async fn holds_lock(engine: &PgEngine) -> MigrateResult<bool> {
+    let sql = "SELECT count(*)::text AS text FROM pg_catalog.pg_locks \
+               WHERE pid = pg_catalog.pg_backend_pid() AND locktype = 'relation' \
+               AND mode = 'AccessExclusiveLock' AND granted";
+    Ok(text(engine, sql, Vec::new()).await?.as_deref() != Some("0"))
+}
+
+/// `error`, of a lock not had in time, with what to do about it.
+fn locked(error: MigrationError) -> MigrationError {
+    match error {
+        MigrationError::Sql { message, sqlstate } => MigrationError::Sql {
+            message: format!(
+                "cannot read the database's catalog while another session is changing the \
+                 schema; run this again when it is done: {message}"
+            ),
+            sqlstate,
+        },
+        other => other,
     }
 }
 
@@ -252,7 +284,11 @@ impl Catalog {
         let (version, objects) = if engine.in_transaction() {
             read(engine, None).await?
         } else {
-            in_transaction(engine, |tx| async move { read(&tx, None).await }).await?
+            in_transaction(engine, |tx| async move {
+                tx.batch_execute(READ_COMMITTED).await?;
+                read(&tx, None).await
+            })
+            .await?
         };
         Ok(Self::new(version, objects))
     }
@@ -383,10 +419,11 @@ impl Catalog {
     }
 }
 
-/// `sql` with every cast of an array to its elements':
-/// `(ARRAY[a, b])::text[]` is `ARRAY[(a)::text, (b)::text]`. PostgreSQL makes
-/// the first of `column IN ('a', 'b')` and the second of the first, so a
-/// dump, once restored, is not what was dumped.
+/// `sql` with every cast of an array of constants to its elements':
+/// `(ARRAY['a'::x, 'b'::x])::text[]` is `ARRAY[('a'::x)::text, ('b'::x)::text]`.
+/// PostgreSQL makes the first of `column IN ('a', 'b')` and the second of the
+/// first, so a dump, once restored, is not what was dumped. Other elements
+/// may be arrays, whose cast is not that of their elements.
 fn cast_elements(sql: &str) -> String {
     const OPEN: &str = "(ARRAY[";
     let mut out = String::with_capacity(sql.len());
@@ -401,12 +438,12 @@ fn cast_elements(sql: &str) -> String {
             let of_type = body[end..].strip_prefix("])::")?;
             let name = &of_type[..of_type.find("[]")?];
             let is_name = |c: char| c.is_alphanumeric() || " _.\"(),".contains(c);
-            name.chars().all(is_name).then_some((end, name))
+            let elements = cast_elements(&body[..end]);
+            name.chars().all(is_name).then_some((elements, end, name))
         });
         match cast {
-            Some((end, name)) if !is_call => {
-                let elements = with_cast(&cast_elements(&body[..end]), name);
-                out.push_str(&format!("ARRAY[{elements}]"));
+            Some((elements, end, name)) if !is_call && are_constants(&elements) => {
+                out.push_str(&format!("ARRAY[{}]", with_cast(&elements, name)));
                 rest = &body[end + "])::".len() + name.len() + "[]".len()..];
             }
             _ => {
@@ -421,23 +458,58 @@ fn cast_elements(sql: &str) -> String {
 
 /// An array's `elements`, each cast to `name`; those of its arrays, for one.
 fn with_cast(elements: &str, name: &str) -> String {
+    let cast = |element| match elements_of(element) {
+        Some(inner) => format!("ARRAY[{}]", with_cast(inner, name)),
+        None => format!("({element})::{name}"),
+    };
+    let elements: Vec<_> = split(elements).into_iter().map(cast).collect();
+    elements.join(", ")
+}
+
+/// Whether each of `elements`, or of its arrays, is a constant and no array
+/// itself: `1`, `'x'::name`, or a cast of one.
+fn are_constants(elements: &str) -> bool {
+    fn is_constant(sql: &str) -> bool {
+        let is_cast = |c: char| c.is_alphanumeric() || " _.\"(),:".contains(c);
+        // `E'…'` has backslashes.
+        let string = sql.strip_prefix('E').unwrap_or(sql);
+        if string.starts_with('\'') {
+            let end = find_unquoted(string, |s| !s.starts_with('\''));
+            return end.is_none_or(|end| string[end..].chars().all(is_cast));
+        }
+        if let Some(inner) = sql.strip_prefix('(') {
+            let Some(end) = find_unbracketed(inner, |s| s.starts_with(')')) else {
+                return false;
+            };
+            return is_constant(&inner[..end]) && inner[end + 1..].chars().all(is_cast);
+        }
+        let (value, cast) = sql.split_at(sql.find("::").unwrap_or(sql.len()));
+        let is_number = value.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+            && value
+                .chars()
+                .all(|c| c.is_ascii_digit() || "-.e+".contains(c));
+        (is_number || ["NULL", "true", "false"].contains(&value)) && cast.chars().all(is_cast)
+    }
+    split(elements)
+        .into_iter()
+        .all(|element| elements_of(element).map_or_else(|| is_constant(element), are_constants))
+}
+
+/// The elements of `ARRAY[…]`.
+fn elements_of(array: &str) -> Option<&str> {
+    array.strip_prefix("ARRAY[")?.strip_suffix(']')
+}
+
+/// A list of `elements`, one by one.
+fn split(elements: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut rest = elements;
     while !rest.is_empty() {
         let end = find_unbracketed(rest, |s| s.starts_with(", ")).unwrap_or(rest.len());
-        let element = &rest[..end];
-        out.push(
-            match element
-                .strip_prefix("ARRAY[")
-                .and_then(|e| e.strip_suffix(']'))
-            {
-                Some(inner) => format!("ARRAY[{}]", with_cast(inner, name)),
-                None => format!("({element})::{name}"),
-            },
-        );
+        out.push(&rest[..end]);
         rest = rest[end..].strip_prefix(", ").unwrap_or_default();
     }
-    out.join(", ")
+    out
 }
 
 /// Where in `sql`, outside its strings and quoted names, `is_it` first holds
@@ -680,9 +752,13 @@ mod tests {
                  ('it''s ]'::character varying)::text])))",
             ),
             (
-                "(ARRAY[f(1, 2), (3 + 4)])::numeric(10,2)[] || (ARRAY[1])::\"My\".\"T\"[]",
-                "ARRAY[(f(1, 2))::numeric(10,2), ((3 + 4))::numeric(10,2)] || \
+                "(ARRAY[-1.5, NULL::x])::numeric(10,2)[] || (ARRAY[1])::\"My\".\"T\"[]",
+                "ARRAY[(-1.5)::numeric(10,2), (NULL::x)::numeric(10,2)] || \
                  ARRAY[(1)::\"My\".\"T\"]",
+            ),
+            (
+                "(ARRAY[E'a\\\\b'::x, ('c'::x)::y])::text[]",
+                "ARRAY[(E'a\\\\b'::x)::text, (('c'::x)::y)::text]",
             ),
             (
                 "(ARRAY[ARRAY[1, 2], ARRAY[3]])::bigint[]",
@@ -698,6 +774,12 @@ mod tests {
         }
         for kept in [
             "x = ANY (ARRAY[1, 2])",
+            // These may be arrays, whose cast to text is another thing.
+            "(ARRAY[a, b])::text[]",
+            "(ARRAY['x'::text, a])::text[]",
+            "(ARRAY['{x}'::text[]])::text[]",
+            "(ARRAY[f('x'::text)])::text[]",
+            "(ARRAY['x'::text || a])::text[]",
             "'(ARRAY[1])::text[]'::text",
             "(ARRAY[1])[1]",
             "(ARRAY[1, 2",

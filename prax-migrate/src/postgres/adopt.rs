@@ -26,6 +26,7 @@ use crate::event_store::MigrationEventStore;
 use crate::file::MigrationFile;
 use crate::retry::{LockRetryPolicy, is_retryable_sql_state};
 
+use super::catalog::READ_COMMITTED;
 use super::executor::in_transaction;
 use super::store::{PgMigrationStore, quote_ident};
 
@@ -281,6 +282,9 @@ async fn run_verifiers(
     verifiers: &[Arc<dyn AdoptionVerifier>],
 ) -> MigrateResult<Vec<String>> {
     in_transaction(store.engine(), |tx| async move {
+        tx.batch_execute(READ_COMMITTED)
+            .await
+            .map_err(MigrationError::from)?;
         verify_in(&tx, store, config, baseline, verifiers).await
     })
     .await
@@ -379,7 +383,7 @@ async fn adopt_once(
 ) -> MigrateResult<()> {
     let renamed = store.qualify(&config.rename_to);
     let lock = format!(
-        "{};\nLOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
+        "{READ_COMMITTED};\n{};\nLOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
         policy.lock_timeout_sql(),
         store.qualify(&config.legacy_table),
     );
