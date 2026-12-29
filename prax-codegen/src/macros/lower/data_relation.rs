@@ -785,43 +785,51 @@ fn target_has_foreign_key(
         return Some(false);
     }
     // What a foreign key refers to is unique.
-    let is_unique = |model: &Model, names: &[String]| {
-        let mut keys = model.unique_key_sets().into_iter();
-        keys.any(|k| k.fields == names)
-    };
-    match (is_unique(parent, &join.near), is_unique(target, &join.far)) {
-        (true, false) => return Some(true),
-        (false, _) => return Some(false),
-        (true, true) => {}
+    let mut keys = parent.unique_key_sets().into_iter();
+    if !keys.any(|k| k.fields == join.near) {
+        return Some(false);
     }
-    // Both are. A wrong guess writes over what identifies the target's row, so
-    // only what cannot be otherwise counts: a foreign key is not made up by the
-    // database, and a primary key may be one.
+    // This side can be what the other refers to. A wrong guess writes over
+    // what identifies the target's row, so the rest is not to guess: whether
+    // the target's column is unique does not tell, nor whether it may be null.
     let any = |model: &Model, names: &[String], is: fn(&Field) -> bool| {
         names.iter().any(|n| model.get_field(n).is_some_and(is))
     };
-    let is_generated = |f: &Field| {
-        let default = f.extract_attributes().default;
-        f.has_attribute("auto") || matches!(default, Some(AttributeValue::Function(..)))
-    };
-    let near = any(parent, &join.near, is_generated);
-    if near != any(target, &join.far, is_generated) {
-        return Some(near);
+    let near_is_generated = any(parent, &join.near, makes_up_ids);
+    let far_is_generated = any(target, &join.far, makes_up_ids);
+    if far_is_generated && !near_is_generated {
+        return Some(false);
+    }
+    // A row can do without the one that refers to it, and not without the one
+    // it refers to.
+    let back_is_required = back.is_some_and(|b| !b.is_optional());
+    if !field.is_optional() && !back_is_required {
+        return if near_is_generated { None } else { Some(false) };
+    }
+    if near_is_generated && !far_is_generated {
+        return Some(true);
     }
     if any(parent, &join.near, Field::is_optional) && !any(target, &join.far, Field::is_optional) {
         return Some(false);
     }
-    let near_is_primary = join.near == primary_key(parent);
-    let far_is_primary = join.far == primary_key(target);
+    let share_primary_key = join.near == primary_key(parent) && join.far == primary_key(target);
+    let this_can_do_without = field.is_optional() && back_is_required;
     match (stated_by, back) {
-        // By convention, the side with the key states it.
-        ((false, true), _) => Some(true),
         ((true, false), Some(_)) => Some(false),
-        _ if near_is_primary && far_is_primary => None,
-        // A row can do without the one that refers to it.
-        (_, Some(back)) if back.is_optional() != field.is_optional() => Some(field.is_optional()),
+        // By convention, the side with the key states it.
+        ((false, true), _) if this_can_do_without || !share_primary_key => Some(true),
+        _ if this_can_do_without && !share_primary_key => Some(true),
         _ => None,
     }
+}
+
+/// Whether the database or prax makes up the values of `field`, which a
+/// foreign key takes from another row. Any other default may do that.
+fn makes_up_ids(field: &Field) -> bool {
+    let default = field.extract_attributes().default;
+    let generators = ["autoincrement", "uuid", "cuid", "cuid2", "nanoid", "ulid"];
+    field.has_attribute("auto")
+        || matches!(default, Some(AttributeValue::Function(name, _)) if generators.contains(&name.as_str()))
 }
 
 /// The foreign key column on `target_model` that `relation_field`, of
@@ -1252,7 +1260,7 @@ model Sale {
             ("", "B?", "Int @unique", "A?", "either may be"),
             ("", "B", "Int @unique", "A", "either may be"),
             ("", "B?", "Int @id", "A", "either may be"),
-            ("", "B", "Int @id", "A?", "either may be"),
+            ("", "B", "Int @id", "A?", "set `id`"),
             ("@auto", "B?", "Int @id @auto", "A", "either may be"),
         ] {
             let schema = schema(id, b, key, a);
@@ -1326,7 +1334,7 @@ model Sale {
     /// writing that would change what the other row is.
     #[test]
     fn a_natural_key_is_not_taken_for_a_foreign_key() {
-        for email in ["String @unique", "String? @unique"] {
+        for email in ["String", "String?", "String @unique", "String? @unique"] {
             for user in ["User", "User?"] {
                 for back in [
                     "",
@@ -1344,6 +1352,69 @@ model Sale {
                 }
             }
         }
+    }
+
+    /// The default of a foreign key that both rows share does not make it the
+    /// key referred to.
+    #[test]
+    fn a_shared_key_with_a_default_is_still_a_foreign_key() {
+        for default in ["dbgenerated(\"current_tenant()\")", "uuid()", "now()"] {
+            for back in [
+                "",
+                "b B?",
+                "b B? @relation(fields: [id], references: [a_id])",
+            ] {
+                let schema = format!(
+                    "model A {{\n  a_id Int @id @default({default})\n  \
+                     t T @relation(fields: [a_id], references: [id])\n}}\n\n\
+                     model T {{\n  id Int @id\n  {back}\n}}\n"
+                )
+                .replace("B?", "A?");
+                assert!(key_of(&schema, "t").is_err(), "{schema}");
+            }
+        }
+    }
+
+    /// Of the two sides of a relation, at most one can be written through,
+    /// whatever their keys are like and whichever of them states the join.
+    #[test]
+    fn only_one_side_of_a_relation_is_written_through() {
+        let keys = [
+            "Int",
+            "Int?",
+            "Int @unique",
+            "Int? @unique",
+            "Int @id",
+            "Int @id @auto",
+            "Int @id @default(dbgenerated(\"f()\"))",
+        ];
+        let mut writable = 0;
+        for (a_key, b_key) in keys.iter().flat_map(|a| keys.iter().map(move |b| (a, b))) {
+            for (b, a) in ["B", "B?", "B[]"]
+                .iter()
+                .flat_map(|b| ["A", "A?", "A[]"].iter().map(move |a| (b, a)))
+            {
+                for (a_states, b_states) in [(true, true), (true, false), (false, true)] {
+                    let states = |yes: bool, own: &str, other: &str| match yes {
+                        true => format!("@relation(fields: [{own}], references: [{other}])"),
+                        false => String::new(),
+                    };
+                    let schema = format!(
+                        "model A {{\n  x {a_key}\n  b {b} {}\n}}\n\n\
+                         model B {{\n  y {b_key}\n  a {a} {}\n}}\n",
+                        states(a_states, "x", "y"),
+                        states(b_states, "y", "x"),
+                    );
+                    let parsed = parse_schema(&schema).unwrap();
+                    let [ma, mb] = ["A", "B"].map(|m| parsed.get_model(m).unwrap());
+                    let from_a = resolve_foreign_key(ma.get_field("b").unwrap(), ma, mb);
+                    let from_b = resolve_foreign_key(mb.get_field("a").unwrap(), mb, ma);
+                    assert!(from_a.is_err() || from_b.is_err(), "{schema}");
+                    writable += usize::from(from_a.is_ok() || from_b.is_ok());
+                }
+            }
+        }
+        assert!(writable > 0);
     }
 
     /// Two relations to one model, not told apart.
