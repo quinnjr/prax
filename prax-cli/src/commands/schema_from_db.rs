@@ -346,12 +346,23 @@ pub fn render_postgres_pull(
                 .unwrap_or_default()
                 .to_string();
             let index = table.and_then(|t| t.indexes.iter().find(|i| i.name == name));
+            let unsupported_column = |i: &IndexInfo| {
+                i.columns.iter().find_map(|c| {
+                    let field = field_of_column(model, &c.name)?;
+                    match &model.fields.get(field.as_str())?.field_type {
+                        FieldType::Unsupported(name) => Some(format!("a column of type `{name}`")),
+                        _ => None,
+                    }
+                })
+            };
             let reason = index
                 .and_then(|i| {
+                    let own = i.unsupported_reason().map(str::to_string);
                     let expression = i.has_expressions.then_some("a key that is an expression");
-                    i.unsupported_reason().or(expression)
+                    own.or_else(|| unsupported_column(i))
+                        .or_else(|| expression.map(str::to_string))
                 })
-                .unwrap_or("a definition");
+                .unwrap_or_else(|| "a definition".to_string());
             let referenced = index.is_some_and(|index| {
                 let mut key: Vec<&str> = index.columns.iter().map(|c| c.name.as_str()).collect();
                 key.sort_unstable();

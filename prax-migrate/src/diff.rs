@@ -6645,7 +6645,7 @@ fn diff_fields(
             warnings.push(format!(
                 "column \"{table}\".\"{}\" is {} in the database but the schema declares {}; \
                  prax cannot change a column of type `{}`, so it is left as is (declare it \
-                 with that native type, e.g. `@db.{}`, to silence this warning)",
+                 with that type, e.g. {}, to silence this warning)",
                 field_column_name(target),
                 column_type_display(&source_column),
                 column_type_display(&target_column),
@@ -6654,8 +6654,12 @@ fn diff_fields(
                     _ => "",
                 },
                 match &source_column {
-                    ColumnType::Unsupported(u) => pascal_type_name(u),
-                    ColumnType::Sql(s) => s.clone(),
+                    // Of another schema.
+                    ColumnType::Unsupported(u) if u.contains('.') => {
+                        format!("`Unsupported(\"{u}\")`")
+                    }
+                    ColumnType::Unsupported(u) => format!("`@db.{}`", pascal_type_name(u)),
+                    ColumnType::Sql(s) => format!("`@db.{s}`"),
                 },
             ));
             return None;

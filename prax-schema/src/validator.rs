@@ -458,7 +458,7 @@ impl Validator {
             // Boolean fields should have boolean defaults
             (FieldType::Scalar(ScalarType::Boolean), AttributeValue::Boolean(_)) => {}
 
-            // Date/time, UUID and bytes literals are written as strings
+            // Date/time, UUID, bytes and bit literals are written as strings
             // (`"2024-01-01T00:00:00Z"`, `"00000000-..."`, `""`).
             (
                 FieldType::Scalar(
@@ -466,7 +466,8 @@ impl Validator {
                     | ScalarType::Date
                     | ScalarType::Time
                     | ScalarType::Uuid
-                    | ScalarType::Bytes,
+                    | ScalarType::Bytes
+                    | ScalarType::Bit(_),
                 ),
                 AttributeValue::String(_),
             ) => {}
@@ -1267,6 +1268,7 @@ mod tests {
             ))
             .unwrap_or_else(|e| panic!("{default}: {e:?}"));
         }
+        validate_schema("model T {\n  id Int @id\n  b Bit? @default(\"101\")\n}\n").unwrap();
     }
 
     /// An index column's order: its field must exist, only a B-tree index
