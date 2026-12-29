@@ -520,6 +520,7 @@ sql = "up.sql"
         <ul class="list-disc pl-6 text-muted space-y-2">
           <li>Compared: tables, columns, constraints, indexes, sequences, types, views, functions, triggers, rules, policies, statistics, collations, text search configurations and dictionaries, extensions and comments, in each schema the baseline uses. Triggers and foreign keys that are switched off count as a difference.</li>
           <li>Not compared: data, the order of columns, owners, grants, extension versions and settings, and extensions only the database has; nor operators, operator classes, casts, base types, event triggers, publications, subscriptions, foreign servers, access methods and tablespaces. A <code>SELECT *</code> view does show the order of its table's columns.</li>
+          <li>A baseline made from <code>pg_dump</code> works, with one known exception: PostgreSQL writes a <code>varchar</code> compared with an <code>ARRAY</code> of array columns differently after a restore, and deploy refuses it. Write that constraint in the baseline as the database shows it.</li>
           <li>Deploy compares twice, the second time with the legacy table locked, just before it records the adoption. Let nothing else change the schema meanwhile: that lock does not stop it.</li>
           <li><code>legacy_objects</code> may be there or not. <code>verify_catalog = false</code> turns the comparison off.</li>
         </ul>

@@ -3433,7 +3433,10 @@ impl MySqlGenerator {
             for step in self.alter_table_steps(alter, explicit(&alter.table_name)) {
                 let step = guarded(&alter.table_name, step);
                 down.record(&step);
-                up.push(step.up);
+                // Some are of the down alone.
+                if !step.up.is_empty() {
+                    up.push(step.up);
+                }
             }
         }
 
@@ -3602,13 +3605,11 @@ impl MySqlGenerator {
     fn alter_table_steps(&self, alter: &ModelAlterDiff, explicit_timestamps: bool) -> Vec<Paired> {
         let table = &alter.table_name;
         let mut stmts = Vec::new();
-        let add_key = |key: &crate::diff::PrimaryKeyDiff| {
+        let add_key_clause = |key: &crate::diff::PrimaryKeyDiff| {
             let columns: Vec<String> = key.columns.iter().map(|c| format!("`{c}`")).collect();
-            format!(
-                "ALTER TABLE `{table}` ADD PRIMARY KEY ({});",
-                columns.join(", ")
-            )
+            format!("ADD PRIMARY KEY ({})", columns.join(", "))
         };
+        let add_key = |key| format!("ALTER TABLE `{table}` {};", add_key_clause(key));
         let drop_key = format!("ALTER TABLE `{table}` DROP PRIMARY KEY;");
         // A primary key that changes (MySQL's is always `PRIMARY`, so
         // never renamed): the old one dropped first, added back by the
@@ -3644,9 +3645,11 @@ impl MySqlGenerator {
         // its place, and drops the one it made for a foreign key by itself
         // once another does. Nor can an index stay while one of its columns
         // gets a type MySQL does not index (`TEXT`), or a value too long for
-        // it: those columns are changed in the statement too. Full-text
-        // indexes are not in it if they can be left out, for MySQL adds one
-        // in a statement.
+        // it: those columns are changed in the statement too. So is the
+        // primary key added, which can take the place of an index as well.
+        // Full-text indexes are not in it if they can be left out, for MySQL
+        // adds one in a statement: those that go are if another takes their
+        // name.
         let is_full_text =
             |index: &IndexDiff| index.index_type == Some(prax_schema::ast::IndexType::FullText);
         let covers = |index: &IndexDiff, field: &FieldAlterDiff| {
@@ -3655,12 +3658,26 @@ impl MySqlGenerator {
         let changes = || alter.change_indexes.iter().chain(&alter.rename_indexes);
         let is_retyped = |i: &IndexDiff| alter.alter_fields.iter().any(|field| covers(i, field));
         // What is replaced by a full-text index is so on its own, unless it
-        // is in the way of a new type.
-        let is_alone = |c: &crate::diff::IndexChange| is_full_text(&c.new) && !is_retyped(&c.old);
+        // is in the way of a new type, or another index has or gets one of the
+        // two names.
+        let is_alone = |c: &crate::diff::IndexChange| {
+            let mut others = changes().filter(|other| !std::ptr::eq(*other, c));
+            let mut added = alter.add_indexes.iter();
+            let mut gone = alter.drop_indexes.iter();
+            is_full_text(&c.new)
+                && !is_retyped(&c.old)
+                && !others.any(|o| o.new.name == c.old.name || o.old.name == c.new.name)
+                && !added.any(|i| i.name == c.old.name)
+                && !gone.any(|i| i.name == c.new.name)
+        };
+        let is_wanted = |name: &str| {
+            let mut news = alter.add_indexes.iter().chain(changes().map(|c| &c.new));
+            news.any(|i| i.name == name)
+        };
         let (dropped_alone, mut dropped): (Vec<_>, Vec<_>) = alter
             .drop_indexes
             .iter()
-            .partition(|i| is_full_text(i) && !is_retyped(i));
+            .partition(|i| is_full_text(i) && !is_retyped(i) && !is_wanted(&i.name));
         dropped.extend(changes().filter(|c| !is_alone(c)).map(|c| &c.old));
         let news = || {
             let changed = changes().filter(|c| !is_alone(c)).map(|c| &c.new);
@@ -3680,7 +3697,22 @@ impl MySqlGenerator {
             };
             stmts.extend(altered.into_iter().map(Paired::irreversible));
         }
-        let is_one = !altered_with.is_empty() || (!dropped.is_empty() && !added.is_empty());
+        // The new primary key, once its columns exist.
+        let new_key = key_change.and_then(|c| c.new.as_ref());
+        let (key_with, key_alone) = match new_key {
+            Some(key)
+                if dropped
+                    .iter()
+                    .any(|i| i.columns.first() == key.columns.first()) =>
+            {
+                (Some(key), None)
+            }
+            key => (None, key),
+        };
+        let is_one = !altered_with.is_empty()
+            || key_with.is_some()
+            || (!dropped.is_empty() && !added.is_empty())
+            || news().any(|new| dropped.iter().any(|old| old.name == new.name));
         let drops = |indexes: &[&IndexDiff]| -> Vec<String> {
             let clause = |index: &&IndexDiff| format!("DROP INDEX `{}`", index.name);
             indexes.iter().map(clause).collect()
@@ -3698,21 +3730,29 @@ impl MySqlGenerator {
             let up = drops(&dropped)
                 .into_iter()
                 .chain(modified)
+                .chain(key_with.map(add_key_clause))
                 .chain(adds(&added));
             let up = statement(up.collect());
-            stmts.push(
-                if altered_with.is_empty() && dropped.iter().filter(|i| is_full_text(i)).count() < 2
-                {
-                    let down = drops(&added).into_iter().chain(adds(&dropped));
-                    Paired::reversible(up, statement(down.collect()))
-                } else {
-                    Paired::irreversible(up)
-                },
-            );
+            if altered_with.is_empty() {
+                // The down adds one full-text index with the others, and
+                // each further one after them.
+                let (text, mut others): (Vec<&IndexDiff>, Vec<&IndexDiff>) =
+                    dropped.iter().partition(|i| is_full_text(i));
+                others.extend(text.first());
+                for index in text.iter().skip(1) {
+                    stmts.push(Paired::reversible(String::new(), self.create_index(index)));
+                }
+                let down = drops(&added)
+                    .into_iter()
+                    .chain(key_with.map(|_| "DROP PRIMARY KEY".to_string()))
+                    .chain(adds(&others));
+                stmts.push(Paired::reversible(up, statement(down.collect())));
+            } else {
+                stmts.push(Paired::irreversible(up));
+            }
         }
 
-        // The new primary key, once its columns exist.
-        if let Some(new) = key_change.and_then(|c| c.new.as_ref()) {
+        if let Some(new) = key_alone {
             stmts.push(Paired::reversible(add_key(new), drop_key));
         }
 
@@ -3810,9 +3850,9 @@ impl MySqlGenerator {
     }
 
     /// Drop the foreign keys `alter` drops, and the old form of those it
-    /// renames (MySQL cannot rename one). Added back by the down (`DROP
-    /// FOREIGN KEY` leaves the index behind, which the constraint then uses
-    /// again), unless one of its columns is dropped too.
+    /// renames (MySQL cannot rename one). Added back by the down, once the
+    /// index it had is back, unless one of its columns is dropped too. `DROP
+    /// FOREIGN KEY` leaves that index behind: the diff says what becomes of it.
     fn drop_foreign_key_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let table = &alter.table_name;
         let renamed = alter.rename_foreign_keys.iter().map(|rename| &rename.old);
@@ -3834,13 +3874,14 @@ impl MySqlGenerator {
     /// Add the new form of the foreign keys `alter` renames, and the ones
     /// it adds.
     ///
-    /// A renamed one is reversible: the index the old one used is kept and
-    /// supports the new one, so adding it creates none. An added one is
-    /// not: unless an index on the table already supports it, MySQL creates
-    /// one (named after the constraint), and `DROP FOREIGN KEY` leaves it
-    /// behind. Whether one did depends on indexes the diff does not see, and
-    /// MySQL has no `DROP INDEX IF EXISTS`, so no down can undo exactly what
-    /// this did.
+    /// A renamed one is reversible: if nothing else supports it, MySQL makes
+    /// an index for it, that of the old one having been dropped with it, and
+    /// drops that again by itself once the down brings back what the old one
+    /// used. An added one is not: unless an index on the table already
+    /// supports it, MySQL creates one (named after the constraint), and `DROP
+    /// FOREIGN KEY` leaves it behind. Whether one did depends on indexes the
+    /// diff does not see, and MySQL has no `DROP INDEX IF EXISTS`, so no down
+    /// can undo exactly what this did.
     fn add_foreign_key_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let table = &alter.table_name;
         let renamed = alter.rename_foreign_keys.iter().map(|rename| {
