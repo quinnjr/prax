@@ -147,6 +147,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: a partial index of a materialized view is no longer dropped
+  and created again by every `migrate dev` when PostgreSQL writes its `where:`
+  another way.
 - **migrate**: on SQLite, adding a required column without a default warns
   that it fails if the table has rows, and what to do instead. On an empty
   table it works, as on PostgreSQL.

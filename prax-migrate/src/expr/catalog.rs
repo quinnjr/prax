@@ -2,7 +2,7 @@
 
 use prax_schema::expr::{BinaryOp, SqlExpr};
 
-use super::casts::{UNKNOWN, is_literal};
+use super::casts::is_literal;
 
 /// How deep parentheses may nest, and how many operators may be chained:
 /// what is beyond is not read.
@@ -163,15 +163,15 @@ fn quoted(text: &str, quote: char) -> Option<(String, &str)> {
 
 /// What a value is cast to, as far as reading it goes, with the type's
 /// name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Cast {
     Text(&'static str),
     /// `bpchar`, for which spaces at the end are none.
     Char,
     Number(&'static str),
     Moment(&'static str),
-    /// A type of the database's own: an enum.
-    Named,
+    /// An enum, or a type not known here, by its quoted name.
+    Named(String),
 }
 
 struct Parser {
@@ -280,7 +280,17 @@ impl Parser {
                     return None;
                 }
                 self.eat("(")?;
-                let values = self.array()?;
+                // Unlike a list's, an array's values have a type of their own.
+                let values = self.array()?.into_iter().map(|value| {
+                    let own = match &value {
+                        SqlExpr::Text(_) => "text",
+                        SqlExpr::Int(value) if i32::try_from(*value).is_ok() => "integer",
+                        SqlExpr::Int(_) => "bigint",
+                        _ => return value,
+                    };
+                    SqlExpr::Cast(Box::new(value), own.to_string())
+                });
+                let values = values.collect();
                 self.eat(")")?;
                 return Some(SqlExpr::In {
                     expr: Box::new(left),
@@ -310,7 +320,7 @@ impl Parser {
             self.eat("]")?;
             values = values
                 .into_iter()
-                .map(|value| cast_value(value, cast))
+                .map(|value| cast_value(value, cast.clone()))
                 .collect::<Option<_>>()?;
         }
         Some(values)
@@ -418,33 +428,38 @@ impl Parser {
     fn cast(&mut self) -> Option<Cast> {
         let mut token = self.tokens.get(self.next)?.clone();
         self.next += 1;
-        let mut qualified = false;
+        let mut schema = None;
         while self.eat(".").is_some() {
-            qualified = true;
+            schema = Some(token);
             token = self.tokens.get(self.next)?.clone();
             self.next += 1;
         }
         let word = match token {
-            Token::Quoted(_) => return Some(Cast::Named),
+            Token::Quoted(name) => return Some(Cast::Named(quoted_name(&name))),
             Token::Word(word) => word,
             _ => return None,
         };
-        if qualified {
-            return Some(Cast::Named);
+        // PostgreSQL's own types are in `pg_catalog`, `citext` anywhere.
+        let own = |schema: &Token| matches!(schema, Token::Word(s) if s == "pg_catalog");
+        if word != "citext" && schema.is_some_and(|schema| !own(&schema)) {
+            return Some(Cast::Named(quoted_name(&word)));
         }
         let cast = match word.as_str() {
             "citext" => Cast::Text("citext"),
             "text" => Cast::Text("text"),
             "bpchar" => Cast::Char,
+            "varchar" => Cast::Text("character varying"),
             "character" => {
                 self.eat_words(&["varying"])?;
                 Cast::Text("character varying")
             }
-            "smallint" => Cast::Number("smallint"),
-            "integer" => Cast::Number("integer"),
-            "bigint" => Cast::Number("bigint"),
-            "numeric" => Cast::Number("numeric"),
-            "real" => Cast::Number("real"),
+            "smallint" | "int2" => Cast::Number("smallint"),
+            "integer" | "int" | "int4" => Cast::Number("integer"),
+            "bigint" | "int8" => Cast::Number("bigint"),
+            "numeric" | "decimal" => Cast::Number("numeric"),
+            "real" | "float4" => Cast::Number("real"),
+            "float8" => Cast::Number("double precision"),
+            "timestamptz" => Cast::Moment("timestamp with time zone"),
             "double" => {
                 self.eat_words(&["precision"])?;
                 Cast::Number("double precision")
@@ -456,10 +471,13 @@ impl Parser {
                 self.eat_words(&["without", "time", "zone"])?;
                 Cast::Moment("timestamp without time zone")
             }
-            "interval" | "date" | "time" | "uuid" | "json" | "jsonb" | "bytea" | "boolean"
-            | "bit" | "inet" | "cidr" | "money" | "oid" | "name" | "regclass" | "tsvector"
-            | "tsquery" | "xml" | "point" => return None,
-            _ => Cast::Named,
+            // `char` cuts a longer text.
+            "char" | "bool" | "timetz" | "varbit" | "interval" | "date" | "time" | "uuid"
+            | "json" | "jsonb" | "bytea" | "boolean" | "bit" | "inet" | "cidr" | "money"
+            | "oid" | "name" | "regclass" | "tsvector" | "tsquery" | "xml" | "point" => {
+                return None;
+            }
+            name => Cast::Named(quoted_name(name)),
         };
         // `character varying(20)` cuts a longer text.
         if matches!(self.tokens.get(self.next), Some(Token::Symbol("("))) {
@@ -469,15 +487,19 @@ impl Parser {
     }
 }
 
+fn quoted_name(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 /// `value` cast. `None` for a cast no condition of a schema has.
 fn cast_value(value: SqlExpr, cast: Cast) -> Option<SqlExpr> {
     let (value, name) = match (value, cast) {
         // `'-1'::integer`
         (SqlExpr::Text(text), Cast::Number(name)) => (SqlExpr::Int(text.parse().ok()?), name),
-        // An enum's value, or a text of a type not known here, which what
-        // it is compared with tells.
-        (value @ SqlExpr::Text(_), Cast::Named) => (value, UNKNOWN),
-        (SqlExpr::Bool(_), _) | (_, Cast::Named) => return None,
+        (value @ SqlExpr::Text(_), Cast::Named(name)) => {
+            return Some(SqlExpr::Cast(Box::new(value), name));
+        }
+        (SqlExpr::Bool(_), _) | (_, Cast::Named(_)) => return None,
         (SqlExpr::Text(_), Cast::Moment(_)) => return None,
         (SqlExpr::Int(_), Cast::Text(_) | Cast::Char | Cast::Moment(_)) => return None,
         (value, Cast::Text(name) | Cast::Number(name) | Cast::Moment(name)) => (value, name),
@@ -533,7 +555,7 @@ pub(crate) fn mentions(sql: &str, columns: &std::collections::HashSet<&str>) -> 
 }
 
 /// A stored condition that is not read, once `rename(type, value)` renames
-/// the values of enums (`'Bad'::"Mood"`).
+/// the values of enums (`'Bad'::"Mood"`, `'{Bad,Good}'::"Mood"[]`).
 pub(crate) fn with_renamed_literals(
     sql: &str,
     rename: impl Fn(&str, &str) -> Option<String>,
@@ -559,7 +581,14 @@ pub(crate) fn with_renamed_literals(
             name = Some(part);
             end = own.end;
         }
-        if let Some(new) = name.and_then(|name| rename(name, value)) {
+        let new = name.and_then(|name| {
+            if sql[end..].starts_with("[]") {
+                renamed_elements(value, |value| rename(name, value))
+            } else {
+                rename(name, value)
+            }
+        });
+        if let Some(new) = new {
             out.push_str(&sql[copied..range.start]);
             out.push_str(&format!("'{}'", new.replace('\'', "''")));
             copied = range.end;
@@ -567,4 +596,43 @@ pub(crate) fn with_renamed_literals(
     }
     out.push_str(&sql[copied..]);
     out
+}
+
+/// Array literal `text`, its elements renamed. `None` when none is, or it is
+/// not a list of plain elements.
+fn renamed_elements(text: &str, rename: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let mut rest = text.strip_prefix('{')?.strip_suffix('}')?;
+    let mut elements = Vec::new();
+    let mut any = false;
+    loop {
+        let mut element = String::new();
+        let mut chars = rest.char_indices();
+        let mut within = false;
+        let mut end = None;
+        while let Some((at, c)) = chars.next() {
+            match c {
+                '"' => within = !within,
+                '\\' => element.push(chars.next()?.1),
+                ',' if !within => {
+                    end = Some(at);
+                    break;
+                }
+                '{' | '}' if !within => return None,
+                c => element.push(c),
+            }
+        }
+        let is_null = element.eq_ignore_ascii_case("null") && !rest.starts_with('"');
+        let new = if is_null { None } else { rename(&element) };
+        any |= new.is_some();
+        elements.push(if is_null {
+            "NULL".to_string()
+        } else {
+            crate::diff::quote_array_element(&new.unwrap_or(element))
+        });
+        match end {
+            Some(at) => rest = &rest[at + 1..],
+            None => break,
+        }
+    }
+    any.then(|| format!("{{{}}}", elements.join(",")))
 }

@@ -11,7 +11,7 @@ use prax_schema::expr::SqlExpr;
 use crate::canonical::{CanonicalForms, CanonicalKind, CanonicalRequest, TableChange};
 use crate::checks::{
     CheckDiff, CheckRename, RenamedValues, Unread, columns_of, compared, declared_checks,
-    key_declaration, pair_checks, uses_column, with_renamed_values,
+    keep_unsayable_checks, key_declaration, pair_checks, uses_column, with_renamed_values,
 };
 use crate::dialect::SqlBackend;
 use crate::error::{MigrateResult, MigrationError};
@@ -5150,7 +5150,7 @@ fn postgres_array_literal(items: &[prax_schema::ast::AttributeValue]) -> Option<
 
 /// An array element as PostgreSQL prints it: double-quoted (with `"` and
 /// `\` escaped) when empty, `NULL`, or holding whitespace or `{}",\`.
-fn quote_array_element(text: &str) -> String {
+pub(crate) fn quote_array_element(text: &str) -> String {
     let needs_quotes = text.is_empty()
         || text.eq_ignore_ascii_case("null")
         || text
@@ -5926,16 +5926,25 @@ fn diff_models(
         check.condition =
             with_renamed_values(&check.condition, source, source_schema, &renamed_values);
     }
-    let unread = Unread {
+    let kept = keep_unsayable_checks(
+        &mut source_checks,
+        &retyped,
+        (target, target_schema),
+        warnings,
+    )?;
+    let mut unread = Unread {
         checks: source_checks.unmanaged.clone(),
         canonical: Some(canonical),
     };
+    unread
+        .checks
+        .extend(kept.into_iter().map(|name| (name, String::new())));
     let target_checks = declared_checks(target, target_schema, &unread)?;
     let (add_checks, drop_checks, rename_checks) = pair_checks(
         source_checks,
         target_checks,
         &retyped,
-        (target, target_schema),
+        target.table_name(),
         warnings,
     );
 
@@ -6258,6 +6267,35 @@ fn reparsed_default(target: &Field, pg: &str) -> Option<String> {
     field_default_sql(&field)
 }
 
+/// Each partial index predicate of `target` that differs, as written, from
+/// the one `source` (the database) has on an index of the same shape.
+fn predicate_requests(
+    table: &str,
+    source: &[IndexDiff],
+    target: Vec<IndexDiff>,
+) -> Vec<CanonicalRequest> {
+    let mut requests = Vec::new();
+    for index in target {
+        let Some(predicate) = index.predicate.clone() else {
+            continue;
+        };
+        let unchanged = source.iter().any(|s| {
+            s.unique == index.unique
+                && s.has_keys_of(&index)
+                && (s.predicate.as_ref() == Some(&predicate) || same_index_condition(s, &index))
+        });
+        if !unchanged {
+            requests.push(CanonicalRequest {
+                kind: CanonicalKind::Predicate {
+                    table: table.to_string(),
+                },
+                expression: predicate,
+            });
+        }
+    }
+    requests
+}
+
 /// Each condition the target checks on a table with a constraint that no
 /// schema can declare: it may be that one.
 fn check_requests(
@@ -6348,27 +6386,21 @@ pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<Canoni
                 expression: target_default,
             });
         }
-        // Each partial index predicate that differs, as written, from the
-        // database's index of the same shape.
         let source_indexes =
             extract_renamed_index_diffs(source_model, source, &renamed).unwrap_or_default();
-        for index in extract_index_diffs(target_model, target).unwrap_or_default() {
-            let Some(predicate) = index.predicate.clone() else {
-                continue;
-            };
-            let unchanged = source_indexes.iter().any(|s| {
-                s.unique == index.unique
-                    && s.has_keys_of(&index)
-                    && (s.predicate.as_ref() == Some(&predicate) || same_index_condition(s, &index))
-            });
-            if !unchanged {
-                requests.push(CanonicalRequest {
-                    kind: CanonicalKind::Predicate {
-                        table: table.to_string(),
-                    },
-                    expression: predicate,
-                });
-            }
+        let target_indexes = extract_index_diffs(target_model, target).unwrap_or_default();
+        requests.extend(predicate_requests(table, &source_indexes, target_indexes));
+    }
+    let mut views: Vec<&View> = target.views.values().collect();
+    views.sort_by_key(|v| v.view_name());
+    for view in &views {
+        let name = view.view_name();
+        let existing = source.views.values().find(|v| v.view_name() == name);
+        if let Some(existing) = existing.filter(|v| v.is_materialized() && view.is_materialized()) {
+            let source_indexes = view_indexes(existing, source, &renamed).unwrap_or_default();
+            let target_indexes =
+                view_indexes(view, target, &RenamedValues::new()).unwrap_or_default();
+            requests.extend(predicate_requests(name, &source_indexes, target_indexes));
         }
     }
     requests.extend(check_requests(source, target, &source_models));
@@ -6376,8 +6408,6 @@ pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<Canoni
     // compared on PostgreSQL's definitions even when its SQL is the
     // database's as written (a `SELECT *` expands to the columns its table
     // has now), and every one's columns with its declared fields.
-    let mut views: Vec<&View> = target.views.values().collect();
-    views.sort_by_key(|v| v.view_name());
     for view in views.into_iter().filter(|v| !v.declares_timescale()) {
         let Some(sql) = view.resolved_sql(target) else {
             continue;
