@@ -1574,19 +1574,19 @@ mod mysql {
             eprintln!("skipping: PRAX_E2E not set");
             return;
         }
-        let mut table = Table::new("my_ts1").await;
+        let mut table = Table::new("my_bare").await;
         if table.is_5_7().await {
             return;
         }
-        table.filter = "my_ts1*".to_string();
-        table.run("DROP TABLE IF EXISTS my_ts1_u").await;
+        table.filter = "my_bare*".to_string();
+        table.run("DROP TABLE IF EXISTS my_bare_u").await;
         let schema = |fields: &str| {
             format!(
-                "model U {{\n  id Int @id\n  t T[]\n  @@map(\"my_ts1_u\")\n}}\n\
-                 model T {{\n  id Int @id\n  uId Int\n  {fields}\n  @@map(\"my_ts1\")\n}}\n"
+                "model U {{\n  id Int @id\n  t T[]\n  @@map(\"my_bare_u\")\n}}\n\
+                 model T {{\n  id Int @id\n  uId Int\n  {fields}\n  @@map(\"my_bare\")\n}}\n"
             )
         };
-        let relation = "u U @relation(fields: [uId], references: [id], map: \"my_ts1_f\")";
+        let relation = "u U @relation(fields: [uId], references: [id], map: \"my_bare_f\")";
         let bare = "c DateTime @db.Timestamp(0)";
         let mut wrong = Vec::new();
         for steps in [
@@ -1621,7 +1621,7 @@ mod mysql {
                 wrong.push(format!("{default} {extra}: {ups:?}"));
             }
             assert_eq!(table.up_to(&steps[steps.len() - 1]).await, "");
-            table.run("DROP TABLE my_ts1;\nDROP TABLE my_ts1_u").await;
+            table.run("DROP TABLE my_bare;\nDROP TABLE my_bare_u").await;
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     }
