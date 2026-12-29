@@ -549,6 +549,8 @@ fn the_keys_of_an_index_can_be_named() {
         "@@unique(fields: [id, lower(email)])",
         "@@unique(map: \"u\", fields: [id, lower(email)])",
         "@@unique(map: \"u\", [id, lower(email)])",
+        "@@unique(map: \"u\", [id(sort: Desc), email])",
+        "@@unique(map: \"u\", fields: [id(sort: Desc), email])",
     ] {
         let model = keyed("email String", attribute).unwrap_or_else(|e| panic!("{attribute}: {e}"));
         assert_eq!(keys_of(&model).len(), 2, "{attribute}");

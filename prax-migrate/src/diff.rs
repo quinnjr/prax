@@ -4527,9 +4527,14 @@ fn index_declaration(index: &IndexDiff, model: Option<&Model>, schema: &Schema) 
         return None;
     }
     // Nor can its condition be declared with a value an enum has lost.
-    if let Some(condition) = index.condition.as_ref().and_then(|c| c.expr.as_ref())
-        && condition_declaration(condition, model?, schema).is_none()
-    {
+    let loses_value = match index.condition.as_ref().and_then(|c| c.expr.as_ref()) {
+        Some(condition) => condition_declaration(condition, model?, schema).is_none(),
+        None => index
+            .predicate
+            .as_deref()
+            .is_some_and(|sql| uses_lost_value(sql, schema)),
+    };
+    if loses_value {
         return None;
     }
     let field_of = |column: &String| {
@@ -4659,6 +4664,20 @@ fn unmanaged_index_column(model: &Model, index: &IndexDiff) -> Option<(String, S
             ColumnType::Sql(_) => None,
         }
     })
+}
+
+/// Whether `sql`, a condition of the database that is not read, has a value
+/// its enum does not have in `schema`.
+fn uses_lost_value(sql: &str, schema: &Schema) -> bool {
+    let lost = std::cell::Cell::new(false);
+    with_renamed_literals(sql, |name, value| {
+        let own = schema.enums.values().find(|e| e.database_name() == name);
+        if own.is_some_and(|e| e.variants.iter().all(|v| v.db_value() != value)) {
+            lost.set(true);
+        }
+        None
+    });
+    lost.get()
 }
 
 /// Whether the predicates of two indexes, both read, mean the same.
@@ -5851,6 +5870,8 @@ fn diff_models(
         .collect();
     target_indexes.retain(|i| match unmanaged_index_column(target, i) {
         None => true,
+        // Reported as the database's.
+        Some(_) if unmanaged.contains(&i.name) => false,
         Some((column, sql_type)) => {
             warnings.push(format!(
                 "index \"{}\" on \"{}\" covers column \"{column}\" of type `{sql_type}`, \

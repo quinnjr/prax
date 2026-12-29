@@ -3337,7 +3337,8 @@ model Native {
                 String::from_utf8_lossy(&out.stderr)
             );
             assert!(
-                text.contains("index \"doc_span_idx\"") && text.contains("cannot manage"),
+                text.matches("index \"doc_span_idx\"").count() == 1
+                    && text.contains("has a column of type `interval`"),
                 "{text}"
             );
             assert!(!text.contains("spans"), "{text}");
@@ -11433,7 +11434,8 @@ model Task {
     async fn no_advice_to_keep_an_index_on_a_removed_value() {
         let Some(url) = e2e_url() else { return };
         let p = Project::with_search_path(&url);
-        let index = "@@index([lower(email)], where: mood = Bad, map: \"i\")";
+        let index = "@@index([lower(email)], where: mood = Bad, map: \"i\")
+            @@index([lower(email)], where: \"mood = 'Bad' and id % 2 = 0\", map: \"j\")";
         dev(&p, &KEYED.replace("INDEXES", index));
         p.schema_file(&KEYED.replace("INDEXES", "").replace("  Bad\n}", "}"));
         let output = p
@@ -11695,7 +11697,8 @@ model Task {
             &p,
             "CREATE TABLE t (id int PRIMARY KEY, b text, span interval);
              CREATE INDEX i ON t (span);
-             CREATE INDEX j ON t (span, lower(b))",
+             CREATE INDEX j ON t (span, lower(b));
+             CREATE INDEX k ON t ((span IS NULL), lower(b))",
         )
         .await;
         p.prax(&[
@@ -11715,8 +11718,25 @@ model Task {
             "{pulled}"
         );
         assert_eq!(pulled.matches("// index \"j\"").count(), 1, "{pulled}");
+        assert_eq!(pulled.matches("// index \"k\"").count(), 1, "{pulled}");
         dev(&p, &pulled);
         dev_no_op(&p);
+        // Declared, it is reported once.
+        let declared = pulled.replace(
+            "    @@map(\"t\")",
+            "    @@index([span], map: \"i\")\n    @@map(\"t\")",
+        );
+        assert_ne!(declared, pulled, "{pulled}");
+        p.schema_file(&declared);
+        let output = p
+            .prax(&["migrate", "diff"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert_eq!(text.matches("index \"i\"").count(), 1, "{text}");
         p.teardown().await;
     }
 

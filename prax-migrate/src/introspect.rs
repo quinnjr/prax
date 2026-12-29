@@ -1370,8 +1370,16 @@ pub fn index_keys_value(
         if let Some(sql) = index.expressions.get(i).and_then(Option::as_ref) {
             // One that sorts otherwise has no words.
             let order = index.orders.get(i).copied().unwrap_or_default();
+            // Nor has an index on a column prax cannot manage.
+            let unsupported = |e: &prax_schema::expr::SchemaExpr| match e {
+                prax_schema::expr::SchemaExpr::Name(name) => model
+                    .fields
+                    .get(name)
+                    .is_some_and(|f| matches!(f.field_type, FieldType::Unsupported(_))),
+                _ => false,
+            };
             return crate::checks::declared_key(sql, model, schema)
-                .filter(|_| order.is_default())
+                .filter(|key| order.is_default() && !key.any(&unsupported))
                 .map(IndexKey::Expr);
         }
         let field = model

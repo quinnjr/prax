@@ -493,11 +493,14 @@ fn parse_attribute(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Attrib
             Rule::attribute_args | Rule::check_args | Rule::index_args
         ) {
             args = parse_attribute_args(item.clone())?;
-            // Only an index's column list, its first argument, has columns
-            // with options.
-            let columns = usize::from(matches!(name.as_str(), "index" | "unique"));
-            if args.iter().enumerate().any(|(n, arg)| match &arg.value {
-                AttributeValue::IndexFieldList(_) => n >= columns,
+            // Only an index's column list, not named or `fields:`, has
+            // columns with options.
+            let is_index = matches!(name.as_str(), "index" | "unique");
+            let is_list = |arg: &AttributeArg| {
+                is_index && arg.name.as_ref().is_none_or(|n| n.as_str() == "fields")
+            };
+            if args.iter().any(|arg| match &arg.value {
+                AttributeValue::IndexFieldList(_) => !is_list(arg),
                 value => nests_index_fields(value),
             }) {
                 return Err(error_at(
