@@ -1034,6 +1034,105 @@ mod mysql {
         assert!(lost.is_empty(), "{lost:#?}");
         table.run("DROP TABLE my_keep").await;
     }
+
+    /// An `INVISIBLE` column stays one, and an `AUTO_INCREMENT` one counts
+    /// on, through a change of nullability or default.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn invisible_and_auto_increment_columns_are_restated() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_restate").await;
+        if table.is_5_7().await {
+            eprintln!("MySQL 5.7 has no INVISIBLE columns");
+        } else {
+            table
+                .run(
+                    "CREATE TABLE my_restate (id INT PRIMARY KEY, \
+                     a INT NOT NULL DEFAULT 3 INVISIBLE COMMENT 'a')",
+                )
+                .await;
+            for field in [
+                "a Int? @default(3)",
+                "a Int @default(3)",
+                "a Int @default(4)",
+            ] {
+                assert!(!table.migrate(&[field]).await.is_empty(), "{field}");
+                assert_eq!(table.column("a", "extra").await, "INVISIBLE");
+                assert_eq!(table.column("a", "column_comment").await, "a");
+            }
+            table.run("DROP TABLE my_restate").await;
+        }
+
+        table
+            .run("CREATE TABLE my_restate (id INT PRIMARY KEY, n INT AUTO_INCREMENT UNIQUE)")
+            .await;
+        for field in [
+            "n Int? @auto @unique(map: \"n\")",
+            "n Int @auto @unique(map: \"n\")",
+        ] {
+            table.migrate(&[field]).await;
+            assert_eq!(table.column("n", "extra").await, "auto_increment");
+        }
+        table
+            .run("INSERT INTO my_restate (id) VALUES (1), (2)")
+            .await;
+        let rows = "SELECT CAST(MAX(n) AS CHAR) AS n FROM my_restate";
+        let rows = table.eng.raw_sql_query(rows, &[]).await.expect("max");
+        assert_eq!(rows[0].json()["n"], "2");
+        table.run("DROP TABLE my_restate").await;
+    }
+
+    /// What `@db.Text` is refused for, MySQL refuses.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_text_key_is_refused() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_tkey").await;
+        let rows = table.eng.raw_sql_query("SELECT VERSION() AS v", &[]).await;
+        let maria = rows.expect("version")[0].json()["v"]
+            .as_str()
+            .unwrap()
+            .contains("MariaDB");
+        for (fields, ddl) in [
+            (vec!["a String @unique @db.Text"], "UNIQUE (a)"),
+            (vec!["a String @db.Text", "@@index([a])"], "INDEX (a)"),
+            (
+                vec!["a String @db.Text", "@@index([id, a])"],
+                "INDEX (id, a)",
+            ),
+            (
+                vec!["a String @db.Text", "@@index([a], type: FullText)"],
+                "FULLTEXT (a)",
+            ),
+        ] {
+            let schema = prax_schema::validate_schema(&sized_schema("my_tkey", &fields)).unwrap();
+            let refused = SchemaDiffer::new(schema)
+                .with_backend(prax_migrate::SqlBackend::MySql)
+                .diff()
+                .is_err();
+            let ddl = format!("CREATE TABLE my_tkey (id INT PRIMARY KEY, a TEXT NOT NULL, {ddl})");
+            let result = table.eng.raw_sql_execute(&ddl, &[]).await;
+            println!("{ddl}: {result:?}");
+            if !maria {
+                assert_eq!(result.is_err(), refused, "{ddl}: {result:?}");
+            }
+            table.run("DROP TABLE IF EXISTS my_tkey").await;
+        }
+        for ddl in [
+            "CREATE TABLE my_tkey (a TEXT NOT NULL, PRIMARY KEY (a))",
+            "CREATE TABLE my_tkey (id VARCHAR(255) PRIMARY KEY, a TEXT NOT NULL, \
+             FOREIGN KEY (a) REFERENCES my_tkey (id))",
+        ] {
+            let result = table.eng.raw_sql_execute(ddl, &[]).await;
+            assert!(result.is_err(), "{ddl}");
+        }
+    }
 }
 
 // ============================================================================
@@ -1442,6 +1541,30 @@ mod sqlite {
                     run(&added.down).await.expect("down");
                 }
             }
+        }
+    }
+
+    /// An enum field is the text column it created, and a text column may
+    /// become one.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn an_enum_is_text() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("enum.db").display());
+        let pool = SqlitePool::builder().url(&url).build().await.expect("open");
+        let eng = SqliteRawEngine::new(pool);
+        let created = migration(&url, "sq_enum", &["a Status @default(Open)", "b String"]).await;
+        eng.raw_sql_execute(&created.up, &[]).await.expect("create");
+        for fields in [
+            ["a Status @default(Open)", "b String"],
+            ["a String @default(\"Open\")", "b Status"],
+        ] {
+            let same = migration(&url, "sq_enum", &fields).await;
+            assert_eq!((same.up.as_str(), same.warnings), ("", Vec::new()));
         }
     }
 }
@@ -2157,5 +2280,24 @@ mod mssql {
         let c = "SELECT CAST(c AS NVARCHAR(9)) FROM ms_keep";
         assert_eq!(table.value(c).await, "5");
         table.run("DROP TABLE ms_keep").await;
+    }
+
+    /// An enum field is the text column it created, and a text column may
+    /// become one.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn an_enum_is_text() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_enum").await;
+        table.migrate(&["a Status", "b String", "c Int?"]).await;
+        assert_eq!(table.migrate(&["a String", "b Status", "c Int?"]).await, "");
+        table.migrate(&["a Status", "b Status", "c Status?"]).await;
+        table
+            .run("INSERT INTO ms_enum VALUES (1, 'Open', 'Open', 'Closed')")
+            .await;
+        table.run("DROP TABLE ms_enum").await;
     }
 }
