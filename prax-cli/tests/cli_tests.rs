@@ -11279,6 +11279,118 @@ model Task {
         p.teardown().await;
     }
 
+    /// An index of a materialized view that a schema cannot declare is left
+    /// alone and mentioned, as a table's is; a changed view loses it.
+    #[tokio::test]
+    async fn a_views_undeclarable_indexes_are_mentioned() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TABLE t (id int PRIMARY KEY, a int);
+             CREATE MATERIALIZED VIEW mv AS
+                 SELECT id, a, make_interval(days => a) AS span FROM t;
+             CREATE INDEX m1 ON mv (a);
+             CREATE INDEX m2 ON mv (span);
+             CREATE INDEX m3 ON mv (id) INCLUDE (a)",
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--include-materialized-views",
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(!pulled.contains("unmanaged"), "{pulled}");
+        assert!(pulled.contains("map: \"m1\""), "{pulled}");
+        assert!(
+            pulled.contains("// index \"m2\" has a column of type `interval`"),
+            "{pulled}"
+        );
+        assert!(pulled.contains("// index \"m3\" has"), "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+
+        // It builds a new database, without them.
+        let fresh = Project::with_search_path(&url);
+        let own = pulled.replace(&format!("{}.", p.schema), "");
+        dev(&fresh, &own);
+        dev_no_op(&fresh);
+        assert_eq!(index_names(&fresh, "mv").await, ["m1"]);
+
+        // Declared under the name of one, it is not created again.
+        let declared = pulled.replace(", map: \"m1\"", ", map: \"m2\"");
+        assert_ne!(declared, pulled);
+        p.schema_file(&declared);
+        let output = p
+            .prax(&["migrate", "diff", "--allow-destructive"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(!text.contains("CREATE INDEX \"m2\""), "{text}");
+        assert!(
+            text.contains("index \"m2\" on \"mv\" is declared"),
+            "{text}"
+        );
+
+        // Its SQL changed, the view is made again, and says what it loses.
+        sql(
+            &fresh,
+            "CREATE INDEX m2 ON mv (span); CREATE INDEX m3 ON mv (id) INCLUDE (a)",
+        )
+        .await;
+        dev_no_op(&fresh);
+        let changed = own.replace("FROM t;", "FROM t WHERE id > 0;");
+        assert_ne!(changed, own);
+        fresh.schema_file(&changed);
+        let output = fresh
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "v2",
+                "--skip-seed",
+                "--allow-destructive",
+            ])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("drops its index 'm2'"), "{text}");
+        assert!(text.contains("drops its index 'm3'"), "{text}");
+        assert_eq!(index_names(&fresh, "mv").await, ["m1"]);
+        fresh.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(index_names(&fresh, "mv").await, ["m1"]);
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// The names of a table's or materialized view's indexes.
+    async fn index_names(p: &Project, relation: &str) -> Vec<String> {
+        p.client()
+            .await
+            .query(
+                "SELECT indexname::text FROM pg_indexes
+                 WHERE schemaname = $1 AND tablename = $2 ORDER BY 1",
+                &[&p.schema, &relation],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    }
+
     /// `db pull` says which indexes it leaves out with their column.
     #[tokio::test]
     async fn an_index_on_an_unsupported_column_is_mentioned() {
@@ -11286,7 +11398,10 @@ model Task {
         let p = Project::with_search_path(&url);
         sql(
             &p,
-            "CREATE TABLE t (id int PRIMARY KEY, span interval); CREATE INDEX i ON t (span)",
+            "CREATE TABLE t (id int PRIMARY KEY, span interval DEFAULT '1 day',
+                 spans interval[] DEFAULT '{}', n int4range DEFAULT int4range(1, 2),
+                 m money DEFAULT 1.5, bits bit(3) DEFAULT B'101');
+             CREATE INDEX i ON t (span)",
         )
         .await;
         p.prax(&[

@@ -508,7 +508,13 @@ impl Validator {
             }
 
             // The database's own, which migrations leave as it is.
-            (FieldType::Unsupported(_), _) => {}
+            (
+                FieldType::Unsupported(_),
+                AttributeValue::String(_)
+                | AttributeValue::Int(_)
+                | AttributeValue::Float(_)
+                | AttributeValue::Boolean(_),
+            ) => {}
 
             // Type mismatch
             _ => {
@@ -1225,7 +1231,7 @@ mod tests {
 
     /// `db pull` writes the default of a column with a type prax cannot map.
     #[test]
-    fn an_unsupported_column_has_any_default() {
+    fn an_unsupported_column_has_any_value_as_default() {
         for default in ["\"1 day\"", "5", "true"] {
             validate_schema(&format!(
                 "model T {{\n  id Int @id\n  a Unsupported(\"interval\")? @default({default})\n}}\n"
@@ -1233,6 +1239,14 @@ mod tests {
             .unwrap_or_else(|e| panic!("{default}: {e:?}"));
         }
         validate_schema("model T {\n  id Int @id\n  b Bit? @default(\"101\")\n}\n").unwrap();
+        // But one that is a value.
+        for default in ["foo", "[1]", "[foo]"] {
+            for ty in ["Unsupported(\"interval\")", "Bit"] {
+                let schema =
+                    format!("model T {{\n  id Int @id\n  a {ty}? @default({default})\n}}\n");
+                assert!(validate_schema(&schema).is_err(), "{ty}: {default}");
+            }
+        }
     }
 
     /// An index column's order: its field must exist, only a B-tree index

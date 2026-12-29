@@ -139,6 +139,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default validates.
 - **cli**: `db pull` says in a comment that it leaves out an index on a column
   of a type prax cannot map. It said nothing.
+- **cli**: `db pull --include-materialized-views` writes a view's index that a
+  schema cannot declare (with `INCLUDE`, say) as a comment. It wrote
+  `@@index([], ..., unmanaged: true)`, from which `migrate dev` made invalid SQL.
+- **migrate**: a materialized view with such an index can be changed and rolled
+  back. The view is recreated without the index, and a warning says so.
 - **migrate**: an index's `where:` can end in a `--` comment.
 - **migrate/cli**: a partial index of a materialized view is no longer dropped
   and created again by every `migrate dev` when PostgreSQL writes its `where:`

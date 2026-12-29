@@ -232,6 +232,8 @@ sql = "up.sql"
           <code>[migrate].schema</code> (<code>public</code> by default) and writes unqualified DDL,
           so point the connection's <code>search_path</code> at that schema too (for example
           <code>?options=-csearch_path%3Dapp</code> in the URL) when it is not <code>public</code>.
+          An enum of the same name in a schema earlier on the path hides yours: rolling back a
+          migration that changes an index condition on it then fails, changing nothing.
           The event log and the table <code>[migrate.adopt]</code> renames a legacy tracking table
           to (<code>rename_to</code>, default <code>_prax_migrations_legacy</code>) are never part
           of the comparison, so <code>dev</code> never proposes to drop them.
