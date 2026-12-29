@@ -44,6 +44,10 @@ pub trait Model: Sized + Send + Sync {
         &'static str,
         Option<&'static str>,
     )] = &[];
+
+    /// Columns every update increments when it changes one they watch
+    /// (`@increment_on_change([...])`).
+    const CHANGE_COUNTERS: &'static [crate::change_counter::ChangeCounter] = &[];
 }
 
 /// Runtime access to a model's primary key and column values.

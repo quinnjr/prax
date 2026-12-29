@@ -95,6 +95,12 @@ pub trait SqlDialect: Send + Sync + sealed::Sealed {
         false
     }
 
+    /// SQL that is true when two values differ, `NULL` being a value like any
+    /// other; `None` when the database cannot compare them in an update.
+    fn distinct_sql(&self, left: &str, right: &str) -> Option<String> {
+        Some(format!("{left} IS DISTINCT FROM {right}"))
+    }
+
     /// Whether an INSERT statement can use the dialect's returning clause to
     /// retrieve inserted rows in-place.
     fn insert_has_returning(&self) -> bool {
@@ -281,6 +287,9 @@ impl SqlDialect for Postgres {
 }
 
 impl SqlDialect for Sqlite {
+    fn distinct_sql(&self, left: &str, right: &str) -> Option<String> {
+        Some(format!("{left} IS NOT {right}"))
+    }
     fn placeholder(&self, i: usize) -> String {
         format!("?{}", i)
     }
@@ -301,6 +310,9 @@ impl SqlDialect for Sqlite {
 }
 
 impl SqlDialect for Mysql {
+    fn distinct_sql(&self, left: &str, right: &str) -> Option<String> {
+        Some(format!("NOT ({left} <=> {right})"))
+    }
     fn row_lock_sql(&self, lock: &RowLock) -> QueryResult<RowLockSql> {
         let mut sql = String::from(match lock.strength {
             LockStrength::Update => "FOR UPDATE",
@@ -367,6 +379,10 @@ impl SqlDialect for Mysql {
 }
 
 impl SqlDialect for Mssql {
+    fn distinct_sql(&self, left: &str, right: &str) -> Option<String> {
+        // `IS DISTINCT FROM` is new in SQL Server 2022.
+        Some(format!("EXISTS (SELECT {left} EXCEPT SELECT {right})"))
+    }
     /// T-SQL has no `LIMIT`: `OFFSET m ROWS FETCH NEXT n ROWS ONLY`, which
     /// needs an `ORDER BY`, so an unordered statement gets
     /// `ORDER BY (SELECT NULL)` (no particular order, as with `LIMIT`).
@@ -456,6 +472,9 @@ impl SqlDialect for Mssql {
 }
 
 impl SqlDialect for Cql {
+    fn distinct_sql(&self, _left: &str, _right: &str) -> Option<String> {
+        None
+    }
     fn placeholder(&self, _i: usize) -> String {
         "?".into()
     }
@@ -482,6 +501,9 @@ impl SqlDialect for Cql {
 }
 
 impl SqlDialect for NotSql {
+    fn distinct_sql(&self, _left: &str, _right: &str) -> Option<String> {
+        None
+    }
     fn placeholder(&self, _i: usize) -> String {
         unimplemented!(
             "NotSql dialect does not emit SQL; engines that return NotSql from \

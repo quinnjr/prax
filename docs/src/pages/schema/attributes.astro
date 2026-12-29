@@ -485,6 +485,14 @@ const commentExample = `model OauthState {
     @@comment("Pending sign-ins. Stores hashes only.")
 }`;
 
+const counterExample = `model User {
+    id              Int    @id @auto
+    passwordHash    String
+    status          String
+    // Sessions made before the last change of these are no longer valid
+    credentialEpoch BigInt @default(0) @increment_on_change([passwordHash, status])
+}`;
+
 const generatedExample = `model Page {
     id      Int     @id @auto
     title   String
@@ -1510,6 +1518,25 @@ const vectorOpsTable = [
           <li>A changed expression drops the column and adds it again, with its indexes, CHECK constraints and the views that read it. The table is rewritten, and locked meanwhile.</li>
           <li>Without <code>@generated</code>, the column keeps its values and becomes an ordinary one. This has no rollback.</li>
           <li>With <code>@generated</code> added to an ordinary column, its values are lost, so it needs <code>--allow-destructive</code>.</li>
+        </ul>
+      </section>
+
+      <section id="change-counters">
+        <h2 class="text-2xl font-semibold mb-4">Change Counters</h2>
+        <p class="text-muted mb-4">
+          <code>@increment_on_change([...])</code> on a required <code>Int</code> or
+          <code>BigInt</code> field adds 1 to it whenever an update changes one of the listed
+          fields. The client writes the comparison and the increment into the update itself, so no
+          trigger is needed and no concurrent update is missed. On a derived model it is
+          <code>#[prax(increment_on_change(password_hash, status))]</code>.
+        </p>
+        <CodeBlock code={counterExample} lang="prax" filename="schema.prax" />
+        <ul class="list-disc pl-6 text-muted space-y-2 my-4">
+          <li>It counts in <code>update</code>, <code>update_many</code>, the update branch of an <code>upsert</code>, and nested writes, connecting and disconnecting included.</li>
+          <li>Writing the value a field already has does not count, and several changes in one update count once. Values are compared as the column compares them: under a case-insensitive collation, a change of case alone does not count.</li>
+          <li>An update that sets the counter itself decides its value.</li>
+          <li>Raw SQL and other programs do not move it. Use a database trigger if they write the fields too.</li>
+          <li>Cassandra and ScyllaDB cannot do this in one update: there, an update of a listed field is an error.</li>
         </ul>
       </section>
 

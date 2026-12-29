@@ -330,7 +330,7 @@ fn is_mutable_scalar(f: &prax_schema::ast::Field) -> bool {
 /// declared name. Mirrors the serde-rename logic further down — both
 /// must agree on which string names the column in SQL vs. the struct
 /// field in Rust.
-fn column_name_of(field: &prax_schema::ast::Field) -> String {
+pub(super) fn column_name_of(field: &prax_schema::ast::Field) -> String {
     field
         .attributes
         .iter()
@@ -570,15 +570,17 @@ pub fn generate_model_module_with_style(
 
     // The prax_schema! path does not (yet) interpret @generated / aggregate
     // directives from the .prax schema AST — that wiring is Task 7/11.
-    // Pass empty slices so the Model trait consts default to &[].
+    // Leave them out so the Model trait consts default to &[].
     let model_trait_impl = super::derive_model_trait::emit(
         &model_name,
         model.name(),
         &table_name,
         &pk_columns_owned,
         &all_columns,
-        &[],
-        &[],
+        &super::derive_model_trait::SpecialFields {
+            change_counters: &super::derive_model_trait::schema_change_counters(model),
+            ..Default::default()
+        },
     );
     // Relation fields (`FieldType::Model`) are filtered out of
     // `from_row_fields` (no column to read), but they ARE fields on the

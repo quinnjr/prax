@@ -78,6 +78,20 @@ impl Model {
         Some(generated)
     }
 
+    /// The fields with `@increment_on_change([...])`, each with the fields it
+    /// watches.
+    pub fn change_counters(&self) -> Vec<(&Field, Vec<&Field>)> {
+        self.fields
+            .values()
+            .filter_map(|counter| {
+                let watches = counter.get_attribute("increment_on_change")?.first_arg()?;
+                let watches = watches.as_field_names()?;
+                let watches = watches.into_iter().filter_map(|w| self.fields.get(w));
+                Some((counter, watches.collect()))
+            })
+            .collect()
+    }
+
     /// Whether the model carries any `@@timescale.*` attribute (the bare
     /// `@@timescale` included, so that it can be reported as invalid).
     pub fn declares_timescale(&self) -> bool {

@@ -87,26 +87,29 @@ impl WriteOp {
         column: &str,
         placeholder: &str,
     ) -> (String, Option<FilterValue>) {
-        match self {
-            WriteOp::Set(v) => (format!("{column} = {placeholder}"), Some(v.clone())),
-            WriteOp::Increment(v) => (
-                format!("{column} = {column} + {placeholder}"),
-                Some(v.clone()),
-            ),
-            WriteOp::Decrement(v) => (
-                format!("{column} = {column} - {placeholder}"),
-                Some(v.clone()),
-            ),
-            WriteOp::Multiply(v) => (
-                format!("{column} = {column} * {placeholder}"),
-                Some(v.clone()),
-            ),
-            WriteOp::Divide(v) => (
-                format!("{column} = {column} / {placeholder}"),
-                Some(v.clone()),
-            ),
-            WriteOp::Unset => (format!("{column} = NULL"), None),
-        }
+        let (sql, value) = self.value_sql(column, placeholder);
+        (format!("{column} = {sql}"), value)
+    }
+
+    /// The value this operator assigns, given the SQL that reads the column's
+    /// current value, and the parameter it takes, if any.
+    pub(crate) fn value_sql(
+        &self,
+        current: &str,
+        placeholder: &str,
+    ) -> (String, Option<FilterValue>) {
+        let (operator, value) = match self {
+            WriteOp::Set(v) => return (placeholder.to_string(), Some(v.clone())),
+            WriteOp::Unset => return ("NULL".to_string(), None),
+            WriteOp::Increment(v) => ('+', v),
+            WriteOp::Decrement(v) => ('-', v),
+            WriteOp::Multiply(v) => ('*', v),
+            WriteOp::Divide(v) => ('/', v),
+        };
+        (
+            format!("{current} {operator} {placeholder}"),
+            Some(value.clone()),
+        )
     }
 }
 

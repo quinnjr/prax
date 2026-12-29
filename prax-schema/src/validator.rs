@@ -326,6 +326,14 @@ impl Validator {
                     self.errors.push(error);
                 }
             }
+            "increment_on_change" => {
+                let model = schema.models.get(model_name);
+                for problem in model.map_or(vec![], |m| counter_problems(attr, field, m)) {
+                    let problem = format!("@increment_on_change: {problem}");
+                    let error = SchemaError::invalid_field(model_name, field.name(), problem);
+                    self.errors.push(error);
+                }
+            }
             "id" => {
                 // @id should be on a scalar or composite type, not a relation
                 if field.field_type.is_relation() {
@@ -1380,6 +1388,49 @@ pub fn validate_schema(input: &str) -> SchemaResult<Schema> {
     validator.validate(schema)
 }
 
+/// What is wrong with `attr`, the `@increment_on_change` of `counter`.
+fn counter_problems(attr: &Attribute, counter: &Field, model: &Model) -> Vec<String> {
+    let mut problems = Vec::new();
+    let counts = matches!(
+        counter.field_type,
+        FieldType::Scalar(ScalarType::Int | ScalarType::BigInt)
+    );
+    if !counts || counter.is_list() || counter.is_optional() || counter.is_generated() {
+        problems.push("the counter must be a required `Int` or `BigInt`".to_string());
+    }
+    let watches = match attr.args.as_slice() {
+        [arg] if arg.name.is_none() => arg.value.as_field_names().unwrap_or_default(),
+        _ => vec![],
+    };
+    if watches.is_empty() {
+        problems.push(
+            "it takes the fields to watch: @increment_on_change([password, status])".to_string(),
+        );
+    }
+    for (i, name) in watches.iter().enumerate() {
+        if watches[..i].contains(name) {
+            problems.push(format!("`{name}` is listed twice"));
+        }
+        let problem = match model.fields.get(*name) {
+            None => format!("model {} has no field `{name}`", model.name()),
+            Some(f) if f.has_attribute("increment_on_change") => {
+                format!("`{name}` is a counter itself")
+            }
+            Some(f) if f.is_generated() => format!("`{name}` is generated: no update writes it"),
+            Some(f) if !matches!(f.field_type, FieldType::Scalar(_) | FieldType::Enum(_)) => {
+                format!("`{name}` is not a column")
+            }
+            // PostgreSQL has no equality for `json`; `jsonb` has one.
+            Some(f) if f.has_attribute("db.Json") => {
+                format!("`{name}` is `json`, which cannot be compared: use @db.JsonB")
+            }
+            Some(_) => continue,
+        };
+        problems.push(problem);
+    }
+    problems
+}
+
 /// What is wrong with comment `attr`, one of `attributes`: it is one text,
 /// given once.
 fn comment_problem(at: &str, attr: &Attribute, attributes: &[Attribute]) -> Option<String> {
@@ -1399,6 +1450,44 @@ fn comment_problem(at: &str, attr: &Attribute, attributes: &[Attribute]) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A counter is a required integer, and watches other written columns.
+    #[test]
+    fn a_change_counter_watches_other_columns() {
+        let check = |counter: &str| {
+            validate_schema(&format!(
+                "enum State {{\n  On\n  Off\n}}\nmodel A {{\n  id Int @id\n  hash String?\n  \
+                 state State\n  raw Json @db.Json\n  low String @generated(\"lower(hash)\") @stored\n  \
+                 bs B[]\n  other Int @increment_on_change([hash])\n  {counter}\n}}\n\
+                 model B {{\n  id Int @id\n  aId Int\n  a A @relation(fields: [aId], \
+                 references: [id])\n}}\n"
+            ))
+        };
+        for good in [
+            "n BigInt @default(0) @increment_on_change([hash, state])",
+            "",
+        ] {
+            assert!(check(good).is_ok(), "{good}: {:?}", check(good));
+        }
+        for (bad, problem) in [
+            ("n String @increment_on_change([hash])", "required `Int`"),
+            ("n Int? @increment_on_change([hash])", "required `Int`"),
+            ("n Int[] @increment_on_change([hash])", "required `Int`"),
+            ("n Int @increment_on_change", "takes the fields"),
+            ("n Int @increment_on_change([])", "takes the fields"),
+            ("n Int @increment_on_change(\"hash\")", "takes the fields"),
+            ("n Int @increment_on_change([hash, hash])", "listed twice"),
+            ("n Int @increment_on_change([nope])", "no field `nope`"),
+            ("n Int @increment_on_change([n])", "a counter itself"),
+            ("n Int @increment_on_change([other])", "a counter itself"),
+            ("n Int @increment_on_change([low])", "is generated"),
+            ("n Int @increment_on_change([bs])", "not a column"),
+            ("n Int @increment_on_change([raw])", "cannot be compared"),
+        ] {
+            let error = check(bad).expect_err(bad);
+            assert!(format!("{error:?}").contains(problem), "{bad}: {error:?}");
+        }
+    }
 
     /// A comment is one text, on a table or a column, given once.
     #[test]

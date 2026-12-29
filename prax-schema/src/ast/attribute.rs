@@ -362,6 +362,7 @@ impl Attribute {
                 | "generated"
                 | "stored"
                 | "virtual"
+                | "increment_on_change"
                 | "comment"
                 | "count"
                 | "sum"

@@ -106,15 +106,18 @@ pub fn emit(spec: RelationSpec<'_>) -> TokenStream {
             pub fn connect(
                 pk: impl Into<::prax_query::filter::FilterValue>,
             ) -> ::prax_query::nested::NestedWriteOp {
-                ::prax_query::nested::NestedWriteOp::Connect {
-                    relation: #field_name_str,
-                    target_table: <super::super::#target
-                        as ::prax_query::traits::Model>::TABLE_NAME,
-                    foreign_key: #foreign,
-                    target_pk: <super::super::#target
-                        as ::prax_query::traits::Model>::PRIMARY_KEY[0],
-                    pk: pk.into(),
-                }
+                ::prax_query::nested::NestedWriteOp::counted(
+                    <super::super::#target as ::prax_query::traits::Model>::CHANGE_COUNTERS,
+                    ::prax_query::nested::NestedWriteOp::Connect {
+                        relation: #field_name_str,
+                        target_table: <super::super::#target
+                            as ::prax_query::traits::Model>::TABLE_NAME,
+                        foreign_key: #foreign,
+                        target_pk: <super::super::#target
+                            as ::prax_query::traits::Model>::PRIMARY_KEY[0],
+                        pk: pk.into(),
+                    },
+                )
             }
 
             /// Queue one or more nested `Create`s for feeding into

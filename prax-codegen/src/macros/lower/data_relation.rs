@@ -43,6 +43,7 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 
 use super::LowerCtx;
+use crate::generators::derive_model_trait::{change_counters_slice, schema_change_counters};
 use crate::macros::dsl::ast::{DslBlock, DslField, DslValue};
 
 /// One nested-write op emitted from a relation block in `data:`.
@@ -388,6 +389,17 @@ pub fn lower_create_relation(
                 };
                 return Err(syn::Error::new(key.span(), msg));
             }
+        }
+    }
+
+    let counters = schema_change_counters(target_model);
+    if !counters.is_empty() {
+        let counters = change_counters_slice(&counters);
+        for op in &mut ops {
+            let write = &op.op_expr;
+            op.op_expr = quote! {
+                ::prax_query::nested::NestedWriteOp::counted(#counters, #write)
+            };
         }
     }
 
@@ -834,6 +846,34 @@ mod tests {
         assert!(s.contains("Connect"), "got: {s}");
         assert!(s.contains("target_pk"), "got: {s}");
         assert!(s.contains("42"), "got: {s}");
+    }
+
+    /// A nested write to a model with a counter carries it, by column.
+    #[test]
+    fn nested_writes_carry_the_targets_change_counters() {
+        let schema = prax_schema::validate_schema(
+            "model Team {\n  id Int @id\n  users User[]\n}\n\
+             model User {\n  id Int @id\n  teamId Int?\n  hash String @map(\"password_hash\")\n  \
+             epoch Int @default(0) @map(\"credential_epoch\") @increment_on_change([hash])\n  \
+             team Team? @relation(fields: [teamId], references: [id])\n}\n",
+        )
+        .unwrap();
+        let team = schema.get_model("Team").unwrap().clone();
+        let ctx = LowerCtx::new(&schema, &team);
+        let field = team.get_field("users").unwrap();
+        let value = DslValue::Block(parse_block(quote!({
+            update: [{ where: { id: 1 }, data: { hash: "x" } }],
+            connect: [{ id: 2 }]
+        })));
+        let ops = lower_create_relation(field, &value, Span::call_site(), &ctx).unwrap();
+        assert_eq!(ops.len(), 2);
+        for op in ops {
+            let s = pretty(op.op_expr);
+            assert!(
+                s.contains("counted (& [:: prax_query :: change_counter :: ChangeCounter { column : \"credential_epoch\" , watches : & [\"password_hash\"]"),
+                "got: {s}"
+            );
+        }
     }
 
     #[test]

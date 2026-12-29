@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **schema/query/codegen**: `@increment_on_change([passwordHash, status])`, or
+  `#[prax(increment_on_change(password_hash, status))]` on a derived model, is
+  a counter that every typed update increments, in the same statement, when it
+  changes a listed column: update, update many, the update branch of an upsert
+  and nested writes. New: `prax_query::change_counter::ChangeCounter`,
+  `Model::CHANGE_COUNTERS`, `NestedWriteOp::Counted` and
+  `SqlDialect::distinct_sql`.
 - **migrate/cli**: adopting a legacy tracking table compares the database with
   what the baseline builds, and refuses with every difference listed.
   `prax migrate snapshot` writes that to `catalog.txt` in the baseline's
@@ -232,6 +239,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **query**: `increment`, `decrement`, `multiply` and `divide` in the update
+  of an upsert. PostgreSQL refused the statement: the column was ambiguous.
+- **query**: a nullable column that is not text can be read when it has a
+  value, on SQLite, DuckDB, MySQL, SQL Server, Cassandra, ScyllaDB and
+  MongoDB. Reading one failed with "not text".
+- **mssql**: a row with a `NULL` in a column that is not `INT` can be read.
+- **mysql**: an update counts the rows it finds, not only those it changes, as
+  on other databases. A nested update to the values a row already had failed
+  with "not found", and an upsert with nested writes inserted the row again.
 - **postgres/mysql/sqlite**: `QueryEngine::in_transaction` is true for the
   engine a transaction's closure gets. It was always false.
 - **query/cli**: `prax db pull --comments` writes each line of a table's

@@ -2,6 +2,7 @@
 
 use std::marker::PhantomData;
 
+use crate::change_counter::{SetStyle, check_supported, set_clause};
 use crate::error::QueryResult;
 use crate::filter::{Filter, FilterValue};
 use crate::inputs::WriteOp;
@@ -266,37 +267,15 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpsertOperation<E, M> {
         // supplants the legacy flat column/value list — typed inputs
         // can carry atomic operators (`col = col + $n`) the flat
         // pair can't represent.
-        let update_set = if !self.update_ops.is_empty() {
-            let update_parts: Vec<String> = self
-                .update_ops
-                .iter()
-                .map(|(col, op)| {
-                    let placeholder = dialect.placeholder(param_idx);
-                    let (fragment, value) = op.to_set_fragment(col, &placeholder);
-                    if let Some(v) = value {
-                        params.push(v);
-                        param_idx += 1;
-                    }
-                    fragment
-                })
-                .collect();
-            update_parts.join(", ")
-        } else if !self.update_columns.is_empty() {
-            let update_parts: Vec<_> = self
-                .update_columns
-                .iter()
-                .zip(self.update_values.iter())
-                .map(|(col, val)| {
-                    params.push(val.clone());
-                    let part = format!("{} = {}", col, dialect.placeholder(param_idx));
-                    param_idx += 1;
-                    part
-                })
-                .collect();
-            update_parts.join(", ")
-        } else {
-            String::new()
+        let style = SetStyle {
+            dialect,
+            quoted: false,
+            row: Some(M::TABLE_NAME),
         };
+        let updates = self.updates();
+        let (update_set, update_params) =
+            set_clause(&updates, M::CHANGE_COUNTERS, &style, param_idx);
+        params.extend(update_params);
 
         if update_set.is_empty() {
             // DO NOTHING variant — routed through the dialect so each
@@ -337,6 +316,19 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpsertOperation<E, M> {
         sql.push_str(&dialect.returning_clause(&self.select.to_sql()));
 
         (sql, params)
+    }
+
+    /// What the update branch writes. Typed inputs, which can carry atomic
+    /// operators, supplant the flat columns and values.
+    fn updates(&self) -> Vec<(String, WriteOp)> {
+        if !self.update_ops.is_empty() {
+            return self.update_ops.clone();
+        }
+        self.update_columns
+            .iter()
+            .cloned()
+            .zip(self.update_values.iter().cloned().map(WriteOp::Set))
+            .collect()
     }
 
     /// Enforce the single-statement upsert contract before SQL goes out.
@@ -423,6 +415,8 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpsertOperation<E, M> {
     where
         M: Send + 'static + ModelWithPk,
     {
+        check_supported(M::CHANGE_COUNTERS, &self.updates(), self.engine.dialect())?;
+
         // Fast path: single-statement vendor-specific upsert.
         if self.create_nested.is_empty() && self.update_nested.is_empty() {
             self.validate_fast_path()?;
@@ -452,14 +446,15 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpsertOperation<E, M> {
                     ))
                 })?;
 
+        let updates = self.updates();
         let UpsertOperation {
             engine,
             filter,
             create_columns,
             create_values,
-            update_columns,
-            update_values,
-            update_ops,
+            update_columns: _,
+            update_values: _,
+            update_ops: _,
             conflict_columns: _,
             select,
             create_nested,
@@ -472,13 +467,7 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpsertOperation<E, M> {
                 let dialect = tx.dialect();
 
                 // Phase 1: try UPDATE first.
-                let (update_sql, update_params) = build_update_sql::<M>(
-                    &filter,
-                    &update_columns,
-                    &update_values,
-                    &update_ops,
-                    dialect,
-                );
+                let (update_sql, update_params) = build_update_sql::<M>(&filter, &updates, dialect);
                 let affected = tx.execute_raw(&update_sql, update_params).await?;
 
                 let (row, fired_nested): (M, Vec<NestedWriteOp>) = if affected > 0 {
@@ -538,53 +527,22 @@ fn conflict_cols_from_filter(filter: &Filter) -> Option<Vec<String>> {
 
 /// Build a two-statement-style UPDATE for the upsert's "update branch".
 ///
-/// Uses `update_ops` when populated (carries atomic operators), else
-/// falls back to the legacy flat `update_columns`/`update_values` pair.
 /// Always emits a `WHERE` clause from `filter` (the where-unique).
 fn build_update_sql<M: Model>(
     filter: &Filter,
-    update_columns: &[String],
-    update_values: &[FilterValue],
-    update_ops: &[(String, WriteOp)],
+    updates: &[(String, WriteOp)],
     dialect: &dyn crate::dialect::SqlDialect,
 ) -> (String, Vec<FilterValue>) {
-    let mut sql = String::new();
-    let mut params = Vec::new();
-    let mut param_idx = 1;
-
-    sql.push_str("UPDATE ");
-    sql.push_str(M::TABLE_NAME);
-    sql.push_str(" SET ");
-
-    let set_parts: Vec<String> = if !update_ops.is_empty() {
-        update_ops
-            .iter()
-            .map(|(col, op)| {
-                let placeholder = dialect.placeholder(param_idx);
-                let (fragment, value) = op.to_set_fragment(col, &placeholder);
-                if let Some(v) = value {
-                    params.push(v);
-                    param_idx += 1;
-                }
-                fragment
-            })
-            .collect()
-    } else {
-        update_columns
-            .iter()
-            .zip(update_values.iter())
-            .map(|(col, val)| {
-                params.push(val.clone());
-                let part = format!("{} = {}", col, dialect.placeholder(param_idx));
-                param_idx += 1;
-                part
-            })
-            .collect()
+    let style = SetStyle {
+        dialect,
+        quoted: false,
+        row: None,
     };
-    sql.push_str(&set_parts.join(", "));
+    let (set_sql, mut params) = set_clause(updates, M::CHANGE_COUNTERS, &style, 1);
+    let mut sql = format!("UPDATE {} SET {set_sql}", M::TABLE_NAME);
 
     if !filter.is_none() {
-        let (where_sql, where_params) = filter.to_sql(param_idx - 1, dialect);
+        let (where_sql, where_params) = filter.to_sql(params.len(), dialect);
         sql.push_str(" WHERE ");
         sql.push_str(&where_sql);
         params.extend(where_params);
@@ -1326,8 +1284,12 @@ mod tests {
             .with_update_input(update);
 
         let (sql, params) = op.build_sql(&crate::dialect::Postgres);
-        // Atomic operator must round-trip through the upsert path.
-        assert!(sql.contains("login_count = login_count + $"), "got: {sql}");
+        // Atomic operators read the existing row by its table's name: a bare
+        // column is ambiguous with the proposed one (`excluded`).
+        assert!(
+            sql.contains("login_count = test_models.login_count + $"),
+            "got: {sql}"
+        );
         // 1 create + 2 update params.
         assert_eq!(params.len(), 3);
     }

@@ -4,15 +4,31 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Ident;
 
+/// The fields the `Model` trait has constants for.
+#[derive(Default)]
+pub struct SpecialFields<'a> {
+    /// Name, expression, and whether it is stored.
+    pub generated: &'a [(&'a str, &'a str, bool)],
+    /// Name, kind, relation and field.
+    pub aggregate: &'a [(&'a str, &'a str, &'a str, Option<&'a str>)],
+    /// By column: the counter, and those it watches.
+    pub change_counters: &'a [(String, Vec<String>)],
+}
+
 pub fn emit(
     model_name: &Ident,
     model_name_str: &str,
     table_name: &str,
     pk_columns: &[String],
     all_columns: &[String],
-    generated_fields: &[(&str, &str, bool)],
-    aggregate_fields: &[(&str, &str, &str, Option<&str>)],
+    special: &SpecialFields<'_>,
 ) -> TokenStream {
+    let SpecialFields {
+        generated: generated_fields,
+        aggregate: aggregate_fields,
+        change_counters,
+    } = *special;
+    let change_counters = change_counters_slice(change_counters);
     let pks = pk_columns.iter();
     let cols = all_columns.iter();
 
@@ -46,6 +62,34 @@ pub fn emit(
                 &'static str,
                 Option<&'static str>,
             )] = &[#(#agg_entries),*];
+            const CHANGE_COUNTERS: &'static [::prax_query::change_counter::ChangeCounter] =
+                #change_counters;
         }
     }
+}
+
+/// The columns of `counters`, each with the columns it watches, as a slice of
+/// `ChangeCounter`s.
+pub fn change_counters_slice(counters: &[(String, Vec<String>)]) -> TokenStream {
+    let counters = counters.iter().map(|(column, watches)| {
+        quote! {
+            ::prax_query::change_counter::ChangeCounter {
+                column: #column,
+                watches: &[#(#watches),*],
+            }
+        }
+    });
+    quote! { &[#(#counters),*] }
+}
+
+/// The change counters of a schema's `model`, by column.
+pub fn schema_change_counters(model: &prax_schema::ast::Model) -> Vec<(String, Vec<String>)> {
+    use super::model::column_name_of;
+    let columns =
+        |fields: Vec<&prax_schema::ast::Field>| fields.into_iter().map(column_name_of).collect();
+    let counters = model.change_counters();
+    counters
+        .into_iter()
+        .map(|(counter, watches)| (column_name_of(counter), columns(watches)))
+        .collect()
 }

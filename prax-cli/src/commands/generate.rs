@@ -449,18 +449,7 @@ fn generate_model_module(
     // Model trait implementation
     let table_name = model.table_name();
     let id_fields: Vec<&str> = model.id_fields().iter().map(|f| f.name()).collect();
-    let scalar_columns: Vec<String> = model
-        .scalar_fields()
-        .iter()
-        .map(|f| {
-            // Use @map name if present, otherwise snake_case the field name
-            f.get_attribute("map")
-                .and_then(|a| a.first_arg())
-                .and_then(|v| v.as_string())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| to_snake_case(f.name()))
-        })
-        .collect();
+    let scalar_columns: Vec<String> = model.scalar_fields().iter().map(|f| column_of(f)).collect();
 
     code.push_str(&format!("impl Model for {} {{\n", model.name()));
     code.push_str(&format!(
@@ -487,6 +476,20 @@ fn generate_model_module(
             .collect::<Vec<_>>()
             .join(", ")
     ));
+    let change_counters = model.change_counters();
+    if !change_counters.is_empty() {
+        code.push_str(
+            "    const CHANGE_COUNTERS: &'static [prax_query::change_counter::ChangeCounter] = &[\n",
+        );
+        for (counter, watches) in change_counters {
+            let watches: Vec<String> = watches.iter().map(|w| column_of(w)).collect();
+            code.push_str(&format!(
+                "        prax_query::change_counter::ChangeCounter {{ column: {:?}, watches: &{watches:?} }},\n",
+                column_of(counter),
+            ));
+        }
+        code.push_str("    ];\n");
+    }
     code.push_str("}\n\n");
 
     // FromRow — required to decode rows back into the model when an
@@ -1056,6 +1059,16 @@ fn field_to_filter_type(field_type: &prax_schema::ast::FieldType) -> String {
 }
 
 /// Convert PascalCase to snake_case
+fn column_of(field: &prax_schema::ast::Field) -> String {
+    // Use @map name if present, otherwise snake_case the field name
+    field
+        .get_attribute("map")
+        .and_then(|a| a.first_arg())
+        .and_then(|v| v.as_string())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| to_snake_case(field.name()))
+}
+
 fn to_snake_case(name: &str) -> String {
     let mut result = String::new();
     for (i, c) in name.chars().enumerate() {
@@ -1199,6 +1212,22 @@ mod tests {
         let types = generate_types_module(&schema).unwrap();
         assert!(types.contains("/// Where.\n#["), "{types}");
         assert!(types.contains("    /// Town.\n    pub city"), "{types}");
+    }
+
+    /// A generated model carries its change counters, by column.
+    #[test]
+    fn a_generated_model_has_its_change_counters() {
+        let schema = prax_schema::validate_schema(
+            "model User {\n  id Int @id\n  passwordHash String\n  state String @map(\"status\")\n  \
+             epoch BigInt @default(0) @map(\"credential_epoch\") \
+             @increment_on_change([passwordHash, state])\n}\n",
+        )
+        .unwrap();
+        let model = schema.get_model("User").unwrap();
+        let code = generate_model_module(model, &[], &HashMap::new()).unwrap();
+        let counter = "ChangeCounter { column: \"credential_epoch\", \
+                       watches: &[\"password_hash\", \"status\"] }";
+        assert!(code.contains(counter), "{code}");
     }
 
     #[test]
