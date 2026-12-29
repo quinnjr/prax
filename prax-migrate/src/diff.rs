@@ -7321,25 +7321,41 @@ fn index_fields(model: &Model, columns: &[String]) -> String {
     names.collect::<Vec<_>>().join(", ")
 }
 
-/// Which of `foreign_keys`, new ones of `model`, the server cannot add: it
-/// makes an index for one that none of `indexes` nor the primary key begins
-/// with the columns of, named as the foreign key, and one of `indexes` has
-/// that name.
-fn taken_foreign_key_names(
+/// Which of `foreign_keys`, new ones of `model` in the order they are added,
+/// the server cannot add: it makes an index for one that none of `indexes`,
+/// the primary key nor the index of one added before begins with the columns
+/// of, named as the foreign key, and one of `indexes` has that name.
+fn unnameable_foreign_keys<'a>(
+    model: &Model,
+    foreign_keys: &'a [ForeignKeyDiff],
+    indexes: &[IndexDiff],
+) -> Vec<&'a ForeignKeyDiff> {
+    let key = primary_key_columns(model);
+    let is_supported = |at: usize, fk: &ForeignKeyDiff| {
+        let ordered = indexes
+            .iter()
+            .filter(|index| index.index_type != Some(IndexType::FullText));
+        let before = foreign_keys[..at].iter().map(|fk| &fk.columns);
+        let mut columns = ordered.map(|i| &i.columns).chain(before).chain([&key]);
+        columns.any(|columns| columns.starts_with(&fk.columns))
+    };
+    let is_taken = |name: &str| indexes.iter().any(|index| index.name == name);
+    foreign_keys
+        .iter()
+        .enumerate()
+        .filter(|(at, fk)| is_taken(&fk.constraint_name) && !is_supported(*at, fk))
+        .map(|(_, fk)| fk)
+        .collect()
+}
+
+/// What to do about the [`unnameable_foreign_keys`].
+fn unnameable_problems(
     model: &Model,
     foreign_keys: &[ForeignKeyDiff],
     indexes: &[IndexDiff],
 ) -> Vec<String> {
-    let key = primary_key_columns(model);
-    let is_supported = |fk: &ForeignKeyDiff| {
-        let mut ordered = indexes
-            .iter()
-            .filter(|index| index.index_type != Some(IndexType::FullText));
-        key.starts_with(&fk.columns) || ordered.any(|i| i.columns.starts_with(&fk.columns))
-    };
-    foreign_keys
-        .iter()
-        .filter(|fk| indexes.iter().any(|i| i.name == fk.constraint_name) && !is_supported(fk))
+    unnameable_foreign_keys(model, foreign_keys, indexes)
+        .into_iter()
         .map(|fk| {
             format!(
                 "{}: foreign key `{}` has no index that begins with its columns, and the one \
@@ -7363,7 +7379,10 @@ fn taken_foreign_key_names(
 /// - one that it would drop is dropped here, or made again if the schema has
 ///   it, so that the next diff finds what this one says: one a statement adds
 ///   is no longer the server's to drop. The same goes for one the schema has
-///   whose foreign key is gone, for the server would still drop it later;
+///   when a foreign key on its columns goes, for the server would still drop
+///   it later, or when the down adds the foreign key again. None of this is
+///   for an index beside another it would have been dropped for: somebody
+///   made that;
 /// - a foreign key kept but left without gets the one MySQL would make for
 ///   it, named as the foreign key. What cannot be helped so is returned as
 ///   problems, and so is a new foreign key whose index would have the name of
@@ -7420,11 +7439,12 @@ fn settle_foreign_key_indexes(
             let declared = match alter.add_indexes.iter().position(is_new) {
                 Some(at) => Some(alter.add_indexes.remove(at)),
                 None => {
-                    let mut renames = alter.rename_indexes.iter();
-                    renames.position(|r| is_new(&r.new)).map(|at| {
-                        let rename = alter.rename_indexes.remove(at);
-                        alter.drop_indexes.push(rename.old);
-                        rename.new
+                    let mut others = [&mut alter.rename_indexes, &mut alter.change_indexes];
+                    others.iter_mut().find_map(|changes| {
+                        let at = changes.iter().position(|c| is_new(&c.new))?;
+                        let change = changes.remove(at);
+                        alter.drop_indexes.push(change.old);
+                        Some(change.new)
                     })
                 }
             };
@@ -7468,6 +7488,19 @@ fn settle_foreign_key_indexes(
         let is_ordered = |index: &IndexDiff| index.index_type != Some(IndexType::FullText);
         let indexes = model_indexes(&model, target)?;
         let is_taken = |name: &str| indexes.iter().any(|index| index.name == name);
+        let read_key = primary_key_columns(&read);
+        // The server uses no descending one, and may keep its own beside it.
+        let is_somebodys = |index: &IndexDiff| {
+            let mut others = existing.iter().chain(&own).filter(|other| {
+                let orders = other.column_orders();
+                let mut orders = orders.iter().take(index.columns.len());
+                other.name != index.name
+                    && is_ordered(other)
+                    && orders.all(|order| *order == IndexOrder::default())
+            });
+            begins(&read_key, &index.columns)
+                || others.any(|other| begins(&other.columns, &index.columns))
+        };
         let key_change = alter.primary_key.as_ref().filter(|c| !c.is_rename());
         let old_key = key_change.and_then(|c| c.old.clone());
         let new_key = key_change.and_then(|c| c.new.clone());
@@ -7476,28 +7509,36 @@ fn settle_foreign_key_indexes(
                 .as_ref()
                 .is_some_and(|k| begins(&k.columns, columns))
         };
+        // In the order they are added.
         let new_foreign_keys: Vec<ForeignKeyDiff> = alter
-            .add_foreign_keys
+            .rename_foreign_keys
             .iter()
-            .chain(alter.rename_foreign_keys.iter().map(|r| &r.new))
+            .map(|r| &r.new)
+            .chain(&alter.add_foreign_keys)
             .cloned()
             .collect();
+        let unnameable = unnameable_foreign_keys(&model, &new_foreign_keys, &indexes);
         let mut own_left = Vec::new();
         for (index, is_declared) in implicit {
-            let mut taking = new_foreign_keys.iter().filter(|fk| {
+            let takes_over = |fk: &ForeignKeyDiff| {
                 fk.constraint_name != index.name && begins(&fk.columns, &index.columns)
-            });
+            };
             // Left to the server if the schema does not have the index: the
             // foreign key that needs it has none until the new one is there.
             let is_kept_from_one = match is_declared {
-                true => taking.next().is_some(),
-                false => taking.any(|fk| is_taken(&fk.constraint_name)),
+                true => new_foreign_keys.iter().any(takes_over),
+                false => unnameable.iter().any(|fk| takes_over(fk)),
             };
-            let is_orphan = !foreign_keys
+            // The down adds one that goes again, and has the server make an
+            // index for it.
+            let has_leaving = foreign_keys
                 .iter()
-                .filter(|fk| is_kept(alter, fk))
-                .chain(&alter.add_foreign_keys)
-                .any(|fk| fk.columns == index.columns);
+                .filter(|fk| !is_kept(alter, fk))
+                .any(|fk| {
+                    begins(&fk.columns, &index.columns)
+                        && !(fk.constraint_name == index.name
+                            && is_there_after(alter, &index.name, &index.columns))
+                });
             let replaced = alter
                 .add_indexes
                 .iter()
@@ -7514,7 +7555,8 @@ fn settle_foreign_key_indexes(
                 continue;
             }
             own_left.push(index.clone());
-            if replaced || is_kept_from_one || (is_orphan && is_declared) {
+            let is_in_the_way = replaced || is_kept_from_one || (has_leaving && is_declared);
+            if is_in_the_way && !is_somebodys(&index) {
                 let new = index.clone();
                 alter.change_indexes.push(IndexChange { old: index, new });
             }
@@ -7541,8 +7583,8 @@ fn settle_foreign_key_indexes(
                 ));
                 continue;
             }
-            let has_key = has_new_key(&fk.columns)
-                || (old_key.is_none() && begins(&primary_key_columns(&read), &fk.columns));
+            let has_key =
+                has_new_key(&fk.columns) || (old_key.is_none() && begins(&read_key, &fk.columns));
             let mut left = indexes.iter().chain(&own_left);
             if has_key || left.any(|index| supports(index, fk)) {
                 continue;
@@ -7562,6 +7604,7 @@ fn settle_foreign_key_indexes(
                 table.clone(),
                 fk.columns.clone(),
             );
+            own_left.push(index.clone());
             let same_name = alter.drop_indexes.iter().position(|i| i.name == index.name);
             match same_name {
                 Some(at) => {
@@ -7572,13 +7615,13 @@ fn settle_foreign_key_indexes(
             }
         }
         let left: Vec<IndexDiff> = indexes.iter().chain(&own_left).cloned().collect();
-        problems.extend(taken_foreign_key_names(&model, &new_foreign_keys, &left));
+        problems.extend(unnameable_problems(&model, &new_foreign_keys, &left));
     }
     for created in &diff.create_models {
         if let Some(model) = table_of(target, &created.table_name) {
             let indexes = model_indexes(&model, target)?;
             let foreign_keys = &created.foreign_keys;
-            problems.extend(taken_foreign_key_names(&model, foreign_keys, &indexes));
+            problems.extend(unnameable_problems(&model, foreign_keys, &indexes));
         }
     }
     diff.alter_models.retain(|alter| !alter.is_empty());

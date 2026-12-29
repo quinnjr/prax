@@ -1405,6 +1405,14 @@ mod tests {
         let of = |rest: &str| format!("{f}\n  {rest}");
         let error = up(&of("@@index([d], map: \"f\")")).unwrap_err();
         assert!(error.contains("Add `@@index([uId])`"), "{error}");
+        // By one that has another name so far neither.
+        let error = foreign_key_migration(
+            true,
+            &of("s String @db.VarChar(9)\n  @@index([s], map: \"c\")"),
+            &of("s String @db.VarChar(9)\n  @@index([s], map: \"f\", type: FullText)"),
+        );
+        let error = error.map(|sql| sql.up).unwrap_err();
+        assert!(error.contains("Add `@@index([uId])`"), "{error}");
     }
 
     /// Nor can the index the server makes for a new one have the name of
@@ -1442,6 +1450,86 @@ mod tests {
         assert!(error.contains("Add `@@index([uId])`"), "{error}");
         create(&relation("g")).unwrap();
         create(&taken("@@index([uId], map: \"g\")")).unwrap();
+        // One added before it has an index for both.
+        let wide = "u2 U @relation(\"w\", fields: [uId, d], references: [id, x], map: \"a\")";
+        let named = relation("g").replace("(fields", "(\"n\", fields");
+        let both = |first: &str, second: &str, own: Option<&str>| {
+            let parse = |lists: &str, rest: &str| {
+                let text = format!(
+                    "model U {{\n  id Int @id\n  x Int\n  {lists}\n  @@unique([id, x])\n}}\n\
+                     model T {{\n  id Int @id\n  uId Int\n  d Int\n  {rest}\n}}\n"
+                );
+                prax_schema::parse_schema(&text).unwrap()
+            };
+            let mut source = parse("", own.unwrap_or_default());
+            match own {
+                Some("") => {}
+                Some(_) => record_foreign_key_index(&mut source, "T", "f"),
+                None => source.models.retain(|name, _| name != "T"),
+            }
+            record_server_version(&mut source, "8.4.3");
+            let rest = format!("{first}\n  {second}\n  @@index([d], map: \"g\")");
+            SchemaDiffer::new(parse(
+                "t T[] @relation(\"w\")\n  n T[] @relation(\"n\")",
+                &rest,
+            ))
+            .with_backend(SqlBackend::MySql)
+            .with_source(source)
+            .diff()
+            .map(|diff| crate::MySqlGenerator.generate(&diff).up)
+            .map_err(|e| e.to_string())
+        };
+        both(wide, &named, Some("")).unwrap();
+        // They are added by name, those of a new table as the schema has them.
+        let last = wide.replace("\"a\"", "\"z\"");
+        assert!(both(&last, &named, Some("")).is_err());
+        both(&last, &named, None).unwrap();
+        assert!(both(&named, wide, None).is_err());
+        // A renamed one is added before the others.
+        let f = named.replace("\"g\"", "\"f\"").replace("\"n\", ", "");
+        assert!(both(wide, &named, Some(&f)).is_err());
+    }
+
+    /// An index the server did not make, for it would have dropped it when
+    /// the other came, is not made again.
+    #[test]
+    fn an_index_somebody_made_is_left_alone() {
+        let f = relation("f");
+        let wide = "@@index([uId, d], map: \"x\")";
+        let mut cases = Vec::new();
+        for (own, index) in [
+            (false, "@@index([uId], map: \"u_id\")"),
+            (true, "@@index([uId], map: \"f\")"),
+        ] {
+            let read = match own {
+                true => format!("{f}\n  {wide}"),
+                false => format!("{f}\n  {index}\n  {wide}"),
+            };
+            for (relation, up) in [
+                ("", "ALTER TABLE `T` DROP FOREIGN KEY `f`;"),
+                (
+                    relation("g").as_str(),
+                    "ALTER TABLE `T` DROP FOREIGN KEY `f`;\n\nALTER TABLE `T` ADD CONSTRAINT `g` \
+                     FOREIGN KEY (`u_id`) REFERENCES `U` (`id`);",
+                ),
+            ] {
+                let target = format!("{relation}\n  {index}\n  {wide}");
+                let sql = foreign_key_migration(own, &read, &target).unwrap();
+                cases.push((target, sql.up, up.to_string()));
+            }
+        }
+        // A descending one can be beside the server's own.
+        let descending = "@@index([uId(sort: Desc), d], map: \"x\")";
+        let own = "@@index([uId], map: \"f\")";
+        let sql = foreign_key_migration(
+            true,
+            &format!("{f}\n  {descending}"),
+            &format!("{own}\n  {descending}"),
+        );
+        let up = "ALTER TABLE `T` DROP FOREIGN KEY `f`;\n\n\
+                  ALTER TABLE `T` DROP INDEX `f`, ADD INDEX `f` (`u_id`);";
+        cases.push(("descending".into(), sql.unwrap().up, up.to_string()));
+        assert_all_eq(cases);
     }
 
     /// Another foreign key, or the primary key, takes over from the server's
