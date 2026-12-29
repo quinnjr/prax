@@ -160,6 +160,7 @@ pub fn render_postgres_pull(
     let span = Span::new(0, 0);
     camel_case_fields(&mut schema);
     type_index_conditions(&mut schema);
+    type_search_columns(&mut schema);
     name_index_keys(&mut schema, db);
     let undeclared = name_check_conditions(&mut schema, db);
     let enums: Vec<prax_schema::ast::Enum> = schema.enums.values().cloned().collect();
@@ -920,6 +921,42 @@ fn name_index_keys(schema: &mut prax_schema::Schema, db: &DatabaseSchema) {
     }
 }
 
+/// Write each search column of `schema` with its fields and weights.
+fn type_search_columns(schema: &mut prax_schema::Schema) {
+    use prax_schema::ast::{AttributeValue, FieldType, ScalarType, SearchVector};
+
+    for model in schema.models.values_mut() {
+        let whole = model.clone();
+        // A text column's field.
+        let field_of = |column: &str| {
+            let is_it = |f: &&prax_schema::ast::Field| {
+                let map = f.get_attribute("map").and_then(|a| a.first_arg());
+                map.and_then(|v| v.as_string()).unwrap_or_else(|| f.name()) == column
+                    && matches!(f.field_type, FieldType::Scalar(ScalarType::String))
+                    && !f.is_list()
+                    && !f.is_generated()
+            };
+            whole
+                .fields
+                .values()
+                .find(is_it)
+                .map(|f| f.name.name.clone())
+        };
+        for field in model.fields.values_mut() {
+            let is_search = field.has_attribute("db.TsVector");
+            for attr in field.attributes.iter_mut().filter(|a| a.is("generated")) {
+                let Some(arg) = attr.args.first_mut().filter(|_| is_search) else {
+                    continue;
+                };
+                let sql = arg.value.as_string().unwrap_or_default();
+                if let Some(vector) = SearchVector::from_sql(sql, field_of) {
+                    arg.value = AttributeValue::SearchVector(vector);
+                }
+            }
+        }
+    }
+}
+
 /// Write each index's `where:` as an expression, where one says it; the
 /// others stay SQL.
 fn type_index_conditions(schema: &mut prax_schema::Schema) {
@@ -1380,6 +1417,13 @@ fn map_columns(columns: &[ColumnInfo], udt_name: fn(&ColumnInfo) -> String) -> V
             datetime_precision: c.datetime_precision,
             is_nullable: c.nullable,
             column_default: c.default.clone(),
+            generated: c
+                .generated
+                .as_ref()
+                .map(|g| prax_schema::ast::GeneratedAttribute {
+                    expression: g.expression.clone(),
+                    stored: g.stored,
+                }),
             ordinal_position: i as i32,
             comment: c.comment.clone(),
         })

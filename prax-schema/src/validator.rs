@@ -1115,6 +1115,17 @@ impl Validator {
                     }
                 }
 
+                let arg = field.get_attribute("generated").and_then(|a| a.first_arg());
+                if let Some(AttributeValue::SearchVector(vector)) = arg {
+                    for problem in search_vector_problems(vector, field, model, schema) {
+                        self.errors.push(SchemaError::invalid_field(
+                            model.name(),
+                            field.name(),
+                            format!("field `{}`: tsvector: {problem}", field.name()),
+                        ));
+                    }
+                }
+
                 // ── aggregate validations ──────────────────────────────────
                 // Check each raw aggregate attribute so we can also detect
                 // malformed forms that the extractor silently drops (e.g.
@@ -1290,6 +1301,53 @@ fn is_safe_sql_identifier(s: &str) -> bool {
     !s.is_empty()
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// What is wrong with search column `field` of `model`.
+fn search_vector_problems(
+    vector: &SearchVector,
+    field: &Field,
+    model: &Model,
+    schema: &Schema,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(datasource) = &schema.datasource
+        && datasource.provider != crate::ast::DatabaseProvider::PostgreSQL
+    {
+        problems.push(format!(
+            "not supported on {}, only on PostgreSQL",
+            datasource.provider.as_str()
+        ));
+    }
+    if vector.language.trim().is_empty() {
+        problems.push("`language` must not be empty".to_string());
+    }
+    if !field.has_attribute("db.TsVector") {
+        problems.push("the field must be a `String` with @db.TsVector".to_string());
+    }
+    for (i, (name, weight)) in vector.weights.iter().enumerate() {
+        if !matches!(weight.as_str(), "A" | "B" | "C" | "D") {
+            problems.push(format!(
+                "the weight of `{name}` must be A, B, C or D, not `{weight}`"
+            ));
+        }
+        if vector.weights[..i].iter().any(|(n, _)| n == name) {
+            problems.push(format!("`{name}` is weighted twice"));
+        }
+        let is_text = |f: &Field| {
+            matches!(f.field_type, FieldType::Scalar(ScalarType::String)) && !f.is_list()
+        };
+        match model.fields.get(name) {
+            _ if name == field.name() => problems.push(format!("`{name}` is the column itself")),
+            None => problems.push(format!("model {} has no field `{name}`", model.name())),
+            Some(f) if f.is_generated() => {
+                problems.push(format!("`{name}` is generated: it cannot be read"));
+            }
+            Some(f) if !is_text(f) => problems.push(format!("`{name}` is not text")),
+            Some(_) => {}
+        }
+    }
+    problems
 }
 
 /// Validate a schema string and return the validated schema.

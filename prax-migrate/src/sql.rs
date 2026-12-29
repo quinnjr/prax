@@ -1085,7 +1085,17 @@ impl PostgresSqlGenerator {
             }
         }
         for alter in &diff.alter_models {
-            for field in &alter.add_fields {
+            for field in &alter.recreate_fields {
+                if field.old.generated.is_none() {
+                    warnings.push(format!(
+                        "Column '{}' of table '{}' becomes a generated one - its values will be \
+                         lost",
+                        field.old.column_name, alter.table_name
+                    ));
+                }
+            }
+            let recreated = alter.recreate_fields.iter().map(|f| &f.new);
+            for field in alter.add_fields.iter().chain(recreated) {
                 if let Some(generated_col) = &field.generated
                     && !generated_col.stored
                 {
@@ -1974,7 +1984,8 @@ END
         let table = &alter.table_name;
         let undo =
             |check| Paired::reversible(self.drop_check(table, check), self.add_check(table, check));
-        alter.drop_checks.iter().map(undo).collect()
+        let rebuilt = alter.recreate_fields.iter().flat_map(|f| &f.checks);
+        alter.drop_checks.iter().chain(rebuilt).map(undo).collect()
     }
 
     /// Once the columns are as the schema declares them.
@@ -1982,7 +1993,8 @@ END
         let table = &alter.table_name;
         let undo =
             |check| Paired::reversible(self.add_check(table, check), self.drop_check(table, check));
-        alter.add_checks.iter().map(undo).collect()
+        let rebuilt = alter.recreate_fields.iter().flat_map(|f| &f.checks);
+        alter.add_checks.iter().chain(rebuilt).map(undo).collect()
     }
 
     fn foreign_key_constraint(&self, fk: &ForeignKeyDiff) -> String {
@@ -2065,21 +2077,19 @@ END
         if let Some(generated_col) = &field.generated {
             let col = format!("\"{}\"", field.column_name);
             let sql_type = Self::column_sql_type(field);
-            if generated_col.stored {
-                // Postgres natively supports stored generated columns (12+).
-                return format!(
-                    "{} {} GENERATED ALWAYS AS ({}) STORED",
-                    col, sql_type, generated_col.expression
-                );
-            } else {
-                // Postgres has no native virtual (non-stored) generated columns.
-                // Emit STORED as a pragmatic fallback; a warning is added by the
-                // caller via MigrationSql.warnings (see generate()).
-                return format!(
-                    "{} {} GENERATED ALWAYS AS ({}) STORED",
-                    col, sql_type, generated_col.expression
-                );
+            // Emitted STORED when virtual, with a warning (see
+            // `generate`): PostgreSQL has virtual ones only since 18.
+            let mut sql = format!(
+                "{col} {sql_type} GENERATED ALWAYS AS ({}) STORED",
+                generated_col.expression
+            );
+            if !field.nullable {
+                sql.push_str(" NOT NULL");
             }
+            if field.is_unique {
+                sql.push_str(" UNIQUE");
+            }
+            return sql;
         }
 
         let mut parts = vec![format!("\"{}\"", field.column_name)];
@@ -2309,7 +2319,8 @@ END
     /// definition (an index holds no data of its own).
     fn alter_table_drop_indexes(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let mut stmts = Vec::new();
-        for index in &alter.drop_indexes {
+        let rebuilt = alter.recreate_fields.iter().flat_map(|f| &f.indexes);
+        for index in alter.drop_indexes.iter().chain(rebuilt) {
             stmts.push(Paired::reversible(
                 self.drop_index_of(index),
                 self.create_index_of(index),
@@ -2380,6 +2391,39 @@ END
         let table = &alter.table_name;
         let mut stmts = Vec::new();
 
+        let drop_column = |field: &crate::diff::FieldDiff| {
+            format!(
+                "ALTER TABLE {} DROP COLUMN IF EXISTS {};",
+                quoted(table),
+                quoted(&field.column_name)
+            )
+        };
+        let add_column = |field: &crate::diff::FieldDiff| {
+            format!(
+                "ALTER TABLE {} ADD COLUMN {};",
+                quoted(table),
+                self.column_definition(field)
+            )
+        };
+        // A generated column keeps its values as an ordinary one. What
+        // generated it cannot be set again in place.
+        for column in &alter.drop_expressions {
+            stmts.push(Paired::irreversible(format!(
+                "ALTER TABLE {} ALTER COLUMN {} DROP EXPRESSION;",
+                quoted(table),
+                quoted(column)
+            )));
+        }
+        // One recreated goes first, as a column it reads may change, and
+        // comes back last. An ordinary one's values are gone.
+        for field in &alter.recreate_fields {
+            let drop = drop_column(&field.old);
+            stmts.push(match &field.old.generated {
+                Some(_) => Paired::reversible(drop, add_column(&field.old)),
+                None => Paired::irreversible(drop),
+            });
+        }
+
         // Add columns: undone by dropping them (which drops their inline
         // UNIQUE constraint and default with them).
         for field in &alter.add_fields {
@@ -2407,6 +2451,12 @@ END
         for field in &alter.alter_fields {
             stmts.extend(self.alter_column_steps(table, field));
         }
+        for field in &alter.recreate_fields {
+            stmts.push(Paired::reversible(
+                add_column(&field.new),
+                drop_column(&field.new),
+            ));
+        }
         stmts
     }
 
@@ -2415,7 +2465,8 @@ END
     /// constraint), each undone by dropping it.
     fn alter_table_create_indexes(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let mut stmts = Vec::new();
-        for index in &alter.add_indexes {
+        let rebuilt = alter.recreate_fields.iter().flat_map(|f| &f.indexes);
+        for index in alter.add_indexes.iter().chain(rebuilt) {
             stmts.push(Paired::reversible(
                 self.create_index_of(index),
                 self.drop_index_of(index),
@@ -5181,6 +5232,8 @@ mod tests {
                 add_fields: vec![],
                 drop_fields: vec!["value".into()],
                 alter_fields: vec![],
+                recreate_fields: Vec::new(),
+                drop_expressions: Vec::new(),
                 add_indexes: vec![],
                 drop_indexes: vec![],
                 change_indexes: Vec::new(),
@@ -5536,6 +5589,8 @@ mod tests {
             }],
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -5658,6 +5713,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: vec![IndexChange { old, new }],
@@ -6314,6 +6371,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: vec![IndexChange {
@@ -6373,6 +6432,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: vec![IndexChange {
@@ -6871,6 +6932,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: vec!["email".to_string(), "phone".to_string()],
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -6925,6 +6988,8 @@ mod tests {
                     new_default: None,
                 },
             ],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -6971,6 +7036,8 @@ mod tests {
             }],
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -7004,6 +7071,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: vec!["email".to_string()],
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -7096,6 +7165,8 @@ mod tests {
                 old_default: None,
                 new_default: None,
             }],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -7567,6 +7638,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: vec!["email".to_string(), "phone".to_string()],
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -7621,6 +7694,8 @@ mod tests {
                     new_default: None,
                 },
             ],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -7668,6 +7743,8 @@ mod tests {
                 old_default: None,
                 new_default: None,
             }],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8439,6 +8516,8 @@ mod tests {
                 old_default: None,
                 new_default: None,
             }],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8505,6 +8584,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: vec!["email".to_string(), "phone".to_string()],
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8559,6 +8640,8 @@ mod tests {
                     new_default: None,
                 },
             ],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8606,6 +8689,8 @@ mod tests {
                 old_default: None,
                 new_default: None,
             }],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8660,6 +8745,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: vec!["email".to_string(), "phone".to_string()],
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8714,6 +8801,8 @@ mod tests {
                     new_default: None,
                 },
             ],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8761,6 +8850,8 @@ mod tests {
                 old_default: None,
                 new_default: None,
             }],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -9455,6 +9546,8 @@ mod duckdb_tests {
             }],
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -9484,6 +9577,8 @@ mod duckdb_tests {
             add_fields: Vec::new(),
             drop_fields: vec!["old_field".to_string()],
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -9524,6 +9619,8 @@ mod duckdb_tests {
                 old_default: None,
                 new_default: None,
             }],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -9651,6 +9748,8 @@ mod duckdb_tests {
             add_fields: Vec::new(),
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -9694,6 +9793,8 @@ mod duckdb_tests {
             add_fields: Vec::new(),
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -9925,6 +10026,8 @@ mod down_inverse_tests {
             add_fields: Vec::new(),
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -10688,6 +10791,7 @@ mod key_order_tests {
             datetime_precision: None,
             is_nullable: false,
             column_default: None,
+            generated: None,
             ordinal_position: 0,
             comment: None,
         };

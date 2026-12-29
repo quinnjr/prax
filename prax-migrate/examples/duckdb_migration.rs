@@ -322,6 +322,8 @@ fn example_warnings(generator: &DuckDbSqlGenerator) {
             old_default: None,
             new_default: None,
         }],
+        recreate_fields: Vec::new(),
+        drop_expressions: Vec::new(),
         add_indexes: vec![],
         drop_indexes: vec![],
         change_indexes: vec![],

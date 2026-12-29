@@ -164,6 +164,8 @@ pub struct ColumnInfo {
     pub is_nullable: bool,
     /// Default value expression.
     pub column_default: Option<String>,
+    /// What generates the column, as the database prints it, if anything.
+    pub generated: Option<prax_schema::ast::GeneratedAttribute>,
     /// Ordinal position.
     pub ordinal_position: i32,
     /// Column comment.
@@ -1140,6 +1142,21 @@ impl SchemaBuilder {
             ));
         }
 
+        if let Some(generated) = &column.generated {
+            let sql = AttributeValue::String(generated.expression.clone());
+            attributes.push(Attribute::new(
+                Ident::new("generated", span),
+                vec![AttributeArg::positional(sql, span)],
+                span,
+            ));
+            let kind = if generated.stored {
+                "stored"
+            } else {
+                "virtual"
+            };
+            attributes.push(Attribute::simple(Ident::new(kind, span), span));
+        }
+
         // Add @map when the column name isn't usable as the Prax field name
         // (not a valid snake_case identifier), preserving the real name.
         if needs_map {
@@ -1188,6 +1205,7 @@ impl SchemaBuilder {
             datetime_precision: None,
             is_nullable: false,
             column_default: None,
+            generated: None,
             ordinal_position: 0,
             comment: None,
         };
@@ -2153,6 +2171,7 @@ mod tests {
             datetime_precision: None,
             is_nullable,
             column_default: None,
+            generated: None,
             ordinal_position: 0,
             comment: None,
         }

@@ -504,6 +504,17 @@ fn parse_attribute(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Attrib
             Rule::attribute_args | Rule::check_args | Rule::index_args
         ) {
             args = parse_attribute_args(item.clone())?;
+            let is_search =
+                |arg: &AttributeArg| matches!(arg.value, AttributeValue::SearchVector(_));
+            if name.as_str() != "generated" && args.iter().any(is_search) {
+                return Err(error_at(
+                    &item,
+                    format!(
+                        "`tsvector(...)` is allowed only in @generated, not in `{}`",
+                        name.as_str()
+                    ),
+                ));
+            }
             // Only an index's column list, not named or `fields:`, has
             // columns with options.
             let is_index = matches!(name.as_str(), "index" | "unique");
@@ -613,6 +624,20 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
         Rule::dotted_identifier => {
             // Represent "rel.field" as a String so callers can split on '.'
             Ok(AttributeValue::String(pair.as_str().to_string()))
+        }
+        Rule::search_vector => {
+            let mut inner = pair.into_inner();
+            let language = unquote_string_literal(inner.next().unwrap().as_str());
+            let weights = inner
+                .map(|weight| {
+                    let mut parts = weight.into_inner().map(|p| SmolStr::new(p.as_str()));
+                    (parts.next().unwrap(), parts.next().unwrap())
+                })
+                .collect();
+            Ok(AttributeValue::SearchVector(SearchVector {
+                language,
+                weights,
+            }))
         }
         Rule::function_call => {
             let mut inner = pair.into_inner();
@@ -2081,6 +2106,51 @@ mod tests {
         let rel = attrs.relation.unwrap();
         assert_eq!(rel.on_delete, Some(ReferentialAction::Cascade));
         assert_eq!(rel.on_update, Some(ReferentialAction::Restrict));
+    }
+
+    #[test]
+    fn a_search_column_is_sql_over_its_columns() {
+        let schema = |args: &str| {
+            crate::validate_schema(&format!(
+                "model Page {{\n  id Int @id\n  title String @map(\"page_title\")\n  tags String[]\n  \
+                 body String?\n  search String? @db.TsVector @generated({args})\n}}\n"
+            ))
+        };
+        let good = "tsvector(language: \"english\", weights: { title: A, body: B })";
+        let good = schema(good).unwrap();
+        let page = &good.models["Page"];
+        let generated = page.generated(&page.fields["search"]).unwrap();
+        assert_eq!(
+            generated.expression,
+            "setweight(to_tsvector('english'::regconfig, coalesce(\"page_title\", '')), 'A') || \
+             setweight(to_tsvector('english'::regconfig, coalesce(\"body\", '')), 'B')"
+        );
+        assert!(generated.stored);
+        for (args, message) in [
+            (
+                "tsvector(language: \"english\", weights: { nothing: A })",
+                "nothing",
+            ),
+            (
+                "tsvector(language: \"english\", weights: { title: E })",
+                "A, B, C or D",
+            ),
+            (
+                "tsvector(language: \"english\", weights: { tags: A })",
+                "text",
+            ),
+            (
+                "tsvector(language: \"english\", weights: { search: A })",
+                "itself",
+            ),
+            (
+                "tsvector(language: \"\", weights: { title: A })",
+                "language",
+            ),
+        ] {
+            let error = format!("{:?}", schema(args).unwrap_err());
+            assert!(error.contains(message), "{args}: {error}");
+        }
     }
 
     // ==================== Documentation Parsing ====================

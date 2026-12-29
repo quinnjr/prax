@@ -173,6 +173,9 @@ impl SchemaDiff {
         for alter in &mut self.alter_models {
             for (_, column) in coupled.iter().filter(|(t, _)| *t == alter.table_name) {
                 alter.alter_fields.retain(|f| f.column_name != *column);
+                alter
+                    .recreate_fields
+                    .retain(|f| f.new.column_name != *column);
                 alter.drop_fields.retain(|c| c != column);
             }
         }
@@ -406,6 +409,12 @@ pub struct ModelAlterDiff {
     pub drop_fields: Vec<String>,
     /// Fields to alter.
     pub alter_fields: Vec<FieldAlterDiff>,
+    /// Columns (PostgreSQL) dropped and added again, as what generates one
+    /// cannot be changed in place.
+    pub recreate_fields: Vec<FieldRecreate>,
+    /// Generated columns (PostgreSQL) that become ordinary ones, keeping
+    /// their values: their database names.
+    pub drop_expressions: Vec<String>,
     /// Indexes to add.
     pub add_indexes: Vec<IndexDiff>,
     /// Indexes to drop, as the database has them.
@@ -446,6 +455,21 @@ pub struct ModelAlterDiff {
     /// CHECK constraints the schema names differently, with the same
     /// condition.
     pub rename_checks: Vec<CheckRename>,
+}
+
+/// A generated column dropped and added again, with what is dropped with it
+/// and is created again as it was.
+#[derive(Debug, Clone)]
+pub struct FieldRecreate {
+    /// The column as the database has it. An ordinary one (nothing
+    /// generates it) loses its values.
+    pub old: FieldDiff,
+    /// The column as the schema declares it.
+    pub new: FieldDiff,
+    /// The indexes on it (a UNIQUE constraint's too).
+    pub indexes: Vec<IndexDiff>,
+    /// The CHECK constraints on it.
+    pub checks: Vec<CheckDiff>,
 }
 
 /// A table's primary key constraint.
@@ -501,12 +525,25 @@ pub struct IndexChange {
 }
 
 impl ModelAlterDiff {
+    /// The columns whose type changes or that are recreated: nothing in the
+    /// database may read one meanwhile.
+    pub fn replaced_columns(&self) -> impl Iterator<Item = &str> {
+        let retyped = self.alter_fields.iter().filter(|f| f.new_type.is_some());
+        let recreated = self.recreate_fields.iter().map(|f| &f.new.column_name);
+        retyped
+            .map(|f| &f.column_name)
+            .chain(recreated)
+            .map(String::as_str)
+    }
+
     /// Whether the alter changes nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.add_fields.is_empty()
             && self.drop_fields.is_empty()
             && self.alter_fields.is_empty()
+            && self.recreate_fields.is_empty()
+            && self.drop_expressions.is_empty()
             && self.add_indexes.is_empty()
             && self.drop_indexes.is_empty()
             && self.change_indexes.is_empty()
@@ -1150,9 +1187,7 @@ impl ViewReach {
                 .filter(|a| a.table_name == *table)
                 .any(|a| {
                     a.drop_fields.iter().any(|c| c == column)
-                        || a.alter_fields
-                            .iter()
-                            .any(|f| f.column_name == *column && f.new_type.is_some())
+                        || a.replaced_columns().any(|c| c == column)
                 }),
             Self::View(name) => {
                 diff.alter_views.iter().any(|v| v.view_name == *name)
@@ -1360,6 +1395,7 @@ fn render_attribute_value(value: &prax_schema::ast::AttributeValue) -> String {
         AttributeValue::Array(items) => list(items.iter().map(render_attribute_value).collect()),
         AttributeValue::FieldRefList(items) => list(items.iter().map(|i| i.to_string()).collect()),
         AttributeValue::Expr(expr) => expr.to_string(),
+        AttributeValue::SearchVector(vector) => vector.to_string(),
         AttributeValue::IndexFieldList(items) => {
             list(items.iter().map(|i| i.to_string()).collect())
         }
@@ -3084,11 +3120,7 @@ impl SchemaDiffer {
                 .iter()
                 .find(|a| a.table_name == dep.relation)
             {
-                let retyped = alter
-                    .alter_fields
-                    .iter()
-                    .filter(|f| f.new_type.is_some())
-                    .map(|f| f.column_name.as_str());
+                let mut retyped = alter.replaced_columns();
                 match dep.column.as_deref() {
                     Some(column) if alter.drop_fields.iter().any(|c| c == column) => {
                         dropped =
@@ -3099,7 +3131,7 @@ impl SchemaDiffer {
                             .push(column);
                         columns.push(column);
                     }
-                    Some(column) => columns.extend(retyped.filter(|c| *c == column)),
+                    Some(column) => columns.extend(retyped.find(|c| *c == column)),
                     None => {
                         columns.extend(retyped);
                         columns.extend(alter.drop_fields.iter().map(String::as_str));
@@ -3945,7 +3977,7 @@ fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
         .fields
         .values()
         .filter(|f| !f.is_relation())
-        .map(field_to_diff)
+        .map(|f| field_to_diff(f, model))
         .collect();
 
     let primary_key = primary_key_columns(model);
@@ -5285,6 +5317,7 @@ fn render_default_sql_ansi(value: &prax_schema::ast::AttributeValue) -> Option<S
         | AttributeValue::FieldRefList(_)
         | AttributeValue::IndexFieldList(_)
         | AttributeValue::IndexKeyList(_)
+        | AttributeValue::SearchVector(_)
         | AttributeValue::Expr(_) => {
             // Not valid in DEFAULT clauses
             eprintln!(
@@ -5443,7 +5476,7 @@ fn json_text(value: &prax_schema::ast::AttributeValue) -> Option<String> {
 }
 
 /// Convert a field to a diff.
-fn field_to_diff(field: &Field) -> FieldDiff {
+fn field_to_diff(field: &Field, model: &Model) -> FieldDiff {
     // A `@db.*` native type overrides the scalar's default SQL type — e.g.
     // `String @db.Uuid` is a `uuid` column, not `TEXT`. Without this, every
     // `@db.Uuid` column diffs as TEXT-vs-uuid against the real database and
@@ -5466,7 +5499,7 @@ fn field_to_diff(field: &Field) -> FieldDiff {
         _ => None,
     };
 
-    let generated = field.generated();
+    let generated = model.generated(field);
 
     let vector = extract_vector_info(field);
 
@@ -5957,7 +5990,7 @@ fn diff_models(
     for (name, field) in &ordered_target {
         if !source_fields.contains_key(name) {
             checks.check(target.name(), field)?;
-            add_fields.push(field_to_diff(field));
+            add_fields.push(field_to_diff(field, target));
         }
     }
 
@@ -5985,6 +6018,66 @@ fn diff_models(
         {
             alter_fields.push(alter);
         }
+    }
+
+    // What generates a column (PostgreSQL). One the database has as
+    // another, or that reads a column whose type changes, is recreated.
+    let mut recreate_fields = Vec::new();
+    let mut drop_expressions = Vec::new();
+    if names_are_truncated(target_schema)
+        && checks.backend.is_none_or(|b| b == SqlBackend::Postgres)
+    {
+        let retyped: HashSet<&str> = alter_fields
+            .iter()
+            .filter(|f| f.new_type.is_some())
+            .map(|f| f.column_name.as_str())
+            .collect();
+        for (name, target_field) in &ordered_target {
+            let Some(source_field) = source_fields.get(name) else {
+                continue;
+            };
+            // Reported, and left as it is.
+            if [source_field, target_field]
+                .iter()
+                .any(|f| matches!(column_type(f), ColumnType::Unsupported(_)))
+            {
+                continue;
+            }
+            let have = source.generated(source_field);
+            let Some(want) = target.generated(target_field) else {
+                if have.is_some() {
+                    drop_expressions.push((*name).to_string());
+                }
+                continue;
+            };
+            let kept = canonical.generated_of(target.table_name(), name, &want.expression);
+            let is_same = have.is_some_and(|have| {
+                (have.expression == want.expression || kept == Some(have.expression.as_str()))
+                    // A virtual one is stored, before PostgreSQL 18.
+                    && (have.stored || !want.stored)
+                    && !retyped.contains(name)
+                    && !mentions(&have.expression, &retyped)
+            });
+            if is_same {
+                continue;
+            }
+            // Its own constraint is in `indexes`.
+            let column = |field: &Field, model: &Model| FieldDiff {
+                is_unique: false,
+                ..field_to_diff(field, model)
+            };
+            recreate_fields.push(FieldRecreate {
+                old: column(source_field, source),
+                new: column(target_field, target),
+                indexes: Vec::new(),
+                checks: Vec::new(),
+            });
+        }
+        let recreated: HashSet<&str> = recreate_fields
+            .iter()
+            .map(|f| f.new.column_name.as_str())
+            .collect();
+        alter_fields.retain(|f| !recreated.contains(f.column_name.as_str()));
     }
 
     // Diff model-level indexes (@@index / @@unique), paired one to one (see
@@ -6023,6 +6116,19 @@ fn diff_models(
         .map(|i| i.name.clone())
         .collect();
     source_indexes.retain(|i| !i.unmanaged);
+    if !recreate_fields.is_empty() {
+        let mut names: Vec<&String> = unmanaged.iter().collect();
+        names.sort();
+        for name in names {
+            warnings.push(format!(
+                "index \"{name}\" on \"{}\" cannot be declared in a schema: if it is on a \
+                 generated column that is rebuilt ({}), it is dropped with it (create it again by \
+                 hand)",
+                target.table_name(),
+                column_list(&recreate_fields)
+            ));
+        }
+    }
     let declared_unmanaged = |i: &IndexDiff, warnings: &mut Vec<String>| {
         if !unmanaged.contains(&i.name) {
             return false;
@@ -6080,7 +6186,7 @@ fn diff_models(
     target_indexes.extend(field_unique_indexes(target, &added));
     target_indexes.retain(|i| !declared_unmanaged(i, warnings));
 
-    let (add_indexes, mut drop_indexes, change_indexes, mut rename_indexes) =
+    let (add_indexes, mut drop_indexes, mut change_indexes, mut rename_indexes) =
         pair_indexes(&source_indexes, &target_indexes, canonical);
     // One the schema has no words for, with the names its fields have, is
     // not one it leaves out.
@@ -6116,6 +6222,38 @@ fn diff_models(
         .iter()
         .filter(|i| !of_dropped_column(i, &drop_fields));
     check_no_sqlite_constraint_changes(drops, &change_indexes)?;
+    for field in &mut recreate_fields {
+        let column = field.new.column_name.as_str();
+        let uses = |index: &IndexDiff| {
+            index.key_columns().iter().any(|c| c == column)
+                || (index.predicate.as_deref())
+                    .is_some_and(|sql| mentions(sql, &HashSet::from([column])))
+        };
+        // Dropped with the column, so created under its new name.
+        let (rebuilt, renamed) = std::mem::take(&mut rename_indexes)
+            .into_iter()
+            .partition(|r| uses(&r.old));
+        change_indexes.extend::<Vec<_>>(rebuilt);
+        rename_indexes = renamed;
+        field.indexes = source_indexes
+            .iter()
+            .filter(|i| uses(i))
+            .filter(|i| !drop_indexes.iter().any(|d| d.name == i.name))
+            .filter(|i| !change_indexes.iter().any(|c| c.old.name == i.name))
+            .cloned()
+            .collect();
+    }
+    // On two of them: created once.
+    let mut seen = HashSet::new();
+    for field in &mut recreate_fields {
+        field.indexes.retain(|i| seen.insert(i.name.clone()));
+        let same = |index: &IndexDiff| IndexChange {
+            old: index.clone(),
+            new: index.clone(),
+        };
+        let rebuilt: Vec<IndexChange> = field.indexes.iter().map(same).collect();
+        check_no_foreign_key_depends(&rebuilt, source_schema)?;
+    }
     check_no_foreign_key_depends(&change_indexes, source_schema)?;
 
     // Diff foreign keys on their whole definition (see
@@ -6133,6 +6271,20 @@ fn diff_models(
         && checks.backend.is_none_or(|b| b == SqlBackend::Postgres);
     let (add_foreign_keys, drop_foreign_keys, rename_foreign_keys, alter_foreign_keys) =
         pair_foreign_keys(&source_fks, &target_fks, mysql, postgres);
+
+    for field in &recreate_fields {
+        let column = &field.new.column_name;
+        let key = source_fks.iter().find(|fk| fk.columns.contains(column));
+        let key = key.map(|fk| format!("foreign key \"{}\"", fk.constraint_name));
+        let is_primary = primary_key_columns(source).contains(column);
+        if let Some(key) = key.or_else(|| is_primary.then(|| "the primary key".to_string())) {
+            return Err(MigrationError::InvalidMigration(format!(
+                "what generates column \"{column}\" of \"{}\" changes, but {key} is on it, so it \
+                 cannot be dropped and added again: write this migration by hand",
+                target.table_name()
+            )));
+        }
+    }
 
     // The primary key: its columns (in any order), and on PostgreSQL its
     // name, as the database keeps it.
@@ -6178,7 +6330,9 @@ fn diff_models(
         .checks
         .extend(kept.into_iter().map(|name| (name, String::new())));
     let target_checks = declared_checks(target, target_schema, &unread)?;
-    let (add_checks, drop_checks, rename_checks) = pair_checks(
+    let unread_checks = source_checks.unmanaged.clone();
+    let known_checks = source_checks.checks.clone();
+    let (mut add_checks, mut drop_checks, mut rename_checks) = pair_checks(
         source_checks,
         target_checks,
         &retyped,
@@ -6186,7 +6340,39 @@ fn diff_models(
         warnings,
     );
 
+    let mut seen = HashSet::new();
+    for field in &mut recreate_fields {
+        let column = HashSet::from([field.new.column_name.as_str()]);
+        for (name, sql) in &unread_checks {
+            if mentions(sql, &column) {
+                warnings.push(format!(
+                    "check constraint \"{name}\" on \"{}\" cannot be declared in a schema: it is \
+                     dropped with generated column \"{}\", which is rebuilt (add it again by hand)",
+                    target.table_name(),
+                    field.new.column_name
+                ));
+            }
+        }
+        let (rebuilt, renamed): (Vec<_>, Vec<_>) = std::mem::take(&mut rename_checks)
+            .into_iter()
+            .partition(|r| uses_column(&r.old.condition, &column));
+        rename_checks = renamed;
+        for change in rebuilt {
+            drop_checks.push(change.old);
+            add_checks.push(change.new);
+        }
+        field.checks = known_checks
+            .iter()
+            .filter(|c| uses_column(&c.condition, &column))
+            .filter(|c| !drop_checks.iter().any(|d| d.name == c.name))
+            .filter(|c| seen.insert(c.name.clone()))
+            .cloned()
+            .collect();
+    }
+
     if add_fields.is_empty()
+        && recreate_fields.is_empty()
+        && drop_expressions.is_empty()
         && add_checks.is_empty()
         && drop_checks.is_empty()
         && rename_checks.is_empty()
@@ -6210,6 +6396,8 @@ fn diff_models(
             add_fields,
             drop_fields,
             alter_fields,
+            recreate_fields,
+            drop_expressions,
             add_indexes,
             drop_indexes,
             change_indexes,
@@ -6224,6 +6412,12 @@ fn diff_models(
             rename_checks,
         }))
     }
+}
+
+/// The names of the columns of `fields`: `"a", "b"`.
+fn column_list(fields: &[FieldRecreate]) -> String {
+    let names = fields.iter().map(|f| format!("\"{}\"", f.new.column_name));
+    names.collect::<Vec<_>>().join(", ")
 }
 
 /// A referential action as the database applies it: an unspecified one is
@@ -6612,7 +6806,23 @@ pub(crate) fn canonical_requests(source: &Schema, target: &Schema) -> Vec<Canoni
             else {
                 continue;
             };
-            if target_field.generated().is_some() || is_auto_increment(target_field) {
+            if let Some(want) = target_model.generated(target_field) {
+                let have = source_model.generated(source_field);
+                if have.is_some_and(|have| have.expression != want.expression)
+                    && let ColumnType::Sql(sql_type) = column_type(target_field)
+                {
+                    requests.push(CanonicalRequest {
+                        kind: CanonicalKind::Generated {
+                            table: table.to_string(),
+                            column: column.to_string(),
+                            sql_type,
+                        },
+                        expression: want.expression,
+                    });
+                }
+                continue;
+            }
+            if is_auto_increment(target_field) {
                 continue;
             }
             let (Some(target_default), Some(source_default)) = (
@@ -7147,6 +7357,8 @@ mod tests {
                 add_fields: vec![],
                 drop_fields: vec![],
                 alter_fields: vec![],
+                recreate_fields: Vec::new(),
+                drop_expressions: Vec::new(),
                 add_indexes: vec![],
                 drop_indexes: vec![],
                 change_indexes: Vec::new(),
@@ -7732,6 +7944,7 @@ mod tests {
             datetime_precision: None,
             is_nullable: false,
             column_default: None,
+            generated: None,
             ordinal_position: 0,
             comment: None,
         };

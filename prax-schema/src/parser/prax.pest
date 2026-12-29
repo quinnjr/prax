@@ -208,6 +208,7 @@ dotted_identifier = @{ identifier ~ "." ~ identifier }
 
 // Attribute value types
 attribute_value = {
+    search_vector |
     function_call |
     field_ref_list |
     index_field_list |
@@ -218,6 +219,17 @@ attribute_value = {
     dotted_identifier |
     identifier
 }
+
+// A search column's vector, the value of `@generated`:
+// tsvector(language: "english", weights: { title: A, content: B })
+search_vector = {
+    "tsvector" ~ "(" ~ NEWLINE* ~
+    "language" ~ ":" ~ string_literal ~ NEWLINE* ~ "," ~ NEWLINE* ~
+    "weights" ~ ":" ~ "{" ~ NEWLINE* ~
+    search_weight ~ NEWLINE* ~ ("," ~ NEWLINE* ~ search_weight ~ NEWLINE*)* ~
+    "}" ~ NEWLINE* ~ ")"
+}
+search_weight = { identifier ~ ":" ~ identifier }
 
 // Function call: now(), uuid(), etc.
 function_call = {

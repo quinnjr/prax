@@ -2960,6 +2960,16 @@ fn strip_destructive(
             !(index.constraint
                 && matches!(index.columns.as_slice(), [column] if kept.contains(column)))
         });
+        alter.recreate_fields.retain(|field| {
+            if field.old.generated.is_some() {
+                return true;
+            }
+            notes.push(format!(
+                "Replace column \"{}\" of table \"{}\" with a generated one (its values are lost)",
+                field.old.column_name, alter.table_name
+            ));
+            false
+        });
         for column in std::mem::take(&mut alter.drop_fields) {
             notes.push(format!(
                 "Drop column \"{column}\" from table \"{}\"",
@@ -3057,19 +3067,31 @@ fn hold_back_under_kept_views(
     }
     for alter in &mut diff.alter_models {
         let table = alter.table_name.clone();
+        // A view reading the table's whole row (no column recorded) reads
+        // every column of it.
+        let reader_of = |column: &str| {
+            dependencies.iter().find(|d| {
+                kept.contains(&d.view)
+                    && d.relation == table
+                    && d.column.as_deref().is_none_or(|c| c == column)
+            })
+        };
+        alter.recreate_fields.retain(|field| {
+            let Some(reader) = reader_of(&field.new.column_name) else {
+                return true;
+            };
+            notes.push(format!(
+                "Rebuild generated column \"{}\" of table \"{table}\" (view \"{}\", which is \
+                 kept, reads it)",
+                field.new.column_name, reader.view
+            ));
+            false
+        });
         alter.alter_fields.retain(|field| {
             if field.new_type.is_none() {
                 return true;
             }
-            // A view reading the table's whole row (no column recorded)
-            // reads every column of it.
-            let Some(reader) = dependencies.iter().find(|d| {
-                kept.contains(&d.view)
-                    && d.relation == table
-                    && d.column
-                        .as_deref()
-                        .is_none_or(|c| c == field.column_name.as_str())
-            }) else {
+            let Some(reader) = reader_of(&field.column_name) else {
                 return true;
             };
             notes.push(format!(
@@ -4319,6 +4341,8 @@ mod tests {
                 add_fields: Vec::new(),
                 drop_fields: vec!["obsolete".into()],
                 alter_fields: Vec::new(),
+                recreate_fields: Vec::new(),
+                drop_expressions: Vec::new(),
                 add_indexes: Vec::new(),
                 drop_indexes: vec![prax_migrate::IndexDiff::new(
                     "idx_old",
@@ -4793,6 +4817,8 @@ mod tests {
                 add_fields: Vec::new(),
                 drop_fields: vec!["c".into()],
                 alter_fields: Vec::new(),
+                recreate_fields: Vec::new(),
+                drop_expressions: Vec::new(),
                 add_indexes: Vec::new(),
                 drop_indexes: vec![IndexDiff::new("i2", "t", vec!["c".into()])],
                 change_indexes: Vec::new(),

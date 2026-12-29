@@ -364,7 +364,8 @@ const typeMapping = `// Type mapping from database to Prax types
           <code>migrate dev</code> against the same database reports no changes (but for the
           extensions it declares, below, which the first migration creates). It keeps native
           types (<code>@db.VarChar(n)</code>, <code>@db.Decimal(p, s)</code>,
-          <code>@db.TsVector</code>), defaults, enum columns (an <code>enum</code> block with
+          <code>@db.TsVector</code>), defaults, <a href="/schema/attributes#generated">generated
+          columns</a>, <a href="/schema/sequences">sequences</a>, enum columns (an <code>enum</code> block with
           <code>@@map</code>, and <code>@map</code> on values renamed to valid identifiers), index
           and constraint names (<code>map:</code>), partial indexes (<code>where:</code>),
           CHECK constraints (<code>@@check</code>), index

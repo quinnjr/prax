@@ -60,6 +60,24 @@ pub struct Model {
 }
 
 impl Model {
+    /// What generates `field`, one of this model's: its SQL, over columns.
+    pub fn generated(&self, field: &Field) -> Option<super::GeneratedAttribute> {
+        let mut generated = field.generated()?;
+        let arg = field.get_attribute("generated")?.first_arg();
+        if let Some(super::AttributeValue::SearchVector(vector)) = arg {
+            generated.expression = vector.sql(|name| {
+                self.fields
+                    .get(name)
+                    .and_then(|f| f.get_attribute("map"))
+                    .and_then(|a| a.first_arg())
+                    .and_then(|v| v.as_string())
+                    .unwrap_or(name)
+                    .to_string()
+            });
+        }
+        Some(generated)
+    }
+
     /// Whether the model carries any `@@timescale.*` attribute (the bare
     /// `@@timescale` included, so that it can be reported as invalid).
     pub fn declares_timescale(&self) -> bool {

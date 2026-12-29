@@ -111,6 +111,18 @@ pub struct ColumnInfo {
     pub column_type: Option<String>,
     /// Enum type name (if applicable).
     pub enum_name: Option<String>,
+    /// What generates the column, when the introspector read it.
+    #[serde(default)]
+    pub generated: Option<GeneratedColumn>,
+}
+
+/// What generates a column.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedColumn {
+    /// Its expression, as the database prints it.
+    pub expression: String,
+    /// Whether its values are stored, not computed when read.
+    pub stored: bool,
 }
 
 /// Normalized type for cross-database compatibility.

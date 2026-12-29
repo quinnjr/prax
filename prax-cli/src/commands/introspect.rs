@@ -1215,7 +1215,12 @@ pub mod postgres {
                     c.table_name, \
                     (SELECT format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_attribute a \
                       WHERE a.attrelid = (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass \
-                        AND a.attname = c.column_name) as full_type \
+                        AND a.attname = c.column_name) as full_type, \
+                    (SELECT a.attgenerated::text || pg_get_expr(d.adbin, d.adrelid) \
+                      FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_attrdef d \
+                        ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                      WHERE a.attrelid = (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass \
+                        AND a.attname = c.column_name AND a.attgenerated <> '') as generated \
                  FROM information_schema.columns c \
                  LEFT JOIN pg_catalog.pg_type ty ON ty.typname = c.udt_name \
                     AND ty.typnamespace = (SELECT oid FROM pg_catalog.pg_namespace \
@@ -1452,6 +1457,14 @@ pub mod postgres {
                         precision,
                         scale,
                         datetime_precision,
+                        generated: col_row.get::<_, Option<String>>(13).and_then(|g| {
+                            // `s` or `v`, then the expression.
+                            let (kind, expression) = g.split_at_checked(1)?;
+                            Some(prax_query::introspection::GeneratedColumn {
+                                expression: expression.to_string(),
+                                stored: kind == "s",
+                            })
+                        }),
                         comment: if options.include_comments {
                             comment
                         } else {

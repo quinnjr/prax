@@ -33,6 +33,9 @@ pub enum AttributeValue {
     /// The keys of an `@@index`/`@@unique`, at least one an expression
     /// (e.g., `[tenantId, lower(email)]`).
     IndexKeyList(Vec<IndexKey>),
+    /// A search column's vector: `tsvector(language: "english", weights:
+    /// { title: A })`.
+    SearchVector(super::SearchVector),
     /// A condition: an `@@check`'s, or an index's `where:`. One that is
     /// only a name or a literal is that value instead.
     Expr(SchemaExpr),

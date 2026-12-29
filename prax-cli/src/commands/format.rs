@@ -724,6 +724,7 @@ fn format_attribute_value(value: &prax_schema::ast::AttributeValue) -> String {
         }
         AttributeValue::FieldRef(field) => field.to_string(),
         AttributeValue::Expr(expr) => expr.to_string(),
+        AttributeValue::SearchVector(vector) => vector.to_string(),
         AttributeValue::IndexKeyList(keys) => {
             let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
             format!("[{}]", keys.join(", "))

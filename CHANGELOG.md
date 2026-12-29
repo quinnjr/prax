@@ -83,6 +83,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uses, which was ignored, is now reported as a drop held back. New:
   `Schema::sequences`, `SchemaDiff::{create,alter,drop}_sequences`.
 
+- **schema/migrate/cli**: a PostgreSQL search column is declared with its
+  fields and weights: `search String? @db.TsVector @generated(tsvector(
+  language: "english", weights: { title: A, content: B }))`. `db pull` writes
+  one so. New: `AttributeValue::SearchVector` and `Model::generated`.
+- **migrate/cli**: what generates a PostgreSQL column is read, pulled and
+  compared. `@generated` was only used to create a column: a changed
+  expression was ignored, and `db pull` wrote an ordinary column. A changed
+  one is dropped and added again, with its indexes, CHECK constraints and the
+  views on it. Removing `@generated` keeps the values. Adding it to an
+  ordinary column loses them, so it needs `--allow-destructive`.
+
 ### Changed
 
 - **schema/import**: an unknown `provider` in a schema's `datasource`, or in
@@ -162,6 +173,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **postgres**: a `String @db.TsVector` field is read, as PostgreSQL prints
+  it. Reading a row with one failed.
+- **codegen/typegen**: create and update inputs leave out `@generated` and
+  aggregate fields, which cannot be written.
+- **migrate**: a PostgreSQL `@generated` column that is not optional is
+  created `NOT NULL`, and one with `@unique` with its constraint. Both were
+  left out.
 - **cli**: `prax format` keeps `policy`, `serverGroup` and `@@sql` blocks. It
   deleted them from the file.
 - **migrate/cli**: the index of an EXCLUDE constraint is left alone, with a

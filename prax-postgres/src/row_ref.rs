@@ -49,6 +49,52 @@ impl<'a> FromSql<'a> for AnyText {
     }
 }
 
+/// `FromSql` shim decoding a TSVECTOR into the text PostgreSQL prints for
+/// it: `'dog':1A,3 'walk':2`.
+///
+/// Its binary form is a count, then for each word its text, a zero byte, a
+/// count and that many positions (the weight in the two highest bits).
+struct SearchVectorText(String);
+
+impl<'a> FromSql<'a> for SearchVectorText {
+    fn from_sql(_ty: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn StdError + Sync + Send>> {
+        fn take<'b>(raw: &mut &'b [u8], n: usize) -> Result<&'b [u8], &'static str> {
+            let (taken, rest) = raw.split_at_checked(n).ok_or("a tsvector is cut short")?;
+            *raw = rest;
+            Ok(taken)
+        }
+        fn number(raw: &mut &[u8]) -> Result<u16, &'static str> {
+            let bytes = take(raw, 2)?;
+            Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
+        }
+        let mut raw = raw;
+        let count = take(&mut raw, 4)?;
+        let count = u32::from_be_bytes([count[0], count[1], count[2], count[3]]);
+        let mut text = String::new();
+        for i in 0..count {
+            let end = raw.iter().position(|b| *b == 0);
+            let word = take(&mut raw, end.ok_or("a tsvector is cut short")?)?;
+            take(&mut raw, 1)?;
+            let word = std::str::from_utf8(word)?;
+            if i > 0 {
+                text.push(' ');
+            }
+            let word = word.replace('\\', "\\\\").replace('\'', "''");
+            text.push_str(&format!("'{word}'"));
+            for n in 0..number(&mut raw)? {
+                let position = number(&mut raw)?;
+                let weight = ["", "C", "B", "A"][usize::from(position >> 14)];
+                let separator = if n == 0 { ':' } else { ',' };
+                text.push_str(&format!("{separator}{}{weight}", position & 0x3fff));
+            }
+        }
+        Ok(SearchVectorText(text))
+    }
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TS_VECTOR
+    }
+}
+
 /// `FromSql` shim decoding TIMESTAMPTZ *and* TIMESTAMP into
 /// `OffsetDateTime` (always UTC).
 ///
@@ -164,6 +210,8 @@ impl RowRef for PgRow {
     ///
     /// * `UUID` columns — emitted as `String` for Prisma `String @db.Uuid`
     ///   fields. We decode via `uuid::Uuid::from_sql` and stringify.
+    /// * `TSVECTOR` columns — `String @db.TsVector` fields, as PostgreSQL
+    ///   prints them (`SearchVectorText`).
     /// * User-defined `ENUM` columns — also emitted as `String` via
     ///   `FromColumn`'s `get_string` call (see codegen for `enum`
     ///   variants). We decode via `AnyText` since `&str: FromSql` does
@@ -185,6 +233,9 @@ impl RowRef for PgRow {
             if matches!(ty.kind(), Kind::Enum(_)) {
                 return into_row_error(c, self.try_get::<_, AnyText>(c)).map(|t| t.0);
             }
+            if *ty == Type::TS_VECTOR {
+                return into_row_error(c, self.try_get::<_, SearchVectorText>(c)).map(|t| t.0);
+            }
         }
         into_row_error(c, self.try_get::<_, &str>(c)).map(|s| s.to_string())
     }
@@ -198,6 +249,10 @@ impl RowRef for PgRow {
             }
             if matches!(ty.kind(), Kind::Enum(_)) {
                 return into_row_error(c, self.try_get::<_, Option<AnyText>>(c))
+                    .map(|opt| opt.map(|t| t.0));
+            }
+            if *ty == Type::TS_VECTOR {
+                return into_row_error(c, self.try_get::<_, Option<SearchVectorText>>(c))
                     .map(|opt| opt.map(|t| t.0));
             }
         }
@@ -309,6 +364,26 @@ mod tests {
         let buf = encode(&at, &Type::TIMESTAMPTZ);
         let decoded = UtcDateTime::from_sql(&Type::TIMESTAMPTZ, &buf).unwrap();
         assert_eq!(decoded.0, at);
+    }
+
+    /// Bytes and text both PostgreSQL's own.
+    #[test]
+    fn a_search_vector_reads_as_postgres_prints_it() {
+        let hex = "000000056127625c630000014009646f67000002c001c003697400000100047300\
+                   0001000577616c6b000001c002";
+        let raw: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let read = |raw: &[u8]| SearchVectorText::from_sql(&Type::TS_VECTOR, raw).map(|t| t.0);
+        assert_eq!(
+            read(&raw).unwrap(),
+            r"'a''b\\c':9C 'dog':1A,3A 'it':4 's':5 'walk':2A"
+        );
+        assert_eq!(read(&[0, 0, 0, 0]).unwrap(), "");
+        for cut in 0..raw.len() {
+            assert!(read(&raw[..cut]).is_err(), "{cut}");
+        }
     }
 
     #[test]

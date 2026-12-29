@@ -130,7 +130,7 @@ impl InterfaceGenerator {
                 continue;
             }
             let attrs = field.extract_attributes();
-            if attrs.is_auto || attrs.is_updated_at {
+            if attrs.is_auto || attrs.is_updated_at || field.is_computed() {
                 continue;
             }
 
@@ -153,7 +153,7 @@ impl InterfaceGenerator {
                 continue;
             }
             let attrs = field.extract_attributes();
-            if attrs.is_auto || attrs.is_updated_at {
+            if attrs.is_auto || attrs.is_updated_at || field.is_computed() {
                 continue;
             }
 
@@ -197,6 +197,17 @@ fn write_jsdoc(out: &mut String, text: &str, indent: usize) {
 mod tests {
     use super::*;
     use prax_schema::parse_schema;
+
+    #[test]
+    fn a_generated_column_is_read_only() {
+        let schema = parse_schema(
+            "model User {\n  id Int @id\n  first String\n  full String @generated(\"first\")\n}\n",
+        )
+        .unwrap();
+        let output = InterfaceGenerator::generate(&schema);
+        assert_eq!(output.matches("first").count(), 3, "{output}");
+        assert_eq!(output.matches("full").count(), 1, "{output}");
+    }
 
     #[test]
     fn test_generate_simple_model() {

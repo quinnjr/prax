@@ -478,6 +478,18 @@ model SearchDocument {
 }`;
 
 // TimescaleDB
+const generatedExample = `model Page {
+    id      Int     @id @auto
+    title   String
+    content String?
+    slug    String  @generated("lower(title)") @stored
+
+    // PostgreSQL full-text search, the title before the content
+    search  String? @db.TsVector @generated(tsvector(language: "english", weights: { title: A, content: B })) @stored
+
+    @@index([search], type: Gin)
+}`;
+
 const checkExample = `enum OrderState {
     Open
     Shipped
@@ -1470,6 +1482,28 @@ const vectorOpsTable = [
       </section>
 
       <!-- Vector Indexes -->
+      <section id="generated">
+        <h2 class="text-2xl font-semibold mb-4">Generated Columns</h2>
+        <p class="text-muted mb-4">
+          <code>@generated("sql")</code> makes the database compute a column from others of its row.
+          The SQL names columns, not fields. Create and update inputs leave the field out.
+          <code>@stored</code> is the default; <code>@virtual</code> is stored on PostgreSQL, with a
+          warning.
+        </p>
+        <CodeBlock code={generatedExample} lang="prax" filename="schema.prax" />
+        <p class="text-muted my-4">
+          <code>tsvector(...)</code> is a PostgreSQL search column: the text search configuration, and
+          the text fields it searches with their weights, <code>A</code> (highest) to <code>D</code>.
+          A field that is null counts as empty.
+        </p>
+        <p class="text-muted mb-4">On PostgreSQL, migrations compare what generates a column:</p>
+        <ul class="list-disc pl-6 text-muted space-y-2">
+          <li>A changed expression drops the column and adds it again, with its indexes, CHECK constraints and the views that read it. The table is rewritten, and locked meanwhile.</li>
+          <li>Without <code>@generated</code>, the column keeps its values and becomes an ordinary one. This has no rollback.</li>
+          <li>With <code>@generated</code> added to an ordinary column, its values are lost, so it needs <code>--allow-destructive</code>.</li>
+        </ul>
+      </section>
+
       <section id="vector-indexes">
         <h2 class="text-2xl font-semibold mb-4">Vector Indexes</h2>
         <p class="text-muted mb-4">

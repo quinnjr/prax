@@ -314,7 +314,7 @@ fn collect_relation_meta_specs(
 ///
 /// Excludes relation fields (which are written via nested-write inputs in
 /// a later phase) and DB-managed columns (`@auto`-generated PKs, fields
-/// with `@updatedAt`). Shared by the new `collect_create_fields` /
+/// with `@updatedAt`, `@generated` and aggregate ones). Shared by the new `collect_create_fields` /
 /// `collect_update_fields` collectors and the legacy `create_fields` /
 /// `update_fields` builders inside `generate_model_module_with_style` so
 /// the exclusion rule stays consistent in both code paths.
@@ -323,7 +323,7 @@ fn is_mutable_scalar(f: &prax_schema::ast::Field) -> bool {
         return false;
     }
     let attrs = f.extract_attributes();
-    !attrs.is_auto && !attrs.is_updated_at
+    !attrs.is_auto && !attrs.is_updated_at && !f.is_computed()
 }
 
 /// Pull the `@map("col")` override for a field, falling back to its
