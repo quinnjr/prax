@@ -1565,6 +1565,258 @@ mod mysql {
         assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     }
 
+    /// Whatever the indexes of a foreign key are, those the server made for it
+    /// included, one migration makes them the schema's, and its down undoes
+    /// it.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn the_indexes_of_a_foreign_key_settle() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let mut table = Table::new("my_fkown").await;
+        let named = "CONSTRAINT my_fkown_f FOREIGN KEY";
+        let own = "@@index([uId], map: \"my_fkown_f\")";
+        let implicit = "@@index([uId], map: \"uId\")";
+        let wide = "@@index([uId, d], map: \"x\")";
+        let ignores_descending = table.is_mariadb().await || table.is_5_7().await;
+        // What a run that failed left: names of foreign keys are the
+        // database's, not the table's.
+        for n in 0..30 {
+            let drop = format!("DROP TABLE IF EXISTS my_fkown{n}t");
+            table.run(&format!("{drop};\n{drop}_u")).await;
+        }
+        let mut wrong = Vec::new();
+        // The keys the table has, its foreign key, whether the relation is
+        // still there, and the indexes of the schema.
+        for (n, (keys, key, related, indexes)) in [
+            // The index of an unnamed foreign key is named as the column.
+            ("", "FOREIGN KEY", true, String::new()),
+            ("", "FOREIGN KEY", true, implicit.to_string()),
+            ("", "FOREIGN KEY", true, wide.to_string()),
+            ("", "FOREIGN KEY", true, format!("{implicit}\n  {wide}")),
+            ("", "FOREIGN KEY", false, String::new()),
+            // Another has the name of the foreign key.
+            (
+                "KEY my_fkown_f (d), KEY old (uId, d),",
+                named,
+                true,
+                String::new(),
+            ),
+            (
+                "KEY a (uId, d), KEY b (d),",
+                named,
+                true,
+                "@@index([d, e], map: \"a\")\n  @@index([uId, e], map: \"b\")".to_string(),
+            ),
+            // The schema declares the index the server made.
+            ("", named, true, own.to_string()),
+            ("KEY my_fkown_f (uId),", named, true, own.to_string()),
+            ("KEY old (uId),", named, true, own.to_string()),
+            (
+                "KEY my_fkown_f (uId), KEY old (uId),",
+                named,
+                true,
+                own.to_string(),
+            ),
+            (
+                "",
+                named,
+                true,
+                "@@index([uId, d], map: \"my_fkown_f\")".to_string(),
+            ),
+            (
+                "",
+                named,
+                true,
+                "@@index([uId(sort: Desc)], map: \"my_fkown_f\")".to_string(),
+            ),
+            ("KEY my_fkown_f (uId DESC),", named, true, own.to_string()),
+            ("", named, true, wide.to_string()),
+            ("", named, true, format!("{own}\n  {wide}")),
+            // The foreign key goes.
+            ("", named, false, String::new()),
+            ("", named, false, own.to_string()),
+            // Full-text indexes come with another.
+            (
+                "KEY old (uId, d),",
+                named,
+                true,
+                "@@index([uId, e], map: \"new\")\n  @@index([s], map: \"s1\", type: FullText)\n  \
+                 @@index([z], map: \"z1\", type: FullText)"
+                    .to_string(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // MySQL 8 makes no use of a descending index for a foreign key.
+            if keys.contains("DESC") && !ignores_descending {
+                continue;
+            }
+            let name = format!("my_fkown{n}t");
+            table.filter = format!("{name}*");
+            table
+                .run(&format!(
+                    "CREATE TABLE {name}_u (id INT PRIMARY KEY) STATS_PERSISTENT=0;\n\
+                     CREATE TABLE {name} (id INT PRIMARY KEY, uId INT NOT NULL, d INT NOT NULL, \
+                     e INT NOT NULL, s TEXT NOT NULL, z TEXT NOT NULL, {keys} {key} (uId) \
+                     REFERENCES {name}_u (id)) STATS_PERSISTENT=0"
+                ))
+                .await;
+            let map = match key {
+                "FOREIGN KEY" => format!("{name}_ibfk_1"),
+                _ => "my_fkown_f".to_string(),
+            };
+            let relation =
+                format!("u U @relation(fields: [uId], references: [id], map: \"{map}\")");
+            let (list, relation) = match related {
+                true => ("t T[]", relation.as_str()),
+                false => ("", ""),
+            };
+            let schema = format!(
+                "model U {{\n  id Int @id\n  {list}\n  @@map(\"{name}_u\")\n}}\n\
+                 model T {{\n  id Int @id\n  uId Int\n  d Int\n  e Int\n  s String @db.Text\n  \
+                 z String @db.Text\n  {relation}\n  {indexes}\n  @@map(\"{name}\")\n}}\n"
+            );
+            let sql = async || {
+                let source =
+                    schema_from_database(&table.read().await, IntrospectionConfig::default());
+                let diff = SchemaDiffer::new(prax_schema::validate_schema(&schema).unwrap())
+                    .with_source(source.expect("map").schema)
+                    .with_backend(prax_migrate::SqlBackend::MySql)
+                    .diff()
+                    .expect("diff");
+                prax_migrate::MySqlGenerator.generate(&diff)
+            };
+            let execute = async |sql: &str| {
+                for statement in sql.split("\n\n").filter(|s| !s.trim().is_empty()) {
+                    let statement = statement.trim().trim_end_matches(';');
+                    table
+                        .eng
+                        .raw_sql_execute(statement, &[])
+                        .await
+                        .map_err(|e| format!("{e}: {statement}"))?;
+                }
+                Ok::<_, String>(())
+            };
+            let first = sql().await;
+            let case = format!("{n} [{keys}] {key} {related} {indexes}: {}", first.up);
+            let check = async || {
+                execute(&first.up).await?;
+                let again = sql().await.up;
+                if !again.is_empty() {
+                    return Err(format!("again {again}"));
+                }
+                execute(&first.down)
+                    .await
+                    .map_err(|e| format!("down {e}"))?;
+                let up = sql().await.up;
+                if up != first.up {
+                    return Err(format!("after the down {}: {up}", first.down));
+                }
+                execute(&up)
+                    .await
+                    .map_err(|e| format!("after the down {e}"))
+            };
+            if let Err(e) = check().await {
+                wrong.push(format!("{case}\n  -> {e}"));
+            }
+            table
+                .run(&format!("DROP TABLE {name};\nDROP TABLE {name}_u"))
+                .await;
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+
+    /// A required time without a default is added to a table with rows: what
+    /// the server does with them is said before.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_required_time_is_warned_about() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_zero").await;
+        let mut wrong = Vec::new();
+        for (before, after, text) in [
+            ("", "c DateTime @db.Timestamp(0)", "0000-00-00"),
+            ("", "c DateTime", "0000-00-00"),
+            ("", "c Date", "0000-00-00"),
+            (
+                "c DateTime? @db.Timestamp(0)",
+                "c DateTime @db.Timestamp(0)",
+                "NULL",
+            ),
+        ] {
+            let schema = |fields: &str| sized_schema("my_zero", &[fields, "z Int?"]);
+            table.run(&table.up_to(&schema(before)).await).await;
+            table.run("INSERT INTO my_zero (id) VALUES (1)").await;
+            let source = schema_from_database(&table.read().await, IntrospectionConfig::default());
+            let diff = SchemaDiffer::new(prax_schema::validate_schema(&schema(after)).unwrap())
+                .with_source(source.expect("map").schema)
+                .with_backend(prax_migrate::SqlBackend::MySql)
+                .diff()
+                .expect("diff");
+            let sql = prax_migrate::MySqlGenerator.generate(&diff);
+            let statement = sql.up.trim_end_matches(';');
+            let done = table.eng.raw_sql_execute(statement, &[]).await;
+            let value = match done {
+                Ok(_) => {
+                    let rows = table
+                        .eng
+                        .raw_sql_query("SELECT CAST(c AS CHAR) AS v FROM my_zero", &[])
+                        .await
+                        .expect("query");
+                    rows[0].json()["v"].to_string()
+                }
+                Err(e) => e.to_string(),
+            };
+            eprintln!("{after}: {value}");
+            if !sql.warnings.iter().any(|w| w.contains(text)) {
+                wrong.push(format!("{after}: {value}: {:?}", sql.warnings));
+            }
+            table.run("DROP TABLE my_zero").await;
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Generated columns go before the columns they read.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_generated_column_is_dropped_first() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_gen").await;
+        let mut wrong = Vec::new();
+        for kind in ["VIRTUAL", "STORED"] {
+            table
+                .run(&format!(
+                    "CREATE TABLE my_gen (id INT PRIMARY KEY, a INT, x INT AS (a + 1) {kind}, \
+                     y INT AS (x + a) {kind})"
+                ))
+                .await;
+            let schema = sized_schema("my_gen", &[]);
+            let up = table.up_to(&schema).await;
+            for statement in up.split("\n\n") {
+                let statement = statement.trim_end_matches(';');
+                if let Err(e) = table.eng.raw_sql_execute(statement, &[]).await {
+                    wrong.push(format!("{kind}: {e}: {statement}"));
+                }
+            }
+            let again = table.up_to(&schema).await;
+            if !again.is_empty() {
+                wrong.push(format!("{kind}: again {again}"));
+            }
+            table.run("DROP TABLE my_gen").await;
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// The first required `TIMESTAMP` of a table without a default, in a new
     /// table or added to one, does not get one from MariaDB.
     #[tokio::test]
@@ -3545,6 +3797,35 @@ mod mssql {
             "('it''s @prax_drop_default, @prax_drop_pk')"
         );
         table.run("DROP TABLE ms_dvar").await;
+    }
+
+    /// Computed columns go before the columns they read.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_computed_column_is_dropped_first() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_gone").await;
+        let mut wrong = Vec::new();
+        for kind in ["", " PERSISTED"] {
+            table
+                .run(&format!(
+                    "CREATE TABLE ms_gone (id INT PRIMARY KEY, old INT, x AS (old + 1){kind}, \
+                     b INT, y AS (b + old){kind})"
+                ))
+                .await;
+            let schema = sized_schema("ms_gone", &["b Int?"]);
+            let up = table.up_to(&schema).await;
+            let mut conn = table.pool.get().await.expect("conn");
+            match conn.execute(up.as_str(), &[]).await {
+                Ok(_) => assert_eq!(table.up_to(&schema).await, "", "{up}"),
+                Err(e) => wrong.push(format!("{kind}: {e}")),
+            }
+            table.run("DROP TABLE ms_gone").await;
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// An index is replaced by one on a column the same migration adds, in

@@ -645,6 +645,8 @@ impl Validator {
 
     /// Validate an enum definition.
     fn validate_enum(&mut self, e: &Enum) {
+        let of_variants = e.variants.iter().flat_map(|v| &v.attributes);
+        self.refuse_comments(e.name(), e.attributes.iter().chain(of_variants));
         if e.variants.is_empty() {
             self.errors.push(SchemaError::invalid_model(
                 e.name(),
@@ -664,8 +666,24 @@ impl Validator {
         }
     }
 
+    /// Refuse comments among `attributes`, of `owner`: migrations would not
+    /// write them.
+    fn refuse_comments<'a>(
+        &mut self,
+        owner: &str,
+        attributes: impl IntoIterator<Item = &'a Attribute>,
+    ) {
+        if attributes.into_iter().any(|a| a.is("comment")) {
+            self.errors.push(SchemaError::invalid_model(
+                owner,
+                "only a model and its fields have database comments".to_string(),
+            ));
+        }
+    }
+
     /// Validate a composite type definition.
     fn validate_composite_type(&mut self, t: &CompositeType, schema: &Schema) {
+        self.refuse_comments(t.name(), t.fields.values().flat_map(|f| &f.attributes));
         if t.fields.is_empty() {
             self.errors.push(SchemaError::invalid_model(
                 t.name(),
@@ -706,6 +724,8 @@ impl Validator {
 
     /// Validate a view definition.
     fn validate_view(&mut self, v: &View, schema: &Schema) {
+        let of_fields = v.fields.values().flat_map(|f| &f.attributes);
+        self.refuse_comments(v.name(), v.attributes.iter().chain(of_fields));
         // Views should have at least one field
         if v.fields.is_empty() {
             self.errors.push(SchemaError::invalid_model(
@@ -1512,6 +1532,32 @@ mod tests {
         ] {
             let error = check(field, relation, model).expect_err(&format!("{field}{model}"));
             assert!(format!("{error:?}").contains("comment"), "{error:?}");
+        }
+    }
+
+    /// Migrations manage the comments of tables and their columns, no others.
+    #[test]
+    fn only_tables_and_their_columns_have_comments() {
+        let check = |field: &str, view: &str, of_enum: &str, variant: &str| {
+            validate_schema(&format!(
+                "view V {{\n  id Int @unique {field}\n  {view}\n  @@sql(\"SELECT 1 AS id\")\n}}\n\
+                 enum E {{\n  A {variant}\n  {of_enum}\n}}\n"
+            ))
+        };
+        assert!(check("", "", "", "").is_ok());
+        for at in 0..4 {
+            let comment = [
+                "@comment(\"x\")",
+                "@@comment(\"x\")",
+                "@@comment(\"x\")",
+                "@comment(\"x\")",
+            ];
+            let part = |i: usize| if i == at { comment[i] } else { "" };
+            let error = check(part(0), part(1), part(2), part(3)).expect_err(comment[at]);
+            assert!(
+                format!("{error:?}").contains("only a model"),
+                "{at}: {error:?}"
+            );
         }
     }
 

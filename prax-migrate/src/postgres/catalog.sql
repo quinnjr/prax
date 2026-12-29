@@ -5,6 +5,9 @@ ns AS (
     SELECT n.oid, quote_ident(n.nspname) AS name
     FROM pg_namespace n
     WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+      -- Only the schemas asked for, when any are: others may be changing.
+      AND ($1::text IS NULL
+           OR quote_ident(n.nspname) IN (SELECT jsonb_array_elements_text($1::text::jsonb)))
       AND NOT EXISTS (SELECT 1 FROM ext WHERE classid = 'pg_namespace'::regclass AND objid = n.oid)
 ),
 rel AS (
@@ -38,6 +41,11 @@ fun AS (
     FROM pg_proc p JOIN ns ON ns.oid = p.pronamespace
     WHERE NOT EXISTS (SELECT 1 FROM ext WHERE classid = 'pg_proc'::regclass AND objid = p.oid)
 ),
+-- How a trigger fires, when not as it was made. Internal ones enforce a
+-- constraint, or are a partition's copy of its parent's.
+firing (state, how) AS (
+    VALUES ('D', ' disabled'), ('R', ' on replica'), ('A', ' always')
+),
 objects (kind, schema, name, definition, relation, oid) AS (
     SELECT 'schema', name, name, '', NULL, oid FROM ns WHERE name <> 'public'
     UNION ALL
@@ -55,7 +63,7 @@ objects (kind, schema, name, definition, relation, oid) AS (
            concat_ws(' ', format_type(typbasetype, typtypmod),
                      CASE WHEN typcollation <> 0 THEN 'collate ' || typcollation::regcollation END,
                      CASE WHEN typnotnull THEN 'not null' END, 'default ' || typdefault,
-                     (SELECT string_agg(quote_ident(conname) || ' ' || pg_get_constraintdef(c.oid, true),
+                     (SELECT string_agg(quote_ident(conname) || ' ' || pg_get_constraintdef(c.oid),
                                         ' ' ORDER BY conname)
                       FROM pg_constraint c WHERE c.contypid = typ.oid AND c.contype = 'c')),
            NULL, oid
@@ -76,6 +84,31 @@ objects (kind, schema, name, definition, relation, oid) AS (
            NULL, oid
     FROM typ WHERE typtype = 'r'
     UNION ALL
+    SELECT 'collation', ns.name, ns.name || '.' || quote_ident(collname),
+           concat_ws(' ', 'provider', collprovider::text,
+                     CASE WHEN NOT collisdeterministic THEN 'nondeterministic' END,
+                     collcollate, collctype,
+                     coalesce(to_jsonb(c) ->> 'colllocale', to_jsonb(c) ->> 'colliculocale'),
+                     'rules ' || (to_jsonb(c) ->> 'collicurules')),
+           NULL, c.oid
+    FROM pg_collation c JOIN ns ON ns.oid = c.collnamespace
+    WHERE NOT EXISTS (SELECT 1 FROM ext WHERE classid = 'pg_collation'::regclass AND objid = c.oid)
+    UNION ALL
+    SELECT 'text search configuration', ns.name, ns.name || '.' || quote_ident(cfgname),
+           concat_ws(' ', 'parser', p.prsname, (
+               SELECT string_agg(k.alias || ' ' || m.mapdict::regdictionary, ', '
+                                 ORDER BY k.alias, m.mapseqno)
+               FROM pg_ts_config_map m JOIN ts_token_type(c.cfgparser) k ON k.tokid = m.maptokentype
+               WHERE m.mapcfg = c.oid)),
+           NULL, c.oid
+    FROM pg_ts_config c JOIN ns ON ns.oid = c.cfgnamespace JOIN pg_ts_parser p ON p.oid = c.cfgparser
+    WHERE NOT EXISTS (SELECT 1 FROM ext WHERE classid = 'pg_ts_config'::regclass AND objid = c.oid)
+    UNION ALL
+    SELECT 'text search dictionary', ns.name, ns.name || '.' || quote_ident(dictname),
+           concat_ws(' ', t.tmplname, dictinitoption), NULL, d.oid
+    FROM pg_ts_dict d JOIN ns ON ns.oid = d.dictnamespace JOIN pg_ts_template t ON t.oid = d.dicttemplate
+    WHERE NOT EXISTS (SELECT 1 FROM ext WHERE classid = 'pg_ts_dict'::regclass AND objid = d.oid)
+    UNION ALL
     SELECT CASE rel.kind WHEN 'f' THEN 'foreign table' WHEN 'v' THEN 'view'
                          WHEN 'm' THEN 'materialized view' ELSE 'table' END,
            schema, name,
@@ -89,7 +122,7 @@ objects (kind, schema, name, definition, relation, oid) AS (
                      CASE WHEN relforcerowsecurity THEN 'forced' END,
                      CASE WHEN relreplident <> 'd' AND rel.kind <> 'm'
                           THEN 'replica identity ' || relreplident::text END,
-                     'with (' || array_to_string(reloptions, ', ') || ')',
+                     'with (' || (SELECT string_agg(o, ', ' ORDER BY o) FROM unnest(reloptions) o) || ')',
                      CASE WHEN rel.kind IN ('v', 'm') THEN pg_get_viewdef(rel.oid) END),
            name, rel.oid
     FROM rel JOIN pg_class c ON c.oid = rel.oid WHERE rel.kind IN ('r', 'p', 'f', 'v', 'm')
@@ -102,7 +135,13 @@ objects (kind, schema, name, definition, relation, oid) AS (
                      CASE attidentity WHEN 'a' THEN 'identity always' WHEN 'd' THEN 'identity' END,
                      CASE attgenerated WHEN 's' THEN 'stored' WHEN 'v' THEN 'virtual' END,
                      CASE WHEN attgenerated <> '' THEN 'generated ' ELSE 'default ' END
-                         || regexp_replace(pg_get_expr(adbin, adrelid), '^CURRENT_TIMESTAMP$', 'now()')),
+                         || regexp_replace(pg_get_expr(adbin, adrelid), '^CURRENT_TIMESTAMP$', 'now()'),
+                     CASE WHEN attstorage <> t.typstorage THEN 'storage ' || attstorage::text END,
+                     'compression ' || nullif(to_jsonb(a) ->> 'attcompression', ''),
+                     'statistics ' || nullif(attstattarget, -1),
+                     'with (' || (SELECT string_agg(o, ', ' ORDER BY o) FROM unnest(attoptions) o
+                                -- Newer servers keep a version of their own there.
+                                WHERE o LIKE 'n\_distinct%') || ')'),
            name, rel.oid
     FROM rel
     JOIN pg_attribute a ON a.attrelid = rel.oid AND a.attnum > 0 AND NOT a.attisdropped
@@ -110,12 +149,18 @@ objects (kind, schema, name, definition, relation, oid) AS (
     LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
     WHERE rel.kind IN ('r', 'p', 'f')
     UNION ALL
-    SELECT 'constraint', schema, name || '.' || quote_ident(conname), pg_get_constraintdef(c.oid),
+    SELECT 'constraint', schema, name || '.' || quote_ident(conname),
+           pg_get_constraintdef(c.oid) || coalesce(
+               (SELECT string_agg(DISTINCT how, '' ORDER BY how) FROM pg_trigger t
+                JOIN firing ON state = tgenabled WHERE t.tgconstraint = c.oid AND tgisinternal), ''),
            name, c.oid
-    FROM pg_constraint c JOIN rel ON rel.oid = c.conrelid WHERE c.contype <> 'n'
+    FROM pg_constraint c JOIN rel ON rel.oid = c.conrelid
+    -- A valid `NOT NULL` is the column's.
+    WHERE c.contype <> 'n' OR NOT c.convalidated
     UNION ALL
     SELECT 'index', rel.schema, rel.name,
-           pg_get_indexdef(i.indexrelid) || CASE WHEN i.indisvalid THEN '' ELSE ' invalid' END,
+           pg_get_indexdef(i.indexrelid) || CASE WHEN i.indisvalid AND i.indisready THEN ''
+                                                      ELSE ' invalid' END,
            t.name, rel.oid
     FROM pg_index i JOIN rel ON rel.oid = i.indexrelid JOIN rel t ON t.oid = i.indrelid
     UNION ALL
@@ -129,18 +174,32 @@ objects (kind, schema, name, definition, relation, oid) AS (
     UNION ALL
     SELECT CASE prokind WHEN 'a' THEN 'aggregate' ELSE 'function' END, schema, name,
            CASE WHEN prokind = 'a'
-                THEN (SELECT concat_ws(' ', aggtransfn::text, nullif(aggfinalfn::oid, 0)::regproc,
-                                       format_type(aggtranstype, NULL), agginitval)
+                THEN (SELECT concat_ws(' ', aggkind::text, aggnumdirectargs, aggtransfn::text,
+                                       format_type(aggtranstype, NULL), 'initial ' || agginitval,
+                                       'final ' || nullif(aggfinalfn::oid, 0)::regproc,
+                                       aggfinalextra, aggfinalmodify::text,
+                                       'combine ' || nullif(aggcombinefn::oid, 0)::regproc,
+                                       'serial ' || nullif(aggserialfn::oid, 0)::regproc,
+                                       'deserial ' || nullif(aggdeserialfn::oid, 0)::regproc,
+                                       'moving ' || nullif(aggmtransfn::oid, 0)::regproc,
+                                       nullif(aggminvtransfn::oid, 0)::regproc,
+                                       format_type(nullif(aggmtranstype, 0), NULL),
+                                       'initial ' || aggminitval,
+                                       'final ' || nullif(aggmfinalfn::oid, 0)::regproc,
+                                       aggmfinalextra, aggmfinalmodify::text,
+                                       'sort ' || nullif(aggsortop, 0)::regoperator,
+                                       'parallel ' || (SELECT proparallel::text FROM pg_proc
+                                                       WHERE pg_proc.oid = fun.oid))
                       FROM pg_aggregate WHERE aggfnoid = fun.oid)
                 ELSE pg_get_functiondef(CASE WHEN prokind <> 'a' THEN oid END) END,
            NULL, oid
     FROM fun
     UNION ALL
     SELECT 'trigger', schema, name || '.' || quote_ident(tgname),
-           pg_get_triggerdef(t.oid) || CASE tgenabled WHEN 'O' THEN '' WHEN 'D' THEN ' disabled'
-                                            WHEN 'R' THEN ' on replica' ELSE ' always' END,
-           name, t.oid
-    FROM pg_trigger t JOIN rel ON rel.oid = t.tgrelid WHERE NOT tgisinternal
+           pg_get_triggerdef(t.oid) || coalesce(how, ''), name, t.oid
+    FROM pg_trigger t JOIN rel ON rel.oid = t.tgrelid LEFT JOIN firing ON state = tgenabled
+    -- Before PostgreSQL 15 a partition's copy is internal.
+    WHERE NOT tgisinternal OR (tgconstraint = 0 AND how IS NOT NULL)
     UNION ALL
     SELECT 'rule', schema, name || '.' || quote_ident(rulename),
            pg_get_ruledef(r.oid) || CASE ev_enabled WHEN 'O' THEN '' ELSE ' ' || ev_enabled::text END,
@@ -184,6 +243,24 @@ objects (kind, schema, name, definition, relation, oid) AS (
     SELECT 'trigger comment', schema, name || '.' || quote_ident(tgname), d.description, name, t.oid
     FROM pg_description d JOIN pg_trigger t ON t.oid = d.objoid JOIN rel ON rel.oid = t.tgrelid
     WHERE d.classoid = 'pg_trigger'::regclass
+    UNION ALL
+    SELECT 'policy comment', schema, name || '.' || quote_ident(polname), d.description, name, p.oid
+    FROM pg_description d JOIN pg_policy p ON p.oid = d.objoid JOIN rel ON rel.oid = p.polrelid
+    WHERE d.classoid = 'pg_policy'::regclass
+    UNION ALL
+    SELECT 'rule comment', schema, name || '.' || quote_ident(rulename), d.description, name, r.oid
+    FROM pg_description d JOIN pg_rewrite r ON r.oid = d.objoid JOIN rel ON rel.oid = r.ev_class
+    WHERE d.classoid = 'pg_rewrite'::regclass
+    UNION ALL
+    SELECT 'statistics comment', ns.name, ns.name || '.' || quote_ident(stxname), d.description,
+           rel.name, s.oid
+    FROM pg_description d JOIN pg_statistic_ext s ON s.oid = d.objoid
+    JOIN ns ON ns.oid = s.stxnamespace JOIN rel ON rel.oid = s.stxrelid
+    WHERE d.classoid = 'pg_statistic_ext'::regclass
+    UNION ALL
+    SELECT 'schema comment', name, name, d.description, NULL, ns.oid
+    FROM pg_description d JOIN ns ON ns.oid = d.objoid
+    WHERE d.classoid = 'pg_namespace'::regclass AND name <> 'public'
 )
 SELECT kind::text, schema::text, name::text, coalesce(definition, '')::text AS definition,
        relation::text, oid::bigint

@@ -73,6 +73,12 @@ COMMENT ON TABLE users IS 'People';
 COMMENT ON COLUMN users.email IS 'Mail';
 CREATE SCHEMA audit;
 CREATE TABLE audit.log (id int);
+CREATE COLLATION sorted (locale = 'C');
+CREATE TEXT SEARCH DICTIONARY plain (template = simple);
+CREATE TEXT SEARCH CONFIGURATION words (copy = simple);
+CREATE AGGREGATE total(int) (sfunc = int4pl, stype = int);
+CREATE SCHEMA empty;
+ALTER TABLE users SET (fillfactor = 70, autovacuum_enabled = false);
 "#;
 
 /// Every kind of difference is found, and named.
@@ -177,6 +183,44 @@ async fn every_difference_is_a_problem() {
             "comment public.users.email",
         ),
         ("DROP SCHEMA audit CASCADE", "schema audit"),
+        (
+            // Foreign keys do not hold after this.
+            "ALTER TABLE posts DISABLE TRIGGER ALL",
+            "constraint public.posts.posts_user_id_fkey",
+        ),
+        (
+            "ALTER TABLE users DISABLE TRIGGER users_touch",
+            "trigger public.users.users_touch",
+        ),
+        ("CREATE TABLE empty.t ()", "table empty.t"),
+        (
+            "DROP COLLATION sorted; CREATE COLLATION sorted (locale = 'POSIX')",
+            "collation public.sorted",
+        ),
+        (
+            "ALTER TEXT SEARCH CONFIGURATION words ALTER MAPPING FOR word WITH english_stem",
+            "text search configuration public.words",
+        ),
+        (
+            "ALTER TEXT SEARCH DICTIONARY plain (accept = false)",
+            "text search dictionary public.plain",
+        ),
+        (
+            "ALTER TABLE users ALTER email SET STORAGE external",
+            "column public.users.email",
+        ),
+        (
+            "ALTER TABLE users ALTER email SET (n_distinct = 5)",
+            "column public.users.email",
+        ),
+        (
+            "DROP AGGREGATE total(int); CREATE AGGREGATE total(int) (sfunc = int4pl, stype = int, parallel = safe)",
+            "aggregate public.total(integer)",
+        ),
+        (
+            "COMMENT ON POLICY own ON posts IS 'x'",
+            "policy comment public.posts.own",
+        ),
     ];
     for (change, expected) in cases {
         let baseline = &baseline;
@@ -201,6 +245,8 @@ async fn every_difference_is_a_problem() {
             "ALTER TABLE users DROP COLUMN since; \
              ALTER TABLE users ADD since timestamptz DEFAULT '2020-01-01 00:00:00+00'; \
              ALTER TABLE posts ALTER made SET DEFAULT CURRENT_TIMESTAMP; \
+             ALTER TABLE users RESET (fillfactor, autovacuum_enabled); \
+             ALTER TABLE users SET (autovacuum_enabled = false, fillfactor = 70); \
              CREATE SCHEMA other; CREATE TABLE other.t (id int); CREATE EXTENSION citext;",
         )
         .await
@@ -322,6 +368,13 @@ async fn adoption_compares_the_catalog() {
     assert!(error.contains("trigger public.users.old"), "{error}");
     assert!(!error.contains("_prax_migrations_n_seq"), "{error}");
 
+    // A snapshot of another version of the baseline.
+    let grown = format!("{BASELINE}\nCREATE TABLE brand_new (id int);");
+    std::fs::write(baseline.join("up.sql"), grown).unwrap();
+    let error = deploy(config(true)).await.unwrap_err();
+    assert!(error.contains("not of this version"), "{error}");
+    std::fs::write(baseline.join("up.sql"), BASELINE).unwrap();
+
     // Another difference.
     engine
         .batch_execute("ALTER TABLE users ADD extra int")
@@ -344,6 +397,101 @@ async fn adoption_compares_the_catalog() {
         .batch_execute("ALTER TABLE users DROP COLUMN extra")
         .await
         .unwrap();
+
+    // A change after the check, while adoption waits for the legacy table.
+    let adopting = engine
+        .transaction(|tx| {
+            let adopting = tokio::spawn(deploy(config(true)));
+            async move {
+                tx.batch_execute("LOCK TABLE _prax_migrations IN ACCESS SHARE MODE")
+                    .await?;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                tx.batch_execute("ALTER TABLE posts DROP COLUMN made")
+                    .await?;
+                Ok::<_, QueryError>(adopting)
+            }
+        })
+        .await
+        .unwrap();
+    let error = adopting.await.unwrap().unwrap_err();
+    assert!(error.contains("changed during adoption"), "{error}");
+    assert!(error.contains("column public.posts.made"), "{error}");
+    engine
+        .batch_execute("ALTER TABLE posts ADD made timestamptz DEFAULT now()")
+        .await
+        .unwrap();
+
     deploy(config(true)).await.unwrap();
+    shadow.drop().await.unwrap();
+}
+
+/// What PostgreSQL makes of its own definitions is the same: a baseline is
+/// often a dump.
+#[tokio::test]
+async fn a_restored_definition_is_the_same() {
+    let Some(url) = e2e_url() else { return };
+    let (mut shadow, engine) = database(&url).await;
+    let table = "CREATE TABLE t (s varchar(20) CONSTRAINT c CHECK (s IN ('x', 'y''s, ]')), \
+                 n int CONSTRAINT d CHECK (n = ANY (ARRAY[1, 2]::bigint[])))";
+    engine.batch_execute(table).await.unwrap();
+    let made = Catalog::of_database(&engine).await.unwrap();
+    // Each constraint again, from its own definition.
+    engine
+        .batch_execute(
+            "DO $$ DECLARE c record; BEGIN \
+             FOR c IN SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint \
+                 WHERE conrelid = 't'::regclass AND contype = 'c' LOOP \
+                 EXECUTE format('ALTER TABLE t DROP CONSTRAINT %I', c.conname); \
+                 EXECUTE format('ALTER TABLE t ADD CONSTRAINT %I %s', c.conname, c.def); \
+             END LOOP; END $$",
+        )
+        .await
+        .unwrap();
+    let restored = Catalog::of_database(&engine).await.unwrap();
+    assert_eq!(made.differences(&restored), Vec::<String>::new());
+    shadow.drop().await.unwrap();
+}
+
+/// PostgreSQL 18 marks a column `NOT NULL` before its rows are checked.
+#[tokio::test]
+async fn an_unchecked_not_null_is_a_difference() {
+    let Some(url) = e2e_url() else { return };
+    let (mut shadow, engine) = database(&url).await;
+    let unchecked = "CREATE TABLE t (a int); ALTER TABLE t ADD CONSTRAINT n NOT NULL a NOT VALID;";
+    if engine.batch_execute(unchecked).await.is_ok() {
+        let unchecked = Catalog::of_database(&engine).await.unwrap();
+        engine
+            .batch_execute("ALTER TABLE t VALIDATE CONSTRAINT n")
+            .await
+            .unwrap();
+        let checked = Catalog::of_database(&engine).await.unwrap();
+        let found = checked.differences(&unchecked).join("\n");
+        assert!(found.contains("constraint public.t.n"), "{found}");
+    }
+    shadow.drop().await.unwrap();
+}
+
+/// Tables made and dropped meanwhile do not fail the reading.
+#[tokio::test]
+async fn a_changing_database_can_be_read() {
+    let Some(url) = e2e_url() else { return };
+    let (mut shadow, reader) = database(&url).await;
+    let changing = engine(&shadow.url()).await;
+    let changes = tokio::spawn(async move {
+        for _ in 0..300 {
+            let change = "CREATE TABLE busy (id serial PRIMARY KEY, n int CHECK (n > 0)); \
+                          CREATE VIEW seen AS SELECT n FROM busy;";
+            changing.batch_execute(change).await.unwrap();
+            let change = "DROP TABLE busy CASCADE";
+            changing.batch_execute(change).await.unwrap();
+        }
+    });
+    let mut read = 0;
+    while !changes.is_finished() {
+        Catalog::of_database(&reader).await.unwrap();
+        read += 1;
+    }
+    changes.await.unwrap();
+    assert!(read > 5, "{read}");
     shadow.drop().await.unwrap();
 }

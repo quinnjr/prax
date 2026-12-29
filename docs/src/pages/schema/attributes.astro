@@ -1552,7 +1552,7 @@ const vectorOpsTable = [
           <li>A changed text changes the comment in place, and an empty one, <code>@comment("")</code>, removes it.</li>
           <li>A comment the schema does not declare is left as it is, with a warning.</li>
           <li><code>prax db pull --comments</code> writes the database's comments.</li>
-          <li>On other databases <code>@comment</code> is an error.</li>
+          <li>On other databases <code>@comment</code> is an error, and so it is on views, enums and composite types.</li>
         </ul>
       </section>
 

@@ -10,11 +10,15 @@
 //! extensions and comments.
 //!
 //! It does not cover the data, the order of a table's columns, owners,
-//! grants, the versions of extensions, or prax's own comments on views.
+//! grants, the versions and settings of extensions, prax's own comments on
+//! views, or what a schema rarely has: operators, operator classes, casts,
+//! base types, event triggers, publications, subscriptions, foreign servers,
+//! and access methods and tablespaces.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::str::FromStr;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use prax_postgres::{PgEngine, PgPoolBuilder};
@@ -38,15 +42,21 @@ pub const CATALOG_FILE: &str = "catalog.txt";
 /// First line of a snapshot, before the server's version.
 const HEADER: &str = "# prax catalog snapshot, PostgreSQL ";
 
-/// Session settings PostgreSQL writes definitions by. With only the system's
-/// schema on the path, it qualifies every name.
-const SETTINGS: [(&str, &str); 6] = [
+/// Before the checksum of the baseline a snapshot is of.
+const BASELINE: &str = "# Baseline checksum: ";
+
+/// Session settings to read by: those PostgreSQL writes definitions by, which
+/// qualifies every name with only the system's schema on the path.
+const SETTINGS: [(&str, &str); 7] = [
     ("search_path", "pg_catalog"),
     ("TimeZone", "UTC"),
     ("DateStyle", "ISO, MDY"),
     ("IntervalStyle", "postgres"),
     ("extra_float_digits", "1"),
     ("quote_all_identifiers", "off"),
+    // Less than `deadlock_timeout`: of a reader and a session changing the
+    // schema that wait for each other, the reader gives way.
+    ("lock_timeout", "300ms"),
 ];
 
 /// Every object: `kind`, `schema`, `name`, `definition`, the `relation` it
@@ -130,9 +140,55 @@ async fn set(engine: &PgEngine, values: &[(&str, String)]) -> MigrateResult<()> 
         .map_err(MigrationError::from)
 }
 
-/// The version of the server and its objects. In a transaction, whose
-/// settings are the same after.
-async fn read(engine: &PgEngine) -> MigrateResult<(String, Vec<Object>)> {
+/// The objects of `schemas`, or of all.
+///
+/// PostgreSQL writes definitions from the present state, and fails when an
+/// object the query found has been dropped since, or is being changed by a
+/// session that waits for this one: then it is asked again.
+async fn objects(
+    engine: &PgEngine,
+    schemas: Option<&BTreeSet<&str>>,
+) -> MigrateResult<Vec<Object>> {
+    let run = |sql: &'static str| async move {
+        engine
+            .batch_execute(sql)
+            .await
+            .map_err(MigrationError::from)
+    };
+    let schemas = match schemas {
+        Some(schemas) => FilterValue::String(serde_json::json!(schemas).to_string()),
+        None => FilterValue::Null,
+    };
+    let mut retries_left = 10;
+    loop {
+        run("SAVEPOINT prax_catalog").await?;
+        let found = engine.query_many(OBJECTS, vec![schemas.clone()]).await;
+        let error = match found.map_err(MigrationError::from) {
+            Ok(objects) => {
+                run("RELEASE SAVEPOINT prax_catalog").await?;
+                return Ok(objects);
+            }
+            Err(error) => error,
+        };
+        let changing = matches!(
+            error.sqlstate(),
+            Some("40P01" | "55P03" | "XX000" | "42P01" | "42703" | "42704" | "42883" | "3F000")
+        );
+        if !changing || retries_left == 0 {
+            return Err(error);
+        }
+        retries_left -= 1;
+        run("ROLLBACK TO SAVEPOINT prax_catalog").await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The version of the server and the objects of `schemas`, or of all. In a
+/// transaction, whose settings are the same after.
+async fn read(
+    engine: &PgEngine,
+    schemas: Option<&BTreeSet<&str>>,
+) -> MigrateResult<(String, Vec<Object>)> {
     let mut before = Vec::new();
     for (name, _) in SETTINGS {
         let sql = format!("SELECT pg_catalog.current_setting('{name}') AS text");
@@ -144,10 +200,7 @@ async fn read(engine: &PgEngine) -> MigrateResult<(String, Vec<Object>)> {
     set(engine, &SETTINGS.map(|(n, v)| (n, v.to_string()))).await?;
     let version = "SELECT current_setting('server_version') AS text";
     let version = text(engine, version, Vec::new()).await?.unwrap_or_default();
-    let objects = engine
-        .query_many(OBJECTS, Vec::new())
-        .await
-        .map_err(MigrationError::from)?;
+    let objects = objects(engine, schemas).await?;
     set(engine, &before).await?;
     Ok((version, objects))
 }
@@ -156,6 +209,8 @@ async fn read(engine: &PgEngine) -> MigrateResult<(String, Vec<Object>)> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Catalog {
     version: String,
+    /// The checksum of the baseline that built it.
+    baseline: Option<String>,
     objects: BTreeMap<(String, String), Entry>,
 }
 
@@ -165,17 +220,29 @@ struct Entry {
     definition: String,
 }
 
+impl Entry {
+    fn new(kind: &str, schema: Option<String>, definition: String) -> Self {
+        let is_sql = kind != "enum" && !kind.ends_with("comment");
+        Self {
+            schema,
+            definition: if is_sql {
+                cast_elements(&definition)
+            } else {
+                definition
+            },
+        }
+    }
+}
+
 impl Catalog {
     fn new(version: String, objects: impl IntoIterator<Item = Object>) -> Self {
         let objects = objects.into_iter().map(|o| {
-            let entry = Entry {
-                schema: o.schema,
-                definition: o.definition,
-            };
+            let entry = Entry::new(&o.kind, o.schema, o.definition);
             ((o.kind, o.name), entry)
         });
         Self {
             version,
+            baseline: None,
             objects: objects.collect(),
         }
     }
@@ -183,9 +250,9 @@ impl Catalog {
     /// The catalog of the database `engine` is connected to.
     pub async fn of_database(engine: &PgEngine) -> MigrateResult<Self> {
         let (version, objects) = if engine.in_transaction() {
-            read(engine).await?
+            read(engine, None).await?
         } else {
-            in_transaction(engine, |tx| async move { read(&tx).await }).await?
+            in_transaction(engine, |tx| async move { read(&tx, None).await }).await?
         };
         Ok(Self::new(version, objects))
     }
@@ -199,6 +266,7 @@ impl Catalog {
         config: ShadowConfig,
         schema: Option<&str>,
     ) -> MigrateResult<Self> {
+        let checksum = baseline.checksum.clone();
         let mut baseline = baseline.clone();
         baseline
             .steps
@@ -207,8 +275,9 @@ impl Catalog {
         shadow.create().await?;
         let catalog = Self::built(&mut shadow, &baseline, schema).await;
         let dropped = shadow.drop().await;
-        let catalog = catalog?;
+        let mut catalog = catalog?;
         dropped?;
+        catalog.baseline = Some(checksum);
         Ok(catalog)
     }
 
@@ -235,19 +304,22 @@ impl Catalog {
         Self::of_database(&engine).await
     }
 
+    /// The schemas it has, or has something in.
+    fn schemas(&self) -> BTreeSet<&str> {
+        let schemas = self.objects.values();
+        schemas.filter_map(|e| e.schema.as_deref()).collect()
+    }
+
     /// How `actual` differs from this one, a line for each object, in the
-    /// schemas this one has something in. An extension only `actual` has is
+    /// schemas this one has. An extension only `actual` has is
     /// no difference.
     #[must_use]
     pub fn differences(&self, actual: &Self) -> Vec<String> {
-        self.differences_with(actual, None)
+        self.differences_in(actual, &self.schemas())
     }
 
-    /// [`Self::differences`], in `schema` too.
-    fn differences_with(&self, actual: &Self, schema: Option<&str>) -> Vec<String> {
-        let filled = self.objects.iter().filter(|(key, _)| key.0 != "schema");
-        let mut known: BTreeSet<&str> = filled.filter_map(|(_, e)| e.schema.as_deref()).collect();
-        known.extend(schema);
+    /// [`Self::differences`], in the schemas `known`.
+    fn differences_in(&self, actual: &Self, known: &BTreeSet<&str>) -> Vec<String> {
         let missing = self
             .objects
             .iter()
@@ -311,6 +383,95 @@ impl Catalog {
     }
 }
 
+/// `sql` with every cast of an array to its elements':
+/// `(ARRAY[a, b])::text[]` is `ARRAY[(a)::text, (b)::text]`. PostgreSQL makes
+/// the first of `column IN ('a', 'b')` and the second of the first, so a
+/// dump, once restored, is not what was dumped.
+fn cast_elements(sql: &str) -> String {
+    const OPEN: &str = "(ARRAY[";
+    let mut out = String::with_capacity(sql.len());
+    let mut rest = sql;
+    while let Some(at) = find_unquoted(rest, |s| s.starts_with(OPEN)) {
+        let (before, array) = rest.split_at(at);
+        out.push_str(before);
+        // The argument of a function.
+        let is_call = before.ends_with(|c: char| c.is_alphanumeric() || "_\"$".contains(c));
+        let body = &array[OPEN.len()..];
+        let cast = find_unbracketed(body, |s| s.starts_with(']')).and_then(|end| {
+            let of_type = body[end..].strip_prefix("])::")?;
+            let name = &of_type[..of_type.find("[]")?];
+            let is_name = |c: char| c.is_alphanumeric() || " _.\"(),".contains(c);
+            name.chars().all(is_name).then_some((end, name))
+        });
+        match cast {
+            Some((end, name)) if !is_call => {
+                let elements = with_cast(&cast_elements(&body[..end]), name);
+                out.push_str(&format!("ARRAY[{elements}]"));
+                rest = &body[end + "])::".len() + name.len() + "[]".len()..];
+            }
+            _ => {
+                out.push_str(OPEN);
+                rest = body;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// An array's `elements`, each cast to `name`; those of its arrays, for one.
+fn with_cast(elements: &str, name: &str) -> String {
+    let mut out = Vec::new();
+    let mut rest = elements;
+    while !rest.is_empty() {
+        let end = find_unbracketed(rest, |s| s.starts_with(", ")).unwrap_or(rest.len());
+        let element = &rest[..end];
+        out.push(
+            match element
+                .strip_prefix("ARRAY[")
+                .and_then(|e| e.strip_suffix(']'))
+            {
+                Some(inner) => format!("ARRAY[{}]", with_cast(inner, name)),
+                None => format!("({element})::{name}"),
+            },
+        );
+        rest = rest[end..].strip_prefix(", ").unwrap_or_default();
+    }
+    out.join(", ")
+}
+
+/// Where in `sql`, outside its strings and quoted names, `is_it` first holds
+/// for what follows.
+fn find_unquoted(sql: &str, is_it: impl Fn(&str) -> bool) -> Option<usize> {
+    let mut quote = None;
+    for (i, c) in sql.char_indices() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if is_it(&sql[i..]) => return Some(i),
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None => {}
+        }
+    }
+    None
+}
+
+/// [`find_unquoted`], outside the brackets `sql` opens too.
+fn find_unbracketed(sql: &str, is_it: impl Fn(&str) -> bool) -> Option<usize> {
+    let depth = std::cell::Cell::new(0);
+    find_unquoted(sql, |s| {
+        if depth.get() == 0 && is_it(s) {
+            return true;
+        }
+        match s.as_bytes()[0] {
+            b'(' | b'[' => depth.set(depth.get() + 1),
+            b')' | b']' => depth.set(depth.get() - 1),
+            _ => {}
+        }
+        false
+    })
+}
+
 /// `definition` on one line.
 fn shown(definition: &str) -> String {
     definition.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -350,6 +511,9 @@ impl fmt::Display for Catalog {
             f,
             "# Written by `prax migrate snapshot`: kind, schema, name and definition."
         )?;
+        if let Some(checksum) = &self.baseline {
+            writeln!(f, "{BASELINE}{checksum}")?;
+        }
         for ((kind, name), entry) in &self.objects {
             let schema = entry.schema.as_deref().unwrap_or_default();
             let fields = [kind, schema, name, &entry.definition].map(escape);
@@ -369,16 +533,15 @@ impl FromStr for Catalog {
             .next()
             .and_then(|line| line.strip_prefix(HEADER))
             .ok_or_else(|| invalid("not a prax catalog snapshot".to_string()))?;
+        let baseline = text.lines().find_map(|line| line.strip_prefix(BASELINE));
         let mut objects = BTreeMap::new();
         for (n, line) in lines.enumerate().filter(|(_, l)| !l.starts_with('#')) {
             let fields: Vec<String> = line.split('\t').map(unescape).collect();
             let Ok([kind, schema, name, definition]) = <[String; 4]>::try_from(fields) else {
                 return Err(invalid(format!("line {} is not an object", n + 2)));
             };
-            let entry = Entry {
-                schema: Some(schema).filter(|s| !s.is_empty()),
-                definition,
-            };
+            let schema = Some(schema).filter(|s| !s.is_empty());
+            let entry = Entry::new(&kind, schema, definition);
             objects.insert((kind, name), entry);
         }
         if objects.is_empty() {
@@ -386,6 +549,7 @@ impl FromStr for Catalog {
         }
         Ok(Self {
             version: version.to_string(),
+            baseline: baseline.map(str::to_string),
             objects,
         })
     }
@@ -423,6 +587,15 @@ impl AdoptionVerifier for CatalogVerifier {
                 return Ok(vec![format!("cannot read {}: {e}", path.display())]);
             }
         };
+
+        let is_current = |checksum: &String| baseline.checksum_matches(checksum);
+        if !expected.baseline.as_ref().is_some_and(is_current) {
+            return Ok(vec![format!(
+                "{} is not of this version of the baseline: write it again with \
+                 `prax migrate snapshot`",
+                path.display()
+            )]);
+        }
 
         let schema = "SELECT quote_ident(current_schema()) AS text";
         let schema = text(engine, schema, Vec::new()).await?.unwrap_or_default();
@@ -462,7 +635,9 @@ impl AdoptionVerifier for CatalogVerifier {
             found.extend(oid.and_then(|oid| oid.parse::<i64>().ok()));
         }
 
-        let (version, mut objects) = read(engine).await?;
+        let mut schemas = expected.schemas();
+        schemas.insert(&schema);
+        let (version, mut objects) = read(engine, Some(&schemas)).await?;
         objects.retain(|object| {
             let is_legacy = match object.kind.as_str() {
                 "function" | "function comment" => functions.contains(&object.oid),
@@ -477,7 +652,7 @@ impl AdoptionVerifier for CatalogVerifier {
             !is_tracking && !(is_legacy && !expected.objects.contains_key(&key))
         });
         let actual = Catalog::new(version, objects);
-        let mut problems = expected.differences_with(&actual, Some(&schema));
+        let mut problems = expected.differences_in(&actual, &schemas);
         if !problems.is_empty() && expected.major() != actual.major() {
             problems.push(format!(
                 "the snapshot is of PostgreSQL {} and the server is {}: some differences may \
@@ -486,5 +661,61 @@ impl AdoptionVerifier for CatalogVerifier {
             ));
         }
         Ok(problems)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cast of an array is one of its elements, wherever it is, and what
+    /// only looks like one is left.
+    #[test]
+    fn a_cast_array_is_an_array_of_casts() {
+        for (written, settled) in [
+            (
+                "CHECK (((s)::text = ANY ((ARRAY['x, y'::character varying, \
+                 'it''s ]'::character varying])::text[])))",
+                "CHECK (((s)::text = ANY (ARRAY[('x, y'::character varying)::text, \
+                 ('it''s ]'::character varying)::text])))",
+            ),
+            (
+                "(ARRAY[f(1, 2), (3 + 4)])::numeric(10,2)[] || (ARRAY[1])::\"My\".\"T\"[]",
+                "ARRAY[(f(1, 2))::numeric(10,2), ((3 + 4))::numeric(10,2)] || \
+                 ARRAY[(1)::\"My\".\"T\"]",
+            ),
+            (
+                "(ARRAY[ARRAY[1, 2], ARRAY[3]])::bigint[]",
+                "ARRAY[ARRAY[(1)::bigint, (2)::bigint], ARRAY[(3)::bigint]]",
+            ),
+            (
+                "(ARRAY[(ARRAY[1])::text[]])::x[]",
+                "ARRAY[ARRAY[((1)::text)::x]]",
+            ),
+        ] {
+            assert_eq!(cast_elements(written), settled);
+            assert_eq!(cast_elements(settled), settled);
+        }
+        for kept in [
+            "x = ANY (ARRAY[1, 2])",
+            "'(ARRAY[1])::text[]'::text",
+            "(ARRAY[1])[1]",
+            "(ARRAY[1, 2",
+            "(ARRAY[1])::text",
+            "(ARRAY[1])::int + x[]",
+            "f(ARRAY[1])::text[]",
+            "",
+        ] {
+            assert_eq!(cast_elements(kept), kept);
+        }
+    }
+
+    /// A snapshot says which baseline it is of.
+    #[test]
+    fn a_snapshot_keeps_its_baselines_checksum() {
+        let text = format!("{HEADER}16.1\n{BASELINE}abc\nschema\ta\ta\t\n");
+        let catalog: Catalog = text.parse().unwrap();
+        assert_eq!(catalog.baseline.as_deref(), Some("abc"));
+        assert_eq!(catalog.to_string().parse::<Catalog>().unwrap(), catalog);
     }
 }

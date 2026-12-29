@@ -880,221 +880,6 @@ pub fn precompute_query_hash(key: &str) -> u64 {
     hasher.finish()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_query_cache_basic() {
-        let cache = QueryCache::new(10);
-
-        cache.insert("users_by_id", "SELECT * FROM users WHERE id = $1");
-        assert!(cache.contains("users_by_id"));
-
-        let sql = cache.get("users_by_id");
-        assert_eq!(sql, Some("SELECT * FROM users WHERE id = $1".to_string()));
-    }
-
-    #[test]
-    fn test_query_cache_get_or_insert() {
-        let cache = QueryCache::new(10);
-
-        let sql1 = cache.get_or_insert("test", || "SELECT 1".to_string());
-        assert_eq!(sql1, "SELECT 1");
-
-        let sql2 = cache.get_or_insert("test", || "SELECT 2".to_string());
-        assert_eq!(sql2, "SELECT 1"); // Should return cached value
-    }
-
-    #[test]
-    fn test_query_cache_stats() {
-        let cache = QueryCache::new(10);
-
-        cache.insert("test", "SELECT 1");
-        cache.get("test"); // Hit
-        cache.get("test"); // Hit
-        cache.get("missing"); // Miss
-
-        let stats = cache.stats();
-        assert_eq!(stats.hits, 2);
-        assert_eq!(stats.misses, 1);
-        assert_eq!(stats.insertions, 1);
-    }
-
-    #[test]
-    fn test_query_cache_evicts_least_accessed() {
-        let cache = QueryCache::new(3);
-
-        cache.insert("a", "SELECT 'a'");
-        cache.insert("b", "SELECT 'b'");
-        cache.insert("c", "SELECT 'c'");
-
-        // Access "a" repeatedly so it has the highest access count.
-        for _ in 0..5 {
-            cache.get("a");
-        }
-
-        // Cache is full; this insert must evict exactly one of the
-        // never-accessed entries ("b" or "c") and retain "a".
-        cache.insert("d", "SELECT 'd'");
-
-        assert!(cache.len() <= cache.max_size());
-        assert!(cache.contains("a"));
-        assert!(cache.contains("d"));
-        let retained = cache.contains("b") as usize + cache.contains("c") as usize;
-        assert_eq!(retained, 1, "exactly one of b/c should be evicted");
-
-        // Repeated inserts at capacity never grow beyond max_size.
-        for i in 0..8 {
-            cache.insert(format!("extra_{i}"), "SELECT 1");
-            assert!(cache.len() <= cache.max_size());
-        }
-    }
-
-    #[test]
-    fn test_count_placeholders_postgres() {
-        assert_eq!(count_placeholders("SELECT * FROM users WHERE id = $1"), 1);
-        assert_eq!(
-            count_placeholders("SELECT * FROM users WHERE id = $1 AND name = $2"),
-            2
-        );
-        assert_eq!(count_placeholders("SELECT * FROM users WHERE id = $10"), 10);
-    }
-
-    #[test]
-    fn test_count_placeholders_mysql() {
-        assert_eq!(count_placeholders("SELECT * FROM users WHERE id = ?"), 1);
-        assert_eq!(
-            count_placeholders("SELECT * FROM users WHERE id = ? AND name = ?"),
-            2
-        );
-    }
-
-    #[test]
-    fn test_query_hash() {
-        let hash1 = QueryHash::new("SELECT * FROM users");
-        let hash2 = QueryHash::new("SELECT * FROM users");
-        let hash3 = QueryHash::new("SELECT * FROM posts");
-
-        assert_eq!(hash1, hash2);
-        assert_ne!(hash1, hash3);
-    }
-
-    #[test]
-    fn test_patterns() {
-        let key = patterns::select_by_id("users");
-        assert!(key.key.starts_with("select_by_id:"));
-    }
-
-    // =========================================================================
-    // SqlTemplateCache Tests
-    // =========================================================================
-
-    #[test]
-    fn test_sql_template_cache_basic() {
-        let cache = SqlTemplateCache::new(100);
-
-        let template = cache.register("users_by_id", "SELECT * FROM users WHERE id = $1");
-        assert_eq!(template.sql(), "SELECT * FROM users WHERE id = $1");
-        assert_eq!(template.param_count, 1);
-    }
-
-    #[test]
-    fn test_sql_template_cache_get() {
-        let cache = SqlTemplateCache::new(100);
-
-        cache.register("test_query", "SELECT * FROM test WHERE x = $1");
-
-        let result = cache.get("test_query");
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().sql(), "SELECT * FROM test WHERE x = $1");
-
-        let missing = cache.get("nonexistent");
-        assert!(missing.is_none());
-    }
-
-    #[test]
-    fn test_sql_template_cache_get_by_hash() {
-        let cache = SqlTemplateCache::new(100);
-
-        let template = cache.register("fast_query", "SELECT 1");
-        let hash = template.hash;
-
-        // Get by hash should be very fast
-        let result = cache.get_by_hash(hash);
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().sql(), "SELECT 1");
-    }
-
-    #[test]
-    fn test_sql_template_cache_get_or_register() {
-        let cache = SqlTemplateCache::new(100);
-
-        let t1 = cache.get_or_register("computed", || "SELECT * FROM computed".to_string());
-        assert_eq!(t1.sql(), "SELECT * FROM computed");
-
-        // Second call should return cached version
-        let t2 = cache.get_or_register("computed", || panic!("Should not be called"));
-        assert_eq!(t2.sql(), "SELECT * FROM computed");
-        assert_eq!(t1.hash, t2.hash);
-    }
-
-    #[test]
-    fn test_sql_template_cache_stats() {
-        let cache = SqlTemplateCache::new(100);
-
-        cache.register("q1", "SELECT 1");
-        cache.get("q1"); // Hit
-        cache.get("q1"); // Hit
-        cache.get("missing"); // Miss
-
-        let stats = cache.stats();
-        assert_eq!(stats.hits, 2);
-        assert_eq!(stats.misses, 1);
-        assert_eq!(stats.insertions, 1);
-    }
-
-    #[test]
-    fn test_global_template_cache() {
-        // Register in global cache
-        let template = register_global_template("global_test", "SELECT * FROM global");
-        assert_eq!(template.sql(), "SELECT * FROM global");
-
-        // Retrieve from global cache
-        let result = get_global_template("global_test");
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().sql(), "SELECT * FROM global");
-    }
-
-    #[test]
-    fn test_precompute_query_hash() {
-        let hash1 = precompute_query_hash("test_key");
-        let hash2 = precompute_query_hash("test_key");
-        let hash3 = precompute_query_hash("other_key");
-
-        assert_eq!(hash1, hash2);
-        assert_ne!(hash1, hash3);
-    }
-
-    #[test]
-    fn test_execution_plan_cache() {
-        let cache = ExecutionPlanCache::new(100);
-
-        // Register a plan
-        let plan = cache.register(
-            "users_by_email",
-            "SELECT * FROM users WHERE email = $1",
-            PlanHint::IndexScan("users_email_idx".into()),
-        );
-        assert_eq!(plan.sql.as_ref(), "SELECT * FROM users WHERE email = $1");
-
-        // Get cached plan
-        let result = cache.get("users_by_email");
-        assert!(result.is_some());
-        assert!(matches!(result.unwrap().hint, PlanHint::IndexScan(_)));
-    }
-}
-
 // ============================================================================
 // Execution Plan Caching
 // ============================================================================
@@ -1384,5 +1169,220 @@ impl ExecutionPlanCache {
     /// Check if the cache is empty.
     pub fn is_empty(&self) -> bool {
         self.plans.read().is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_query_cache_basic() {
+        let cache = QueryCache::new(10);
+
+        cache.insert("users_by_id", "SELECT * FROM users WHERE id = $1");
+        assert!(cache.contains("users_by_id"));
+
+        let sql = cache.get("users_by_id");
+        assert_eq!(sql, Some("SELECT * FROM users WHERE id = $1".to_string()));
+    }
+
+    #[test]
+    fn test_query_cache_get_or_insert() {
+        let cache = QueryCache::new(10);
+
+        let sql1 = cache.get_or_insert("test", || "SELECT 1".to_string());
+        assert_eq!(sql1, "SELECT 1");
+
+        let sql2 = cache.get_or_insert("test", || "SELECT 2".to_string());
+        assert_eq!(sql2, "SELECT 1"); // Should return cached value
+    }
+
+    #[test]
+    fn test_query_cache_stats() {
+        let cache = QueryCache::new(10);
+
+        cache.insert("test", "SELECT 1");
+        cache.get("test"); // Hit
+        cache.get("test"); // Hit
+        cache.get("missing"); // Miss
+
+        let stats = cache.stats();
+        assert_eq!(stats.hits, 2);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.insertions, 1);
+    }
+
+    #[test]
+    fn test_query_cache_evicts_least_accessed() {
+        let cache = QueryCache::new(3);
+
+        cache.insert("a", "SELECT 'a'");
+        cache.insert("b", "SELECT 'b'");
+        cache.insert("c", "SELECT 'c'");
+
+        // Access "a" repeatedly so it has the highest access count.
+        for _ in 0..5 {
+            cache.get("a");
+        }
+
+        // Cache is full; this insert must evict exactly one of the
+        // never-accessed entries ("b" or "c") and retain "a".
+        cache.insert("d", "SELECT 'd'");
+
+        assert!(cache.len() <= cache.max_size());
+        assert!(cache.contains("a"));
+        assert!(cache.contains("d"));
+        let retained = cache.contains("b") as usize + cache.contains("c") as usize;
+        assert_eq!(retained, 1, "exactly one of b/c should be evicted");
+
+        // Repeated inserts at capacity never grow beyond max_size.
+        for i in 0..8 {
+            cache.insert(format!("extra_{i}"), "SELECT 1");
+            assert!(cache.len() <= cache.max_size());
+        }
+    }
+
+    #[test]
+    fn test_count_placeholders_postgres() {
+        assert_eq!(count_placeholders("SELECT * FROM users WHERE id = $1"), 1);
+        assert_eq!(
+            count_placeholders("SELECT * FROM users WHERE id = $1 AND name = $2"),
+            2
+        );
+        assert_eq!(count_placeholders("SELECT * FROM users WHERE id = $10"), 10);
+    }
+
+    #[test]
+    fn test_count_placeholders_mysql() {
+        assert_eq!(count_placeholders("SELECT * FROM users WHERE id = ?"), 1);
+        assert_eq!(
+            count_placeholders("SELECT * FROM users WHERE id = ? AND name = ?"),
+            2
+        );
+    }
+
+    #[test]
+    fn test_query_hash() {
+        let hash1 = QueryHash::new("SELECT * FROM users");
+        let hash2 = QueryHash::new("SELECT * FROM users");
+        let hash3 = QueryHash::new("SELECT * FROM posts");
+
+        assert_eq!(hash1, hash2);
+        assert_ne!(hash1, hash3);
+    }
+
+    #[test]
+    fn test_patterns() {
+        let key = patterns::select_by_id("users");
+        assert!(key.key.starts_with("select_by_id:"));
+    }
+
+    // =========================================================================
+    // SqlTemplateCache Tests
+    // =========================================================================
+
+    #[test]
+    fn test_sql_template_cache_basic() {
+        let cache = SqlTemplateCache::new(100);
+
+        let template = cache.register("users_by_id", "SELECT * FROM users WHERE id = $1");
+        assert_eq!(template.sql(), "SELECT * FROM users WHERE id = $1");
+        assert_eq!(template.param_count, 1);
+    }
+
+    #[test]
+    fn test_sql_template_cache_get() {
+        let cache = SqlTemplateCache::new(100);
+
+        cache.register("test_query", "SELECT * FROM test WHERE x = $1");
+
+        let result = cache.get("test_query");
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().sql(), "SELECT * FROM test WHERE x = $1");
+
+        let missing = cache.get("nonexistent");
+        assert!(missing.is_none());
+    }
+
+    #[test]
+    fn test_sql_template_cache_get_by_hash() {
+        let cache = SqlTemplateCache::new(100);
+
+        let template = cache.register("fast_query", "SELECT 1");
+        let hash = template.hash;
+
+        // Get by hash should be very fast
+        let result = cache.get_by_hash(hash);
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().sql(), "SELECT 1");
+    }
+
+    #[test]
+    fn test_sql_template_cache_get_or_register() {
+        let cache = SqlTemplateCache::new(100);
+
+        let t1 = cache.get_or_register("computed", || "SELECT * FROM computed".to_string());
+        assert_eq!(t1.sql(), "SELECT * FROM computed");
+
+        // Second call should return cached version
+        let t2 = cache.get_or_register("computed", || panic!("Should not be called"));
+        assert_eq!(t2.sql(), "SELECT * FROM computed");
+        assert_eq!(t1.hash, t2.hash);
+    }
+
+    #[test]
+    fn test_sql_template_cache_stats() {
+        let cache = SqlTemplateCache::new(100);
+
+        cache.register("q1", "SELECT 1");
+        cache.get("q1"); // Hit
+        cache.get("q1"); // Hit
+        cache.get("missing"); // Miss
+
+        let stats = cache.stats();
+        assert_eq!(stats.hits, 2);
+        assert_eq!(stats.misses, 1);
+        assert_eq!(stats.insertions, 1);
+    }
+
+    #[test]
+    fn test_global_template_cache() {
+        // Register in global cache
+        let template = register_global_template("global_test", "SELECT * FROM global");
+        assert_eq!(template.sql(), "SELECT * FROM global");
+
+        // Retrieve from global cache
+        let result = get_global_template("global_test");
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().sql(), "SELECT * FROM global");
+    }
+
+    #[test]
+    fn test_precompute_query_hash() {
+        let hash1 = precompute_query_hash("test_key");
+        let hash2 = precompute_query_hash("test_key");
+        let hash3 = precompute_query_hash("other_key");
+
+        assert_eq!(hash1, hash2);
+        assert_ne!(hash1, hash3);
+    }
+
+    #[test]
+    fn test_execution_plan_cache() {
+        let cache = ExecutionPlanCache::new(100);
+
+        // Register a plan
+        let plan = cache.register(
+            "users_by_email",
+            "SELECT * FROM users WHERE email = $1",
+            PlanHint::IndexScan("users_email_idx".into()),
+        );
+        assert_eq!(plan.sql.as_ref(), "SELECT * FROM users WHERE email = $1");
+
+        // Get cached plan
+        let result = cache.get("users_by_email");
+        assert!(result.is_some());
+        assert!(matches!(result.unwrap().hint, PlanHint::IndexScan(_)));
     }
 }
