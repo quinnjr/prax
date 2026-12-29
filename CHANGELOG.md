@@ -132,6 +132,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cli**: on PostgreSQL, a column whose type is an enum of another schema is
+  `Unsupported("other.Mood")`, which migrations leave alone. It was taken for
+  the enum of the same name in the migrated schema.
+- **schema**: a pulled `Unsupported(...)` column with a literal default
+  validates.
+- **migrate**: an index's `where:` can end in a `--` comment.
 - **migrate/cli**: a partial index of a materialized view is no longer dropped
   and created again by every `migrate dev` when PostgreSQL writes its `where:`
   another way.

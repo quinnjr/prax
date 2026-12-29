@@ -36,7 +36,7 @@ impl Type {
     /// The type named `sql` (`VARCHAR(20)`, `timestamp with time zone`).
     pub(crate) fn named(sql: &str) -> Self {
         let sql = sql.trim();
-        if sql.starts_with('"') || sql.ends_with("[]") {
+        if sql.contains('"') || sql.ends_with("[]") {
             return Self::Other(sql.to_string());
         }
         let mut name = sql.to_ascii_uppercase();
@@ -278,19 +278,21 @@ impl Casts<'_> {
                 let looked_up = self.of(expr)?;
                 let (literals, mut common) = self.values(values)?;
                 let literals = literals.into_iter().map(|v| v.0).collect();
-                // Uncast integers take the column's type.
+                // `a IN (1)` is `a = 1`; several uncast integers take the
+                // column's type.
+                let several = values.len() > 1;
                 let uncast = !values.iter().any(|v| matches!(v, SqlExpr::Cast(..)));
                 if uncast && common.is_number() {
                     common = match looked_up.1 {
-                        Type::Real => Type::Real,
+                        Type::Real if several => Type::Real,
                         _ => Type::Integer,
                     };
                 }
                 // A `real` is another number as a `double precision`.
                 let real = |kind: &Type| *kind == Type::Real;
                 let rounds = values.iter().any(|v| rounded_real(v).is_some());
-                if (common.is_number() && real(&looked_up.1) && !real(&common))
-                    || (rounds && !real(&looked_up.1))
+                if (several && common.is_number() && real(&looked_up.1) && !real(&common))
+                    || (rounds && !(several && real(&looked_up.1)))
                 {
                     return None;
                 }
@@ -306,7 +308,12 @@ impl Casts<'_> {
                 )
             }
             SqlExpr::Coalesce(values) => {
+                let rounds = values.iter().any(|v| rounded_real(v).is_some());
                 let (values, mut common) = self.values(values)?;
+                // Nothing says that they are `real`s.
+                if rounds && values.iter().all(|v| is_literal(&v.0)) {
+                    return None;
+                }
                 // As text, when nothing says otherwise.
                 if common == Type::Unknown {
                     common = Type::Text;

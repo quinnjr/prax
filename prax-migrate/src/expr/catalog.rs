@@ -280,10 +280,13 @@ impl Parser {
                     return None;
                 }
                 self.eat("(")?;
-                // Unlike a list's, an array's values have a type of their own.
-                let values = self.array()?.into_iter().map(|value| {
+                // Unlike a list's, an array's values have a type of their
+                // own; a text has that of the others, if they have one.
+                let values = self.array()?;
+                let texts = values.iter().all(|v| matches!(v, SqlExpr::Text(_)));
+                let values = values.into_iter().map(|value| {
                     let own = match &value {
-                        SqlExpr::Text(_) => "text",
+                        SqlExpr::Text(_) if texts => "text",
                         SqlExpr::Int(value) if i32::try_from(*value).is_ok() => "integer",
                         SqlExpr::Int(_) => "bigint",
                         _ => return value,
@@ -434,15 +437,21 @@ impl Parser {
             token = self.tokens.get(self.next)?.clone();
             self.next += 1;
         }
+        // PostgreSQL's own types are in `pg_catalog`, `citext` anywhere.
+        let named = |name: &str| match &schema {
+            Some(Token::Word(schema) | Token::Quoted(schema)) => {
+                Cast::Named(format!("{}.{}", quoted_name(schema), quoted_name(name)))
+            }
+            _ => Cast::Named(quoted_name(name)),
+        };
+        let own = |schema: &Token| matches!(schema, Token::Word(s) if s == "pg_catalog");
         let word = match token {
-            Token::Quoted(name) => return Some(Cast::Named(quoted_name(&name))),
+            Token::Quoted(name) => return Some(named(&name)),
             Token::Word(word) => word,
             _ => return None,
         };
-        // PostgreSQL's own types are in `pg_catalog`, `citext` anywhere.
-        let own = |schema: &Token| matches!(schema, Token::Word(s) if s == "pg_catalog");
-        if word != "citext" && schema.is_some_and(|schema| !own(&schema)) {
-            return Some(Cast::Named(quoted_name(&word)));
+        if word != "citext" && schema.as_ref().is_some_and(|schema| !own(schema)) {
+            return Some(named(&word));
         }
         let cast = match word.as_str() {
             "citext" => Cast::Text("citext"),
@@ -548,6 +557,26 @@ fn pieces(sql: &str) -> Vec<(Piece, std::ops::Range<usize>)> {
     found
 }
 
+/// `sql`, an expression PostgreSQL printed, with the types of `schema` named
+/// as they are when it is on the search path: without it.
+#[must_use]
+pub fn without_schema(sql: &str, schema: &str) -> String {
+    let pieces = pieces(sql);
+    let mut out = String::new();
+    let mut copied = 0;
+    for pair in pieces.windows(2) {
+        let [(Piece::Name(name), at), (Piece::Name(_), next)] = pair else {
+            continue;
+        };
+        if name == schema && sql[..at.start].ends_with("::") && &sql[at.end..next.start] == "." {
+            out.push_str(&sql[copied..at.start]);
+            copied = next.start;
+        }
+    }
+    out.push_str(&sql[copied..]);
+    out
+}
+
 /// Whether a condition that is not read may use one of `columns`.
 pub(crate) fn mentions(sql: &str, columns: &std::collections::HashSet<&str>) -> bool {
     let is_column = |piece: &Piece| matches!(piece, Piece::Name(n) if columns.contains(n.as_str()));
@@ -570,6 +599,7 @@ pub(crate) fn with_renamed_literals(
         // The type's name: the last of `::schema.name`.
         let mut end = range.end;
         let mut name = None;
+        let mut parts = 0;
         for (next, own) in &pieces[i + 1..] {
             let joint = if name.is_none() { "::" } else { "." };
             let Piece::Name(part) = next else {
@@ -579,9 +609,12 @@ pub(crate) fn with_renamed_literals(
                 break;
             }
             name = Some(part);
+            parts += 1;
             end = own.end;
         }
-        let new = name.and_then(|name| {
+        // PostgreSQL names the schema of a type that is not in the one
+        // migrated: another enum, whatever its name.
+        let new = name.filter(|_| parts == 1).and_then(|name| {
             if sql[end..].starts_with("[]") {
                 renamed_elements(value, |value| rename(name, value))
             } else {

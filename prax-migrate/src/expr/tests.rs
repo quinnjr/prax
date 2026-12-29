@@ -67,7 +67,7 @@ const POSTGRES: &[(&str, &str)] = &[
     ("kind <> source", "((kind)::text <> source)"),
     (
         "state in [Draft, Open]",
-        "(state = ANY (ARRAY['Draft'::public.\"State\", 'Open'::public.\"State\"]))",
+        "(state = ANY (ARRAY['Draft'::\"State\", 'Open'::\"State\"]))",
     ),
     (
         "state not in [Draft, Open]",
@@ -382,6 +382,28 @@ fn a_literals_cast_is_part_of_a_written_condition() {
         ),
         ("ci in ('A','B')", "ci = any(array['A','B'])", false),
         ("tx in ('A','B')", "tx = any(array['A','B'])", true),
+        // Texts take the type of the others in an array.
+        (
+            "ci = any(array['A','B'])",
+            "ci = any(array['A'::citext,'B'])",
+            false,
+        ),
+        (
+            "tx = any(array['A','B'])",
+            "tx = any(array['A','B'::citext])",
+            true,
+        ),
+        ("ci in ('A','B')", "ci = any(array['A'::citext,'B'])", true),
+        // One value is compared as `=` compares it, but in an array.
+        ("f4 = 16777217", "f4 = any(array[16777217::real])", false),
+        ("f4 = 16777217", "f4 in (16777217::real)", false),
+        ("f4 in (16777217)", "f4 = 16777217", true),
+        ("f4 in (5)", "f4 = any(array[5])", true),
+        (
+            "coalesce(16777217::float8, 5) = f8",
+            "coalesce(16777217::real, 5::real) = f8",
+            false,
+        ),
         ("ci = 'A'", "ci = 'A'::citext", true),
         ("ci in ('A','B')", "ci in ('A'::text,'B'::text)", false),
         ("ci in ('A','B')", "ci in ('A','B'::text)", false),
@@ -407,10 +429,8 @@ fn enum_values_are_renamed_in_conditions_that_are_not_read() {
         |name: &str, value: &str| (name == "Mood" && value == "Bad").then(|| "it's".to_string());
     let renamed = |sql| super::with_renamed_literals(sql, rename);
     assert_eq!(
-        renamed(
-            "((mood = 'Bad'::public.\"Mood\") AND (t ~~ 'Bad'::text) AND (o = 'Bad'::\"Other\"))"
-        ),
-        "((mood = 'it''s'::public.\"Mood\") AND (t ~~ 'Bad'::text) AND (o = 'Bad'::\"Other\"))"
+        renamed("((mood = 'Bad'::\"Mood\") AND (t ~~ 'Bad'::text) AND (o = 'Bad'::\"Other\"))"),
+        "((mood = 'it''s'::\"Mood\") AND (t ~~ 'Bad'::text) AND (o = 'Bad'::\"Other\"))"
     );
     assert_eq!(
         renamed("(mood = ANY ('{Good,Bad}'::\"Mood\"[]))"),
@@ -420,8 +440,29 @@ fn enum_values_are_renamed_in_conditions_that_are_not_read() {
         renamed("(mood = ANY ('{Good}'::\"Mood\"[]))"),
         "(mood = ANY ('{Good}'::\"Mood\"[]))"
     );
+    // Another schema's is another enum.
+    let other = "((o = 'Bad'::other.\"Mood\") AND (o = ANY ('{Bad}'::other.\"Mood\"[])))";
+    assert_eq!(renamed(other), other);
     assert_eq!(
         renamed("(t ~~ '''Bad''::\"Mood\"'::text)"),
         "(t ~~ '''Bad''::\"Mood\"'::text)"
     );
+}
+
+/// PostgreSQL names the schema of a type that is not on the search path.
+#[test]
+fn a_type_of_the_schema_that_is_read_is_its_own() {
+    let own = |sql: &str| super::without_schema(sql, "a b");
+    assert_eq!(
+        own(
+            "((s = 'x'::\"a b\".\"State\") AND (t = '\"a b\".y'::text) AND (o = 'x'::c.\"State\"))"
+        ),
+        "((s = 'x'::\"State\") AND (t = '\"a b\".y'::text) AND (o = 'x'::c.\"State\"))"
+    );
+    assert_eq!(
+        own("(s = ANY ('{x}'::\"a b\".st[]))"),
+        "(s = ANY ('{x}'::st[]))"
+    );
+    let other = parse_catalog("(s = 'x'::c.\"State\")");
+    assert_ne!(other, parse_catalog("(s = 'x'::\"State\")"));
 }
