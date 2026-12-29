@@ -383,14 +383,14 @@ impl View {
     /// present, otherwise a top-level `@@sql` definition (`schema.raw_sql`)
     /// whose name matches the view's database name (`@@map`) or model name.
     pub fn resolved_sql<'a>(&'a self, schema: &'a Schema) -> Option<&'a str> {
-        if let Some(sql) = self.sql_query() {
-            return Some(sql);
-        }
-        schema
-            .raw_sql
-            .iter()
-            .find(|r| r.name.as_str() == self.view_name() || r.name.as_str() == self.name())
-            .map(|r| r.sql.as_str())
+        let raw = || {
+            schema
+                .raw_sql
+                .iter()
+                .find(|r| r.name.as_str() == self.view_name() || r.name.as_str() == self.name())
+                .map(|r| r.sql.as_str())
+        };
+        self.sql_query().or_else(raw).map(view_query)
     }
 
     /// Create a new view.
@@ -455,6 +455,43 @@ impl View {
     }
 }
 
+/// The query of `sql`, which can be the whole statement that creates a view
+/// (`CREATE OR REPLACE VIEW name AS SELECT ...`). One that says more than
+/// that, its columns for one, is left as it is.
+fn view_query(sql: &str) -> &str {
+    /// `sql` after `words`, each a whole word.
+    fn after<'a>(sql: &'a str, words: &[&str]) -> Option<&'a str> {
+        words.iter().try_fold(sql, |sql, word| {
+            let sql = sql.trim_start();
+            let is_word = sql.get(..word.len())?.eq_ignore_ascii_case(word);
+            let rest = sql.get(word.len()..)?;
+            (is_word && rest.starts_with(char::is_whitespace)).then_some(rest)
+        })
+    }
+    let query = || {
+        let mut rest = after(sql, &["CREATE"])?;
+        for optional in [&["OR", "REPLACE"][..], &["OR", "ALTER"], &["MATERIALIZED"]] {
+            rest = after(rest, optional).unwrap_or(rest);
+        }
+        rest = after(rest, &["VIEW"])?;
+        rest = after(rest, &["IF", "NOT", "EXISTS"]).unwrap_or(rest);
+        rest = rest.trim_start();
+        let mut closing = None;
+        let end = rest.find(|c: char| {
+            match closing {
+                Some(quote) if c == quote => closing = None,
+                Some(_) => {}
+                None if matches!(c, '"' | '`') => closing = Some(c),
+                None if c == '[' => closing = Some(']'),
+                None => return c.is_whitespace() || c == '(',
+            }
+            false
+        })?;
+        after(&rest[end..], &["AS"]).map(str::trim_start)
+    };
+    query().unwrap_or(sql)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,6 +542,37 @@ mod tests {
     }
 
     // ==================== Model Tests ====================
+
+    /// A view's SQL is its query, with or without the statement around it.
+    #[test]
+    fn a_view_definition_is_its_query() {
+        for (sql, query) in [
+            ("SELECT 1", "SELECT 1"),
+            ("CREATE VIEW v AS SELECT 1", "SELECT 1"),
+            (
+                "\n create or replace view \"My As\"\n AS\n SELECT 1",
+                "SELECT 1",
+            ),
+            (
+                "CREATE MATERIALIZED VIEW IF NOT EXISTS a.v AS SELECT 1",
+                "SELECT 1",
+            ),
+            (
+                "CREATE VIEW v (a) AS SELECT 1",
+                "CREATE VIEW v (a) AS SELECT 1",
+            ),
+            (
+                "CREATE VIEW v WITH (x) AS SELECT 1",
+                "CREATE VIEW v WITH (x) AS SELECT 1",
+            ),
+            (
+                "WITH a AS (SELECT 1) SELECT * FROM a",
+                "WITH a AS (SELECT 1) SELECT * FROM a",
+            ),
+        ] {
+            assert_eq!(super::view_query(sql), query, "{sql}");
+        }
+    }
 
     #[test]
     fn test_model_new() {

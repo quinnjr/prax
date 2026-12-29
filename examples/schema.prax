@@ -21,7 +21,7 @@ enum PostStatus {
     Published
     Archived
 
-    @map("post_status")  // Custom database enum name
+    @@map("post_status")  // Custom database enum name
 }
 
 // =============================================================================
@@ -209,7 +209,6 @@ view PostStats {
     post_id         Int     @unique
     comment_count   Int
     view_count      Int
-    tag_count       Int
 
     post            Post    @relation(fields: [post_id], references: [id])
 
@@ -222,15 +221,12 @@ view PostStats {
 
 /// Custom SQL for the post_stats_view
 @@sql("post_stats_view", """
-    CREATE OR REPLACE VIEW post_stats_view AS
     SELECT
         p.id as post_id,
         COUNT(DISTINCT c.id) as comment_count,
-        p.views as view_count,
-        COUNT(DISTINCT pt.tag_id) as tag_count
+        p.views as view_count
     FROM posts p
     LEFT JOIN comments c ON c.post_id = p.id
-    LEFT JOIN _post_tags pt ON pt.post_id = p.id
     GROUP BY p.id, p.views
 """)
 

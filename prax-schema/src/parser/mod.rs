@@ -2123,6 +2123,23 @@ mod tests {
 
     // ==================== Documentation Parsing ====================
 
+    /// Each schema the repository shows is one.
+    #[test]
+    fn the_example_schemas_validate() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut errors = Vec::new();
+        for name in [
+            "examples/schema.prax",
+            "examples/prax/schema.prax",
+            "prax/schema.prax",
+        ] {
+            let schema = parse_schema_file(root.join(name))
+                .and_then(|schema| crate::Validator::new().validate(schema));
+            errors.extend(schema.err().map(|e| format!("{name}: {e:?}")));
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
     #[test]
     fn a_doc_comment_is_of_what_follows_it() {
         let schema = parse_schema(

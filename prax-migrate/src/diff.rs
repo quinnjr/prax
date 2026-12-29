@@ -8736,8 +8736,8 @@ mod tests {
         assert_eq!(view.name, "PostStats");
         assert_eq!(view.view_name, "post_stats_view");
         assert!(
-            view.sql_query
-                .contains("CREATE OR REPLACE VIEW post_stats_view"),
+            // The statement around it is prax's.
+            view.sql_query.trim_start().starts_with("SELECT"),
             "actual: {}",
             view.sql_query
         );

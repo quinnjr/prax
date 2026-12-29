@@ -290,13 +290,10 @@ impl Validator {
                 let attrs = field.extract_attributes();
                 if let Some(rel) = attrs.relation.as_ref() {
                     // Validate foreign key fields exist
+                    let view = schema.views.get(model_name).map(|v| &v.fields);
+                    let fields = schema.models.get(model_name).map(|m| &m.fields).or(view);
                     for fk_field in &rel.fields {
-                        if !schema
-                            .models
-                            .get(model_name)
-                            .map(|m| m.fields.contains_key(fk_field.as_str()))
-                            .unwrap_or(false)
-                        {
+                        if !fields.is_some_and(|f| f.contains_key(fk_field.as_str())) {
                             self.errors.push(SchemaError::invalid_relation(
                                 model_name,
                                 field.name(),

@@ -173,6 +173,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: the `@@sql` of a view can be its whole `CREATE VIEW name AS`
+  statement, as in `examples/schema.prax`. It was written after another one,
+  which no database takes.
+- **schema**: a view can have a relation to a model on one of its fields.
+  `prax validate` said that the field did not exist.
 - **cli**: `prax format` keeps comments, each with the item it is above, or
   after on its line. It deleted every comment from the file.
 - **schema**: `///` lines are the documentation of the item right below them,
