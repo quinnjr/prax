@@ -1095,6 +1095,41 @@ mod tests {
         }
     }
 
+    /// So is every statement that makes such a table, or adds the column.
+    #[test]
+    fn a_new_bare_timestamp_is_explicit() {
+        let parse = |text: &str| prax_schema::parse_schema(text).unwrap();
+        let up = |source: &str, target: &str| {
+            let mut source = parse(source);
+            record_server_version(&mut source, "10.6.28-MariaDB");
+            let diff = SchemaDiffer::new(parse(target))
+                .with_backend(SqlBackend::MySql)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            crate::MySqlGenerator.generate(&diff).up
+        };
+        let explicit = "SET STATEMENT explicit_defaults_for_timestamp = 1 FOR ";
+        let other = "model U {\n  id Int @id\n  t T[]\n}\n";
+        let table = "model T {\n  id Int @id\n  uId Int\n  \
+                     u U @relation(fields: [uId], references: [id])\n";
+        let new = format!("{other}{table}  a DateTime @db.Timestamp\n  @@index([uId])\n}}\n");
+        let sql = up("", &new);
+        let guarded = |sql: &str| {
+            let of_table = |s: &&str| s.contains("TABLE `T`") || s.contains("ON `T`");
+            let statements: Vec<&str> = sql.split("\n\n").collect();
+            let all = statements.iter().filter(|s| of_table(s)).count();
+            let explicit = statements.iter().filter(|s| s.starts_with(explicit));
+            (explicit.count(), all)
+        };
+        assert_eq!(guarded(&sql), (3, 3), "{sql}");
+        let sql = up(&format!("{other}{table}}}\n"), &new);
+        assert_eq!(guarded(&sql), (2, 2), "{sql}");
+        let sql = up("", &new.replace("DateTime", "DateTime?"));
+        assert_eq!(guarded(&sql), (0, 3), "{sql}");
+    }
+
+    /// The index of a foreign key's own is added for one that goes, unless
     /// it is there; what prax cannot do is refused.
     #[test]
     fn a_foreign_key_keeps_an_index() {

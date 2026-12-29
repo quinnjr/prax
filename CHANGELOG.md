@@ -307,7 +307,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ADD COLUMN` or `CREATE INDEX`, makes the server give the default back.
   Every statement prax writes for such a table therefore has the prefix; a
   change made without prax needs it too, for prax does not report that the
-  default is back.
+  default is back. So has the one that creates the table or adds the column,
+  where the first such column of a table was given that default.
 - **migrate**: on MySQL and MariaDB, replacing an index that a foreign key
   needs works together with a new type of one of its columns: `DROP INDEX`,
   `MODIFY COLUMN` and `ADD INDEX` are one `ALTER TABLE`.

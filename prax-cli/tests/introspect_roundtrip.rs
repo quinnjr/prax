@@ -1565,6 +1565,67 @@ mod mysql {
         assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     }
 
+    /// The first required `TIMESTAMP` of a table without a default, in a new
+    /// table or added to one, does not get one from MariaDB.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_first_timestamp_gets_no_default() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let mut table = Table::new("my_ts1").await;
+        if table.is_5_7().await {
+            return;
+        }
+        table.filter = "my_ts1*".to_string();
+        table.run("DROP TABLE IF EXISTS my_ts1_u").await;
+        let schema = |fields: &str| {
+            format!(
+                "model U {{\n  id Int @id\n  t T[]\n  @@map(\"my_ts1_u\")\n}}\n\
+                 model T {{\n  id Int @id\n  uId Int\n  {fields}\n  @@map(\"my_ts1\")\n}}\n"
+            )
+        };
+        let relation = "u U @relation(fields: [uId], references: [id], map: \"my_ts1_f\")";
+        let bare = "c DateTime @db.Timestamp(0)";
+        let mut wrong = Vec::new();
+        for steps in [
+            // A new table; with an index and a foreign key, made after it.
+            &[schema(&format!(
+                "{bare}\n  u U? @relation(fields: [uId], references: [id])"
+            ))][..],
+            &[schema(&format!(
+                "{bare}\n  b Int @unique\n  {relation}\n  @@index([uId, b])"
+            ))],
+            // Added to a table, alone and with more.
+            &[schema(relation), schema(&format!("{relation}\n  {bare}"))],
+            &[
+                schema(relation),
+                schema(&format!("{relation}\n  {bare}\n  z Int\n  @@index([z])")),
+            ],
+            // A column that becomes one.
+            &[
+                schema(&format!("{relation}\n  c DateTime? @db.Timestamp(0)")),
+                schema(&format!("{relation}\n  {bare}")),
+            ],
+        ] {
+            let mut ups = Vec::new();
+            for step in steps {
+                let up = table.up_to(step).await;
+                table.run(&up).await;
+                ups.push(up);
+            }
+            let default = table.column("c", "column_default").await;
+            let extra = table.column("c", "extra").await.to_lowercase();
+            if default != "NULL" || extra.contains("on update") {
+                wrong.push(format!("{default} {extra}: {ups:?}"));
+            }
+            assert_eq!(table.up_to(&steps[steps.len() - 1]).await, "");
+            table.run("DROP TABLE my_ts1;\nDROP TABLE my_ts1_u").await;
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+
     /// A required `TIMESTAMP` without a default does not get one from
     /// MariaDB when prax changes something else of its table.
     #[tokio::test]

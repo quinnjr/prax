@@ -3279,6 +3279,11 @@ impl MySqlGenerator {
             false => step,
         };
 
+        let guard = |table: &str, statement: String| match explicit(table) {
+            true => Self::with_explicit_timestamps(&statement),
+            false => statement,
+        };
+
         // Create enums (MySQL uses ENUM type in column definitions)
         // Enums in MySQL are defined per-column, not as separate types
 
@@ -3297,7 +3302,7 @@ impl MySqlGenerator {
         // reference a unique index created below.
         let created = diff.ordered_create_models();
         for model in &created {
-            up.push(self.create_table(model));
+            up.push(guard(&model.table_name, self.create_table(model)));
             down.undo(self.drop_table(&model.table_name));
         }
 
@@ -3354,7 +3359,7 @@ impl MySqlGenerator {
 
         // Create indexes
         for index in &diff.create_indexes {
-            up.push(self.create_index(index));
+            up.push(guard(&index.table_name, self.create_index(index)));
             down.undo(self.drop_index(&index.name, &index.table_name));
         }
 
@@ -3375,7 +3380,8 @@ impl MySqlGenerator {
         }
         for model in &created {
             for fk in &model.foreign_keys {
-                up.push(self.add_foreign_key(&model.table_name, fk));
+                let add = self.add_foreign_key(&model.table_name, fk);
+                up.push(guard(&model.table_name, add));
                 down.undo(self.drop_foreign_key(&model.table_name, &fk.constraint_name));
             }
         }
@@ -3647,7 +3653,7 @@ impl MySqlGenerator {
         stmts
     }
 
-    /// `stmt`, an `ALTER TABLE` (or `CREATE INDEX`, which is one), run with
+    /// `stmt`, a `CREATE TABLE` or `ALTER TABLE` (or `CREATE INDEX`), run with
     /// `explicit_defaults_for_timestamp` on: MariaDB defines the whole table
     /// again for many of them, and gives a `TIMESTAMP NOT NULL` without a
     /// default `CURRENT_TIMESTAMP`, and `ON UPDATE`, unless that is on.
