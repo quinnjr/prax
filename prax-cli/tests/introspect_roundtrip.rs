@@ -950,6 +950,90 @@ mod mysql {
         table.migrate(&[default]).await;
         table.run("DROP TABLE my_impl").await;
     }
+
+    /// Another type leaves the rest of the column as it is: its collation,
+    /// comment, `ON UPDATE`, `AUTO_INCREMENT` and `INVISIBLE`, those that
+    /// the new type can have.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_type_change_keeps_the_column() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_keep").await;
+        let invisible = if table.is_5_7().await {
+            ""
+        } else {
+            "INVISIBLE"
+        };
+        table
+            .run(&format!(
+                "CREATE TABLE my_keep (id INT AUTO_INCREMENT PRIMARY KEY, \
+                 a VARCHAR(40) COLLATE utf8mb4_bin NOT NULL DEFAULT 'x' COMMENT 'it''s (a)', \
+                 b VARCHAR(40) COLLATE utf8mb4_bin COMMENT 'b', \
+                 c TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, \
+                 d TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP, \
+                 e INT NULL {invisible} COMMENT 'e', \
+                 f VARCHAR(40) COLLATE utf8mb4_bin) DEFAULT CHARSET=utf8mb4"
+            ))
+            .await;
+        let model = |id: &str, fields: &[&str]| {
+            sized_schema("my_keep", fields).replace("id Int @id", &format!("id {id} @id @auto"))
+        };
+        let plain = [
+            "a String @default(\"x\")",
+            "b String?",
+            "c DateTime @default(now())",
+            "d DateTime?",
+            "e Int?",
+            "f String?",
+        ];
+        assert_eq!(table.up_to(&model("Int", &plain)).await, "");
+        let retyped = model(
+            "BigInt",
+            &[
+                "a String @default(\"x\") @db.VarChar(80)",
+                "b Int?",
+                "c DateTime @default(now()) @db.Timestamp(3)",
+                "d String?",
+                "e BigInt?",
+                "f String? @db.Text",
+            ],
+        );
+        let up = table.up_to(&retyped).await;
+        table.run(&up).await;
+        assert_eq!(table.up_to(&retyped).await, "", "after {up}");
+        let mut lost = Vec::new();
+        for (column, expr, value) in [
+            ("id", "SUBSTR(column_type, 1, 6)", "bigint"),
+            ("id", "extra", "auto_increment"),
+            ("a", "column_type", "varchar(80)"),
+            ("a", "collation_name", "utf8mb4_bin"),
+            ("a", "column_comment", "it's (a)"),
+            ("b", "SUBSTR(column_type, 1, 3)", "int"),
+            ("b", "column_comment", "b"),
+            ("c", "column_type", "timestamp(3)"),
+            ("d", "column_type", "varchar(255)"),
+            ("d", "extra", ""),
+            ("e", "SUBSTR(column_type, 1, 6)", "bigint"),
+            ("e", "column_comment", "e"),
+            ("e", "extra", invisible),
+            ("f", "column_type", "text"),
+            ("f", "collation_name", "utf8mb4_bin"),
+        ] {
+            let is = table.column(column, expr).await;
+            if is != value {
+                lost.push(format!("{column} {expr}: {is}, was {value}"));
+            }
+        }
+        let extra = table.column("c", "extra").await.to_lowercase();
+        if !extra.contains("on update current_timestamp(3)") {
+            lost.push(format!("c extra: {extra}"));
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+        table.run("DROP TABLE my_keep").await;
+    }
 }
 
 // ============================================================================
@@ -2037,5 +2121,41 @@ mod mssql {
         let row = "SELECT CONCAT(e, '|', IIF(j IS NULL, 'null', 'set')) FROM ms_dflt WHERE id = 2";
         assert_eq!(table.value(row).await, "-5|set");
         table.run("DROP TABLE ms_dflt").await;
+    }
+
+    /// Another length keeps the column's collation, and another type its
+    /// default, which SQL Server refuses to change the type under.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_type_change_keeps_the_collation() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_keep").await;
+        table
+            .run(
+                "CREATE TABLE ms_keep (id INT NOT NULL PRIMARY KEY, \
+                 a NVARCHAR(40) COLLATE Latin1_General_BIN2 NOT NULL, \
+                 b NVARCHAR(40) COLLATE Latin1_General_BIN2 NULL, \
+                 c INT NOT NULL DEFAULT 5)",
+            )
+            .await;
+        table
+            .migrate(&[
+                "a String @db.NVarChar(80)",
+                "b Int?",
+                "c BigInt @default(5)",
+            ])
+            .await;
+        let collation = "SELECT collation_name FROM sys.columns \
+                         WHERE object_id = OBJECT_ID('ms_keep') AND name = 'a'";
+        assert_eq!(table.value(collation).await, "Latin1_General_BIN2");
+        table
+            .run("INSERT INTO ms_keep (id, a) VALUES (1, 'a')")
+            .await;
+        let c = "SELECT CAST(c AS NVARCHAR(9)) FROM ms_keep";
+        assert_eq!(table.value(c).await, "5");
+        table.run("DROP TABLE ms_keep").await;
     }
 }

@@ -622,7 +622,8 @@ pub struct FieldAlterDiff {
     /// Old SQL type, if changed; or, with no `new_type`, the column's type as
     /// MySQL or SQL Server spells it, options included, to state it again.
     pub old_type: Option<String>,
-    /// New SQL type (if changed).
+    /// New SQL type (if changed), with the column's options for MySQL and
+    /// SQL Server.
     pub new_type: Option<String>,
     /// Old nullable. Always populated (both schemas are available to the
     /// differ) so generators whose ALTER syntax reissues the full column
@@ -6335,7 +6336,11 @@ fn diff_fields(
             restated
         },
         new_type: if type_changed {
-            Some(target_type)
+            // MySQL and SQL Server take what is not said again away.
+            Some(match (recorded, rules.backend()) {
+                (Some(r), Some(backend)) => r.retyped(backend, &target_type, !is_implicit),
+                _ => target_type,
+            })
         } else {
             None
         },

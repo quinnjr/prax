@@ -132,6 +132,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: on MySQL and MariaDB, a column given another type keeps its
+  collation, comment, `ON UPDATE`, `AUTO_INCREMENT` and `INVISIBLE`, as far as
+  the new type can have them; the migration dropped them. On SQL Server it
+  keeps its collation, and one with a default can be given another type.
 - **migrate**: on MariaDB 10.6, removing a `@default(now())` works: the server
   ignores `DROP DEFAULT` for one, so the column is defined again without it.
 - **migrate/cli**: on MySQL 5.7 and MariaDB before 10.8, which take a `DESC`

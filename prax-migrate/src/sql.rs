@@ -312,6 +312,11 @@ fn is_constant(default: &str) -> bool {
 /// refuses on `NVARCHAR(MAX)`. An unsized `String` is `NVARCHAR(450)` there:
 /// 900 bytes, the most a clustered key can hold.
 pub(crate) fn mssql_column_type(sql_type: &str, is_key: bool) -> String {
+    // A column's type may come with its collation.
+    if let Some((sql_type, collation)) = sql_type.split_once(" COLLATE ") {
+        let sql_type = mssql_column_type(sql_type, is_key);
+        return format!("{sql_type} COLLATE {collation}");
+    }
     match sql_type {
         "INTEGER" => "INT",
         "TEXT" if is_key => "NVARCHAR(450)",
@@ -4477,6 +4482,13 @@ impl MssqlGenerator {
     fn alter_column(&self, table: &str, field: &FieldAlterDiff, is_key: bool) -> Vec<String> {
         let mut stmts = Vec::new();
 
+        // A changed or removed default: drop the old default constraint
+        // (whatever the server named it), then add the new one, if any. The
+        // old one goes first: the type cannot change under it.
+        if field.new_default.is_some() || field.old_default.is_some() {
+            stmts.push(mssql_drop_default(table, &field.column_name));
+        }
+
         if field.new_type.is_some() || field.new_nullable.is_some() {
             if let Some(sql_type) = field.new_type.as_ref().or(field.old_type.as_ref()) {
                 // Nullability unchanged: reissue the old nullability so
@@ -4502,11 +4514,6 @@ impl MssqlGenerator {
             }
         }
 
-        // A changed or removed default: drop the old default constraint
-        // (whatever the server named it), then add the new one, if any.
-        if field.new_default.is_some() || field.old_default.is_some() {
-            stmts.push(mssql_drop_default(table, &field.column_name));
-        }
         if let Some(new_default) = &field.new_default {
             stmts.push(format!(
                 "ALTER TABLE [{}] ADD CONSTRAINT [DF_{}_{}] DEFAULT {} FOR [{}];",

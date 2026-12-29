@@ -181,6 +181,64 @@ impl Recorded<'_> {
         );
         Some(parts.join(" "))
     }
+
+    /// `declared` (a type as the differ names it) as the generator of
+    /// `backend` is to write it for this column: with the options of the
+    /// column that it can keep.
+    pub(crate) fn retyped(&self, backend: SqlBackend, declared: &str, on_update: bool) -> String {
+        let Some(options) = self.options.filter(|o| !o.is_empty()) else {
+            return declared.to_string();
+        };
+        match backend {
+            // `MYSQL_TEXT` is the generator's to write.
+            SqlBackend::MySql if declared == MYSQL_TEXT => retyped(declared, options, on_update),
+            SqlBackend::MySql => {
+                retyped(&crate::sql::mysql_column_type(declared), options, on_update)
+            }
+            // A `String`'s length depends on the column's keys: the type is
+            // left as the differ names it, and only text has a `COLLATE`.
+            SqlBackend::Mssql => {
+                let created = crate::sql::mssql_column_type(declared, false).to_ascii_lowercase();
+                if created.contains("char") {
+                    format!("{declared} {options}")
+                } else {
+                    declared.to_string()
+                }
+            }
+            SqlBackend::Sqlite | SqlBackend::Postgres | SqlBackend::DuckDb => declared.to_string(),
+        }
+    }
+}
+
+/// `created`, the type a column recorded with `options` is given instead of
+/// its own, with those of its options the type can have: a `COLLATE` for
+/// text, `AUTO_INCREMENT` for a number, and `ON UPDATE` for a time, at its
+/// precision; unless `on_update` is false.
+fn retyped(created: &str, options: &str, on_update: bool) -> String {
+    let (name, ..) = split(created);
+    let name = name.split_whitespace().next().unwrap_or_default();
+    let mut parts = vec![created.to_string()];
+    for option in split_options(options) {
+        if option.starts_with("COLLATE ") {
+            if name.ends_with("char") || name.ends_with("text") {
+                parts.push(option.to_string());
+            }
+        } else if option.starts_with("ON UPDATE ") {
+            if on_update && matches!(name, "timestamp" | "datetime") {
+                let precision = mysql_time_precision(created)
+                    .map(|p| format!("({p})"))
+                    .unwrap_or_default();
+                parts.push(format!("ON UPDATE CURRENT_TIMESTAMP{precision}"));
+            }
+        } else if option == "AUTO_INCREMENT" {
+            if name.ends_with("int") || name == "integer" {
+                parts.push(option.to_string());
+            }
+        } else {
+            parts.push(option.to_string());
+        }
+    }
+    parts.join(" ")
 }
 
 /// What [`record_column_type`] recorded for `field`.
@@ -475,20 +533,40 @@ mod tests {
     fn a_nullability_change_keeps_the_type_and_the_default() {
         let source = "a String @default(\"x\")";
         let target = "a String? @default(\"x\") @db.VarChar(64)";
-        let diff = diff(SqlBackend::MySql, source, "varchar(64)", target);
-        let sql = crate::MySqlGenerator.generate(&diff);
+        let up = |backend| diff(backend, source, "varchar(64)", target);
+        let sql = crate::MySqlGenerator.generate(&up(SqlBackend::MySql));
         assert_eq!(
             sql.up,
             "ALTER TABLE `T` MODIFY COLUMN `a` varchar(64) NULL DEFAULT 'x';"
         );
         assert!(sql.warnings.is_empty(), "{:?}", sql.warnings);
         assert_eq!(
-            crate::MssqlGenerator
-                .generate(&diff)
-                .up
-                .split("\n\nGO\n\n")
-                .next(),
-            Some("ALTER TABLE [T] ALTER COLUMN [a] varchar(64) NULL;")
+            crate::MssqlGenerator.generate(&up(SqlBackend::Mssql)).up,
+            "ALTER TABLE [T] ALTER COLUMN [a] varchar(64) NULL;"
+        );
+    }
+
+    /// A column given another type keeps the options that type can have.
+    #[test]
+    fn a_new_type_keeps_the_options_it_can_have() {
+        let options = "COLLATE utf8mb4_bin AUTO_INCREMENT ON UPDATE CURRENT_TIMESTAMP \
+                       INVISIBLE COMMENT 'it''s AUTO_INCREMENT'";
+        let kept = "INVISIBLE COMMENT 'it''s AUTO_INCREMENT'";
+        for (created, first) in [
+            ("VARCHAR(80)", "COLLATE utf8mb4_bin "),
+            ("text", "COLLATE utf8mb4_bin "),
+            ("BIGINT", "AUTO_INCREMENT "),
+            ("TIMESTAMP(3)", "ON UPDATE CURRENT_TIMESTAMP(3) "),
+            ("DATETIME", "ON UPDATE CURRENT_TIMESTAMP "),
+            ("JSON", ""),
+            ("BLOB", ""),
+        ] {
+            let sql = retyped(created, options, true);
+            assert_eq!(sql, format!("{created} {first}{kept}"));
+        }
+        assert_eq!(
+            retyped("DATETIME", "ON UPDATE CURRENT_TIMESTAMP", false),
+            "DATETIME"
         );
     }
 
