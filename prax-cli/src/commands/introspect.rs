@@ -2015,14 +2015,14 @@ pub mod mysql {
             // nothing), and this needs to catch that just as much as a
             // cross-table collision.
             let mut used_enum_names: HashSet<String> = HashSet::new();
-            let json_columns = mariadb_json_columns(&engine, schema_ref).await?;
+            let server = Server::read(&engine, schema_ref).await?;
             for table in &mut db_schema.tables {
                 let table_enums = populate_table(
                     &engine,
                     table,
                     schema_ref,
                     options,
-                    &json_columns,
+                    &server,
                     &mut used_enum_names,
                 )
                 .await?;
@@ -2033,21 +2033,38 @@ pub mod mysql {
         }
     }
 
+    /// What reading a table depends on besides the table.
+    struct Server {
+        is_mariadb: bool,
+        json_columns: HashSet<(String, String)>,
+    }
+
+    impl Server {
+        async fn read(engine: &MysqlRawEngine, schema: Option<&str>) -> CliResult<Self> {
+            let rows = MysqlIntrospector::rows(engine, "SELECT VERSION() AS version").await?;
+            let version = rows
+                .first()
+                .and_then(|row| json_str(row, "version"))
+                .unwrap_or_default();
+            let is_mariadb = version.contains("MariaDB");
+            let json_columns = if is_mariadb {
+                mariadb_json_columns(engine, schema).await?
+            } else {
+                HashSet::new()
+            };
+            Ok(Self {
+                is_mariadb,
+                json_columns,
+            })
+        }
+    }
+
     /// The `JSON` columns of a MariaDB database, each with its table: MariaDB
-    /// makes them `longtext` with a `json_valid` check. Empty on MySQL,
-    /// which has the type.
+    /// makes them `longtext` with a `json_valid` check.
     async fn mariadb_json_columns(
         engine: &MysqlRawEngine,
         schema: Option<&str>,
     ) -> CliResult<HashSet<(String, String)>> {
-        let version = MysqlIntrospector::rows(engine, "SELECT VERSION() AS version").await?;
-        let is_mariadb = version
-            .first()
-            .and_then(|row| json_str(row, "version"))
-            .is_some_and(|v| v.contains("MariaDB"));
-        if !is_mariadb {
-            return Ok(HashSet::new());
-        }
         let schema = match schema {
             Some(schema) => format!("'{}'", schema.replace('\\', "\\\\").replace('\'', "''")),
             None => "DATABASE()".to_string(),
@@ -2121,7 +2138,7 @@ pub mod mysql {
         table: &mut TableInfo,
         schema: Option<&str>,
         options: &IntrospectionOptions,
-        json_columns: &HashSet<(String, String)>,
+        server: &Server,
         used_enum_names: &mut HashSet<String>,
     ) -> CliResult<Vec<EnumInfo>> {
         use prax_query::introspection::{mysql_column_default, mysql_column_options};
@@ -2138,7 +2155,9 @@ pub mod mysql {
                 continue;
             };
             // MariaDB's JSON is a `longtext` with a check.
-            let is_json = json_columns.contains(&(table.name.clone(), name.clone()));
+            let is_json = server
+                .json_columns
+                .contains(&(table.name.clone(), name.clone()));
             let data_type = if is_json {
                 "json".to_string()
             } else {
@@ -2150,8 +2169,13 @@ pub mod mysql {
                 json_str(row, "udt_name")
             };
             let collation = json_str(row, "column_collation");
+            let extra = json_str(row, "extra_info").unwrap_or_default();
+            let default = json_str(row, "column_default").and_then(|default| {
+                let column_type = json_str(row, "udt_name").unwrap_or_default();
+                mysql_column_default(&default, &column_type, &extra, server.is_mariadb)
+            });
             let column_options = mysql_column_options(
-                &json_str(row, "extra_info").unwrap_or_default(),
+                &extra,
                 collation.as_deref().filter(|c| {
                     !is_json && json_str(row, "table_collation").as_deref() != Some(*c)
                 }),
@@ -2201,7 +2225,7 @@ pub mod mysql {
                 column_options,
                 normalized_type: normalized,
                 nullable: json_bool(row, "nullable"),
-                default: json_str(row, "column_default").map(|d| mysql_column_default(&d)),
+                default,
                 auto_increment: json_bool(row, "auto_increment"),
                 max_length,
                 precision,
@@ -3092,7 +3116,8 @@ pub mod mssql {
                         column_options,
                         normalized_type: normalized,
                         nullable: row_bool(row, "nullable"),
-                        default: row_str(row, "column_default"),
+                        default: row_str(row, "column_default")
+                            .and_then(|d| prax_query::introspection::mssql_column_default(&d)),
                         auto_increment: row_bool(row, "auto_increment"),
                         max_length,
                         precision,

@@ -6209,8 +6209,12 @@ fn diff_fields(
     // MariaDB's JSON is text, and may be declared as such.
     let json_as_text = target_column == ColumnType::Sql("TEXT".to_string())
         && recorded.is_some_and(|r| r.sql_type == crate::column_types::MARIADB_JSON);
+    // MySQL's boolean is a `tinyint(1)`, read as the number it is.
+    let number_as_boolean = target_column == ColumnType::Sql("BOOLEAN".to_string())
+        && rules == NameRules::MySql
+        && recorded.is_some_and(|r| r.sql_type.eq_ignore_ascii_case("tinyint(1)"));
     let source_column = match enum_column_type(source, source_schema) {
-        _ if declared == Some(true) || json_as_text => target_column.clone(),
+        _ if declared == Some(true) || json_as_text || number_as_boolean => target_column.clone(),
         Some(_) if text_enum => ColumnType::Sql("TEXT".to_string()),
         Some(column) => column,
         None => column_type(source),
@@ -6287,8 +6291,14 @@ fn diff_fields(
     let type_changed =
         resized || canonical_sql_type(&source_type) != canonical_sql_type(&target_type);
     let nullable_changed = source_nullable != target_nullable;
-    let default_changed = source_default.as_deref().map(canonical_default)
-        != target_compared.as_deref().map(canonical_default);
+    let comparable = |default: &Option<String>| {
+        let default = canonical_default(default.as_deref()?);
+        Some(match rules.backend() {
+            Some(backend) => crate::column_types::canonical_default(backend, default, &target_type),
+            None => default,
+        })
+    };
+    let default_changed = comparable(&source_default) != comparable(&target_compared);
 
     if !type_changed && !nullable_changed && !default_changed {
         return None;
@@ -6299,7 +6309,7 @@ fn diff_fields(
     let restated = recorded
         .filter(|_| !type_changed)
         .and_then(|r| r.restated());
-    let default_restated = restated.is_some() && nullable_changed;
+    let default_restated = rules == NameRules::MySql && restated.is_some() && nullable_changed;
 
     // Get column name from @map attribute or use field name
     let column_name = target

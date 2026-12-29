@@ -126,6 +126,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: on SQL Server and MariaDB, defaults no longer repeat on
+  every diff: they are read without the server's own spelling of them
+  (`('x')`, `((0))`, `(getdate())`, `current_timestamp()`). On MySQL and
+  MariaDB, neither do a string default that looks like a number or a keyword,
+  `@default(uuid())`, or a plain `Boolean` field. `db pull` writes such
+  defaults as values, not as `dbgenerated(...)`.
+- **migrate**: on SQL Server, `@default(true)` is written as `1`; `TRUE` was an
+  error. A change of nullability alone no longer drops the default and adds it
+  again.
+- **migrate**: on MySQL, `@default(now())` works with `@db.Timestamp(n)`, whose
+  precision the default must repeat, and can be set on an existing column. A
+  backslash in a string default is kept.
 - **migrate/cli**: on SQLite, a field with a type such as `@db.VarChar(64)` or
   `@db.Decimal(10, 2)` no longer warns on every diff that its column's type
   changes.

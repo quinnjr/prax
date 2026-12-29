@@ -125,6 +125,55 @@ pub(crate) fn mysql_default_is_expression(sql_type: &str) -> bool {
     name.ends_with("text") || name.ends_with("blob") || name == "json"
 }
 
+/// The fractional seconds a MySQL `TIMESTAMP` or `DATETIME` keeps, if
+/// `sql_type`, options included, is one and gives it any.
+pub(crate) fn mysql_time_precision(sql_type: &str) -> Option<&str> {
+    let name_end = sql_type.find(|c: char| !c.is_ascii_alphanumeric())?;
+    let (name, rest) = sql_type.split_at(name_end);
+    let is_time = ["timestamp", "datetime"]
+        .iter()
+        .any(|t| name.eq_ignore_ascii_case(t));
+    let (precision, _) = rest.strip_prefix('(')?.split_once(')')?;
+    (is_time && precision != "0").then_some(precision)
+}
+
+/// `default`, of a column of type `sql_type`, in the form defaults are
+/// compared in on `backend`, whose spellings of one are the same: `TRUE` is
+/// `1`, `getdate()` is `CURRENT_TIMESTAMP`, and `(UUID())` is the
+/// `gen_random_uuid()` a `uuid()` renders as.
+pub(crate) fn canonical_default(backend: SqlBackend, default: String, sql_type: &str) -> String {
+    let mut text = default.trim();
+    while let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        // `(a) + (b)` is not in parentheses.
+        if inner.find(')') < inner.find('(') {
+            break;
+        }
+        text = inner.trim();
+    }
+    let lower = text.to_ascii_lowercase();
+    let now = match backend {
+        SqlBackend::MySql => {
+            let precision = mysql_time_precision(sql_type).unwrap_or_default();
+            ["current_timestamp", "now"].iter().any(|name| {
+                lower.strip_prefix(name).is_some_and(|args| {
+                    args == "()" || args.is_empty() || args == format!("({precision})")
+                })
+            })
+        }
+        SqlBackend::Mssql => lower == "getdate()" || lower == "current_timestamp",
+        SqlBackend::Sqlite => lower == "current_timestamp",
+        SqlBackend::Postgres | SqlBackend::DuckDb => return default,
+    };
+    match lower.as_str() {
+        _ if now => "CURRENT_TIMESTAMP",
+        "true" => "1",
+        "false" => "0",
+        "uuid()" | "newid()" | "gen_random_uuid()" => "gen_random_uuid()",
+        _ => text,
+    }
+    .to_string()
+}
+
 /// `NAME(args) rest` in lower case, as `(name, args, rest)`.
 fn split(sql_type: &str) -> (String, Vec<String>, String) {
     let lower = sql_type.trim().to_ascii_lowercase();

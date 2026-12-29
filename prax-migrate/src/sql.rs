@@ -183,23 +183,39 @@ fn nullability_and_default_steps(table: &str, field: &FieldAlterDiff) -> Vec<Pai
 /// MySQL type `sql_type`: `uuid()`'s `gen_random_uuid()` is `(UUID())`, and
 /// a text, blob or JSON column's is in parentheses.
 fn mysql_default(default: &str, sql_type: &str) -> String {
-    match default {
-        "gen_random_uuid()" => "(UUID())".to_string(),
-        other
+    let precision = crate::column_types::mysql_time_precision(sql_type);
+    match (default, precision) {
+        ("gen_random_uuid()", _) => "(UUID())".to_string(),
+        // MySQL wants the column's precision.
+        ("CURRENT_TIMESTAMP", Some(precision)) => format!("CURRENT_TIMESTAMP({precision})"),
+        (other, _)
             if crate::column_types::mysql_default_is_expression(sql_type)
                 && !other.starts_with('(') =>
         {
-            format!("({other})")
+            format!("({})", mysql_literal(other))
         }
-        other => other.to_string(),
+        (other, _) => mysql_literal(other),
+    }
+}
+
+/// `default` with the backslashes of a string literal doubled: MySQL reads
+/// one as an escape, which standard SQL does not.
+fn mysql_literal(default: &str) -> String {
+    if default.starts_with('\'') {
+        default.replace('\\', "\\\\")
+    } else {
+        default.to_string()
     }
 }
 
 /// The SQL Server form of a default rendered in PostgreSQL form:
-/// `gen_random_uuid()` is `NEWID()`.
+/// `gen_random_uuid()` is `NEWID()`, and `TRUE` and `FALSE`, which it does
+/// not have, are 1 and 0.
 fn mssql_default(default: &str) -> String {
     match default {
         "gen_random_uuid()" => "NEWID()".to_string(),
+        "TRUE" => "1".to_string(),
+        "FALSE" => "0".to_string(),
         other => other.to_string(),
     }
 }
@@ -269,11 +285,11 @@ pub(crate) fn sqlite_column_type(sql_type: &str) -> String {
     .to_string()
 }
 
-/// Whether `default`, rendered for a column, is a constant to SQLite: a
-/// number, a string or blob literal, `TRUE`, `FALSE` or `NULL`. It refuses
+/// Whether `default`, rendered for a column, is a constant: a number, a
+/// string or blob literal, `TRUE`, `FALSE` or `NULL`. SQLite refuses
 /// `ADD COLUMN` with any other on a table with rows, `CURRENT_TIMESTAMP`
 /// included.
-fn is_sqlite_constant(default: &str) -> bool {
+fn is_constant(default: &str) -> bool {
     let mut default = default.trim();
     while let Some(inner) = default.strip_prefix('(').and_then(|d| d.strip_suffix(')')) {
         default = inner.trim();
@@ -3322,13 +3338,15 @@ impl MySqlGenerator {
     fn alter_column(&self, table: &str, field: &FieldAlterDiff) -> Vec<String> {
         let mut stmts = Vec::new();
 
-        // MySQL refuses `SET DEFAULT` on a text, blob or JSON column, even
-        // of an expression, which `MODIFY COLUMN` takes.
-        let by_definition = field.new_default.is_some()
-            && field
-                .old_type
-                .as_deref()
-                .is_some_and(crate::column_types::mysql_default_is_expression);
+        // `SET DEFAULT` takes a constant, `CURRENT_TIMESTAMP` not being one,
+        // and is refused on a text, blob or JSON column; `MODIFY COLUMN`
+        // takes every default the column can have.
+        let by_definition = match (&field.new_default, &field.old_type) {
+            (Some(default), Some(old_type)) => {
+                !is_constant(default) || crate::column_types::mysql_default_is_expression(old_type)
+            }
+            _ => false,
+        };
 
         // A default-only change (or removal) needs no full definition.
         if field.new_type.is_none() && field.new_nullable.is_none() && !by_definition {
@@ -3547,8 +3565,7 @@ impl SqliteGenerator {
             }
 
             for field in alter.add_fields.iter().filter(|f| {
-                f.generated.is_none()
-                    && f.default.as_deref().is_some_and(|d| !is_sqlite_constant(d))
+                f.generated.is_none() && f.default.as_deref().is_some_and(|d| !is_constant(d))
             }) {
                 warnings.push(format!(
                     "Adding column '{}' to table '{}' fails if the table has rows: SQLite \

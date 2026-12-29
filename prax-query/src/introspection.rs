@@ -1165,48 +1165,148 @@ pub fn mysql_column_options(
     Some(options.join(" "))
 }
 
-/// A MySQL column default as SQL writes it: MySQL 8 reports a string given
-/// as an expression, the only default a text column has, with its character
-/// set and escaped quotes (`_utf8mb4\'x\'`), and MariaDB every string with
-/// its quotes escaped (`'it\'s'`).
+/// The default of a MySQL or MariaDB column as SQL writes it, from its
+/// `information_schema.columns` row: its `column_default`, `column_type` and
+/// `extra`. `None` when it is `NULL`.
+///
+/// MariaDB reports SQL, with the quotes in a string escaped (`'it\'s'`).
+/// MySQL reports a string bare (`x`), and one given as an expression, the
+/// only default a text column has, with its character set and escaped quotes
+/// (`_utf8mb4\'x\'`). The time a row is written is `CURRENT_TIMESTAMP`,
+/// however the server spells it, when it has the column's precision.
 #[must_use]
-pub fn mysql_column_default(default: &str) -> String {
-    if let Some(text) = default
-        .strip_prefix('\'')
-        .and_then(|d| d.strip_suffix('\''))
-    {
-        return if text.contains('\\') {
-            format!("'{}'", unescape_mysql(text).replace('\'', "''"))
-        } else {
-            default.to_string()
+pub fn mysql_column_default(
+    default: &str,
+    column_type: &str,
+    extra: &str,
+    is_mariadb: bool,
+) -> Option<String> {
+    let column_type = column_type.to_lowercase();
+    let (type_name, rest) = column_type.split_at(
+        column_type
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(column_type.len()),
+    );
+    let precision = rest
+        .strip_prefix('(')
+        .and_then(|r| r.split_once(')'))
+        .map_or("0", |(digits, _)| digits);
+    if matches!(type_name, "timestamp" | "datetime") {
+        let lower = default.to_lowercase();
+        let now = ["current_timestamp", "now"]
+            .iter()
+            .find_map(|name| lower.strip_prefix(name))
+            .map(|args| args.trim_start_matches('(').trim_end_matches(')'));
+        if now.is_some_and(|p| p == precision || (p.is_empty() && precision == "0")) {
+            return Some("CURRENT_TIMESTAMP".to_string());
+        }
+    }
+    let quoted = |text: &str| Some(format!("'{}'", text.replace('\'', "''")));
+    if is_mariadb {
+        if default.eq_ignore_ascii_case("null") {
+            return None;
+        }
+        return match default
+            .strip_prefix('\'')
+            .and_then(|d| d.strip_suffix('\''))
+        {
+            Some(text) => quoted(&unescape_mysql(&text.replace("''", "\\'"))),
+            None => Some(default.to_string()),
         };
     }
-    let literal = default
-        .strip_prefix('_')
-        .and_then(|d| d.split_once("\\'"))
-        .filter(|(charset, _)| charset.chars().all(|c| c.is_ascii_alphanumeric()))
-        .and_then(|(_, tail)| tail.strip_suffix("\\'"));
-    match literal {
-        Some(text) => {
+    if extra.to_lowercase().contains("default_generated") {
+        let literal = default
+            .strip_prefix('_')
+            .and_then(|d| d.split_once("\\'"))
+            .filter(|(charset, _)| charset.chars().all(|c| c.is_ascii_alphanumeric()))
+            .and_then(|(_, tail)| tail.strip_suffix("\\'"));
+        return match literal {
             // Escaped once as a literal and once more in the report.
-            let once = unescape_mysql(text);
-            format!("'{}'", unescape_mysql(&once).replace('\'', "''"))
-        }
-        None => default.to_string(),
+            Some(text) => quoted(&unescape_mysql(&unescape_mysql(text))),
+            None => Some(default.to_string()),
+        };
+    }
+    let is_number = matches!(
+        type_name,
+        "tinyint"
+            | "smallint"
+            | "mediumint"
+            | "int"
+            | "bigint"
+            | "decimal"
+            | "float"
+            | "double"
+            | "bit"
+            | "year"
+    );
+    // 5.7 does not mark a `CURRENT_TIMESTAMP` as an expression.
+    let is_function = matches!(type_name, "timestamp" | "datetime")
+        && default.starts_with(|c: char| c.is_ascii_alphabetic());
+    if is_number || is_function {
+        Some(default.to_string())
+    } else {
+        quoted(default)
     }
 }
 
-/// `text` without the backslash of each `\'` and `\\`.
+/// The default of a SQL Server column as SQL writes it, from the
+/// `definition` of its constraint: without the parentheses the server puts
+/// around it (`('x')`, `((0))`) and a string's `N`. `None` when it is `NULL`.
+#[must_use]
+pub fn mssql_column_default(definition: &str) -> Option<String> {
+    let mut default = definition.trim();
+    while let Some(inner) = strip_parentheses(default) {
+        default = inner.trim();
+    }
+    if default.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    if default.eq_ignore_ascii_case("getdate()") {
+        return Some("CURRENT_TIMESTAMP".to_string());
+    }
+    Some(match default.strip_prefix(['N', 'n']) {
+        Some(literal) if literal.starts_with('\'') => literal.to_string(),
+        _ => default.to_string(),
+    })
+}
+
+/// `sql` without the parentheses around it, if one pair encloses all of it.
+fn strip_parentheses(sql: &str) -> Option<&str> {
+    let inner = sql.strip_prefix('(')?.strip_suffix(')')?;
+    let mut depth = 0;
+    let mut in_quotes = false;
+    for c in inner.chars() {
+        match c {
+            '\'' => in_quotes = !in_quotes,
+            '(' if !in_quotes => depth += 1,
+            ')' if !in_quotes => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(inner)
+}
+
+/// `text` with its backslash escapes read: `\'`, `\\`, `\n`, ...
 fn unescape_mysql(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
+    let mut chars = text.chars();
     while let Some(c) = chars.next() {
-        match (c, chars.peek()) {
-            ('\\', Some(&next)) if next == '\'' || next == '\\' => {
-                out.push(next);
-                chars.next();
-            }
-            _ => out.push(c),
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some('Z') => out.push('\u{1a}'),
+            Some(next) => out.push(next),
+            None => out.push(c),
         }
     }
     out
@@ -1495,7 +1595,12 @@ fn generate_field(col: &ColumnInfo, primary_key: &[String]) -> String {
     if let Some(ref default) = col.default
         && !col.auto_increment
     {
-        let default_val = simplify_default(default);
+        let default_val = match (&col.normalized_type, default.as_str()) {
+            // MySQL, SQL Server and SQLite keep a boolean as a number.
+            (NormalizedType::Boolean, "1") => "true".to_string(),
+            (NormalizedType::Boolean, "0") => "false".to_string(),
+            _ => simplify_default(default),
+        };
         attrs.push(format!("@default({})", default_val));
     }
 
@@ -1944,7 +2049,8 @@ fn simplify_default(default: &str) -> String {
     }
 
     if d.starts_with("'") && d.ends_with("'") {
-        return format!("\"{}\"", escape_map_value(&d[1..d.len() - 1]));
+        let text = d[1..d.len() - 1].replace("''", "'");
+        return format!("\"{}\"", escape_map_value(&text));
     }
 
     if d.eq_ignore_ascii_case("true") || d.eq_ignore_ascii_case("false") {
@@ -2255,20 +2361,134 @@ mod tests {
         );
     }
 
-    /// A string default as each server reports it is the SQL that wrote it.
+    /// A default as each server reports it is read as the SQL that wrote it.
     #[test]
     fn mysql_defaults_are_read_as_sql() {
-        for (reported, sql) in [
-            ("x", "x"),
-            ("0", "0"),
-            ("CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP"),
-            ("'x'", "'x'"),
-            (r"'it\'s'", "'it''s'"),
-            (r"_utf8mb4\'x\'", "'x'"),
-            (r"_utf8mb4\'it\\\'s\'", "'it''s'"),
-            ("uuid()", "uuid()"),
+        for (maria, extra, column_type, reported, sql) in [
+            (false, "", "varchar(9)", "x", Some("'x'")),
+            (false, "", "varchar(9)", "5", Some("'5'")),
+            (false, "", "varchar(9)", "", Some("''")),
+            (false, "", "varchar(9)", "'x'", Some("'''x'''")),
+            (false, "", "varchar(9)", r"a\b", Some(r"'a\b'")),
+            (
+                false,
+                "",
+                "varchar(40)",
+                "CURRENT_TIMESTAMP",
+                Some("'CURRENT_TIMESTAMP'"),
+            ),
+            (false, "", "enum('a','b')", "a", Some("'a'")),
+            (false, "", "int(11)", "-5", Some("-5")),
+            (false, "", "bit(1)", "b'0'", Some("b'0'")),
+            (false, "", "date", "2020-01-02", Some("'2020-01-02'")),
+            (
+                false,
+                "",
+                "timestamp",
+                "2020-01-02 03:04:05",
+                Some("'2020-01-02 03:04:05'"),
+            ),
+            (
+                false,
+                "",
+                "timestamp",
+                "CURRENT_TIMESTAMP",
+                Some("CURRENT_TIMESTAMP"),
+            ),
+            (
+                false,
+                "DEFAULT_GENERATED",
+                "datetime(3)",
+                "CURRENT_TIMESTAMP(3)",
+                Some("CURRENT_TIMESTAMP"),
+            ),
+            (
+                false,
+                "DEFAULT_GENERATED",
+                "datetime",
+                "now()",
+                Some("CURRENT_TIMESTAMP"),
+            ),
+            (
+                false,
+                "DEFAULT_GENERATED",
+                "text",
+                r"_utf8mb4\'x\'",
+                Some("'x'"),
+            ),
+            (
+                false,
+                "DEFAULT_GENERATED",
+                "text",
+                r"_utf8mb4\'it\\\'s\'",
+                Some("'it''s'"),
+            ),
+            (
+                false,
+                "DEFAULT_GENERATED",
+                "varchar(36)",
+                "uuid()",
+                Some("uuid()"),
+            ),
+            (true, "", "varchar(9)", "'x'", Some("'x'")),
+            (true, "", "varchar(9)", r"'it\'s'", Some("'it''s'")),
+            (
+                true,
+                "",
+                "varchar(9)",
+                r"'it''s \\ b\n'",
+                Some("'it''s \\ b\n'"),
+            ),
+            (true, "", "varchar(9)", "NULL", None),
+            (
+                true,
+                "",
+                "timestamp",
+                "current_timestamp()",
+                Some("CURRENT_TIMESTAMP"),
+            ),
+            (
+                true,
+                "",
+                "timestamp(3)",
+                "current_timestamp(3)",
+                Some("CURRENT_TIMESTAMP"),
+            ),
+            (
+                true,
+                "",
+                "timestamp(6)",
+                "current_timestamp(3)",
+                Some("current_timestamp(3)"),
+            ),
         ] {
-            assert_eq!(mysql_column_default(reported), sql, "{reported}");
+            assert_eq!(
+                mysql_column_default(reported, column_type, extra, maria).as_deref(),
+                sql,
+                "{reported}"
+            );
+        }
+    }
+
+    /// SQL Server puts parentheses around a default, two around a number.
+    #[test]
+    fn mssql_defaults_are_read_as_sql() {
+        for (definition, sql) in [
+            ("('x')", Some("'x'")),
+            ("(N'x')", Some("'x'")),
+            ("('it''s (b)')", Some("'it''s (b)'")),
+            ("(')')", Some("')'")),
+            ("((-5))", Some("-5")),
+            ("(getdate())", Some("CURRENT_TIMESTAMP")),
+            ("(newid())", Some("newid()")),
+            ("((1)+(2))", Some("(1)+(2)")),
+            ("(NULL)", None),
+        ] {
+            assert_eq!(
+                mssql_column_default(definition).as_deref(),
+                sql,
+                "{definition}"
+            );
         }
     }
 

@@ -87,6 +87,15 @@ fn sized_schema(table: &str, fields: &[&str]) -> String {
     )
 }
 
+/// [`sized_schema`] with an enum `Status` its fields may be of.
+#[allow(dead_code)]
+fn with_status(table: &str, fields: &[&str]) -> String {
+    format!(
+        "enum Status {{\n  Open\n  Closed\n}}\n{}",
+        sized_schema(table, fields)
+    )
+}
+
 // ============================================================================
 // PostgreSQL
 // ============================================================================
@@ -587,25 +596,30 @@ mod mysql {
             }
         }
 
-        /// The `up` that gives the table the columns `fields`.
-        async fn up(&self, fields: &[&str]) -> String {
+        /// The table as it is.
+        async fn read(&self) -> prax_query::introspection::DatabaseSchema {
             let name = self.url.rsplit('/').next().unwrap();
             let opts = IntrospectionOptions {
                 schema: Some(name.split('?').next().unwrap().to_string()),
                 table_filter: Some(self.name.to_string()),
                 ..Default::default()
             };
-            let db = introspect_database("mysql", &self.url, &opts)
+            introspect_database("mysql", &self.url, &opts)
                 .await
-                .expect("introspect");
-            let source = schema_from_database(&db, IntrospectionConfig::default())
+                .expect("introspect")
+        }
+
+        /// The `up` that gives the table the columns `fields`.
+        async fn up(&self, fields: &[&str]) -> String {
+            self.up_to(&with_status(self.name, fields)).await
+        }
+
+        /// The `up` that makes the table the one of `schema`.
+        async fn up_to(&self, schema: &str) -> String {
+            let source = schema_from_database(&self.read().await, IntrospectionConfig::default())
                 .expect("map")
                 .schema;
-            let target = format!(
-                "enum Status {{\n  Open\n  Closed\n}}\n{}",
-                sized_schema(self.name, fields)
-            );
-            let diff = SchemaDiffer::new(prax_schema::validate_schema(&target).unwrap())
+            let diff = SchemaDiffer::new(prax_schema::validate_schema(schema).unwrap())
                 .with_source(source)
                 .with_backend(prax_migrate::SqlBackend::MySql)
                 .diff()
@@ -662,20 +676,11 @@ mod mysql {
                  e VARCHAR(20) NOT NULL DEFAULT 'y') DEFAULT CHARSET=utf8mb4",
             )
             .await;
-        // As each server reports it.
-        let (d, d_optional) = if table.column("d", "column_default").await == "CURRENT_TIMESTAMP" {
-            ("d DateTime @default(now())", "d DateTime? @default(now())")
-        } else {
-            (
-                "d DateTime @default(dbgenerated(\"current_timestamp()\"))",
-                "d DateTime? @default(dbgenerated(\"current_timestamp()\"))",
-            )
-        };
         let required = [
             "a String @default(\"x\")",
             "b Int",
             "c String",
-            d,
+            "d DateTime @default(now())",
             "e String @default(\"y\") @db.VarChar(20)",
         ];
         assert_eq!(table.up(&required).await, "");
@@ -701,7 +706,7 @@ mod mysql {
             "a String? @default(\"x\")",
             "b Int?",
             "c String?",
-            d_optional,
+            "d DateTime? @default(now())",
             "e String? @default(\"y\") @db.VarChar(20)",
         ];
         table.migrate(&optional).await;
@@ -811,6 +816,85 @@ mod mysql {
         let up = table.up(&["a Json"]).await;
         assert!(up.contains("MODIFY COLUMN `a` JSON NOT NULL"), "{up}");
         table.run("DROP TABLE my_json").await;
+    }
+
+    /// Every kind of default is read back as the one the schema gives, set
+    /// and removed on its own, and pulled as one the same table is made of.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn defaults_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_dflt").await;
+        let mut fields = vec![
+            "a String @default(\"x\")",
+            "b String @default(\"it's a \\\\ b\")",
+            "c String @default(\"5\")",
+            "d String @default(\"CURRENT_TIMESTAMP\")",
+            "e String @default(\"\")",
+            "f Int @default(-5)",
+            "g Float @default(1.5)",
+            "h Decimal @default(2.5) @db.Decimal(10, 2)",
+            "i Boolean @default(true)",
+            "j Boolean @default(false)",
+            "k DateTime @default(now())",
+            "l DateTime @default(now()) @db.Timestamp(3)",
+            "m Status @default(Open)",
+            "n DateTime? @default(now()) @db.Timestamp(6)",
+        ];
+        let expressions = !table.is_5_7().await;
+        if expressions {
+            fields.push("o String @default(uuid())");
+            fields.push("p String @db.Text @default(\"true\")");
+        }
+        table.migrate(&fields).await;
+        table.run("INSERT INTO my_dflt (id) VALUES (1)").await;
+        let row = "SELECT b, c, d, e, m FROM my_dflt";
+        let row = table.eng.raw_sql_query(row, &[]).await.expect("row")[0]
+            .json()
+            .clone();
+        for (column, value) in [
+            ("b", "it's a \\ b"),
+            ("c", "5"),
+            ("d", "CURRENT_TIMESTAMP"),
+            ("e", ""),
+            ("m", "Open"),
+        ] {
+            assert_eq!(row[column], value, "{column}");
+        }
+
+        // Pulled, it is the same table.
+        let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+        assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+
+        // The default alone, changed and removed.
+        let changes = [
+            (0, "a String @default(\"y\")"),
+            (0, "a String"),
+            (0, "a String @default(\"7\")"),
+            (5, "f Int"),
+            (8, "i Boolean @default(false)"),
+            (10, "k DateTime"),
+            (10, "k DateTime @default(now())"),
+            (11, "l DateTime @db.Timestamp(3)"),
+            (11, "l DateTime @default(now()) @db.Timestamp(3)"),
+            (13, "n DateTime? @db.Timestamp(6)"),
+            (13, "n DateTime? @default(now()) @db.Timestamp(6)"),
+        ];
+        for (i, field) in changes {
+            fields[i] = field;
+            let up = table.migrate(&fields).await;
+            assert!(!up.is_empty(), "{field}");
+        }
+        if expressions {
+            for field in ["o String", "o String @default(uuid())"] {
+                fields[14] = field;
+                assert!(!table.migrate(&fields).await.is_empty(), "{field}");
+            }
+        }
+        table.run("DROP TABLE my_dflt").await;
     }
 }
 
@@ -1135,7 +1219,7 @@ mod sqlite {
         let source = schema_from_database(&db, IntrospectionConfig::default())
             .expect("map")
             .schema;
-        let target = prax_schema::parse_schema(&sized_schema(name, fields)).unwrap();
+        let target = prax_schema::validate_schema(&with_status(name, fields)).unwrap();
         let diff = SchemaDiffer::new(target)
             .with_source(source)
             .with_backend(prax_migrate::SqlBackend::Sqlite)
@@ -1763,5 +1847,141 @@ mod mssql {
             assert_eq!(names, warned, "{warnings:?}");
         }
         run("DROP TABLE ms_nullx".to_string()).await.expect("drop");
+    }
+
+    /// One table of a live database, migrated to one schema after another.
+    struct Table {
+        url: String,
+        pool: MssqlPool,
+        name: &'static str,
+    }
+
+    impl Table {
+        /// The table `name`, not there yet.
+        async fn new(name: &'static str) -> Self {
+            let url = url().expect("MSSQL_URL required");
+            let pool = MssqlPool::builder()
+                .connection_string(url.clone())
+                .build()
+                .await
+                .expect("connect mssql");
+            let table = Self { url, pool, name };
+            table.run(&format!("DROP TABLE IF EXISTS {name}")).await;
+            table
+        }
+
+        async fn run(&self, sql: &str) {
+            let mut conn = self.pool.get().await.expect("conn");
+            for batch in sql.split("\nGO\n").filter(|s| !s.trim().is_empty()) {
+                conn.execute(batch, &[])
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}: {batch}"));
+            }
+        }
+
+        async fn read(&self) -> prax_query::introspection::DatabaseSchema {
+            let opts = IntrospectionOptions {
+                schema: Some("dbo".to_string()),
+                table_filter: Some(self.name.to_string()),
+                ..Default::default()
+            };
+            introspect_database("mssql", &self.url, &opts)
+                .await
+                .expect("introspect")
+        }
+
+        /// The `up` that makes the table the one of `schema`.
+        async fn up_to(&self, schema: &str) -> String {
+            let source = schema_from_database(&self.read().await, IntrospectionConfig::default())
+                .expect("map")
+                .schema;
+            let diff = SchemaDiffer::new(prax_schema::validate_schema(schema).unwrap())
+                .with_source(source)
+                .with_backend(prax_migrate::SqlBackend::Mssql)
+                .diff()
+                .expect("diff");
+            assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+            prax_migrate::MssqlGenerator.generate(&diff).up
+        }
+
+        /// Migrate to `fields`, once: the next diff is empty.
+        async fn migrate(&self, fields: &[&str]) -> String {
+            let schema = with_status(self.name, fields);
+            let up = self.up_to(&schema).await;
+            self.run(&up).await;
+            assert_eq!(self.up_to(&schema).await, "", "after {up}");
+            up
+        }
+
+        /// The value of the query `sql`, one string.
+        async fn value(&self, sql: &str) -> String {
+            let mut conn = self.pool.get().await.expect("conn");
+            let rows = conn.query(sql, &[]).await.expect("query");
+            rows[0].get::<&str, _>(0).unwrap_or("NULL").to_string()
+        }
+    }
+
+    /// Every kind of default is read back as the one the schema gives, set
+    /// and removed on its own, and pulled as one the same table is made of.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn defaults_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_dflt").await;
+        let mut fields = vec![
+            "a String @default(\"x\")",
+            "b String @default(\"it's (b)\")",
+            "c String @default(\"5\")",
+            "d String @default(\"\")",
+            "e Int @default(-5)",
+            "f Float @default(1.5)",
+            "g Decimal @default(2.5) @db.Decimal(10, 2)",
+            "h Boolean @default(true)",
+            "i Boolean @default(false)",
+            "j DateTime @default(now())",
+            "k String @default(uuid())",
+            "l DateTime @default(dbgenerated(\"dateadd(day, 1, getdate())\"))",
+            "m Status @default(Open)",
+        ];
+        let created = table.up_to(&with_status("ms_dflt", &fields)).await;
+        table.run(&created).await;
+        // The server spells an expression its own way, and the schema has to.
+        fields[11] = "l DateTime @default(dbgenerated(\"dateadd(day,(1),getdate())\"))";
+        assert_eq!(table.migrate(&fields).await, "");
+        table.run("INSERT INTO ms_dflt (id) VALUES (1)").await;
+        let row =
+            "SELECT CONCAT(a, '|', b, '|', c, '|', d, '|', e, '|', h, i, '|', m) FROM ms_dflt";
+        assert_eq!(table.value(row).await, "x|it's (b)|5||-5|10|Open");
+        let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+        assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+
+        for (i, field) in [
+            (0, "a String? @default(\"x\")"),
+            (0, "a String @default(\"x\")"),
+            (0, "a String @default(\"y\")"),
+            (0, "a String"),
+            (4, "e Int? @default(-5)"),
+            (7, "h Boolean @default(false)"),
+            (9, "j DateTime? @default(now())"),
+            (10, "k String"),
+        ] {
+            let before = fields[i];
+            fields[i] = field;
+            let up = table.migrate(&fields).await;
+            assert!(!up.is_empty(), "{field}");
+            // A change of nullability leaves the default be.
+            if before.replace('?', "") == field.replace('?', "") {
+                assert!(!up.contains("DROP CONSTRAINT"), "{up}");
+            }
+        }
+        table
+            .run("INSERT INTO ms_dflt (id, a, k) VALUES (2, 'a', 'k')")
+            .await;
+        let row = "SELECT CONCAT(e, '|', IIF(j IS NULL, 'null', 'set')) FROM ms_dflt WHERE id = 2";
+        assert_eq!(table.value(row).await, "-5|set");
+        table.run("DROP TABLE ms_dflt").await;
     }
 }
