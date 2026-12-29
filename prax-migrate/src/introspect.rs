@@ -696,7 +696,13 @@ impl SchemaBuilder {
                 None if prax_schema::ast::IndexType::from_str(&method).is_none() => {
                     Some(format!("method `{method}`"))
                 }
-                None => None,
+                // Left alone as the column is.
+                None => index.columns.iter().find_map(|c| {
+                    match &model.get_field(&field_of(c))?.field_type {
+                        FieldType::Unsupported(name) => Some(format!("a column of type `{name}`")),
+                        _ => None,
+                    }
+                }),
             };
             if let Some(reason) = unmanaged_reason {
                 unmanaged.push((
@@ -730,15 +736,6 @@ impl SchemaBuilder {
             // Index attributes reference *field* names (diff.rs maps them
             // back to column names via @map); skip columns that produced no
             // field (e.g. expression indexes) and drop empty indexes.
-            // An index on a column prax cannot manage is left alone, as the
-            // column is.
-            if index.columns.iter().any(|c| {
-                model
-                    .get_field(&field_of(c))
-                    .is_some_and(|f| matches!(f.field_type, FieldType::Unsupported(_)))
-            }) {
-                continue;
-            }
             let fields: Vec<IndexField> = index
                 .columns
                 .iter()

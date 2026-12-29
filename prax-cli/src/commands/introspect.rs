@@ -781,6 +781,8 @@ pub mod postgres {
             let client = self.connect().await?;
             prax_migrate::canonical::canonicalize_with(&client, schema, requests, changes)
                 .await
+                // As the database's own are read.
+                .map(|forms| forms.map_predicates(|sql| without_schema(sql, schema)))
                 .map_err(|e| match e {
                     prax_migrate::MigrationError::Database(message) => CliError::Database(message),
                     other => CliError::Database(other.to_string()),

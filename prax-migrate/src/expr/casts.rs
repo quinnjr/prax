@@ -277,6 +277,18 @@ impl Casts<'_> {
             } => {
                 let looked_up = self.of(expr)?;
                 let (literals, mut common) = self.values(values)?;
+                // As a `char`, which another in the list or the column can
+                // make it, a text has no spaces at its end.
+                let spaced = |v: &Typed| matches!(&v.0, SqlExpr::Text(t) if t.ends_with(' '));
+                let is_char = |kind: &Type| *kind == Type::Char;
+                let some = is_char(&looked_up.1) || literals.iter().any(|v| is_char(&v.1));
+                let all = is_char(&looked_up.1)
+                    && literals
+                        .iter()
+                        .all(|v| matches!(v.1, Type::Char | Type::Unknown));
+                if some && !all && literals.iter().any(spaced) {
+                    return None;
+                }
                 let literals = literals.into_iter().map(|v| v.0).collect();
                 // `a IN (1)` is `a = 1`; several uncast integers take the
                 // column's type.
@@ -291,8 +303,8 @@ impl Casts<'_> {
                 // A `real` is another number as a `double precision`.
                 let real = |kind: &Type| *kind == Type::Real;
                 let rounds = values.iter().any(|v| rounded_real(v).is_some());
-                if (several && common.is_number() && real(&looked_up.1) && !real(&common))
-                    || (rounds && !(several && real(&looked_up.1)))
+                if (several && common.is_number() && real(&looked_up.1) != real(&common))
+                    || (rounds && !several)
                 {
                     return None;
                 }

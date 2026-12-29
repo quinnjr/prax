@@ -11251,6 +11251,65 @@ model Task {
         p.teardown().await;
     }
 
+    /// An enum hidden by another schema's of the same name is printed with
+    /// its schema, in the database's conditions and the schema's.
+    #[tokio::test]
+    async fn an_index_on_a_hidden_enum_is_not_recreated() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        sql(
+            &p,
+            "CREATE TYPE \"Mood\" AS ENUM ('Good', 'Bad');
+             CREATE TABLE \"T\" (id int PRIMARY KEY, a int NOT NULL, mood \"Mood\");
+             CREATE INDEX i ON \"T\" (a) WHERE mood = 'Bad' AND a % 2 = 0",
+        )
+        .await;
+        p.schema_file(
+            "enum Mood {\n  Good\n  Bad\n}\n\nmodel T {\n  id Int @id\n  a Int\n  mood Mood?\n  \
+             @@index([a], where: \"mood = 'Bad' and a % 2 = 0\", map: \"i\")\n}\n",
+        );
+        let output = p
+            .prax(&["migrate", "diff"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(!text.contains("INDEX"), "{text}");
+        p.teardown().await;
+    }
+
+    /// `db pull` says which indexes it leaves out with their column.
+    #[tokio::test]
+    async fn an_index_on_an_unsupported_column_is_mentioned() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TABLE t (id int PRIMARY KEY, span interval); CREATE INDEX i ON t (span)",
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(
+            pulled.contains("// index \"i\" has a column of type `interval`"),
+            "{pulled}"
+        );
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// A comment at the end of an index's condition ends there.
     #[tokio::test]
     async fn an_index_condition_can_end_in_a_comment() {

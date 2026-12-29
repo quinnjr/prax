@@ -178,6 +178,17 @@ impl CanonicalForms {
         forms
     }
 
+    /// Each form of a predicate or condition replaced by `change` of it.
+    #[must_use]
+    pub fn map_predicates(mut self, change: impl Fn(&str) -> String) -> Self {
+        for (key, form) in &mut self.forms {
+            if matches!(key, Key::Predicate { .. }) {
+                *form = change(form);
+            }
+        }
+        self
+    }
+
     /// The number of canonical forms.
     pub fn len(&self) -> usize {
         self.forms.len()

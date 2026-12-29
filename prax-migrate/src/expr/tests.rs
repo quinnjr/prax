@@ -399,6 +399,24 @@ fn a_literals_cast_is_part_of_a_written_condition() {
         ("f4 = 16777217", "f4 in (16777217::real)", false),
         ("f4 in (16777217)", "f4 = 16777217", true),
         ("f4 in (5)", "f4 = any(array[5])", true),
+        // A `char`'s spaces at the end are none.
+        ("tx in ('a ','b')", "tx in ('a '::bpchar,'b')", false),
+        ("tx in ('a ','b')", "tx in ('a ','b'::bpchar)", false),
+        (
+            "tx = any(array['a ','b'])",
+            "tx = any(array['a ','b'::bpchar])",
+            false,
+        ),
+        ("tx in ('a ')", "tx in ('a '::bpchar)", false),
+        ("bc = any(array['a ','b'])", "bc in ('a ','b'::text)", false),
+        (
+            "bc in ('a ','b')",
+            "bc = ANY (ARRAY['a '::bpchar, 'b'::bpchar])",
+            true,
+        ),
+        ("tx in ('a ','b')", "tx = any(array['a ','b'])", true),
+        // A list is of `real`s with one, and the column too; an array is not.
+        ("nu in (1::real, 2)", "nu = any(array[1::real, 2])", false),
         (
             "coalesce(16777217::float8, 5) = f8",
             "coalesce(16777217::real, 5::real) = f8",
