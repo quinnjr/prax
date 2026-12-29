@@ -38,7 +38,7 @@ fn as_compared(condition: &SqlExpr) -> SqlExpr {
         .unwrap_or_else(|| panic!("{condition:?}: not compared"))
 }
 
-/// The conditions condukt's schema has, and others the language allows, as
+/// Conditions that schemas have, and others the language allows, as
 /// PostgreSQL 16 writes them back.
 const POSTGRES: &[(&str, &str)] = &[
     ("number >= 1", "(number >= 1)"),

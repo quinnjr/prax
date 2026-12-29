@@ -62,7 +62,7 @@ fn a_set_test_lists_its_values() {
     );
 }
 
-/// Every pattern condukt's constraints use is written back as it was read.
+/// Every common pattern of a constraint is written back as it was read.
 #[test]
 fn canonical_expressions_are_written_as_read() {
     for text in [
