@@ -1601,6 +1601,44 @@ mod mysql {
         table.run("DROP TABLE my_utext").await;
     }
 
+    /// A time with a zone, which MySQL does not take as a default, is
+    /// written in UTC.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_default_time_with_a_zone_is_in_utc() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_zone").await;
+        table
+            .migrate(&[
+                "a DateTime @default(\"2020-01-01T10:00:00Z\")",
+                "b DateTime @default(\"2020-01-01T01:30:00.25+02:00\") @db.Timestamp(3)",
+                "c DateTime @default(\"2019-12-31T23:30:00-01:00\")",
+                "d DateTime @default(\"2020-01-01T01:00:00+02:00\") @db.Date",
+            ])
+            .await;
+        for (column, value) in [
+            ("a", "2020-01-01 10:00:00"),
+            ("b", "2019-12-31 23:30:00.250"),
+            ("c", "2020-01-01 00:30:00"),
+            ("d", "2019-12-31"),
+        ] {
+            let read = table.column(column, "column_default").await;
+            assert_eq!(read.trim_matches('\''), value, "{column}");
+        }
+        table
+            .migrate(&[
+                "a DateTime @default(\"2020-01-01T12:00:00+02:00\")",
+                "b DateTime @default(\"2020-02-29T23:59:59-00:01\") @db.Timestamp(3)",
+                "c DateTime",
+                "d DateTime @default(\"2020-01-01T10:00:00Z\") @db.Date",
+            ])
+            .await;
+        table.run("DROP TABLE my_zone").await;
+    }
+
     /// A text column's default, which MySQL 5.7 does not take, is refused
     /// there with a word on what to do.
     #[tokio::test]

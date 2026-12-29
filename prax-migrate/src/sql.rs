@@ -184,6 +184,9 @@ fn nullability_and_default_steps(table: &str, field: &FieldAlterDiff) -> Vec<Pai
 /// a text, blob or JSON column's is in parentheses.
 pub(crate) fn mysql_default(default: &str, sql_type: &str) -> String {
     let precision = crate::column_types::mysql_time_precision(sql_type);
+    if let Some(utc) = crate::column_types::mysql_utc_literal(default, sql_type) {
+        return utc;
+    }
     match (default, precision) {
         ("gen_random_uuid()", _) => "(UUID())".to_string(),
         // MySQL wants the column's precision.

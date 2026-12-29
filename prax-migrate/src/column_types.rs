@@ -586,11 +586,92 @@ pub(crate) fn canonical_default(backend: SqlBackend, default: String, sql_type: 
         "false" => "0",
         "uuid()" | "newid()" | "gen_random_uuid()" => "gen_random_uuid()",
         _ if backend == SqlBackend::MySql => {
+            let utc = mysql_utc_literal(text, sql_type);
+            let text = utc.as_deref().unwrap_or(text);
             return mysql_time_literal(text, sql_type).unwrap_or_else(|| text.to_string());
         }
         _ => text,
     }
     .to_string()
+}
+
+/// `default`, a string literal of a time with a zone (`Z`, `+02:00`), as the
+/// same time in UTC without one, for a `DATETIME` or `TIMESTAMP` column, and
+/// as its date for a `DATE`: a zone is an error there, but for an offset
+/// since MySQL 8.0.19. `None` for any other default.
+pub(crate) fn mysql_utc_literal(default: &str, sql_type: &str) -> Option<String> {
+    let created = crate::sql::mysql_column_type(sql_type).to_ascii_lowercase();
+    let is_date = created == "date";
+    if !is_date && !created.starts_with("datetime") && !created.starts_with("timestamp") {
+        return None;
+    }
+    let text = default.strip_prefix('\'')?.strip_suffix('\'')?;
+    let (date, clock) = text.split_once([' ', 'T', 't'])?;
+    let zone_at = clock.find(['Z', 'z', '+', '-'])?;
+    let (clock, zone) = clock.split_at(zone_at);
+    let number = |text: &str| -> Option<i64> {
+        let is_number = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        text.parse().ok().filter(|_| is_number)
+    };
+    let offset = if zone.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let digits = zone[1..].replace(':', "");
+        if !digits.is_ascii() {
+            return None;
+        }
+        let (hours, minutes) = match digits.len() {
+            2 => (number(&digits)?, 0),
+            4 => (number(&digits[..2])?, number(&digits[2..])?),
+            _ => return None,
+        };
+        (hours * 60 + minutes) * if zone.starts_with('-') { -1 } else { 1 }
+    };
+
+    let mut parts = date.split('-').map(number);
+    let mut part = || parts.next().flatten();
+    let (mut year, mut month, mut day) = (part()?, part()?, part()?);
+    // The seconds, and their fraction, are the same in any zone.
+    let mut parts = clock.trim_end().splitn(3, ':');
+    let (hour, minute) = (number(parts.next()?)?, number(parts.next()?)?);
+    let seconds = parts.next().unwrap_or("00");
+    let time = hour * 60 + minute - offset;
+    let days_in = |year: i64, month: i64| match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    // An offset is less than a day: the date moves by one at most.
+    if time < 0 {
+        day -= 1;
+    } else if time >= 24 * 60 {
+        day += 1;
+    }
+    if day < 1 {
+        (year, month) = if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        };
+        day = days_in(year, month);
+    } else if day > days_in(year, month) && time >= 24 * 60 {
+        (year, month) = if month == 12 {
+            (year + 1, 1)
+        } else {
+            (year, month + 1)
+        };
+        day = 1;
+    }
+    if is_date {
+        return Some(format!("'{year:04}-{month:02}-{day:02}'"));
+    }
+    let time = time.rem_euclid(24 * 60);
+    Some(format!(
+        "'{year:04}-{month:02}-{day:02} {:02}:{:02}:{seconds}'",
+        time / 60,
+        time % 60
+    ))
 }
 
 /// `default`, a string literal, as MySQL completes it for a column of type
@@ -1023,13 +1104,47 @@ mod tests {
             (
                 "'2020-01-01 10:00:00Z'",
                 "DATETIME",
-                "'2020-01-01 10:00:00Z'",
+                "'2020-01-01 10:00:00'",
+            ),
+            (
+                "'2020-01-01T10:00:00.50+02:00'",
+                "TIMESTAMP(3)",
+                "'2020-01-01 08:00:00.5'",
             ),
             ("CURRENT_TIMESTAMP", "DATETIME", "CURRENT_TIMESTAMP"),
         ] {
             let got = canonical_default(SqlBackend::MySql, default.to_string(), sql_type);
             assert_eq!(got, completed, "{sql_type}");
         }
+    }
+
+    #[test]
+    fn a_time_with_a_zone_is_moved_to_utc() {
+        for (default, utc) in [
+            ("'2020-01-01T10:00:00Z'", Some("'2020-01-01 10:00:00'")),
+            ("'2020-01-01 10:00z'", Some("'2020-01-01 10:00:00'")),
+            (
+                "'2020-03-01T01:30:00.25+02:00'",
+                Some("'2020-02-29 23:30:00.25'"),
+            ),
+            ("'2021-03-01T01:30:00+0200'", Some("'2021-02-28 23:30:00'")),
+            ("'2020-01-01T00:00:00+05'", Some("'2019-12-31 19:00:00'")),
+            ("'2019-12-31T23:30:00-01:00'", Some("'2020-01-01 00:30:00'")),
+            ("'2020-04-30T23:59:59-00:01'", Some("'2020-05-01 00:00:59'")),
+            ("'2020-01-01T10:00:00'", None),
+            ("'2020-01-01'", None),
+            ("'2020-01-01T10:00:00+é2'", None),
+            ("'2020-01-01T10:00:00+2'", None),
+            ("CURRENT_TIMESTAMP", None),
+        ] {
+            let got = mysql_utc_literal(default, "TIMESTAMP WITH TIME ZONE");
+            assert_eq!(got.as_deref(), utc, "{default}");
+        }
+        assert_eq!(mysql_utc_literal("'2020-01-01T10:00:00Z'", "TEXT"), None);
+        assert_eq!(
+            mysql_utc_literal("'2020-01-01T01:00:00+02:00'", "DATE").as_deref(),
+            Some("'2019-12-31'")
+        );
     }
 
     /// A column made `JSON` asks for JSON in its own `CHECK`.
