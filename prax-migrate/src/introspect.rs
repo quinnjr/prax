@@ -616,8 +616,6 @@ impl SchemaBuilder {
         prax_enum
     }
 
-    /// Build a model from table info. Each index a schema cannot declare
-    /// adds its warning to `unmanaged`, keyed by (table, index).
     /// The `comment` attribute for `text`, on PostgreSQL.
     fn comment(&self, text: Option<&str>) -> Option<Attribute> {
         let text = text.filter(|t| self.postgres_native_types && !t.is_empty())?;
@@ -630,6 +628,8 @@ impl SchemaBuilder {
         ))
     }
 
+    /// Build a model from table info. Each index a schema cannot declare
+    /// adds its warning to `unmanaged`, keyed by (table, index).
     fn build_model(
         &self,
         table: &TableInfo,
