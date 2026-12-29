@@ -432,7 +432,7 @@ impl NestedWriteBuilder {
                     quote_identifier(&self.related_table),
                     self.set_foreign_key::<T>(WriteOp::Unset, 1).0,
                     where_sql,
-                    quote_identifier(&self.foreign_key),
+                    quote_column(&self.foreign_key),
                     params.len() + 1
                 );
                 params.push(parent_id.clone());
@@ -477,7 +477,7 @@ impl NestedWriteBuilder {
                 "UPDATE {} SET {} WHERE {} = $1",
                 quote_identifier(&self.related_table),
                 self.set_foreign_key::<T>(WriteOp::Unset, 1).0,
-                quote_identifier(&self.foreign_key)
+                quote_column(&self.foreign_key)
             );
             statements.push((sql, vec![parent_id.clone()]));
         } else if let Some(join) = &self.join_table {
@@ -523,7 +523,7 @@ impl NestedWriteBuilder {
                     col_list.push_str(", ");
                     placeholders.push_str(", ");
                 }
-                col_list.push_str(&quote_identifier(c));
+                col_list.push_str(&quote_column(c));
                 use std::fmt::Write;
                 let _ = write!(placeholders, "${}", i + 1);
             }
@@ -553,7 +553,7 @@ impl NestedWriteBuilder {
                 "DELETE FROM {} WHERE {} AND {} = ${}",
                 quote_identifier(&self.related_table),
                 where_sql,
-                quote_identifier(&self.foreign_key),
+                quote_column(&self.foreign_key),
                 params.len() + 1
             );
             params.push(parent_id.clone());
@@ -562,6 +562,12 @@ impl NestedWriteBuilder {
 
         statements
     }
+}
+
+/// A column as PostgreSQL needs it, capitals and all: what
+/// [`NestedWriteBuilder`] writes.
+fn quote_column(name: &str) -> String {
+    crate::dialect::SqlDialect::quote_ident(&crate::dialect::Postgres, name)
 }
 
 /// A container for collecting all nested write operations to execute.
@@ -1783,6 +1789,20 @@ mod tests {
              \"movesMade\" + 1 ELSE \"movesMade\" END, \"userId\" = $3 WHERE \"id\" = $1"
         );
         assert_eq!(params, [10, 1, 1].map(FilterValue::Int));
+        let count = "UPDATE posts SET \"movesMade\" = CASE WHEN \"userId\" IS DISTINCT FROM NULL \
+                     THEN \"movesMade\" + 1 ELSE \"movesMade\" END, \"userId\" = NULL WHERE";
+        let statements = builder.build_disconnect_sql::<Counted>(&FilterValue::Int(1), &filters);
+        assert_eq!(
+            statements[0].0,
+            format!("{count} \"id\" = $1 AND \"userId\" = $2")
+        );
+        let statements = builder.build_set_sql::<Counted>(&FilterValue::Int(1), &filters);
+        assert_eq!(statements[0].0, format!("{count} \"userId\" = $1"));
+        let create = NestedCreateData::<Counted>::from_pairs([("movesMade", FilterValue::Int(0))]);
+        assert_eq!(
+            builder.build_create_sql(&FilterValue::Int(1), &[create])[0].0,
+            "INSERT INTO posts (\"movesMade\", \"userId\") VALUES ($1, $2) RETURNING *"
+        );
     }
 
     #[test]
@@ -1821,7 +1841,7 @@ mod tests {
         // right after the filter's params ($2).
         assert_eq!(
             sql,
-            "UPDATE posts SET \"user_id\" = NULL WHERE \"id\" = $1 AND user_id = $2"
+            "UPDATE posts SET \"user_id\" = NULL WHERE \"id\" = $1 AND \"user_id\" = $2"
         );
         assert_eq!(params.len(), 2);
         assert_eq!(params[0], FilterValue::Int(10));
@@ -1903,7 +1923,10 @@ mod tests {
         let (sql, params) = &statements[0];
         // Filter binds first ($1); the parent-FK comparison takes the slot
         // right after the filter's params ($2).
-        assert_eq!(sql, "DELETE FROM posts WHERE \"id\" = $1 AND user_id = $2");
+        assert_eq!(
+            sql,
+            "DELETE FROM posts WHERE \"id\" = $1 AND \"user_id\" = $2"
+        );
         assert_eq!(params.len(), 2);
         assert_eq!(params[0], FilterValue::Int(10));
         assert_eq!(params[1], FilterValue::Int(1));
