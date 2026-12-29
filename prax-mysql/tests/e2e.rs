@@ -531,3 +531,18 @@ async fn e2e_query_one_with_multiple_rows_behavior() {
         .await
         .unwrap();
 }
+
+/// The engine a transaction's closure gets says it is in one.
+#[tokio::test]
+#[ignore = "requires running MySQL via docker-compose"]
+async fn an_engine_knows_its_transaction() {
+    use prax_query::traits::QueryEngine;
+    if skip_unless_e2e().is_none() {
+        return;
+    }
+    let engine = prax_mysql::MysqlEngine::new(pool().await);
+    assert!(!engine.in_transaction());
+    let inside = engine.transaction(|tx| async move { Ok(tx.in_transaction()) });
+    assert!(inside.await.expect("transaction"));
+    assert!(!engine.in_transaction());
+}
