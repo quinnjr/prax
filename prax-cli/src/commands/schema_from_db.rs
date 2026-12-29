@@ -331,12 +331,7 @@ pub fn render_postgres_pull(
                 ));
                 continue;
             }
-            let unmanaged = attr.is("index")
-                && matches!(
-                    attr.get_arg("unmanaged"),
-                    Some(AttributeValue::Boolean(true))
-                );
-            if !unmanaged {
+            if !is_unmanaged_index(&attr) {
                 model.attributes.push(attr);
                 continue;
             }
@@ -346,23 +341,7 @@ pub fn render_postgres_pull(
                 .unwrap_or_default()
                 .to_string();
             let index = table.and_then(|t| t.indexes.iter().find(|i| i.name == name));
-            let unsupported_column = |i: &IndexInfo| {
-                i.columns.iter().find_map(|c| {
-                    let field = field_of_column(model, &c.name)?;
-                    match &model.fields.get(field.as_str())?.field_type {
-                        FieldType::Unsupported(name) => Some(format!("a column of type `{name}`")),
-                        _ => None,
-                    }
-                })
-            };
-            let reason = index
-                .and_then(|i| {
-                    let own = i.unsupported_reason().map(str::to_string);
-                    let expression = i.has_expressions.then_some("a key that is an expression");
-                    own.or_else(|| unsupported_column(i))
-                        .or_else(|| expression.map(str::to_string))
-                })
-                .unwrap_or_else(|| "a definition".to_string());
+            let reason = undeclarable_reason(index, model.fields.values());
             let referenced = index.is_some_and(|index| {
                 let mut key: Vec<&str> = index.columns.iter().map(|c| c.name.as_str()).collect();
                 key.sort_unstable();
@@ -484,7 +463,28 @@ pub fn render_postgres_pull(
         taken.insert(name.clone());
         let mut view = view_from_database(db, info, &name, true)?;
         without_default_opclasses(&mut view.attributes);
-        crate::commands::format::format_view(&mut views, &view);
+        // Indexes a schema cannot declare: a comment, as a table's.
+        let (unmanaged, attributes) = std::mem::take(&mut view.attributes)
+            .into_iter()
+            .partition(is_unmanaged_index);
+        view.attributes = attributes;
+        let mut text = String::new();
+        crate::commands::format::format_view(&mut text, &view);
+        let end = text.rfind('}').unwrap_or(text.len());
+        views.push_str(&text[..end]);
+        let unmanaged: Vec<prax_schema::ast::Attribute> = unmanaged;
+        for attr in &unmanaged {
+            let name = attr.get_arg("map").and_then(|v| v.as_string());
+            let name = name.unwrap_or_default();
+            let index = info.indexes.iter().find(|i| i.name == name);
+            views.push_str(&format!(
+                "    // index \"{}\" has {}, which a schema cannot declare: left out \
+                 (migrations leave it as it is unless they change the view)\n",
+                name.replace(['\n', '\r'], " "),
+                undeclarable_reason(index, view.fields.values())
+            ));
+        }
+        views.push_str(&text[end..]);
         views.push('\n');
     }
 
@@ -550,6 +550,50 @@ pub fn render_postgres_pull(
     warnings.extend(result.warnings);
     warnings.extend(undeclared);
     Ok((output, warnings))
+}
+
+/// Whether `attr` stands for an index a schema cannot declare.
+fn is_unmanaged_index(attr: &prax_schema::ast::Attribute) -> bool {
+    attr.is("index")
+        && matches!(
+            attr.get_arg("unmanaged"),
+            Some(prax_schema::ast::AttributeValue::Boolean(true))
+        )
+}
+
+/// What a schema cannot declare of `index`, whose columns are among
+/// `fields`.
+fn undeclarable_reason<'a>(
+    index: Option<&IndexInfo>,
+    fields: impl Iterator<Item = &'a prax_schema::ast::Field>,
+) -> String {
+    let own = index.and_then(|i| i.unsupported_reason());
+    let of_column = || {
+        let index = index?;
+        fields.filter(|f| !f.is_relation()).find_map(|f| {
+            let column = f
+                .get_attribute("map")
+                .and_then(|a| a.first_arg())
+                .and_then(|v| v.as_string())
+                .unwrap_or_else(|| f.name());
+            match &f.field_type {
+                prax_schema::ast::FieldType::Unsupported(name)
+                    if index.columns.iter().any(|c| c.name == column) =>
+                {
+                    Some(format!("a column of type `{name}`"))
+                }
+                _ => None,
+            }
+        })
+    };
+    own.map(str::to_string)
+        .or_else(of_column)
+        .or_else(|| {
+            index
+                .filter(|i| i.has_expressions)
+                .map(|_| "a key that is an expression".to_string())
+        })
+        .unwrap_or_else(|| "a definition".to_string())
 }
 
 /// `attributes` without the default operator classes of their `@@index`

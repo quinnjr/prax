@@ -2842,12 +2842,14 @@ impl SchemaDiffer {
                 continue;
             }
             view.indexes = view_indexes(target_view, &self.target, &RenamedValues::new())?;
+            view.indexes.retain(|i| !i.unmanaged);
             if let (Some(previous), Some(source_view)) = (
                 view.previous.as_mut(),
                 source_views.get(view.view_name.as_str()),
             ) && source_view.is_materialized()
             {
                 previous.indexes = view_indexes(source_view, self.source_schema(), &renamed)?;
+                previous.indexes.retain(|i| !i.unmanaged);
                 let (mut drops, creates) = self.view_index_changes(source_view, target_view)?;
                 view.index_changes = creates
                     .into_iter()
@@ -2886,6 +2888,15 @@ impl SchemaDiffer {
                 continue;
             }
             let (drops, creates) = self.view_index_changes(source_view, target_view)?;
+            let existing = view_indexes(source_view, self.source_schema(), &renamed)?;
+            let declared = view_indexes(target_view, &self.target, &RenamedValues::new())?;
+            for index in existing.iter().filter(|e| e.unmanaged) {
+                if declared.iter().any(|d| d.name == index.name) {
+                    result
+                        .warnings
+                        .push(declared_unmanaged_warning(&index.name, name));
+                }
+            }
             result.drop_view_indexes.extend(drops);
             result.create_indexes.extend(creates);
         }
@@ -2915,10 +2926,13 @@ impl SchemaDiffer {
                     .iter()
                     .any(|d| d.name == index.name && index_matches(index, d, &self.canonical))
         });
+        // One the schema cannot declare keeps its name.
         creates.retain(|index| {
-            !existing
-                .iter()
-                .any(|e| e.name == index.name && index_matches(e, index, &self.canonical))
+            !index.unmanaged
+                && !existing.iter().any(|e| {
+                    e.name == index.name
+                        && (e.unmanaged || index_matches(e, index, &self.canonical))
+                })
         });
         Ok((drops, creates))
     }
@@ -3954,7 +3968,10 @@ pub(crate) fn index_column_name(model: &Model, field_name: &str) -> String {
 /// The index options are read too (see [`read_index_options`]); one that is
 /// malformed or does not apply is an error naming the model and the index.
 fn extract_index_diffs(model: &Model, schema: &Schema) -> MigrateResult<Vec<IndexDiff>> {
-    extract_renamed_index_diffs(model, schema, &RenamedValues::new())
+    let mut indexes = extract_renamed_index_diffs(model, schema, &RenamedValues::new())?;
+    // One a schema cannot declare has no definition to create it by.
+    indexes.retain(|i| !i.unmanaged);
+    Ok(indexes)
 }
 
 /// [`extract_index_diffs`] of the database's `model`, its predicates as
@@ -5846,12 +5863,7 @@ fn diff_models(
         if !unmanaged.contains(&i.name) {
             return false;
         }
-        warnings.push(format!(
-            "index \"{}\" on \"{}\" is declared, but the database's has a definition a \
-             prax schema cannot express, so the two are not compared: the index is left as it is",
-            i.name,
-            target.table_name(),
-        ));
+        warnings.push(declared_unmanaged_warning(&i.name, target.table_name()));
         true
     };
     // A schema's `@@unique` that fits a constraint is created as one, as
@@ -6184,6 +6196,15 @@ fn view_model(view: &View) -> Model {
         .cloned()
         .collect();
     model
+}
+
+/// The warning about a declared index `name` of `relation` whose database
+/// index no schema can declare.
+fn declared_unmanaged_warning(name: &str, relation: &str) -> String {
+    format!(
+        "index \"{name}\" on \"{relation}\" is declared, but the database's has a definition a \
+         prax schema cannot express, so the two are not compared: the index is left as it is"
+    )
 }
 
 /// A materialized view's indexes: its `@@index` and `@@unique`, read as a
