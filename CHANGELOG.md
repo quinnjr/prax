@@ -191,6 +191,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate/cli**: on MySQL and MariaDB, the default of a `BIT` column no
   longer repeats on every diff, and `db pull` writes `@default(true)` or
   `@default(false)` for a `BIT(1)`.
+- **cli**: `db pull` gives each foreign key a field name of its own; two to
+  the same table had the same, and the next diff dropped them and added one
+  back. It also writes the name of a foreign key that is not prax's default
+  (`map:`), where the next diff renamed it, or dropped it and added it again.
 - **migrate/cli**: on MariaDB, a `Json` field on a `LONGTEXT` whose `CHECK`
   asks for more than `json_valid`, and a `@unique` on a `TEXT` column, no
   longer repeat on every diff. A column changed to `Json` that keeps a `CHECK`

@@ -1746,8 +1746,14 @@ fn generate_model_with(table: &TableInfo, db: &DatabaseSchema, extra_lines: &[St
     }
 
     // Relations
+    let mut used_names = table.columns.iter().map(|c| camel_case(&c.name)).collect();
     for fk in &table.foreign_keys {
-        output.push_str(&generate_relation(fk, all_tables));
+        output.push_str(&generate_relation(
+            &table.name,
+            fk,
+            all_tables,
+            &mut used_names,
+        ));
     }
 
     // Model attributes
@@ -1836,12 +1842,19 @@ fn enum_default(name: &str, default: &str, enums: &[EnumInfo]) -> Option<String>
     sanitize_variants(values).into_iter().nth(i)
 }
 
-fn generate_relation(fk: &ForeignKeyInfo, all_tables: &[TableInfo]) -> String {
+/// The relation of foreign key `fk` of `table`, named unlike the fields
+/// `used_names` of its model, where its name is added.
+fn generate_relation(
+    table: &str,
+    fk: &ForeignKeyInfo,
+    all_tables: &[TableInfo],
+    used_names: &mut std::collections::HashSet<String>,
+) -> String {
     // Find the referenced table
     let _ref_table = all_tables.iter().find(|t| t.name == fk.referenced_table);
     let ref_name = pascal_case(&fk.referenced_table);
 
-    let field_name = if fk.columns.len() == 1 {
+    let base = if fk.columns.len() == 1 {
         // Derive relation name from FK column (e.g., user_id -> user)
         let col = &fk.columns[0];
         if col.ends_with("_id") {
@@ -1852,6 +1865,8 @@ fn generate_relation(fk: &ForeignKeyInfo, all_tables: &[TableInfo]) -> String {
     } else {
         camel_case(&fk.referenced_table)
     };
+    // Not a column's, nor another foreign key's to the same table.
+    let field_name = disambiguate(&base, str::to_string, used_names);
 
     let mut attrs = [format!(
         "@relation(fields: [{}], references: [{}]",
@@ -1873,6 +1888,12 @@ fn generate_relation(fk: &ForeignKeyInfo, all_tables: &[TableInfo]) -> String {
     }
     if fk.on_update != ReferentialAction::NoAction {
         attrs[0].push_str(&format!(", onUpdate: {}", fk.on_update.to_prax()));
+    }
+
+    // The name, unless it is the one a relation without gets: the next diff
+    // would give the foreign key that one.
+    if !fk.name.is_empty() && fk.name != format!("fk_{table}_{}", fk.columns.join("_")) {
+        attrs[0].push_str(&format!(", map: \"{}\"", escape_map_value(&fk.name)));
     }
 
     attrs[0].push(')');
@@ -2592,6 +2613,41 @@ mod tests {
             assert_eq!(mariadb_check_is_json(check, "j"), is_json, "{check}");
         }
         assert!(mariadb_check_is_json("json_valid(`a``b`)", "a`b"));
+    }
+
+    /// Two foreign keys to a table, and one whose name a column has, are
+    /// relations of different names.
+    #[test]
+    fn relations_have_names_of_their_own() {
+        let foreign_key = |column: &str| ForeignKeyInfo {
+            name: match column {
+                "a" => "fk_post_a".into(),
+                _ => format!("f_{column}"),
+            },
+            columns: vec![column.into()],
+            referenced_table: "user".into(),
+            referenced_columns: vec!["id".into()],
+            ..Default::default()
+        };
+        let column = |name: &str| ColumnInfo {
+            name: name.into(),
+            ..Default::default()
+        };
+        let table = TableInfo {
+            name: "post".into(),
+            columns: ["user", "a", "b", "c_id", "c"].map(column).to_vec(),
+            foreign_keys: ["a", "b", "c_id"].map(foreign_key).to_vec(),
+            ..Default::default()
+        };
+        let model = generate_model_with(&table, &DatabaseSchema::default(), &[]);
+        for name in ["user_2 User ", "user_3 User ", "c_2 User "] {
+            assert!(model.contains(&format!("    {name}")), "{model}");
+        }
+        assert!(!model.contains("fk_post_a"), "{model}");
+        assert!(
+            model.contains("references: [id], map: \"f_c_id\")"),
+            "{model}"
+        );
     }
 
     #[test]

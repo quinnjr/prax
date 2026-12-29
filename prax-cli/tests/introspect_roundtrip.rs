@@ -1668,6 +1668,32 @@ mod mysql {
         table.run("DROP TABLE my_bit").await;
     }
 
+    /// Two foreign keys to one table are pulled as two relations, with names
+    /// of their own.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn two_foreign_keys_to_a_table_are_pulled() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_twofk").await;
+        table
+            .run(
+                "CREATE TABLE my_twofk (id INT PRIMARY KEY, a INT NOT NULL, b INT NULL, \
+                 my_twofk INT, c_id INT, c INT, KEY i (a), KEY j (b), KEY k (c_id), \
+                 CONSTRAINT my_twofk_1 FOREIGN KEY (a) REFERENCES my_twofk (id) \
+                 ON DELETE CASCADE, \
+                 CONSTRAINT my_twofk_2 FOREIGN KEY (b) REFERENCES my_twofk (id), \
+                 CONSTRAINT my_twofk_3 FOREIGN KEY (c_id) REFERENCES my_twofk (id))",
+            )
+            .await;
+        let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+        assert_eq!(pulled.matches("@relation(").count(), 3, "{pulled}");
+        assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+        table.run("DROP TABLE my_twofk").await;
+    }
+
     /// A text column's default, which MySQL 5.7 does not take, is refused
     /// there with a word on what to do.
     #[tokio::test]
