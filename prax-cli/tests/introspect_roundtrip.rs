@@ -583,6 +583,8 @@ mod mysql {
         url: String,
         eng: MysqlRawEngine,
         name: &'static str,
+        /// The tables read: this one, unless told otherwise.
+        filter: String,
     }
 
     impl Table {
@@ -590,7 +592,12 @@ mod mysql {
         async fn new(name: &'static str) -> Self {
             let url = url().expect("MYSQL_URL required");
             let eng = engine(&url).await;
-            let table = Self { url, eng, name };
+            let table = Self {
+                url,
+                eng,
+                name,
+                filter: name.to_string(),
+            };
             table.run(&format!("DROP TABLE IF EXISTS {name}")).await;
             table
         }
@@ -609,7 +616,7 @@ mod mysql {
             let name = self.url.rsplit('/').next().unwrap();
             let opts = IntrospectionOptions {
                 schema: Some(name.split('?').next().unwrap().to_string()),
-                table_filter: Some(self.name.to_string()),
+                table_filter: Some(self.filter.clone()),
                 ..Default::default()
             };
             introspect_database("mysql", &self.url, &opts)
@@ -1401,6 +1408,60 @@ mod mysql {
             .await;
         table.migrate(&["a Int", "d String @db.Text"]).await;
         table.run("DROP TABLE my_dropix").await;
+    }
+
+    /// An index a foreign key needs is replaced along with a change of
+    /// another of its columns, to a type MySQL indexes and to one it does
+    /// not, whichever way the index changes.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn an_index_a_foreign_key_needs_is_replaced() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let mut table = Table::new("my_fkix").await;
+        table.filter = "my_fkix*".to_string();
+        let schema = |rest: &str| {
+            format!(
+                "model U {{\n  id Int @id\n  t T[]\n  @@map(\"my_fkix_u\")\n}}\n\
+                 model T {{\n  id Int @id\n  uId Int\n  u U @relation(fields: [uId], \
+                 references: [id], map: \"my_fkix_f\")\n  e Int\n  {rest}\n  \
+                 @@map(\"my_fkix\")\n}}\n"
+            )
+        };
+        for (d, index) in [
+            // Another index, whose column does not change or does.
+            ("d BigInt", "@@index([uId, e], map: \"new\")"),
+            ("d String @db.Text", "@@index([uId, e], map: \"new\")"),
+            ("d Json", "@@index([uId], map: \"new\")"),
+            ("d BigInt", "@@index([uId, d], map: \"new\")"),
+            // The same index, without the column.
+            ("d String @db.Text", "@@index([uId], map: \"old\")"),
+            ("d BigInt", "@@index([uId(sort: Desc), d], map: \"old\")"),
+            // A value too long for the old index.
+            (
+                "d String @db.VarChar(2000)",
+                "@@index([uId, e], map: \"new\")",
+            ),
+        ] {
+            table
+                .run(
+                    "DROP TABLE IF EXISTS my_fkix;\nDROP TABLE IF EXISTS my_fkix_u;\n\
+                     CREATE TABLE my_fkix_u (id INT PRIMARY KEY);\n\
+                     CREATE TABLE my_fkix (id INT PRIMARY KEY, uId INT NOT NULL, \
+                     d VARCHAR(20) NOT NULL, e INT NOT NULL, KEY old (uId, d), \
+                     CONSTRAINT my_fkix_f FOREIGN KEY (uId) REFERENCES my_fkix_u (id));\n\
+                     INSERT INTO my_fkix_u VALUES (1);\nINSERT INTO my_fkix VALUES (1, 1, '7', 1)",
+                )
+                .await;
+            let target = schema(&format!("{d}\n  {index}"));
+            let up = table.up_to(&target).await;
+            table.run(&up).await;
+            let again = table.up_to(&target).await;
+            assert_eq!(again, "", "{d} {index}: {up}");
+        }
+        table.run("DROP TABLE my_fkix;\nDROP TABLE my_fkix_u").await;
     }
 
     /// A text column's default, which MySQL 5.7 does not take, is refused

@@ -178,6 +178,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   10.3.36, 10.4.26, 10.5.17, 10.6.9 or later. Where the setting is off, as it
   is by default before 10.10, a later `MODIFY COLUMN` of another column of the
   table makes the server give the default back; prax does not report that.
+- **migrate**: on MySQL and MariaDB, replacing an index that a foreign key
+  needs works together with a new type of one of its columns: `DROP INDEX`,
+  `MODIFY COLUMN` and `ADD INDEX` are one `ALTER TABLE`.
 - **migrate/cli**: on SQL Server, a column under an index or unique can be
   given another type, a shorter length or precision, or be made `NOT NULL`:
   the index is dropped before and created again after, which takes time and
@@ -191,7 +194,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: dropping a column works when an index that covers it keeps its
   name but loses the column. On SQLite and SQL Server the old index is dropped
   first; on MySQL and MariaDB the column is dropped last, and an index removed
-  with a change of its column to `TEXT` is dropped before that change.
+  with a change of its column to `TEXT` is dropped in the same statement.
 - **migrate**: on MySQL and MariaDB, a column given another type keeps its
   collation, comment, `ON UPDATE`, `AUTO_INCREMENT` and `INVISIBLE`, as far as
   the new type can have them; the migration dropped them. On SQL Server it
