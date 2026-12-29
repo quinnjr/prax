@@ -79,14 +79,14 @@ impl Paired {
     }
 }
 
-/// A one-line summary of a statement for the irreversible list: its first
-/// line, trimmed.
 /// Whether every column of dropped foreign key `fk` is kept by `alter` (its
 /// table's alter), so the down can add it back.
 fn foreign_key_columns_kept(fk: &ForeignKeyDiff, alter: &ModelAlterDiff) -> bool {
     !fk.columns.iter().any(|c| alter.drop_fields.contains(c))
 }
 
+/// A one-line summary of a statement for the irreversible list: its first
+/// line, trimmed.
 fn statement_summary(sql: &str) -> String {
     let first = sql.trim().lines().next().unwrap_or_default().trim();
     if sql.trim().lines().nth(1).is_some() {
