@@ -1730,6 +1730,350 @@ mod mysql {
         assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     }
 
+    /// The indexes of table `T`, `$t` in what follows, before each migration
+    /// and after its down.
+    struct Settling {
+        /// The keys the table is created with.
+        keys: String,
+        /// The relations, indexes and primary key it is migrated to, in turn.
+        schemas: Vec<String>,
+        /// Whether the migrations have a down: one that adds a foreign key
+        /// has none.
+        reversible: bool,
+    }
+
+    /// What goes wrong when a table of its own, `name`, goes through `case`:
+    /// one migration is enough for each schema, and its down brings back the
+    /// indexes there were.
+    async fn settle(table: &mut Table, name: &str, case: &Settling) -> Vec<String> {
+        for t in ["", "_u", "_v"] {
+            table.run(&format!("DROP TABLE IF EXISTS {name}{t}")).await;
+        }
+        table.filter = format!("{name}*");
+        let keys = case.keys.replace("$t", name);
+        table
+            .run(&format!(
+                "CREATE TABLE {name}_u (id INT PRIMARY KEY) STATS_PERSISTENT=0;\n\
+                 CREATE TABLE {name}_v (id INT PRIMARY KEY, x INT NOT NULL, \
+                 UNIQUE KEY {name}_vk (id, x)) STATS_PERSISTENT=0;\n\
+                 CREATE TABLE {name} (id INT NOT NULL, uId INT NOT NULL, d INT NOT NULL, \
+                 e INT NOT NULL, s VARCHAR(20) NOT NULL, z VARCHAR(20) NOT NULL, {keys}) \
+                 STATS_PERSISTENT=0"
+            ))
+            .await;
+        let table = &*table;
+        let sql = async |rest: &str| {
+            let list = |to: &str| match rest.contains(&format!("{to} @relation")) {
+                true => "t T[]",
+                false => "",
+            };
+            let schema = format!(
+                "model U {{\n  id Int @id\n  {}\n  @@map(\"{name}_u\")\n}}\n\
+                 model V {{\n  id Int @id\n  x Int\n  {}\n  \
+                 @@unique([id, x], map: \"{name}_vk\")\n  @@map(\"{name}_v\")\n}}\n\
+                 model T {{\n  id Int\n  uId Int\n  d Int\n  e Int\n  s String @db.VarChar(20)\n  \
+                 z String @db.VarChar(20)\n  {}\n  @@map(\"{name}\")\n}}\n",
+                list("U"),
+                list("V"),
+                rest.replace("$t", name)
+            );
+            let source = schema_from_database(&table.read().await, IntrospectionConfig::default());
+            let schema = prax_schema::validate_schema(&schema);
+            SchemaDiffer::new(schema.map_err(|e| format!("{e:?}"))?)
+                .with_source(source.expect("map").schema)
+                .with_backend(prax_migrate::SqlBackend::MySql)
+                .diff()
+                .map(|diff| prax_migrate::MySqlGenerator.generate(&diff))
+                .map_err(|e| format!("diff: {e}"))
+        };
+        let execute = async |what: &str, sql: &str| {
+            for statement in sql.split("\n\n").filter(|s| !s.trim().is_empty()) {
+                let statement = statement.trim().trim_end_matches(';');
+                let done = table.eng.raw_sql_execute(statement, &[]).await;
+                done.map_err(|e| format!("{what}: {e}: {statement}"))?;
+            }
+            Ok::<_, String>(())
+        };
+        let indexes = async || {
+            let sql = format!(
+                "SELECT CAST(CONCAT(index_name, ' ', seq_in_index, ' ', column_name, ' ', \
+                 index_type, ' ', non_unique) AS CHAR) AS v FROM information_schema.statistics \
+                 WHERE table_schema = DATABASE() AND table_name = '{name}' \
+                 ORDER BY index_name, seq_in_index"
+            );
+            let rows = table.eng.raw_sql_query(&sql, &[]).await.expect("query");
+            let rows = rows
+                .iter()
+                .map(|r| r.json()["v"].as_str().unwrap().to_string());
+            rows.collect::<Vec<_>>()
+        };
+        let mut wrong = Vec::new();
+        for schema in &case.schemas {
+            let check = async || {
+                let before = indexes().await;
+                let first = sql(schema).await?;
+                execute("up", &first.up).await?;
+                let again = sql(schema).await?.up;
+                if !again.is_empty() {
+                    return Err(format!("not settled by {}\n  again {again}", first.up));
+                }
+                if first.irreversible.is_empty() != case.reversible {
+                    return Err(format!("irreversible: {:?}", first.irreversible));
+                }
+                if !case.reversible {
+                    return Ok(());
+                }
+                execute("down", &first.down).await?;
+                let after = indexes().await;
+                if after != before {
+                    return Err(format!("{before:?} before, {after:?} after {}", first.down));
+                }
+                let up = sql(schema).await?.up;
+                if up != first.up {
+                    return Err(format!("{} is after the down {up}", first.up));
+                }
+                execute("up after the down", &up).await
+            };
+            if let Err(e) = check().await {
+                wrong.push(format!("{name} [{}] {schema}\n  -> {e}", case.keys));
+                break;
+            }
+        }
+        for t in ["", "_u", "_v"] {
+            table.run(&format!("DROP TABLE {name}{t}")).await;
+        }
+        wrong
+    }
+
+    /// [`settle`] all `cases`, `(reversible, keys, schemas)`, on tables named
+    /// from `name`.
+    async fn settle_all(name: &'static str, cases: Vec<(bool, &str, Vec<String>)>) {
+        let mut table = Table::new(name).await;
+        let mut wrong = Vec::new();
+        for (n, (reversible, keys, schemas)) in cases.into_iter().enumerate() {
+            let case = Settling {
+                keys: keys.to_string(),
+                schemas,
+                reversible,
+            };
+            wrong.extend(settle(&mut table, &format!("{name}{n}t"), &case).await);
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n\n")
+        );
+    }
+
+    /// The relation of `T` to `to`, `U` or `V`, by foreign key `$t_{key}`.
+    fn relation_to(to: &str, key: &str) -> String {
+        let field = to.to_lowercase();
+        format!("{field} {to} @relation(fields: [uId], references: [id], map: \"$t_{key}\")\n  ")
+    }
+
+    const NAMED: &str = "PRIMARY KEY (id), CONSTRAINT $t_f FOREIGN KEY (uId) REFERENCES $t_u (id)";
+    const UNNAMED: &str = "PRIMARY KEY (id), FOREIGN KEY (uId) REFERENCES $t_u (id)";
+
+    /// The server drops the index it made for a foreign key when another
+    /// foreign key comes whose own begins with the same columns: one the
+    /// schema has is there after the migration all the same.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_new_foreign_key_leaves_the_declared_indexes() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let id = "@@id([id])\n  ";
+        let own = "@@index([uId], map: \"$t_f\")";
+        let column = "@@index([uId], map: \"uId\")";
+        let wide = "@@index([uId, d], map: \"x\")";
+        let (f, g) = (relation_to("U", "f"), relation_to("U", "g"));
+        let (unnamed, second) = (relation_to("U", "ibfk_1"), relation_to("V", "g"));
+        let cascade = |relation: &str| relation.replace(")\n", ", onDelete: Cascade)\n");
+        let second_wide = "v V @relation(fields: [uId, d], references: [id, x], map: \"$t_g\")\n  ";
+        let composite = "PRIMARY KEY (id), CONSTRAINT $t_f FOREIGN KEY (uId, d) \
+                         REFERENCES $t_v (id, x)";
+        let first_wide = "v V @relation(fields: [uId, d], references: [id, x], map: \"$t_f\")\n  ";
+        let narrow = relation_to("U", "g");
+        settle_all(
+            "my_fknew",
+            vec![
+                // Renamed.
+                (true, NAMED, vec![format!("{id}{g}{own}")]),
+                (true, NAMED, vec![format!("{id}{g}")]),
+                (true, UNNAMED, vec![format!("{id}{g}{column}")]),
+                (true, UNNAMED, vec![format!("{id}{g}")]),
+                (true, NAMED, vec![format!("{id}{g}{own}\n  {wide}")]),
+                // A second one.
+                (
+                    false,
+                    UNNAMED,
+                    vec![format!("{id}{unnamed}{second}{column}")],
+                ),
+                (false, NAMED, vec![format!("{id}{f}{second}{own}")]),
+                (false, NAMED, vec![format!("{id}{f}{second}")]),
+                (false, UNNAMED, vec![format!("{id}{unnamed}{second}")]),
+                (false, NAMED, vec![format!("{id}{f}{second_wide}{own}")]),
+                (
+                    false,
+                    UNNAMED,
+                    vec![format!("{id}{unnamed}{second_wide}{column}")],
+                ),
+                (false, NAMED, vec![format!("{id}{f}{second_wide}")]),
+                // The narrower one makes do with the index there is.
+                (
+                    false,
+                    composite,
+                    vec![format!(
+                        "{id}{first_wide}{narrow}@@index([uId, d], map: \"$t_f\")"
+                    )],
+                ),
+                // Another instead.
+                (false, NAMED, vec![format!("{id}{second}{own}")]),
+                (false, UNNAMED, vec![format!("{id}{second}{column}")]),
+                // Another action.
+                (
+                    false,
+                    UNNAMED,
+                    vec![format!("{id}{}{column}", cascade(&unnamed))],
+                ),
+                (false, NAMED, vec![format!("{id}{}{own}", cascade(&f))]),
+                // The name of the index the server would make is taken.
+                (
+                    false,
+                    NAMED,
+                    vec![format!("{id}{f}{second}@@index([d], map: \"$t_g\")")],
+                ),
+                // One whose foreign key is gone is still the server's to drop.
+                (
+                    true,
+                    NAMED,
+                    vec![format!("{id}{own}"), format!("{id}{own}\n  {wide}")],
+                ),
+                (
+                    true,
+                    UNNAMED,
+                    vec![format!("{id}{column}"), format!("{id}{column}\n  {wide}")],
+                ),
+            ],
+        )
+        .await;
+    }
+
+    /// So it does when the new primary key begins with those columns.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_primary_key_takes_over_the_index_of_a_foreign_key() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let own = "@@index([uId], map: \"$t_f\")";
+        let column = "@@index([uId], map: \"uId\")";
+        let (f, g) = (relation_to("U", "f"), relation_to("U", "g"));
+        let unnamed = relation_to("U", "ibfk_1");
+        let mut cases = Vec::new();
+        for key in ["uId, d", "uId, id", "uId"] {
+            let id = format!("@@id([{key}])\n  ");
+            for (keys, rest) in [
+                (NAMED, f.clone()),
+                (NAMED, format!("{f}{own}")),
+                (UNNAMED, unnamed.clone()),
+                (UNNAMED, format!("{unnamed}{column}")),
+            ] {
+                cases.push((true, keys, vec![format!("{id}{rest}")]));
+            }
+        }
+        let id = "@@id([uId, d])\n  ";
+        let wide = "@@index([uId, e], map: \"x\")";
+        cases.extend([
+            // With other changes.
+            (true, NAMED, vec![format!("{id}{g}")]),
+            (true, NAMED, vec![format!("{id}{g}{own}")]),
+            (true, NAMED, vec![format!("{id}{f}{wide}")]),
+            (true, NAMED, vec![format!("{id}{f}{own}\n  {wide}")]),
+            (true, NAMED, vec![id.to_string()]),
+            (true, NAMED, vec![format!("{id}{own}")]),
+            // It takes over from one of the schema's.
+            (
+                true,
+                "PRIMARY KEY (id), KEY x (uId, e), \
+                 CONSTRAINT $t_f FOREIGN KEY (uId) REFERENCES $t_u (id)",
+                vec![format!("{id}{f}")],
+            ),
+            // The other way round.
+            (
+                true,
+                "PRIMARY KEY (uId, d), KEY x (uId), \
+                 CONSTRAINT $t_f FOREIGN KEY (uId) REFERENCES $t_u (id)",
+                vec![format!("@@id([id])\n  {f}@@index([uId], map: \"x\")")],
+            ),
+            (
+                true,
+                "PRIMARY KEY (uId, d), CONSTRAINT $t_f FOREIGN KEY (uId) REFERENCES $t_u (id)",
+                vec![format!("@@id([id])\n  {g}")],
+            ),
+        ]);
+        settle_all("my_fkpk", cases).await;
+    }
+
+    /// Full-text indexes make way for others of their names, and come back:
+    /// MySQL adds one in a statement.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn full_text_indexes_give_up_their_names() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let two = "PRIMARY KEY (id), FULLTEXT KEY a (s), FULLTEXT KEY c (z)";
+        let three = "PRIMARY KEY (id), FULLTEXT KEY a (s), FULLTEXT KEY c (z), \
+                     FULLTEXT KEY g (s, z)";
+        let one = "PRIMARY KEY (id), FULLTEXT KEY a (s)";
+        let mixed = "PRIMARY KEY (id), FULLTEXT KEY a (s), KEY b (d)";
+        let plain = |columns: &str, name: &str| format!("@@index([{columns}], map: \"{name}\")");
+        let text = |columns: &str, name: &str| {
+            format!("@@index([{columns}], map: \"{name}\", type: FullText)")
+        };
+        let cases = [
+            // They become plain.
+            (two, vec![plain("s", "a"), plain("z", "c")]),
+            (
+                three,
+                vec![plain("s", "a"), plain("z", "c"), plain("s, z", "g")],
+            ),
+            (two, vec![plain("s", "a")]),
+            (two, vec![plain("s", "a"), text("z", "c")]),
+            (two, vec![plain("d", "a"), plain("e", "c"), text("s", "x")]),
+            // Renamed, one leaves its name to another.
+            (one, vec![text("s", "z1"), plain("d", "a")]),
+            (
+                two,
+                vec![
+                    text("s", "a1"),
+                    text("z", "c1"),
+                    plain("d", "a"),
+                    plain("e", "c"),
+                ],
+            ),
+            (mixed, vec![text("s", "b"), plain("d", "a")]),
+            (mixed, vec![text("s", "b")]),
+            (mixed, vec![text("s", "z1"), plain("d", "a")]),
+            (two, vec![text("s", "c"), text("z", "x")]),
+            (two, vec![text("s", "c"), text("z", "a")]),
+            (two, vec![text("s", "x"), text("z", "a")]),
+            (one, vec![text("s", "z1"), text("z", "a")]),
+            (mixed, vec![text("s", "a"), text("z", "b")]),
+        ];
+        let cases = cases.into_iter().map(|(keys, indexes)| {
+            let schema = format!("@@id([id])\n  {}", indexes.join("\n  "));
+            (true, keys, vec![schema])
+        });
+        settle_all("my_ftname", cases.collect()).await;
+    }
+
     /// A required time without a default is added to a table with rows: what
     /// the server does with them is said before.
     #[tokio::test]
