@@ -73,7 +73,13 @@ pub fn schema_from_database(
     for table in &db.tables {
         for column in &table.columns {
             if let Some(sql_type) = &column.column_type {
-                record_column_type(&mut result.schema, &table.name, &column.name, sql_type);
+                record_column_type(
+                    &mut result.schema,
+                    &table.name,
+                    &column.name,
+                    sql_type,
+                    column.column_options.as_deref(),
+                );
             }
         }
     }

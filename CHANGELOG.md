@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **migrate/query**: `prax_migrate::MARIADB_JSON`, the new public field
+  `ColumnInfo::column_options`, and `prax_query::introspection`'s
+  `mysql_column_options` and `mysql_column_default`.
 - **schema/cli**: SQL Server and DuckDB are providers of a schema's
   `datasource` and of `PraxConfig`: `provider = "mssql"` (or `"sqlserver"`,
   `"sql_server"`) and `"duckdb"`. `"pg"`, `"sqlite3"` and `"mongo"` are read
@@ -53,6 +56,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **migrate**: **breaking** on MySQL and MariaDB: `@db.Text` is a `TEXT`
+  column; it was created as `VARCHAR(255)`. The next migration changes
+  existing ones to `TEXT` (a `MEDIUMTEXT` or `LONGTEXT` is left alone). In a
+  primary key, unique, index or foreign key, where MySQL refuses `TEXT`, it
+  is an error: declare `@db.VarChar(255)`, which changes nothing.
+- **migrate/cli**: on MySQL and SQL Server, a change of nullability alone is
+  applied; it was a comment in the migration. The next migration makes the
+  changes left out until now, and one to `NOT NULL` fails if there are NULLs.
+  SQL Server refuses it on an indexed column, which prax warns about.
+- **cli**: on MariaDB, `db pull` writes `Json` for a `JSON` column, not
+  `String`. A schema with `String` there still matches.
 - **schema/import**: an unknown `provider` in a schema's `datasource`, or in
   an imported Prisma schema, is an error that lists the accepted names. It
   was read as PostgreSQL without a word. Prisma's `cockroachdb` is still
@@ -109,6 +123,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: on MariaDB, a `Json` field no longer repeats its `MODIFY
+  COLUMN` on every diff: a `longtext` with a `json_valid` check is read as
+  JSON.
+- **migrate**: on MySQL, a column given another type gets the type `CREATE
+  TABLE` would give it, not PostgreSQL's name for it (`TIMESTAMP WITH TIME
+  ZONE`), which MySQL refuses. On MySQL, SQL Server and SQLite an enum field
+  is text, and no longer differs from the text column it created.
+- **migrate**: on MySQL, the default of a text or JSON column is written as an
+  expression, `DEFAULT ('x')`, the only form MySQL takes (since 8.0.13).
 - **migrate**: on SQLite, adding a required column without a default warns
   that it fails if the table has rows, and what to do instead. On an empty
   table it works, as on PostgreSQL.

@@ -179,11 +179,18 @@ fn nullability_and_default_steps(table: &str, field: &FieldAlterDiff) -> Vec<Pai
     stmts
 }
 
-/// The MySQL form of a default rendered in PostgreSQL form: `uuid()`'s
-/// `gen_random_uuid()` is `(UUID())`.
-fn mysql_default(default: &str) -> String {
+/// The MySQL form of a default rendered in PostgreSQL form, of a column of
+/// MySQL type `sql_type`: `uuid()`'s `gen_random_uuid()` is `(UUID())`, and
+/// a text, blob or JSON column's is in parentheses.
+fn mysql_default(default: &str, sql_type: &str) -> String {
     match default {
         "gen_random_uuid()" => "(UUID())".to_string(),
+        other
+            if crate::column_types::mysql_default_is_expression(sql_type)
+                && !other.starts_with('(') =>
+        {
+            format!("({other})")
+        }
         other => other.to_string(),
     }
 }
@@ -231,7 +238,9 @@ fn mssql_rename_index(table: &str, from: &str, to: &str) -> String {
 pub(crate) fn mysql_column_type(sql_type: &str) -> String {
     match sql_type {
         "INTEGER" => "INT",
-        "TEXT" => "VARCHAR(255)", // Default length for VARCHAR
+        // Default length for VARCHAR; `@db.Text` is `MYSQL_TEXT`.
+        "TEXT" => "VARCHAR(255)",
+        crate::column_types::MYSQL_TEXT => "TEXT",
         "DOUBLE PRECISION" => "DOUBLE",
         "TIMESTAMP WITH TIME ZONE" => "DATETIME",
         "BOOLEAN" => "TINYINT(1)",
@@ -288,8 +297,9 @@ fn mssql_key_columns<'a>(
 
 /// A warning for each existing `String` column that `diff` puts in a key,
 /// index or foreign key on SQL Server, which refuses it if the column is
-/// `NVARCHAR(MAX)`. The column is not changed: its length is not read, and
-/// shortening it fails on a longer value.
+/// `NVARCHAR(MAX)`. The column is not changed: shortening it fails on a
+/// longer value. Another for each indexed column that becomes `NOT NULL`,
+/// which SQL Server refuses while the index is there.
 #[must_use]
 pub fn mssql_key_column_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<String> {
     let mut warnings = Vec::new();
@@ -301,6 +311,26 @@ pub fn mssql_key_column_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<Stri
         else {
             continue;
         };
+        for field in alter
+            .alter_fields
+            .iter()
+            .filter(|f| f.new_nullable == Some(false))
+        {
+            let table = &alter.table_name;
+            let column = &field.column_name;
+            for index in crate::diff::model_indexes(model).unwrap_or_default() {
+                if index.columns.contains(column)
+                    && !alter.add_indexes.iter().any(|i| i.name == index.name)
+                {
+                    warnings.push(format!(
+                        "column \"{column}\" of \"{table}\" becomes NOT NULL, which SQL Server \
+                         refuses while \"{}\" covers it. Drop that index first, and create it \
+                         again after",
+                        index.name
+                    ));
+                }
+            }
+        }
         let keys = mssql_key_columns(
             std::iter::empty(),
             alter
@@ -3047,6 +3077,7 @@ impl MySqlGenerator {
         }
 
         let mut parts = vec![format!("`{}`", field.column_name)];
+        let default = field.default.as_ref().map(|d| mysql_default(d, &sql_type));
         parts.push(sql_type);
 
         if !field.nullable && !field.is_primary_key {
@@ -3057,8 +3088,8 @@ impl MySqlGenerator {
             parts.push("UNIQUE".to_string());
         }
 
-        if let Some(default) = &field.default {
-            parts.push(format!("DEFAULT {}", mysql_default(default)));
+        if let Some(default) = default {
+            parts.push(format!("DEFAULT {default}"));
         }
 
         parts.join(" ")
@@ -3254,14 +3285,22 @@ impl MySqlGenerator {
     fn alter_column(&self, table: &str, field: &FieldAlterDiff) -> Vec<String> {
         let mut stmts = Vec::new();
 
+        // MySQL refuses `SET DEFAULT` on a text, blob or JSON column, even
+        // of an expression, which `MODIFY COLUMN` takes.
+        let by_definition = field.new_default.is_some()
+            && field
+                .old_type
+                .as_deref()
+                .is_some_and(crate::column_types::mysql_default_is_expression);
+
         // A default-only change (or removal) needs no full definition.
-        if field.new_type.is_none() && field.new_nullable.is_none() {
+        if field.new_type.is_none() && field.new_nullable.is_none() && !by_definition {
             match (&field.new_default, &field.old_default) {
                 (Some(new), _) => stmts.push(format!(
                     "ALTER TABLE `{}` ALTER COLUMN `{}` SET DEFAULT {};",
                     table,
                     field.column_name,
-                    mysql_default(new)
+                    mysql_default(new, field.old_type.as_deref().unwrap_or_default())
                 )),
                 (None, Some(_)) => stmts.push(format!(
                     "ALTER TABLE `{}` ALTER COLUMN `{}` DROP DEFAULT;",
@@ -3281,6 +3320,7 @@ impl MySqlGenerator {
             return stmts;
         };
 
+        let sql_type = mysql_column_type(sql_type);
         let mut definition = format!("`{}` {}", field.column_name, sql_type);
 
         // Unchanged nullability is not in `new_nullable`; reissue the old
@@ -3293,7 +3333,10 @@ impl MySqlGenerator {
 
         // Without a DEFAULT clause MODIFY COLUMN removes the default.
         if let Some(new_default) = &field.new_default {
-            definition.push_str(&format!(" DEFAULT {}", mysql_default(new_default)));
+            definition.push_str(&format!(
+                " DEFAULT {}",
+                mysql_default(new_default, &sql_type)
+            ));
         }
 
         stmts.push(format!(

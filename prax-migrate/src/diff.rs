@@ -619,7 +619,8 @@ pub struct FieldAlterDiff {
     pub name: String,
     /// Column name.
     pub column_name: String,
-    /// Old SQL type (if changed).
+    /// Old SQL type, if changed; or, with no `new_type`, the column's type as
+    /// MySQL or SQL Server spells it, options included, to state it again.
     pub old_type: Option<String>,
     /// New SQL type (if changed).
     pub new_type: Option<String>,
@@ -3089,7 +3090,13 @@ impl SchemaDiffer {
                 for index in extract_index_diffs(model)? {
                     check_index_support(backend, model.name(), &index)?;
                 }
+                if backend == SqlBackend::MySql {
+                    problems.extend(mysql_text_key_problems(model, target)?);
+                }
             }
+        }
+        if !problems.is_empty() {
+            return Err(MigrationError::InvalidMigration(problems.join("; ")));
         }
 
         // Find models to create, in the schema's order (never a map's: the
@@ -3099,7 +3106,7 @@ impl SchemaDiffer {
                 for field in model.fields.values().filter(|f| !f.is_relation()) {
                     checks.check(model.name(), field)?;
                 }
-                let model_diff = model_to_diff(model, target)?;
+                let model_diff = model_to_diff(model, target, NameRules::of(target, self.backend))?;
                 // Populate create_indexes from the model's indexes
                 result.create_indexes.extend(model_diff.indexes.clone());
                 result.create_models.push(model_diff);
@@ -3656,12 +3663,12 @@ fn variant_identity(name: &str) -> String {
 }
 
 /// Convert a model to a diff for creation.
-fn model_to_diff(model: &Model, schema: &Schema) -> MigrateResult<ModelDiff> {
+fn model_to_diff(model: &Model, schema: &Schema, rules: NameRules) -> MigrateResult<ModelDiff> {
     let fields: Vec<FieldDiff> = model
         .fields
         .values()
         .filter(|f| !f.is_relation())
-        .map(field_to_diff)
+        .map(|f| field_to_diff(f, rules))
         .collect();
 
     let primary_key = primary_key_columns(model);
@@ -4921,12 +4928,16 @@ fn json_text(value: &prax_schema::ast::AttributeValue) -> Option<String> {
 }
 
 /// Convert a field to a diff.
-fn field_to_diff(field: &Field) -> FieldDiff {
+fn field_to_diff(field: &Field, rules: NameRules) -> FieldDiff {
     // A `@db.*` native type overrides the scalar's default SQL type — e.g.
     // `String @db.Uuid` is a `uuid` column, not `TEXT`. Without this, every
     // `@db.Uuid` column diffs as TEXT-vs-uuid against the real database and
     // churns on every migration.
-    let sql_type = column_type_display(&column_type(field)).to_string();
+    let sql_type = if is_mysql_text(field, rules) {
+        crate::column_types::MYSQL_TEXT.to_string()
+    } else {
+        column_type_display(&column_type(field)).to_string()
+    };
     let nullable = field.is_optional();
     let is_primary_key = field.has_attribute("id");
     let is_auto_increment = is_auto_increment(field);
@@ -5435,7 +5446,10 @@ fn diff_models(
     for (name, field) in &ordered_target {
         if !source_fields.contains_key(name) {
             checks.check(target.name(), field)?;
-            add_fields.push(field_to_diff(field));
+            add_fields.push(field_to_diff(
+                field,
+                NameRules::of(target_schema, checks.backend),
+            ));
         }
     }
 
@@ -5456,7 +5470,7 @@ fn diff_models(
                 target.table_name(),
                 (source_field, source_schema),
                 (target_field, target_schema),
-                NameRules::of(target_schema, checks.backend).backend(),
+                NameRules::of(target_schema, checks.backend),
                 canonical,
                 warnings,
             )
@@ -6091,6 +6105,48 @@ fn enum_column_type(field: &Field, schema: &Schema) -> Option<ColumnType> {
     }))
 }
 
+/// Whether `field` is a `String @db.Text` on MySQL, whose `TEXT` is not
+/// what a plain `String` is there.
+fn is_mysql_text(field: &Field, rules: NameRules) -> bool {
+    rules == NameRules::MySql
+        && native_type(field).is_some_and(|(name, _)| name.eq_ignore_ascii_case("Text"))
+}
+
+/// The indexes and unique keys of `model`, a field's `@unique` included.
+pub(crate) fn model_indexes(model: &Model) -> MigrateResult<Vec<IndexDiff>> {
+    let mut indexes = field_unique_indexes(model, &[]);
+    indexes.extend(extract_index_diffs(model)?);
+    Ok(indexes)
+}
+
+/// The columns of `model` that are `@db.Text` and in a key or an index
+/// other than a full-text one, which MySQL refuses.
+fn mysql_text_key_problems(model: &Model, schema: &Schema) -> MigrateResult<Vec<String>> {
+    let mut keys = primary_key_columns(model);
+    for index in model_indexes(model)? {
+        if index.index_type != Some(IndexType::FullText) {
+            keys.extend(index.columns);
+        }
+    }
+    for foreign_key in extract_foreign_keys(model, schema) {
+        keys.extend(foreign_key.columns);
+    }
+    Ok(model
+        .fields
+        .values()
+        .filter(|f| !f.is_relation() && is_mysql_text(f, NameRules::MySql))
+        .filter(|f| keys.iter().any(|k| k == field_column_name(f)))
+        .map(|f| {
+            format!(
+                "{}.{}: a `@db.Text` column cannot be in a primary key, unique, index or \
+                 foreign key on MySQL; use `@db.VarChar(255)`, the type prax gave it until now",
+                model.name(),
+                f.name()
+            )
+        })
+        .collect())
+}
+
 /// A database type name as a `@db.*` attribute name: `interval` is
 /// `Interval`, `tstzrange` `Tstzrange`, `geometry[]` `Geometry`.
 fn pascal_type_name(name: &str) -> String {
@@ -6113,7 +6169,7 @@ fn diff_fields(
     table: &str,
     (source, source_schema): (&Field, &Schema),
     (target, target_schema): (&Field, &Schema),
-    backend: Option<SqlBackend>,
+    rules: NameRules,
     canonical: &CanonicalForms,
     warnings: &mut Vec<String>,
 ) -> Option<FieldAlterDiff> {
@@ -6125,21 +6181,39 @@ fn diff_fields(
     // An enum column's type is its enum's database type (`"role"`), from
     // the schema that declares it, so retyping a column to or from an enum
     // (or to another enum) is a type change.
-    let target_column =
-        enum_column_type(target, target_schema).unwrap_or_else(|| column_type(target));
-    // MySQL and SQL Server: the column's own type, when the target gives it
-    // a `@db.*` one, and whether they are the same.
-    let recorded = match (&target_column, native_type(target), backend) {
-        (ColumnType::Sql(declared), Some(_), Some(backend)) => {
-            crate::column_types::recorded(source).and_then(|read| {
-                crate::column_types::is_type(backend, declared, read).map(|same| (read, same))
-            })
+    // Only PostgreSQL and DuckDB have named enum types: elsewhere an enum is
+    // text (a MySQL `enum(...)` column too, to an enum field).
+    let enum_types = !matches!(
+        rules,
+        NameRules::MySql | NameRules::Mssql | NameRules::Sqlite
+    );
+    let target_enum = enum_column_type(target, target_schema);
+    let text_enum = !enum_types && target_enum.is_some();
+    let target_column = match target_enum {
+        Some(_) if text_enum => ColumnType::Sql("TEXT".to_string()),
+        Some(column) => column,
+        None if is_mysql_text(target, rules) => {
+            ColumnType::Sql(crate::column_types::MYSQL_TEXT.to_string())
+        }
+        None => column_type(target),
+    };
+    // The column's own type, where it is recorded, and whether it is the
+    // `@db.*` one the target gives it.
+    let recorded = crate::column_types::recorded(source);
+    let declared = match (&target_column, native_type(target), rules.backend()) {
+        (ColumnType::Sql(sql), Some(_), Some(backend)) => {
+            recorded.and_then(|r| crate::column_types::is_type(backend, sql, r.sql_type))
         }
         _ => None,
     };
-    let source_column = match recorded {
-        Some((_, true)) => target_column.clone(),
-        _ => enum_column_type(source, source_schema).unwrap_or_else(|| column_type(source)),
+    // MariaDB's JSON is text, and may be declared as such.
+    let json_as_text = target_column == ColumnType::Sql("TEXT".to_string())
+        && recorded.is_some_and(|r| r.sql_type == crate::column_types::MARIADB_JSON);
+    let source_column = match enum_column_type(source, source_schema) {
+        _ if declared == Some(true) || json_as_text => target_column.clone(),
+        Some(_) if text_enum => ColumnType::Sql("TEXT".to_string()),
+        Some(column) => column,
+        None => column_type(source),
     };
     let (source_type, target_type) = match (&source_column, &target_column) {
         (ColumnType::Sql(s), ColumnType::Sql(t)) => (s.clone(), t.clone()),
@@ -6206,8 +6280,10 @@ fn diff_fields(
         .or_else(|| target_default.clone());
 
     // A declared length or precision is the column's only if it says so (a
-    // `TIME(6)` is a plain `TIME` on PostgreSQL alone).
-    let resized = matches!(recorded, Some((_, false))) && target_type.contains('(');
+    // `TIME(6)` is a plain `TIME` on PostgreSQL alone), and so is MySQL's
+    // `TEXT`.
+    let resized = declared == Some(false)
+        && (target_type.contains('(') || target_type == crate::column_types::MYSQL_TEXT);
     let type_changed =
         resized || canonical_sql_type(&source_type) != canonical_sql_type(&target_type);
     let nullable_changed = source_nullable != target_nullable;
@@ -6219,10 +6295,11 @@ fn diff_fields(
     }
 
     // MySQL and SQL Server change a column's nullability by restating its
-    // type (and MySQL its default).
-    let reissued = recorded
-        .filter(|_| nullable_changed && !type_changed)
-        .map(|(read, _)| read);
+    // type, and MySQL its default, whose form depends on the type.
+    let restated = recorded
+        .filter(|_| !type_changed)
+        .and_then(|r| r.restated());
+    let default_restated = restated.is_some() && nullable_changed;
 
     // Get column name from @map attribute or use field name
     let column_name = target
@@ -6238,8 +6315,7 @@ fn diff_fields(
         old_type: if type_changed {
             Some(source_type)
         } else {
-            // The column's own type, to restate with the nullability.
-            reissued.map(str::to_string)
+            restated
         },
         new_type: if type_changed {
             Some(target_type)
@@ -6255,12 +6331,12 @@ fn diff_fields(
         // A type change carries the default even when it is unchanged: the
         // PostgreSQL generator drops it before the type change (it cannot
         // be cast to the new type) and sets it again after.
-        old_default: if default_changed || type_changed || reissued.is_some() {
+        old_default: if default_changed || type_changed || default_restated {
             source_default
         } else {
             None
         },
-        new_default: if default_changed || type_changed || reissued.is_some() {
+        new_default: if default_changed || type_changed || default_restated {
             target_default
         } else {
             None

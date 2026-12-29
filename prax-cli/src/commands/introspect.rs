@@ -2015,15 +2015,60 @@ pub mod mysql {
             // nothing), and this needs to catch that just as much as a
             // cross-table collision.
             let mut used_enum_names: HashSet<String> = HashSet::new();
+            let json_columns = mariadb_json_columns(&engine, schema_ref).await?;
             for table in &mut db_schema.tables {
-                let table_enums =
-                    populate_table(&engine, table, schema_ref, options, &mut used_enum_names)
-                        .await?;
+                let table_enums = populate_table(
+                    &engine,
+                    table,
+                    schema_ref,
+                    options,
+                    &json_columns,
+                    &mut used_enum_names,
+                )
+                .await?;
                 db_schema.enums.extend(table_enums);
             }
 
             Ok(db_schema)
         }
+    }
+
+    /// The `JSON` columns of a MariaDB database, each with its table: MariaDB
+    /// makes them `longtext` with a `json_valid` check. Empty on MySQL,
+    /// which has the type.
+    async fn mariadb_json_columns(
+        engine: &MysqlRawEngine,
+        schema: Option<&str>,
+    ) -> CliResult<HashSet<(String, String)>> {
+        let version = MysqlIntrospector::rows(engine, "SELECT VERSION() AS version").await?;
+        let is_mariadb = version
+            .first()
+            .and_then(|row| json_str(row, "version"))
+            .is_some_and(|v| v.contains("MariaDB"));
+        if !is_mariadb {
+            return Ok(HashSet::new());
+        }
+        let schema = match schema {
+            Some(schema) => format!("'{}'", schema.replace('\\', "\\\\").replace('\'', "''")),
+            None => "DATABASE()".to_string(),
+        };
+        let rows = MysqlIntrospector::rows(
+            engine,
+            &format!(
+                "SELECT c.table_name AS table_name, c.column_name AS column_name \
+                 FROM information_schema.columns c \
+                 JOIN information_schema.check_constraints k \
+                   ON k.constraint_schema = c.table_schema AND k.table_name = c.table_name \
+                  AND k.check_clause = \
+                      CONCAT('json_valid(`', REPLACE(c.column_name, '`', '``'), '`)') \
+                 WHERE c.data_type = 'longtext' AND c.table_schema = {schema}"
+            ),
+        )
+        .await?;
+        Ok(rows
+            .iter()
+            .filter_map(|r| Some((json_str(r, "table_name")?, json_str(r, "column_name")?)))
+            .collect())
     }
 
     /// Reserve a synthesized enum name, disambiguating with a numeric suffix
@@ -2076,8 +2121,11 @@ pub mod mysql {
         table: &mut TableInfo,
         schema: Option<&str>,
         options: &IntrospectionOptions,
+        json_columns: &HashSet<(String, String)>,
         used_enum_names: &mut HashSet<String>,
     ) -> CliResult<Vec<EnumInfo>> {
+        use prax_query::introspection::{mysql_column_default, mysql_column_options};
+
         // Columns
         let col_rows = MysqlIntrospector::rows(
             engine,
@@ -2089,7 +2137,26 @@ pub mod mysql {
             let Some(name) = json_str(row, "column_name") else {
                 continue;
             };
-            let data_type = json_str(row, "data_type").unwrap_or_default();
+            // MariaDB's JSON is a `longtext` with a check.
+            let is_json = json_columns.contains(&(table.name.clone(), name.clone()));
+            let data_type = if is_json {
+                "json".to_string()
+            } else {
+                json_str(row, "data_type").unwrap_or_default()
+            };
+            let column_type = if is_json {
+                Some(prax_migrate::MARIADB_JSON.to_string())
+            } else {
+                json_str(row, "udt_name")
+            };
+            let collation = json_str(row, "column_collation");
+            let column_options = mysql_column_options(
+                &json_str(row, "extra_info").unwrap_or_default(),
+                collation.as_deref().filter(|c| {
+                    !is_json && json_str(row, "table_collation").as_deref() != Some(*c)
+                }),
+                json_str(row, "comment").as_deref(),
+            );
             let max_length = json_i32(row, "character_maximum_length");
             let precision = json_i32(row, "numeric_precision");
             let scale = json_i32(row, "numeric_scale");
@@ -2130,10 +2197,11 @@ pub mod mysql {
             table.columns.push(ColumnInfo {
                 name,
                 db_type: data_type,
-                column_type: json_str(row, "udt_name"),
+                column_type,
+                column_options,
                 normalized_type: normalized,
                 nullable: json_bool(row, "nullable"),
-                default: json_str(row, "column_default"),
+                default: json_str(row, "column_default").map(|d| mysql_column_default(&d)),
                 auto_increment: json_bool(row, "auto_increment"),
                 max_length,
                 precision,
@@ -3009,10 +3077,18 @@ pub mod mssql {
                     let column_type = prax_query::introspection::mssql_column_type(
                         &data_type, max_length, precision, scale,
                     );
+                    let collation = row_str(row, "column_collation");
+                    let column_options = (!row_bool(row, "is_computed")).then(|| match collation {
+                        Some(c) if row_str(row, "database_collation").as_ref() != Some(&c) => {
+                            format!("COLLATE {c}")
+                        }
+                        _ => String::new(),
+                    });
                     db_schema.tables[i].columns.push(ColumnInfo {
                         name,
                         db_type: data_type,
                         column_type: Some(column_type),
+                        column_options,
                         normalized_type: normalized,
                         nullable: row_bool(row, "nullable"),
                         default: row_str(row, "column_default"),

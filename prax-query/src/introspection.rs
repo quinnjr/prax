@@ -106,9 +106,15 @@ pub struct ColumnInfo {
     #[serde(default)]
     pub udt_name: Option<String>,
     /// The column's type in full as MySQL, MariaDB or SQL Server spells it
-    /// (`varchar(64)`, `decimal(10,2)`), when the introspector read one.
+    /// (`varchar(64)`, `decimal(10,2)`; `JSON` for MariaDB's), or as SQLite
+    /// declares it, when the introspector read one.
     #[serde(default)]
     pub column_type: Option<String>,
+    /// What else MySQL, MariaDB or SQL Server needs to be told to define the
+    /// column again as it is (`COLLATE ...`, `COMMENT '...'`; empty for
+    /// nothing). `None` when it cannot be, as for a generated column.
+    #[serde(default)]
+    pub column_options: Option<String>,
     /// Enum type name (if applicable).
     pub enum_name: Option<String>,
 }
@@ -592,7 +598,12 @@ pub mod queries {
                         numeric_precision, \
                         numeric_scale, \
                         column_comment as comment, \
-                        extra LIKE '%auto_increment%' as auto_increment \
+                        extra LIKE '%auto_increment%' as auto_increment, \
+                        extra as extra_info, \
+                        collation_name as column_collation, \
+                        (SELECT t.table_collation FROM information_schema.tables t \
+                         WHERE t.table_schema = columns.table_schema \
+                         AND t.table_name = columns.table_name) as table_collation \
                      FROM information_schema.columns \
                      WHERE table_name = '{}' {} \
                      ORDER BY ordinal_position",
@@ -618,7 +629,11 @@ pub mod queries {
                         c.precision as numeric_precision, \
                         c.scale as numeric_scale, \
                         CAST(ep.value AS NVARCHAR(MAX)) as comment, \
-                        c.is_identity as auto_increment \
+                        c.is_identity as auto_increment, \
+                        c.is_computed as is_computed, \
+                        c.collation_name as column_collation, \
+                        CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS NVARCHAR(128)) \
+                            as database_collation \
                      FROM sys.columns c \
                      JOIN sys.types t ON c.user_type_id = t.user_type_id \
                      JOIN sys.tables tb ON c.object_id = tb.object_id \
@@ -1113,6 +1128,88 @@ fn normalize_mssql_type(
         "uniqueidentifier" => NormalizedType::Uuid,
         t => NormalizedType::Unknown(t.to_string()),
     }
+}
+
+/// The [`column_options`](ColumnInfo::column_options) of a MySQL or MariaDB
+/// column, from its `information_schema.columns` row: its `extra`, its
+/// `collation` when it is not the table's, and its `comment`.
+#[must_use]
+pub fn mysql_column_options(
+    extra: &str,
+    collation: Option<&str>,
+    comment: Option<&str>,
+) -> Option<String> {
+    let extra = extra.to_lowercase();
+    // `DEFAULT_GENERATED` only says that the default is an expression.
+    if extra.contains("virtual") || extra.contains("stored") || extra.contains("persistent") {
+        return None;
+    }
+    let mut options = Vec::new();
+    if let Some(collation) = collation {
+        options.push(format!("COLLATE {collation}"));
+    }
+    if extra.contains("auto_increment") {
+        options.push("AUTO_INCREMENT".to_string());
+    }
+    if let Some((_, tail)) = extra.split_once("on update ") {
+        let function = tail.split_whitespace().next().unwrap_or_default();
+        options.push(format!("ON UPDATE {}", function.to_uppercase()));
+    }
+    if extra.split([' ', ',']).any(|word| word == "invisible") {
+        options.push("INVISIBLE".to_string());
+    }
+    if let Some(comment) = comment.filter(|c| !c.is_empty()) {
+        let text = comment.replace('\\', "\\\\").replace('\'', "''");
+        options.push(format!("COMMENT '{text}'"));
+    }
+    Some(options.join(" "))
+}
+
+/// A MySQL column default as SQL writes it: MySQL 8 reports a string given
+/// as an expression, the only default a text column has, with its character
+/// set and escaped quotes (`_utf8mb4\'x\'`), and MariaDB every string with
+/// its quotes escaped (`'it\'s'`).
+#[must_use]
+pub fn mysql_column_default(default: &str) -> String {
+    if let Some(text) = default
+        .strip_prefix('\'')
+        .and_then(|d| d.strip_suffix('\''))
+    {
+        return if text.contains('\\') {
+            format!("'{}'", unescape_mysql(text).replace('\'', "''"))
+        } else {
+            default.to_string()
+        };
+    }
+    let literal = default
+        .strip_prefix('_')
+        .and_then(|d| d.split_once("\\'"))
+        .filter(|(charset, _)| charset.chars().all(|c| c.is_ascii_alphanumeric()))
+        .and_then(|(_, tail)| tail.strip_suffix("\\'"));
+    match literal {
+        Some(text) => {
+            // Escaped once as a literal and once more in the report.
+            let once = unescape_mysql(text);
+            format!("'{}'", unescape_mysql(&once).replace('\'', "''"))
+        }
+        None => default.to_string(),
+    }
+}
+
+/// `text` without the backslash of each `\'` and `\\`.
+fn unescape_mysql(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('\\', Some(&next)) if next == '\'' || next == '\\' => {
+                out.push(next);
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// The type in full of a SQL Server column of type `type_name`, from the
@@ -2156,6 +2253,53 @@ mod tests {
             normalize_postgres_type("uuid", None, None, None),
             NormalizedType::Uuid
         );
+    }
+
+    /// A string default as each server reports it is the SQL that wrote it.
+    #[test]
+    fn mysql_defaults_are_read_as_sql() {
+        for (reported, sql) in [
+            ("x", "x"),
+            ("0", "0"),
+            ("CURRENT_TIMESTAMP", "CURRENT_TIMESTAMP"),
+            ("'x'", "'x'"),
+            (r"'it\'s'", "'it''s'"),
+            (r"_utf8mb4\'x\'", "'x'"),
+            (r"_utf8mb4\'it\\\'s\'", "'it''s'"),
+            ("uuid()", "uuid()"),
+        ] {
+            assert_eq!(mysql_column_default(reported), sql, "{reported}");
+        }
+    }
+
+    /// What a column's definition says besides its type, nullability and
+    /// default; nothing can be said again of a generated one.
+    #[test]
+    fn mysql_options_restate_a_column() {
+        for (extra, collation, comment, options) in [
+            ("", None, Some(""), Some("")),
+            ("DEFAULT_GENERATED", None, None, Some("")),
+            ("auto_increment", None, None, Some("AUTO_INCREMENT")),
+            (
+                "DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3)",
+                None,
+                None,
+                Some("ON UPDATE CURRENT_TIMESTAMP(3)"),
+            ),
+            (
+                "",
+                Some("utf8mb4_bin"),
+                Some("it's"),
+                Some("COLLATE utf8mb4_bin COMMENT 'it''s'"),
+            ),
+            ("STORED GENERATED", None, None, None),
+        ] {
+            assert_eq!(
+                mysql_column_options(extra, collation, comment).as_deref(),
+                options,
+                "{extra}"
+            );
+        }
     }
 
     /// `sys.columns` counts bytes, two a character for the `n` types, and

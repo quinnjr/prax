@@ -14,14 +14,31 @@ use crate::dialect::SqlBackend;
 /// schema declares it.
 const COLUMN_TYPE: &str = "prax.columnType";
 
-/// Record that `column` of `table` in `schema`, read from a MySQL, MariaDB
-/// or SQL Server database, is of type `sql_type` there (`varchar(64)`,
-/// `decimal(10,2)`), for [`SchemaDiffer`](crate::SchemaDiffer) to compare
-/// with the `@db.*` type a target schema gives it.
+/// The type of a MariaDB `JSON` column, a `longtext` checked to be JSON, as
+/// [`record_column_type`] takes it. MySQL reports its own `json` type in
+/// lower case; unlike that one, this is also the text a `String` declares.
+pub const MARIADB_JSON: &str = "JSON";
+
+/// Record that `column` of `table` in `schema`, read from a MySQL, MariaDB,
+/// SQL Server or SQLite database, is of type `sql_type` there
+/// (`varchar(64)`, `decimal(10,2)`), for
+/// [`SchemaDiffer`](crate::SchemaDiffer) to compare with the `@db.*` type a
+/// target schema gives it.
 ///
-/// A field without one is compared by its scalar type alone, so a plain
-/// `String` still accepts a column of any length.
-pub fn record_column_type(schema: &mut Schema, table: &str, column: &str, sql_type: &str) {
+/// `options` is what else (`COLLATE ...`, `COMMENT '...'`, or nothing) has
+/// to be said to state the column again as it is, which MySQL and SQL Server
+/// need to change its nullability; `None` when it cannot be.
+///
+/// A field without a recorded type is compared by its scalar type alone, and
+/// so is one the target gives no `@db.*` type: a plain `String` accepts a
+/// column of any length.
+pub fn record_column_type(
+    schema: &mut Schema,
+    table: &str,
+    column: &str,
+    sql_type: &str,
+    options: Option<&str>,
+) {
     let span = Span::new(0, 0);
     let field = schema
         .models
@@ -33,36 +50,78 @@ pub fn record_column_type(schema: &mut Schema, table: &str, column: &str, sql_ty
                 .find(|f| !f.is_relation() && crate::diff::field_column_name(f) == column)
         });
     if let Some(field) = field {
-        field.attributes.push(Attribute::new(
-            Ident::new(COLUMN_TYPE, span),
-            vec![AttributeArg::positional(
-                AttributeValue::String(sql_type.to_string()),
-                span,
-            )],
-            span,
-        ));
+        let args = std::iter::once(sql_type)
+            .chain(options)
+            .map(|text| AttributeArg::positional(AttributeValue::String(text.to_string()), span))
+            .collect();
+        field
+            .attributes
+            .push(Attribute::new(Ident::new(COLUMN_TYPE, span), args, span));
     }
 }
 
-/// The type [`record_column_type`] recorded for `field`.
-pub(crate) fn recorded(field: &Field) -> Option<&str> {
-    field.get_attribute(COLUMN_TYPE)?.first_arg()?.as_string()
+/// What [`record_column_type`] recorded of a column.
+#[derive(Clone, Copy)]
+pub(crate) struct Recorded<'a> {
+    /// The column's type.
+    pub(crate) sql_type: &'a str,
+    options: Option<&'a str>,
+}
+
+impl Recorded<'_> {
+    /// The type and options, to state the column again.
+    pub(crate) fn restated(&self) -> Option<String> {
+        let options = self.options?;
+        Some(format!("{} {options}", self.sql_type).trim().to_string())
+    }
+}
+
+/// What [`record_column_type`] recorded for `field`.
+pub(crate) fn recorded(field: &Field) -> Option<Recorded<'_>> {
+    let attribute = field.get_attribute(COLUMN_TYPE)?;
+    let text = |i: usize| attribute.args.get(i)?.value.as_string();
+    Some(Recorded {
+        sql_type: text(0)?,
+        options: text(1),
+    })
 }
 
 /// Whether a column `backend` reports as `read` is of the type it creates
 /// for `declared` (a type as the differ names it). `None` for a backend
 /// whose types are not recorded.
 pub(crate) fn is_type(backend: SqlBackend, declared: &str, read: &str) -> Option<bool> {
-    let canonical: fn(&str) -> String = match backend {
-        SqlBackend::MySql => mysql_canonical,
-        SqlBackend::Mssql => mssql_canonical,
+    let (created, canonical): (String, fn(&str) -> String) = match backend {
+        SqlBackend::MySql => (crate::sql::mysql_column_type(declared), mysql_canonical),
+        SqlBackend::Mssql => (
+            crate::sql::mssql_column_type(declared, false),
+            mssql_canonical,
+        ),
         SqlBackend::Postgres | SqlBackend::Sqlite | SqlBackend::DuckDb => return None,
     };
-    let created = match backend {
-        SqlBackend::MySql => crate::sql::mysql_column_type(declared),
-        _ => crate::sql::mssql_column_type(declared, false),
-    };
-    Some(canonical(&created) == canonical(read))
+    let created = canonical(&created);
+    // A `TEXT` is not made of a column that holds more, and MariaDB's JSON
+    // is a `longtext`.
+    if backend == SqlBackend::MySql
+        && ((created == MYSQL_TEXT
+            && (read == MARIADB_JSON || matches!(read, "mediumtext" | "longtext")))
+            || (created == "longtext" && read == MARIADB_JSON))
+    {
+        return Some(true);
+    }
+    Some(created == canonical(read))
+}
+
+/// MySQL's `TEXT` as `@db.Text` declares it: in lower case, as MySQL reports
+/// it, for `TEXT` is what the differ names a plain `String`, which MySQL
+/// gets as `VARCHAR(255)`.
+pub(crate) const MYSQL_TEXT: &str = "text";
+
+/// Whether MySQL takes a default for a column of type `sql_type` only as an
+/// expression in parentheses (since 8.0.13; before, not at all).
+pub(crate) fn mysql_default_is_expression(sql_type: &str) -> bool {
+    let (name, ..) = split(sql_type);
+    let name = name.split_whitespace().next().unwrap_or_default();
+    name.ends_with("text") || name.ends_with("blob") || name == "json"
 }
 
 /// `NAME(args) rest` in lower case, as `(name, args, rest)`.
@@ -151,7 +210,7 @@ mod tests {
     /// `read` there, to a schema declaring `target`.
     fn diff(backend: SqlBackend, source: &str, read: &str, target: &str) -> SchemaDiff {
         let mut source = schema(source);
-        record_column_type(&mut source, "T", "a", read);
+        record_column_type(&mut source, "T", "a", read, Some(""));
         SchemaDiffer::new(schema(target))
             .with_backend(backend)
             .with_source(source)
@@ -179,6 +238,15 @@ mod tests {
             (SqlBackend::MySql, "REAL", "double", true),
             (SqlBackend::MySql, "TIME", "time", true),
             (SqlBackend::MySql, "TIME(6)", "time", false),
+            (SqlBackend::MySql, "text", "text", true),
+            (SqlBackend::MySql, "text", "longtext", true),
+            (SqlBackend::MySql, "text", "tinytext", false),
+            (SqlBackend::MySql, "text", "varchar(255)", false),
+            (SqlBackend::MySql, "JSON", "json", true),
+            (SqlBackend::MySql, "JSON", MARIADB_JSON, true),
+            (SqlBackend::MySql, "JSON", "longtext", false),
+            (SqlBackend::MySql, "LONGTEXT", MARIADB_JSON, true),
+            (SqlBackend::MySql, "LONGTEXT", "json", false),
             (SqlBackend::Mssql, "VARCHAR(64)", "varchar(64)", true),
             (SqlBackend::Mssql, "VARCHAR(64)", "nvarchar(64)", false),
             (SqlBackend::Mssql, "NVARCHAR(MAX)", "nvarchar(max)", true),
@@ -216,7 +284,7 @@ mod tests {
     }
 
     /// Without a `@db.*` type any column its scalar can be read from is
-    /// accepted, and so is one with an unsized type.
+    /// accepted. `@db.Text` is a type of its own on MySQL alone.
     #[test]
     fn a_plain_scalar_accepts_any_length() {
         for (backend, read) in [
@@ -225,7 +293,9 @@ mod tests {
             (SqlBackend::Mssql, "nvarchar(255)"),
         ] {
             for target in ["a String", "a String @db.Text"] {
-                assert!(diff(backend, "a String", read, target).is_empty(), "{read}");
+                let same = diff(backend, "a String", read, target).is_empty();
+                let grown = target.contains("db.Text") && read == "varchar(64)";
+                assert_eq!(same, !grown, "{read} / {target}");
             }
         }
     }
@@ -252,5 +322,72 @@ mod tests {
                 .next(),
             Some("ALTER TABLE [T] ALTER COLUMN [a] varchar(64) NULL;")
         );
+    }
+
+    /// Without options to state it again, a column's nullability is not
+    /// changed, which the SQL says.
+    #[test]
+    fn a_column_that_cannot_be_restated_is_left_alone() {
+        let mut source = schema("a Int");
+        record_column_type(&mut source, "T", "a", "int", None);
+        let diff = SchemaDiffer::new(schema("a Int?"))
+            .with_backend(SqlBackend::MySql)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        let sql = crate::MySqlGenerator.generate(&diff).up;
+        assert!(sql.starts_with("-- Column `a`"), "{sql}");
+    }
+
+    /// `@db.Text` in a key or an index is refused, with what to use instead:
+    /// MySQL indexes a `TEXT` only by a prefix. A full-text index takes it.
+    #[test]
+    fn a_text_key_is_refused_on_mysql() {
+        let diff = |backend, text: &str| {
+            SchemaDiffer::new(prax_schema::parse_schema(text).unwrap())
+                .with_backend(backend)
+                .diff()
+        };
+        for model in [
+            "model T {\n  id String @id @db.Text\n}\n",
+            "model T {\n  id Int @id\n  a String @unique @db.Text\n}\n",
+            "model T {\n  id Int @id\n  a String @db.Text\n  @@index([id, a])\n}\n",
+            "model T {\n  id Int @id\n  a String @db.Text\n  @@unique([a])\n}\n",
+            "model T {\n  id Int @id\n  a String @db.Text\n  u U @relation(fields: [a], \
+             references: [k])\n}\nmodel U {\n  k String @id\n}\n",
+        ] {
+            let error = diff(SqlBackend::MySql, model).unwrap_err().to_string();
+            assert!(error.contains("@db.VarChar(255)"), "{error}");
+            assert!(diff(SqlBackend::Postgres, model).is_ok(), "{model}");
+        }
+        let full_text =
+            "model T {\n  id Int @id\n  a String @db.Text\n  @@index([a], type: FullText)\n}\n";
+        assert!(diff(SqlBackend::MySql, full_text).is_ok());
+    }
+
+    /// An enum is text on MySQL and SQL Server: a column becoming one gets
+    /// that type, and one that is one does not change.
+    #[test]
+    fn an_enum_is_text() {
+        let schema = |field: &str| {
+            let text = format!("enum E {{\n  A\n}}\nmodel T {{\n  id Int @id\n  {field}\n}}\n");
+            prax_schema::validate_schema(&text).unwrap()
+        };
+        let up = |backend, source: &str| {
+            let diff = SchemaDiffer::new(schema("a E"))
+                .with_backend(backend)
+                .with_source(schema(source))
+                .diff()
+                .unwrap();
+            crate::SqlDialect::for_backend(backend)
+                .generate_migration(&diff)
+                .up
+        };
+        for backend in [SqlBackend::MySql, SqlBackend::Mssql, SqlBackend::Sqlite] {
+            assert_eq!(up(backend, "a String"), "", "{backend:?}");
+        }
+        assert!(up(SqlBackend::MySql, "a Int").contains("`a` VARCHAR(255) NOT NULL"));
+        assert!(up(SqlBackend::Mssql, "a Int").contains("[a] NVARCHAR(MAX) NOT NULL"));
+        assert!(up(SqlBackend::Postgres, "a String").contains("\"E\""));
     }
 }
