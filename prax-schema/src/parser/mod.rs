@@ -187,7 +187,8 @@ fn leading_documentation(input: &str, start: usize) -> Option<Documentation> {
         let previous_start = before[..line_end].rfind('\n').map_or(0, |i| i + 1);
         let line = &before[previous_start..line_end];
         let trimmed = line.trim();
-        if let Some(text) = trimmed.strip_prefix("///") {
+        // Four slashes are a plain comment (a `/////` banner), as in Rust.
+        if let Some(text) = trimmed.strip_prefix("///").filter(|t| !t.starts_with('/')) {
             span_start = previous_start + (line.len() - line.trim_start().len());
             if texts.is_empty() {
                 span_end = previous_start + line.trim_end().len();
@@ -287,7 +288,7 @@ fn parse_enum(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Enum> {
                 let variant = parse_enum_variant(item)?;
                 e.add_variant(variant);
             }
-            Rule::model_attribute => {
+            Rule::enum_attribute => {
                 let attr = parse_attribute(item)?;
                 e.attributes.push(attr);
             }
@@ -299,7 +300,7 @@ fn parse_enum(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Enum> {
                         let variant = parse_enum_variant(inner_item)?;
                         e.add_variant(variant);
                     }
-                    Rule::model_attribute => {
+                    Rule::enum_attribute => {
                         let attr = parse_attribute(inner_item)?;
                         e.attributes.push(attr);
                     }
@@ -524,7 +525,7 @@ fn parse_member_attributes(
 fn parse_attribute(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Attribute> {
     let span = pair.as_span();
 
-    if pair.as_rule() == Rule::model_attribute {
+    if matches!(pair.as_rule(), Rule::model_attribute | Rule::enum_attribute) {
         // `"@@" ~ clause`; the attribute's span includes the sigil.
         let clause = pair.into_inner().next().unwrap();
         return parse_clause(clause, span, false);
@@ -2075,6 +2076,34 @@ model User {
         let v = schema.get_view("V").unwrap();
         assert_eq!(v.fields.len(), 2);
         assert_eq!(v.attributes.len(), 1);
+    }
+
+    #[test]
+    fn test_enum_attribute_does_not_take_the_next_variant() {
+        for src in [
+            "enum Role { Admin @@deprecated User }",
+            "enum Role {\n Admin\n @@deprecated User\n}",
+        ] {
+            let e = parse_schema(src).unwrap();
+            let e = e.get_enum("Role").unwrap();
+            assert_eq!(e.variants.len(), 2, "{src}");
+            assert_eq!(e.attributes.len(), 1);
+            assert!(e.attributes[0].args.is_empty());
+        }
+        let e = parse_schema("enum E {\n A\n @@map \"e\"\n @@x key: 1\n @@y(B)\n}").unwrap();
+        let e = e.get_enum("E").unwrap();
+        assert_eq!(e.variants.len(), 1);
+        assert_eq!(e.attributes.len(), 3);
+        assert!(e.attributes.iter().all(|a| a.args.len() == 1));
+    }
+
+    #[test]
+    fn test_slash_banner_is_not_documentation() {
+        let schema =
+            parse_schema("// Users\n//////////\nmodel User {\n ////\n id Int @id\n}\n").unwrap();
+        let user = schema.get_model("User").unwrap();
+        assert!(user.documentation.is_none());
+        assert!(user.get_field("id").unwrap().documentation.is_none());
     }
 
     #[test]

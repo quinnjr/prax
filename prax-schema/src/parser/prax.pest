@@ -271,7 +271,22 @@ enum_def = {
 
 enum_body_item = {
     enum_variant |
-    model_attribute
+    enum_attribute
+}
+
+// A `@@` attribute in an enum. A bare name after it is the next variant
+// (`Admin @@deprecated User`), never an argument, so bare arguments here
+// cannot start with one: `@@map "x"` and `@@x key: v`, but `@@x(Name)`.
+enum_attribute = {
+    "@@" ~ enum_clause
+}
+
+enum_clause = {
+    at_sigil? ~ attribute_name ~ (attribute_args | enum_line_args)? ~ named_block?
+}
+
+enum_line_args = _{
+    !(identifier ~ !":") ~ bare_line_args
 }
 
 // Enum variant: `Name`, `Name @map("value")` or `Name { map "value" }`

@@ -147,6 +147,9 @@ model Post {
   be followed by a block): `generated "x" stored` on one line is a syntax
   error, not two attributes. The same rule keeps `@@fulltext name String`
   on one line reading as an attribute and a field, as it did before.
+  In an enum, where the next member is a bare name, bare arguments after
+  `@@` cannot start with one (`@@x(Name)`), so `Admin @@deprecated User`
+  still declares two variants.
 - A block holding a single clause may be written on one line
   (`slug String { unique }`, `{ map("x") }`); the formatter never emits
   that. Bare arguments are refused on the closing brace's line, where
