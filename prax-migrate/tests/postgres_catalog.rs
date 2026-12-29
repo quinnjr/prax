@@ -471,11 +471,82 @@ async fn an_unchecked_not_null_is_a_difference() {
     shadow.drop().await.unwrap();
 }
 
-/// Tables made and dropped meanwhile do not fail the reading.
+/// The elements of arrays are not the arrays' text.
+#[tokio::test]
+async fn a_cast_of_arrays_is_a_difference() {
+    let Some(url) = e2e_url() else { return };
+    let (mut shadow, engine) = database(&url).await;
+    let mut catalogs = Vec::new();
+    for check in [
+        "x = ANY (ARRAY[a, b])",
+        "x::text = ANY (ARRAY[a::text, b::text])",
+    ] {
+        let table = format!(
+            "DROP TABLE IF EXISTS t; \
+             CREATE TABLE t (x varchar, a varchar[], b varchar[], CONSTRAINT c CHECK ({check}));"
+        );
+        engine.batch_execute(&table).await.unwrap();
+        catalogs.push(Catalog::of_database(&engine).await.unwrap());
+    }
+    let found = catalogs[0].differences(&catalogs[1]).join("\n");
+    assert!(found.contains("constraint public.t.c"), "{found}");
+    shadow.drop().await.unwrap();
+}
+
+/// A table another session keeps locked fails the reading, which says why.
+/// A transaction that holds a lock itself does not wait for long: the other
+/// session may be waiting for that lock, and is not to fail for it.
+#[tokio::test]
+async fn a_locked_table_fails_the_reading() {
+    let Some(url) = e2e_url() else { return };
+    let (mut shadow, reader) = database(&url).await;
+    let tables = "CREATE TABLE t (a int); CREATE VIEW v AS SELECT a FROM t; \
+                  CREATE TABLE l (a int);";
+    reader.batch_execute(tables).await.unwrap();
+    let changing = engine(&shadow.url()).await;
+    let reader = &reader;
+    changing
+        .transaction(|changing| async move {
+            let lock = "LOCK TABLE t IN ACCESS EXCLUSIVE MODE";
+            changing.batch_execute(lock).await?;
+
+            let error = Catalog::of_database(reader).await.unwrap_err();
+            assert_eq!(error.sqlstate(), Some("55P03"), "{error}");
+            assert!(error.to_string().contains("another session"), "{error}");
+
+            let (locked, is_locked) = tokio::sync::oneshot::channel();
+            let read = reader.transaction(|reader| async move {
+                let lock = "LOCK TABLE l IN ACCESS EXCLUSIVE MODE";
+                reader.batch_execute(lock).await?;
+                locked.send(()).unwrap();
+                let error = Catalog::of_database(&reader).await.unwrap_err();
+                assert_eq!(error.sqlstate(), Some("55P03"), "{error}");
+                Err::<(), _>(QueryError::internal("roll back"))
+            });
+            let write = async {
+                is_locked.await.unwrap();
+                changing.batch_execute("INSERT INTO l VALUES (1)").await
+            };
+            let (read, written) = tokio::join!(read, write);
+            assert!(read.is_err());
+            written
+        })
+        .await
+        .unwrap();
+    shadow.drop().await.unwrap();
+}
+
+/// Tables made and dropped meanwhile do not fail the reading, whatever the
+/// isolation of the server's transactions.
 #[tokio::test]
 async fn a_changing_database_can_be_read() {
     let Some(url) = e2e_url() else { return };
     let (mut shadow, reader) = database(&url).await;
+    let isolation = "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET \
+                     default_transaction_isolation = %L', current_database(), 'repeatable read'); \
+                     END $$";
+    reader.batch_execute(isolation).await.unwrap();
+    let repeatable = engine(&shadow.url()).await;
     let changing = engine(&shadow.url()).await;
     let changes = tokio::spawn(async move {
         for _ in 0..300 {
@@ -489,6 +560,7 @@ async fn a_changing_database_can_be_read() {
     let mut read = 0;
     while !changes.is_finished() {
         Catalog::of_database(&reader).await.unwrap();
+        Catalog::of_database(&repeatable).await.unwrap();
         read += 1;
     }
     changes.await.unwrap();
