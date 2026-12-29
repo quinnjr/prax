@@ -3167,6 +3167,37 @@ mod mssql {
         table.run("DROP TABLE ms_fail").await;
     }
 
+    /// A default that holds the name of a variable prax uses is kept as it
+    /// is, in a transaction too.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_default_with_a_variable_is_kept() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_dvar").await;
+        let field = "a String @default(\"it's @prax_drop_default, @prax_drop_pk\")";
+        table
+            .migrate(&[
+                "a String @default(\"x\") @db.VarChar(60)",
+                "b Int",
+                "@@index([b], map: \"ms_dvar_i\")",
+            ])
+            .await;
+        let sized = format!("{field} @db.VarChar(80)");
+        table
+            .migrate(&[&sized, "b BigInt", "@@index([b], map: \"ms_dvar_i\")"])
+            .await;
+        let default = "SELECT definition FROM sys.default_constraints \
+                       WHERE parent_object_id = OBJECT_ID('ms_dvar')";
+        assert_eq!(
+            table.value(default).await,
+            "('it''s @prax_drop_default, @prax_drop_pk')"
+        );
+        table.run("DROP TABLE ms_dvar").await;
+    }
+
     /// An index is replaced by one on a column the same migration adds, in
     /// one transaction, and back.
     #[tokio::test]

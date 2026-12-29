@@ -250,16 +250,45 @@ fn mssql_transaction<'a>(statements: impl Iterator<Item = &'a str>) -> String {
         "SET XACT_ABORT ON;".to_string(),
         "BEGIN TRANSACTION;".to_string(),
     ];
-    for (i, statement) in statements.filter(|s| !s.is_empty()).enumerate() {
-        // A variable is declared once in a batch.
-        batch.push(
-            statement
-                .replace("@prax_drop_default", &format!("@prax_drop_default_{i}"))
-                .replace("@prax_drop_pk", &format!("@prax_drop_pk_{i}")),
-        );
-    }
+    let statements = statements.filter(|s| !s.is_empty());
+    batch.extend(statements.enumerate().map(|(i, s)| number_variables(s, i)));
     batch.push("COMMIT TRANSACTION;".to_string());
     batch.join("\n")
+}
+
+/// `statement` with `n` after the names of prax's own variables, each of
+/// which can be declared once in a batch. Text in quotes or brackets is left
+/// as it is.
+fn number_variables(statement: &str, n: usize) -> String {
+    let mut out = String::with_capacity(statement.len());
+    let mut rest = statement;
+    while let Some(at) = rest.find(['\'', '[', '@']) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let close = match &from[..1] {
+            "'" => '\'',
+            "[" => ']',
+            _ => {
+                let end = from[1..]
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .map_or(from.len(), |end| end + 1);
+                let (name, after) = from.split_at(end);
+                out.push_str(name);
+                if name.starts_with("@prax_") {
+                    out.push_str(&format!("_{n}"));
+                }
+                rest = after;
+                continue;
+            }
+        };
+        // A doubled quote ends the text and begins another: the same.
+        let end = from[1..].find(close).map_or(from.len(), |end| end + 2);
+        let (text, after) = from.split_at(end);
+        out.push_str(text);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 /// A T-SQL statement renaming index `from` of `table`, and the UNIQUE
@@ -11180,6 +11209,23 @@ mod key_order_tests {
         assert_eq!((declared.len(), distinct.len()), (3, 3), "{}", sql.up);
         assert!(!sql.up.contains("\nGO\n"), "{}", sql.up);
         assert_eq!(sql.irreversible.len(), 2, "{:?}", sql.irreversible);
+    }
+
+    /// The names of prax's variables are numbered, not the same text in a
+    /// string or a name.
+    #[test]
+    fn only_variables_are_numbered() {
+        assert_eq!(
+            number_variables(
+                "DECLARE @prax_drop_default nvarchar(max) = (SELECT N'[@prax_drop_default]' + \
+                 [@prax_drop_pk]); IF @prax_drop_default IS NOT NULL EXEC sp_executesql \
+                 @prax_drop_default; SELECT 'it''s @prax_drop_pk', @other, '@prax_drop_pk",
+                2
+            ),
+            "DECLARE @prax_drop_default_2 nvarchar(max) = (SELECT N'[@prax_drop_default]' + \
+             [@prax_drop_pk]); IF @prax_drop_default_2 IS NOT NULL EXEC sp_executesql \
+             @prax_drop_default_2; SELECT 'it''s @prax_drop_pk', @other, '@prax_drop_pk"
+        );
     }
 
     /// An index that keeps its name but loses a column that is dropped goes
