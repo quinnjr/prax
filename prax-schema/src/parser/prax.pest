@@ -212,6 +212,7 @@ attribute_value = {
     field_ref_list |
     index_field_list |
     array_literal |
+    multiline_string |
     string_literal |
     number_literal |
     boolean_literal |

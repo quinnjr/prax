@@ -12189,6 +12189,8 @@ SELECT 1 // not a comment
 "#;
         assert_eq!(format(&[]), expected);
         assert_eq!(format(&["--check"]), expected);
+        fs::write(&path, "// only\n").unwrap();
+        assert_eq!(format(&["--check"]), "// only\n");
     }
 
     /// A serial column that is no key is one in a new database too.
@@ -12289,6 +12291,104 @@ SELECT 1 // not a comment
         assert_eq!(auto.matches("@auto").count(), 5, "{auto}");
         p.schema_file(auto);
         dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A default that does more than take the next value is no `@auto`.
+    #[tokio::test]
+    async fn a_default_with_a_sequence_in_it_stays() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE SEQUENCE inv; CREATE SEQUENCE s; CREATE SEQUENCE t_n_seq; CREATE SEQUENCE k;
+             CREATE TABLE t (id bigint PRIMARY KEY DEFAULT nextval('k') * 10,
+                 code text NOT NULL DEFAULT 'INV-' || nextval('inv'),
+                 m numeric NOT NULL DEFAULT nextval('s'), n int NOT NULL DEFAULT nextval('t_n_seq') + 1000);
+             ALTER SEQUENCE inv OWNED BY t.code; ALTER SEQUENCE s OWNED BY t.m;
+             ALTER SEQUENCE k OWNED BY t.id",
+        )
+        .await;
+        let pulled = pull(&p);
+        assert!(!pulled.contains("@auto"), "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        let defaults = async |p: &Project| {
+            let all = format!("{:?}", column_defaults(p).await);
+            all.replace(&format!("{}.", p.schema), "")
+        };
+        assert_eq!(defaults(&fresh).await, defaults(&p).await);
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// The database numbers an optional column too, so it is never NULL.
+    #[tokio::test]
+    async fn an_optional_auto_column_settles() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(
+            &p,
+            "model T {\n  id Int @id\n  n Int? @auto\n  @@map(\"t\")\n}\n",
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// Each schema the repository shows makes a database.
+    #[tokio::test]
+    async fn the_example_schemas_migrate() {
+        let Some(url) = e2e_url() else { return };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for name in [
+            "examples/schema.prax",
+            "examples/prax/schema.prax",
+            "prax/schema.prax",
+        ] {
+            let p = Project::with_search_path_and_public(&url);
+            let schema = fs::read_to_string(root.join(name)).unwrap();
+            let schema: Vec<&str> = schema
+                .lines()
+                .filter(|l| !l.contains("extensions ="))
+                .collect();
+            dev(&p, &schema.join("\n"));
+            dev_no_op(&p);
+            p.teardown().await;
+        }
+    }
+
+    /// What a type change held back would have rebuilt is left alone.
+    #[tokio::test]
+    async fn a_rebuild_for_a_change_held_back_is_held_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let model =
+            |fields: &str| format!("model T {{\n  id Int @id\n  {fields}\n  @@map(\"t\")\n}}\n");
+        let g = "g Int @generated(\"c * 2\") @stored";
+        dev(
+            &p,
+            &model(&format!(
+                "c Int\n  {g}\n  z Int @generated(\"c * 3\") @stored"
+            )),
+        );
+        p.schema_file(&model(&format!("c BigInt\n  {g}")));
+        let migrations = || {
+            fs::read_dir(p.dir.path().join("prax/migrations"))
+                .unwrap()
+                .count()
+        };
+        let before = migrations();
+        let output = p
+            .prax(&["migrate", "dev", "--name", "a", "--skip-seed"])
+            .output()
+            .unwrap();
+        let text =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("Change the type of column \"c\""), "{text}");
+        assert_eq!(migrations(), before, "{text}");
         p.teardown().await;
     }
 
@@ -12448,13 +12548,18 @@ SELECT 1 // not a comment
             &p,
             "COMMENT ON COLUMN t.g IS 'it''s doubled'; GRANT SELECT (g), UPDATE (g) ON t TO PUBLIC;
              CREATE POLICY \"both of them\" ON t AS RESTRICTIVE FOR UPDATE USING (g > 1) WITH CHECK (h > c);
-             CREATE POLICY other ON t FOR INSERT TO CURRENT_USER WITH CHECK (h > 0)",
+             CREATE POLICY other ON t FOR INSERT TO CURRENT_USER WITH CHECK (h > 0);
+             CREATE STATISTICS stats ON g, c FROM t;
+             CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+             CREATE TRIGGER late AFTER UPDATE ON t FOR EACH ROW WHEN (NEW.g > 1) EXECUTE FUNCTION f();
+             ALTER TABLE t DISABLE TRIGGER late",
         )
         .await;
         let state = async || {
             let query = "SELECT coalesce(col_description('t'::regclass, a.attnum), '') || \
                 coalesce(a.attacl::text, '') || (SELECT string_agg(p::text, ';' ORDER BY policyname) \
-                FROM pg_policies p WHERE tablename = 't' AND schemaname = current_schema()) \
+                FROM pg_policies p WHERE tablename = 't' AND schemaname = current_schema()) || (SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxrelid = 't'::regclass) \
+                || (SELECT pg_get_triggerdef(oid) || tgenabled::text FROM pg_trigger WHERE tgrelid = 't'::regclass) \
                 FROM pg_attribute a WHERE attrelid = 't'::regclass AND attname = 'g'";
             let client = p.client().await;
             let path = format!("SET search_path TO \"{}\", public", p.schema);

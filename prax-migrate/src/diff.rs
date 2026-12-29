@@ -473,6 +473,9 @@ pub struct FieldRecreate {
     pub old: FieldDiff,
     /// The column as the schema declares it.
     pub new: FieldDiff,
+    /// When it is generated as before: the columns it reads whose type
+    /// changes, without which it is left alone.
+    pub only_for: Vec<String>,
     /// The indexes on it (a UNIQUE constraint's too).
     pub indexes: Vec<IndexDiff>,
     /// The CHECK constraints on it.
@@ -2867,6 +2870,7 @@ impl SchemaDiffer {
             let declared: Vec<(&str, &str)> = view
                 .fields
                 .values()
+                .filter(|f| !f.is_relation())
                 .map(|f| (f.name(), field_column_name(f)))
                 .collect();
             for (field, column) in &declared {
@@ -6115,15 +6119,24 @@ fn diff_models(
                 continue;
             };
             let kept = canonical.generated_of(target.table_name(), name, &want.expression);
-            let is_same = have.is_some_and(|have| {
+            let is_unchanged = have.as_ref().is_some_and(|have| {
                 (have.expression == want.expression || kept == Some(have.expression.as_str()))
                     // A virtual one is stored, before PostgreSQL 18.
                     && (have.stored || !want.stored)
                     && !retyped.contains(name)
-                    && !mentions(&have.expression, &retyped)
             });
-            if is_same {
-                continue;
+            let reads = |column: &&str| {
+                let column = HashSet::from([*column]);
+                (have.as_ref()).is_some_and(|have| mentions(&have.expression, &column))
+            };
+            let mut only_for = Vec::new();
+            if is_unchanged {
+                let read = retyped.iter().copied().filter(reads);
+                only_for.extend(read.map(str::to_string));
+                only_for.sort();
+                if only_for.is_empty() {
+                    continue;
+                }
             }
             // Its own constraint is in `indexes`.
             let column = |field: &Field, model: &Model| FieldDiff {
@@ -6133,6 +6146,7 @@ fn diff_models(
             recreate_fields.push(FieldRecreate {
                 old: column(source_field, source),
                 new: column(target_field, target),
+                only_for,
                 indexes: Vec::new(),
                 checks: Vec::new(),
             });
@@ -7165,7 +7179,13 @@ fn diff_fields(
     let resized = matches!(recorded, Some((_, false))) && target_type.contains('(');
     let type_changed =
         resized || canonical_sql_type(&source_type) != canonical_sql_type(&target_type);
-    let nullable_changed = source_nullable != target_nullable;
+    // A serial column is never NULL, optional or not.
+    let is_serial = is_auto_increment(target)
+        && target_nullable
+        && !source_nullable
+        && names_are_truncated(target_schema)
+        && backend.is_none_or(|b| b == SqlBackend::Postgres);
+    let nullable_changed = source_nullable != target_nullable && !is_serial;
     let default_changed = source_default.as_deref().map(canonical_default)
         != target_compared.as_deref().map(canonical_default);
 

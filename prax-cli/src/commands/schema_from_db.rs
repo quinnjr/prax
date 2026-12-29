@@ -1390,15 +1390,29 @@ fn field_of_column<'a>(
     })
 }
 
-/// Make `@auto` each column that is what `serial` makes, and no other that
-/// a sequence fills: a new database would have a different sequence.
+/// Make `@auto` each column that is what `serial` makes, and no other whose
+/// default uses a sequence: a new database would have a different one.
 fn mark_serial_columns(schema: &mut prax_schema::ast::Schema, db: &DatabaseSchema) {
     use prax_schema::ast::{Attribute, Ident, SequenceType, Span};
 
+    // The default is the next value, of a column that `serial` can make.
+    let takes_next = |c: &ColumnInfo| {
+        let default = c.default.as_deref().unwrap_or_default().trim();
+        let name = default.strip_prefix("nextval('");
+        let name = name.and_then(|d| d.strip_suffix("'::regclass)"));
+        let udt = c.udt_name.as_deref().unwrap_or_default();
+        name.is_some_and(|n| !n.contains('\'')) && ["int2", "int4", "int8"].contains(&udt)
+    };
+    let computed: HashSet<(String, String)> = (db.tables.iter())
+        .flat_map(|t| t.columns.iter().map(move |c| (t, c)))
+        .filter(|(_, c)| c.default.as_deref().is_some_and(|d| d.contains("nextval(")))
+        .filter(|(_, c)| !takes_next(c))
+        .map(|(t, c)| (t.name.clone(), c.name.clone()))
+        .collect();
     let is_serial = |info: &prax_query::introspection::SequenceInfo| {
         // Its owner, or by its name the one `serial` made it for.
         let of_column = matches!(info.used_by.as_slice(), [column] if {
-            let is_own = match &info.owned_by {
+            let is_own = !computed.contains(column) && match &info.owned_by {
                 Some(owner) => owner == column,
                 None => info.name == format!("{}_{}_seq", column.0, column.1),
             };
@@ -1425,7 +1439,7 @@ fn mark_serial_columns(schema: &mut prax_schema::ast::Schema, db: &DatabaseSchem
             let map = field.get_attribute("map").and_then(|a| a.first_arg());
             let column = map.and_then(|v| v.as_string()).unwrap_or(field.name());
             let key = (table.clone(), column.to_string());
-            if other.contains(&key) {
+            if other.contains(&key) || computed.contains(&key) {
                 field.attributes.retain(|a| !a.is("auto"));
             } else if serial.contains(&key) && !field.has_attribute("auto") {
                 let auto = Attribute::simple(Ident::new("auto", span), span);

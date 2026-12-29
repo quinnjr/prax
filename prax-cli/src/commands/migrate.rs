@@ -3012,6 +3012,12 @@ fn strip_destructive(
             ));
             false
         });
+        // Nor is there a reason to rebuild what only that change would.
+        let retyped = alter.alter_fields.iter().filter(|f| f.new_type.is_some());
+        let retyped: Vec<String> = retyped.map(|f| f.column_name.clone()).collect();
+        alter
+            .recreate_fields
+            .retain(|f| f.only_for.is_empty() || f.only_for.iter().any(|c| retyped.contains(c)));
     }
     // An alter that now carries no changes would still be harmless (the
     // generator emits nothing for it), but drop the empties for a clean diff.

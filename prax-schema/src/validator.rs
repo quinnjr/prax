@@ -694,6 +694,11 @@ impl Validator {
             self.validate_field(field, v.name(), schema);
         }
 
+        if let Some(problem) = v.statement_problem(schema) {
+            self.errors
+                .push(SchemaError::invalid_model(v.name(), problem));
+        }
+
         // A materialized view's indexes, on its fields.
         for attr in v
             .attributes
@@ -1361,6 +1366,48 @@ pub fn validate_schema(input: &str) -> SchemaResult<Schema> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view's SQL that is a statement creates that view, and nothing else.
+    #[test]
+    fn a_view_statement_is_of_the_view() {
+        let error = |sql: &str, attributes: &str| {
+            let schema = format!(
+                "view V {{\n  id Int @unique\n  @@map(\"v\")\n  {attributes}\n  @@sql(\"\"\"{sql}\"\"\")\n}}\n"
+            );
+            validate_schema(&schema).err().map(|e| format!("{e:?}"))
+        };
+        assert_eq!(error("CREATE VIEW V AS SELECT 1 AS id", ""), None);
+        assert_eq!(error("CREATE VIEW app.\"v\" AS SELECT 1 AS id", ""), None);
+        assert_eq!(
+            error(
+                "CREATE MATERIALIZED VIEW v AS SELECT 1 AS id",
+                "@@materialized"
+            ),
+            None
+        );
+        for (sql, attributes, says) in [
+            (
+                "CREATE MATERIALIZED VIEW v AS SELECT 1 AS id",
+                "",
+                "@@materialized",
+            ),
+            (
+                "CREATE VIEW v AS SELECT 1 AS id",
+                "@@materialized",
+                "@@materialized",
+            ),
+            ("CREATE VIEW other AS SELECT 1 AS id", "", "other"),
+            ("CREATE VIEW v (id) AS SELECT 1", "", "only its query"),
+            (
+                "-- a\nCREATE TEMP VIEW v AS SELECT 1 AS id",
+                "",
+                "only its query",
+            ),
+        ] {
+            let found = error(sql, attributes).unwrap_or_default();
+            assert!(found.contains(says), "{sql}: {found}");
+        }
+    }
 
     #[test]
     fn test_validate_simple_model() {

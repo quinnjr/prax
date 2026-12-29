@@ -374,7 +374,7 @@ pub fn with_comments_of(source: &str, formatted: &str) -> SchemaResult<String> {
     };
     let lines = formatted.strip_suffix('\n').unwrap_or(formatted);
     // Not `lines()`: a string can hold other line endings.
-    for (n, line) in lines.split('\n').enumerate() {
+    for (n, line) in lines.split('\n').enumerate().filter(|_| !lines.is_empty()) {
         if let Some((item, place)) = above.get(&n) {
             let mut indent = line[..line.len() - line.trim_start().len()].to_string();
             if item.kind == Kind::Close {

@@ -382,7 +382,7 @@ impl View {
     /// Resolve the SQL defining this view: the inline `@@sql` attribute if
     /// present, otherwise a top-level `@@sql` definition (`schema.raw_sql`)
     /// whose name matches the view's database name (`@@map`) or model name.
-    pub fn resolved_sql<'a>(&'a self, schema: &'a Schema) -> Option<&'a str> {
+    fn written_sql<'a>(&'a self, schema: &'a Schema) -> Option<&'a str> {
         let raw = || {
             schema
                 .raw_sql
@@ -390,7 +390,40 @@ impl View {
                 .find(|r| r.name.as_str() == self.view_name() || r.name.as_str() == self.name())
                 .map(|r| r.sql.as_str())
         };
-        self.sql_query().or_else(raw).map(view_query)
+        self.sql_query().or_else(raw)
+    }
+
+    /// The query of this view: its SQL, or what comes after `AS` in one that
+    /// is the whole statement (`CREATE VIEW name AS SELECT ...`).
+    pub fn resolved_sql<'a>(&'a self, schema: &'a Schema) -> Option<&'a str> {
+        let sql = self.written_sql(schema)?;
+        let statement = ViewStatement::read(sql).and_then(Result::ok);
+        Some(statement.map_or(sql, |s| s.query))
+    }
+
+    /// Why its SQL, a whole statement, does not create this view.
+    pub(crate) fn statement_problem(&self, schema: &Schema) -> Option<String> {
+        let Ok(statement) = ViewStatement::read(self.written_sql(schema)?)? else {
+            return Some(
+                "its @@sql is a statement that says more than CREATE VIEW name AS: write only its \
+                 query"
+                    .to_string(),
+            );
+        };
+        let name = self.view_name();
+        if !statement.name.eq_ignore_ascii_case(name) {
+            return Some(format!(
+                "its @@sql creates view \"{}\", but its name is \"{name}\"",
+                statement.name
+            ));
+        }
+        (statement.is_materialized != self.is_materialized()).then(|| {
+            let (does, needs) = match statement.is_materialized {
+                true => ("creates a materialized view", "is not"),
+                false => ("does not create a materialized view", "is"),
+            };
+            format!("its @@sql {does}, but it {needs} @@materialized")
+        })
     }
 
     /// Create a new view.
@@ -455,41 +488,69 @@ impl View {
     }
 }
 
-/// The query of `sql`, which can be the whole statement that creates a view
-/// (`CREATE OR REPLACE VIEW name AS SELECT ...`). One that says more than
-/// that, its columns for one, is left as it is.
-fn view_query(sql: &str) -> &str {
-    /// `sql` after `words`, each a whole word.
-    fn after<'a>(sql: &'a str, words: &[&str]) -> Option<&'a str> {
-        words.iter().try_fold(sql, |sql, word| {
-            let sql = sql.trim_start();
-            let is_word = sql.get(..word.len())?.eq_ignore_ascii_case(word);
-            let rest = sql.get(word.len()..)?;
-            (is_word && rest.starts_with(char::is_whitespace)).then_some(rest)
-        })
-    }
-    let query = || {
-        let mut rest = after(sql, &["CREATE"])?;
-        for optional in [&["OR", "REPLACE"][..], &["OR", "ALTER"], &["MATERIALIZED"]] {
-            rest = after(rest, optional).unwrap_or(rest);
+/// A statement that creates a view, `CREATE VIEW name AS query`.
+struct ViewStatement<'a> {
+    is_materialized: bool,
+    /// Without its schema and quotes.
+    name: String,
+    query: &'a str,
+}
+
+impl<'a> ViewStatement<'a> {
+    /// Read `sql`; `None` when it is no `CREATE`, but a query, and an error
+    /// when it is another one.
+    fn read(sql: &'a str) -> Option<Result<Self, ()>> {
+        /// `sql` after `words`, each a whole word.
+        fn after<'a>(sql: &'a str, words: &[&str]) -> Option<&'a str> {
+            words.iter().try_fold(sql, |sql, word| {
+                let sql = sql.trim_start();
+                let is_word = sql.get(..word.len())?.eq_ignore_ascii_case(word);
+                let rest = sql.get(word.len()..)?;
+                let ends = |c: char| c.is_whitespace() || c == '(';
+                (is_word && rest.starts_with(ends)).then_some(rest)
+            })
         }
-        rest = after(rest, &["VIEW"])?;
-        rest = after(rest, &["IF", "NOT", "EXISTS"]).unwrap_or(rest);
-        rest = rest.trim_start();
-        let mut closing = None;
-        let end = rest.find(|c: char| {
-            match closing {
-                Some(quote) if c == quote => closing = None,
-                Some(_) => {}
-                None if matches!(c, '"' | '`') => closing = Some(c),
-                None if c == '[' => closing = Some(']'),
-                None => return c.is_whitespace() || c == '(',
+        let mut start = sql.trim_start();
+        loop {
+            let end = match start {
+                s if s.starts_with("--") => s.find('\n'),
+                s if s.starts_with("/*") => s.find("*/").map(|end| end + 2),
+                _ => break,
+            };
+            start = start[end?..].trim_start();
+        }
+        let create = after(start, &["CREATE"])?;
+        let read = || {
+            let mut rest = create;
+            for replace in [["OR", "REPLACE"], ["OR", "ALTER"]] {
+                rest = after(rest, &replace).unwrap_or(rest);
             }
-            false
-        })?;
-        after(&rest[end..], &["AS"]).map(str::trim_start)
-    };
-    query().unwrap_or(sql)
+            let materialized = after(rest, &["MATERIALIZED"]);
+            rest = after(materialized.unwrap_or(rest), &["VIEW"])?;
+            rest = after(rest, &["IF", "NOT", "EXISTS"]).unwrap_or(rest);
+            rest = rest.trim_start();
+            let mut closing = None;
+            let mut name = String::new();
+            let end = rest.find(|c: char| {
+                match closing {
+                    Some(quote) if c == quote => closing = None,
+                    Some(_) => name.push(c),
+                    None if matches!(c, '"' | '`') => closing = Some(c),
+                    None if c == '[' => closing = Some(']'),
+                    None if c == '.' => name.clear(),
+                    None if c.is_whitespace() || c == '(' => return true,
+                    None => name.push(c),
+                }
+                false
+            })?;
+            Some(Self {
+                is_materialized: materialized.is_some(),
+                name,
+                query: after(&rest[end..], &["AS"])?.trim_start(),
+            })
+        };
+        Some(read().ok_or(()))
+    }
 }
 
 #[cfg(test)]
@@ -557,20 +618,16 @@ mod tests {
                 "CREATE MATERIALIZED VIEW IF NOT EXISTS a.v AS SELECT 1",
                 "SELECT 1",
             ),
-            (
-                "CREATE VIEW v (a) AS SELECT 1",
-                "CREATE VIEW v (a) AS SELECT 1",
-            ),
-            (
-                "CREATE VIEW v WITH (x) AS SELECT 1",
-                "CREATE VIEW v WITH (x) AS SELECT 1",
-            ),
+            ("-- mine\n/* it */ CREATE VIEW v AS SELECT 1", "SELECT 1"),
+            ("CREATE VIEW v AS(SELECT 1)", "(SELECT 1)"),
+            ("-- mine\nSELECT 1", "-- mine\nSELECT 1"),
             (
                 "WITH a AS (SELECT 1) SELECT * FROM a",
                 "WITH a AS (SELECT 1) SELECT * FROM a",
             ),
         ] {
-            assert_eq!(super::view_query(sql), query, "{sql}");
+            let statement = super::ViewStatement::read(sql).and_then(Result::ok);
+            assert_eq!(statement.map_or(sql, |s| s.query), query, "{sql}");
         }
     }
 

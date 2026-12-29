@@ -378,7 +378,6 @@ fn generate_client_module(
     Ok(code)
 }
 
-/// Generate a model module
 /// Write what a schema says about an item as its documentation.
 fn write_documentation(
     code: &mut String,
@@ -392,6 +391,7 @@ fn write_documentation(
     }
 }
 
+/// Generate a model module
 fn generate_model_module(
     model: &prax_schema::ast::Model,
     features: &[String],

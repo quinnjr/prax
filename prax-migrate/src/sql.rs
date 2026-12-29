@@ -2486,18 +2486,31 @@ END
         stmts
     }
 
-    /// Take what is lost with column `column` of `table` (its comment and
-    /// privileges) and drop the policies that read it, which PostgreSQL does
-    /// not do; and put it all back once the column is there again. The
+    /// Take what is lost with column `column` of `table` (its comment,
+    /// privileges and extended statistics) and drop the policies and
+    /// triggers that read it, which PostgreSQL does not do; and put it all back once the column is there again. The
     /// statements wait in setting `prax.column_{slot}` of the session.
     fn keep_what_is_on_column(table: &str, column: &str, slot: usize) -> (String, String) {
         let literal = |text: &str| format!("'{}'", text.replace('\'', "''"));
         let (rel, column) = (literal(&quoted(table)), literal(column));
-        let policies = "FROM pg_policy p WHERE EXISTS (SELECT 1 FROM pg_depend d \
-             WHERE d.classid = 'pg_policy'::regclass AND d.objid = p.oid \
-             AND d.refclassid = 'pg_class'::regclass AND d.refobjid = rel AND d.refobjsubid = col)";
+        let on_column = |catalog: &str, id: &str| {
+            format!(
+                "EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = '{catalog}'::regclass \
+                 AND d.objid = {id} AND d.refclassid = 'pg_class'::regclass \
+                 AND d.refobjid = rel AND d.refobjsubid = col)"
+            )
+        };
+        let policies = format!("FROM pg_policy p WHERE {}", on_column("pg_policy", "p.oid"));
+        let triggers = format!(
+            "FROM pg_trigger t WHERE NOT t.tgisinternal AND t.tgparentid = 0 AND {}",
+            on_column("pg_trigger", "t.oid")
+        );
+        let statistics = format!(
+            "FROM pg_statistic_ext e WHERE {}",
+            on_column("pg_statistic_ext", "e.oid")
+        );
         let take = format!(
-            "DO $prax_column$ DECLARE rel regclass := {rel}::regclass; col int; policy record; \
+            "DO $prax_column$ DECLARE rel regclass := {rel}::regclass; col int; item record; \
              BEGIN SELECT a.attnum INTO col FROM pg_attribute a \
              WHERE a.attrelid = rel AND a.attname = {column}; \
              PERFORM set_config('prax.column_{slot}', coalesce((SELECT string_agg(s, E'\\n') FROM (\
@@ -2518,10 +2531,16 @@ END
              ' WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')') \
              || CASE WHEN obj_description(p.oid, 'pg_policy') IS NULL THEN '' ELSE \
              format(E'\\nCOMMENT ON POLICY %I ON %s IS %L;', p.polname, p.polrelid::regclass, \
-             obj_description(p.oid, 'pg_policy')) END {policies}\
+             obj_description(p.oid, 'pg_policy')) END {policies} \
+             UNION ALL SELECT pg_get_statisticsobjdef(e.oid) || ';' {statistics} \
+             UNION ALL SELECT pg_get_triggerdef(t.oid) || ';' || CASE t.tgenabled WHEN 'O' THEN '' \
+             ELSE format(E'\\nALTER TABLE %s %s TRIGGER %I;', t.tgrelid::regclass, \
+             CASE t.tgenabled WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' \
+             ELSE 'ENABLE ALWAYS' END, t.tgname) END {triggers}\
              ) kept(s)), ''), false); \
-             FOR policy IN SELECT p.polname, p.polrelid::regclass AS on_table {policies} LOOP \
-             EXECUTE format('DROP POLICY %I ON %s', policy.polname, policy.on_table); END LOOP; \
+             FOR item IN SELECT format('POLICY %I ON %s', p.polname, p.polrelid::regclass) AS name \
+             {policies} UNION ALL SELECT format('TRIGGER %I ON %s', t.tgname, t.tgrelid::regclass) \
+             {triggers} LOOP EXECUTE 'DROP ' || item.name; END LOOP; \
              END $prax_column$;"
         );
         let put_back = format!(

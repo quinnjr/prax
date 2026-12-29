@@ -173,9 +173,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **migrate**: the `@@sql` of a view can be its whole `CREATE VIEW name AS`
-  statement, as in `examples/schema.prax`. It was written after another one,
-  which no database takes.
+- **schema**: the `@@sql` of a view can be its whole `CREATE VIEW name AS`
+  statement. It was written after another one, which no database takes. One
+  that says more, or creates another view, is an error.
+- **schema**: `@@sql("""...""")` is read inside a view, as documented.
+- **migrate**: an optional `@auto` column settles. Its `NOT NULL`, which
+  `SERIAL` brings, was dropped by the next migration.
 - **schema**: a view can have a relation to a model on one of its fields.
   `prax validate` said that the field did not exist.
 - **cli**: `prax format` keeps comments, each with the item it is above, or

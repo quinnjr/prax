@@ -579,6 +579,11 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
             // Remove quotes and interpret `\"`/`\\` escapes.
             Ok(AttributeValue::String(unquote_string_literal(s)))
         }
+        Rule::multiline_string => {
+            let text = pair.as_str().trim_start_matches("\"\"\"");
+            let text = text.trim_end_matches("\"\"\"").trim();
+            Ok(AttributeValue::String(text.to_string()))
+        }
         Rule::number_literal => {
             let s = pair.as_str();
             if s.contains('.') {
