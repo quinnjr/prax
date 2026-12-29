@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **migrate/query**: `prax_migrate::record_server_version` and the new public
+  fields `DatabaseSchema::server_version` and
+  `SchemaDiff::explicit_timestamps`.
 - **migrate/query**: `prax_migrate::record_column_dependent`, the new public
   field `ColumnInfo::dependents` with its type `ColumnDependent`, and
   `prax_query::introspection::queries::dependents_query`: what SQL Server
@@ -66,6 +69,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **migrate**: on MySQL before 8.0.13, a default it cannot take, that is
+  `@default(uuid())` or any on a text or JSON column, is an error that says
+  what to declare instead; the migration failed with a syntax error (1064). A
+  `@db.Text` with a default, a `VARCHAR(255)` until 0.18.1, is one: before
+  upgrading, declare such a field `@db.VarChar(n)` or remove the default.
 - **migrate**: **breaking** on SQL Server: `@db.DateTime2(n)` creates a
   `DATETIME2(n)`; the precision was ignored, for 7. The next migration changes
   existing columns, rounding their values to `n` digits.
@@ -135,6 +143,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: on MariaDB, a change of a column's nullability, type or
+  default keeps its `CHECK`; the `MODIFY COLUMN` deleted it without a word.
+- **migrate/cli**: on MariaDB, removing `@default(now())` from a required
+  `TIMESTAMP` removes it (`SET STATEMENT explicit_defaults_for_timestamp = 1
+  FOR ALTER TABLE ...`); it was reported as no change. This needs MariaDB
+  10.3.36, 10.4.26, 10.5.17, 10.6.9 or later. Where the setting is off, as it
+  is by default before 10.10, a later `MODIFY COLUMN` of another column of the
+  table makes the server give the default back; prax does not report that.
 - **migrate/cli**: on SQL Server, a column under an index or unique can be
   given another type, a shorter length or precision, or be made `NOT NULL`:
   the index is dropped before and created again after, which takes time and
@@ -151,8 +167,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   collation, comment, `ON UPDATE`, `AUTO_INCREMENT` and `INVISIBLE`, as far as
   the new type can have them; the migration dropped them. On SQL Server it
   keeps its collation, and one with a default can be given another type.
-- **migrate**: on MariaDB 10.6, removing a `@default(now())` works: the server
-  ignores `DROP DEFAULT` for one, so the column is defined again without it.
+- **migrate**: on MariaDB 10.6, removing a `@default(now())` from a `DateTime`
+  works: the server ignores `DROP DEFAULT` for one, so the column is defined
+  again without it.
 - **migrate/cli**: on MySQL 5.7 and MariaDB before 10.8, which take a `DESC`
   index column but index it ascending, such an index no longer differs from
   the schema on every diff.

@@ -6,7 +6,9 @@
 //! `@db.*` type can be compared with the column it created.
 
 use prax_schema::Schema;
-use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Field, Ident, IndexField, Span};
+use prax_schema::ast::{
+    Attribute, AttributeArg, AttributeValue, Field, Ident, IndexField, RawSql, Span,
+};
 
 use crate::dialect::SqlBackend;
 
@@ -25,9 +27,10 @@ pub const MARIADB_JSON: &str = "JSON";
 /// [`SchemaDiffer`](crate::SchemaDiffer) to compare with the `@db.*` type a
 /// target schema gives it.
 ///
-/// `options` is what else (`COLLATE ...`, `COMMENT '...'`, or nothing) has
-/// to be said to state the column again as it is, which MySQL and SQL Server
-/// need to change its nullability; `None` when it cannot be.
+/// `options` is what else (`COLLATE ...`, `COMMENT '...'`, last MariaDB's
+/// `CHECK (...)`, or nothing) has to be said to state the column again as it
+/// is, which MySQL and SQL Server need to change its nullability; `None`
+/// when it cannot be.
 ///
 /// A field without a recorded type is compared by its scalar type alone, and
 /// so is one the target gives no `@db.*` type: a plain `String` accepts a
@@ -172,6 +175,74 @@ impl MssqlChange {
             }
     }
 }
+
+/// The name [`record_server_version`] keeps the version under.
+const SERVER_VERSION: &str = "prax.serverVersion";
+
+/// Record the version (`SELECT VERSION()`) of the MySQL or MariaDB server
+/// `schema` was read from.
+pub fn record_server_version(schema: &mut Schema, version: &str) {
+    schema.add_raw_sql(RawSql::new(SERVER_VERSION, version));
+}
+
+/// The release of a MySQL or MariaDB server.
+pub(crate) struct MySqlServer<'a> {
+    pub(crate) version: &'a str,
+    is_mariadb: bool,
+    release: (u32, u32, u32),
+}
+
+impl<'a> MySqlServer<'a> {
+    /// The server [`record_server_version`] recorded for `schema`.
+    pub(crate) fn of(schema: &'a Schema) -> Option<Self> {
+        let recorded = schema.raw_sql.iter().find(|r| r.name == SERVER_VERSION)?;
+        let version = recorded.sql.as_str();
+        let is_mariadb = version.contains("MariaDB");
+        // An old replication prefix: `5.5.5-10.6.12-MariaDB`.
+        let release = match version.strip_prefix("5.5.5-") {
+            Some(rest) if is_mariadb => rest,
+            _ => version,
+        };
+        let mut parts = release
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|part| part.parse().unwrap_or(0));
+        let mut part = || parts.next().unwrap_or(0);
+        Some(Self {
+            version,
+            is_mariadb,
+            release: (part(), part(), part()),
+        })
+    }
+
+    /// Whether a default may be an expression, the only kind a text, blob or
+    /// JSON column can have.
+    pub(crate) fn has_expression_defaults(&self) -> bool {
+        let since = if self.is_mariadb {
+            (10, 2, 1)
+        } else {
+            (8, 0, 13)
+        };
+        self.release >= since
+    }
+
+    /// Whether one statement can be run with
+    /// `explicit_defaults_for_timestamp`, by `SET STATEMENT`: on MariaDB,
+    /// since the variable can be set.
+    pub(crate) fn sets_explicit_timestamps(&self) -> bool {
+        let (major, minor, patch) = self.release;
+        let since = match (major, minor) {
+            (10, 3) => 36,
+            (10, 4) => 26,
+            (10, 5) => 17,
+            (10, 6) => 9,
+            (10, 7) => 5,
+            (10, 8) => 4,
+            _ => 0,
+        };
+        self.is_mariadb && (major, minor) >= (10, 3) && patch >= since
+    }
+}
+
 /// The attribute of an introspected model whose server ignores `DESC`.
 const UNORDERED_INDEXES: &str = "prax.unorderedIndexes";
 
@@ -232,9 +303,27 @@ fn field_mut<'a>(schema: &'a mut Schema, table: &str, column: &str) -> Option<&'
         .find(|f| !f.is_relation() && crate::diff::field_column_name(f) == column)
 }
 
+/// `definition`, a type and options, without the `CHECK (...)` that ends it,
+/// and that `CHECK`: MariaDB wants it after everything else.
+pub(crate) fn split_check(definition: &str) -> (&str, Option<&str>) {
+    let mut in_quotes = false;
+    for (at, c) in definition.char_indices() {
+        if c == '\'' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes
+            && definition[at..].starts_with("CHECK (")
+            && (at == 0 || definition[..at].ends_with(' '))
+        {
+            return (definition[..at].trim_end(), Some(&definition[at..]));
+        }
+    }
+    (definition, None)
+}
+
 /// The options of [`record_column_type`] one by one: `COMMENT`, whose text
-/// may hold any of the others, comes last.
+/// may hold any of the others, comes last but for `CHECK`.
 fn split_options(options: &str) -> Vec<&str> {
+    let (options, check) = split_check(options);
     let (options, comment) = match options.find("COMMENT '") {
         Some(at) => options.split_at(at),
         None => (options, ""),
@@ -257,6 +346,7 @@ fn split_options(options: &str) -> Vec<&str> {
     if !comment.is_empty() {
         split.push(comment);
     }
+    split.extend(check);
     split
 }
 
@@ -588,6 +678,126 @@ mod tests {
             );
         }
         assert_eq!(is_type(SqlBackend::Postgres, "TEXT", "text"), None);
+    }
+
+    /// A `CHECK` is split off whole, and only where it is one.
+    #[test]
+    fn a_check_is_split_from_a_definition() {
+        for (definition, rest, check) in [
+            ("int CHECK (`a` > 0)", "int", Some("CHECK (`a` > 0)")),
+            (
+                r"varchar(9) COMMENT 'it''s CHECK (1)' CHECK (`b` <> 'it\'s')",
+                "varchar(9) COMMENT 'it''s CHECK (1)'",
+                Some(r"CHECK (`b` <> 'it\'s')"),
+            ),
+            ("enum('a CHECK (','b')", "enum('a CHECK (','b')", None),
+            ("CHECK (1)", "", Some("CHECK (1)")),
+        ] {
+            assert_eq!(split_check(definition), (rest, check));
+        }
+        assert_eq!(
+            split_options("COLLATE x COMMENT 'c' CHECK (`a` in (1,2))"),
+            ["COLLATE x", "COMMENT 'c'", "CHECK (`a` in (1,2))"]
+        );
+    }
+
+    /// Every `MODIFY` of a column states its `CHECK` again, last.
+    #[test]
+    fn a_check_is_restated() {
+        let up = |source: &str, read: &str, target: &str| {
+            let mut source = schema(source);
+            let options = "COMMENT 'c' CHECK (`a` > 0)";
+            record_column_type(&mut source, "T", "a", read, Some(options));
+            let diff = SchemaDiffer::new(schema(target))
+                .with_backend(SqlBackend::MySql)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            crate::MySqlGenerator.generate(&diff).up
+        };
+        for (source, read, target, column) in [
+            ("a Int", "int(11)", "a Int?", "int(11) COMMENT 'c' NULL"),
+            (
+                "a Int",
+                "int(11)",
+                "a BigInt",
+                "BIGINT COMMENT 'c' NOT NULL",
+            ),
+            (
+                "a DateTime",
+                "datetime",
+                "a DateTime @default(now())",
+                "datetime COMMENT 'c' NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            ),
+            (
+                "a DateTime @default(now())",
+                "datetime",
+                "a DateTime",
+                "datetime COMMENT 'c' NOT NULL",
+            ),
+        ] {
+            assert_eq!(
+                up(source, read, target),
+                format!("ALTER TABLE `T` MODIFY COLUMN `a` {column} CHECK (`a` > 0);")
+            );
+        }
+    }
+
+    /// A MariaDB statement asks for no default of the server's own, where it
+    /// can; MySQL and an older MariaDB get the plain one.
+    #[test]
+    fn a_required_timestamp_gets_no_default_on_mariadb() {
+        for (version, is_set) in [
+            ("10.6.28-MariaDB", true),
+            ("5.5.5-11.4.2-MariaDB", true),
+            ("10.6.5-MariaDB", false),
+            ("10.2.44-MariaDB", false),
+            ("5.7.44", false),
+            ("8.4.3", false),
+        ] {
+            let mut source = schema("a DateTime @default(now()) @db.Timestamp");
+            record_column_type(&mut source, "T", "a", "timestamp", Some(""));
+            record_server_version(&mut source, version);
+            let diff = SchemaDiffer::new(schema("a DateTime @db.Timestamp"))
+                .with_backend(SqlBackend::MySql)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            let up = crate::MySqlGenerator.generate(&diff).up;
+            let expected = if is_set {
+                "SET STATEMENT explicit_defaults_for_timestamp = 1 FOR \
+                 ALTER TABLE `T` MODIFY COLUMN `a` timestamp NOT NULL;"
+            } else {
+                "ALTER TABLE `T` ALTER COLUMN `a` DROP DEFAULT;"
+            };
+            assert_eq!(up, expected, "{version}");
+        }
+    }
+
+    /// MySQL before 8.0.13 takes no expression as a default.
+    #[test]
+    fn an_expression_default_is_refused_on_old_mysql() {
+        for (version, field, refused) in [
+            ("5.7.44", "a String @db.Text @default(\"x\")", true),
+            ("5.7.44", "a String @default(uuid())", true),
+            ("5.7.44", "a String @default(\"x\")", false),
+            ("8.0.12", "a String @db.Text @default(\"x\")", true),
+            ("8.0.13", "a String @db.Text @default(\"x\")", false),
+            ("10.6.1-MariaDB", "a String @db.Text @default(\"x\")", false),
+        ] {
+            let mut source = prax_schema::parse_schema("model U {\n  id Int @id\n}\n").unwrap();
+            record_server_version(&mut source, version);
+            let diff = SchemaDiffer::new(schema(field))
+                .with_backend(SqlBackend::MySql)
+                .with_source(source)
+                .diff();
+            let error = diff.err().map(|e| e.to_string()).unwrap_or_default();
+            assert_eq!(
+                error.contains("@db.VarChar(n)"),
+                refused,
+                "{version}: {error}"
+            );
+        }
     }
 
     /// The changes SQL Server refuses, by what depends on the column.

@@ -67,6 +67,10 @@ pub struct SchemaDiff {
     /// [`SqlDialect::generate_migration`](crate::SqlDialect::generate_migration)
     /// carries them into [`MigrationSql::warnings`](crate::MigrationSql::warnings).
     pub warnings: Vec<String>,
+    /// Whether the database is MariaDB, of a release where a statement can
+    /// be run with `explicit_defaults_for_timestamp` on: without, a required
+    /// `TIMESTAMP` stated without a default gets one.
+    pub explicit_timestamps: bool,
     /// What the database's existing views read, when known
     /// ([`SchemaDiffer::with_view_dependencies`]): the views dropped (and
     /// the old form of those recreated) are dropped in an order where a
@@ -3260,6 +3264,18 @@ impl SchemaDiffer {
         {
             make_way_for_alters(&mut result, source);
         }
+        let server = self
+            .source
+            .as_ref()
+            .filter(|_| rules == NameRules::MySql)
+            .and_then(crate::column_types::MySqlServer::of);
+        if let Some(server) = server {
+            result.explicit_timestamps = server.sets_explicit_timestamps();
+            let problems = refused_default_problems(&result, &server);
+            if !problems.is_empty() {
+                return Err(MigrationError::InvalidMigration(problems.join("; ")));
+            }
+        }
 
         // Diff enums by the database type they map to (`@@map`, else the
         // name): introspection names a type `user_role` `UserRole`, while
@@ -6158,6 +6174,55 @@ fn mysql_text_key_problems(model: &Model, schema: &Schema) -> MigrateResult<Vec<
             )
         })
         .collect())
+}
+
+/// The columns `diff` gives a default that `server`, a MySQL before 8.0.13,
+/// does not take: an expression, as any of a text or JSON column is.
+fn refused_default_problems(
+    diff: &SchemaDiff,
+    server: &crate::column_types::MySqlServer<'_>,
+) -> Vec<String> {
+    if server.has_expression_defaults() {
+        return Vec::new();
+    }
+    let created = diff
+        .create_models
+        .iter()
+        .map(|m| (&m.table_name, &m.fields))
+        .chain(
+            diff.alter_models
+                .iter()
+                .map(|m| (&m.table_name, &m.add_fields)),
+        )
+        .flat_map(|(table, fields)| {
+            fields
+                .iter()
+                .map(move |f| (table, &f.column_name, Some(&f.sql_type), &f.default))
+        });
+    let altered = diff.alter_models.iter().flat_map(|m| {
+        m.alter_fields.iter().map(move |f| {
+            let sql_type = f.new_type.as_ref().or(f.old_type.as_ref());
+            (&m.table_name, &f.column_name, sql_type, &f.new_default)
+        })
+    });
+    created
+        .chain(altered)
+        .filter_map(|(table, column, sql_type, default)| {
+            let default = default.as_ref()?;
+            let sql_type = crate::sql::mysql_column_type(sql_type.map_or("", String::as_str));
+            crate::sql::mysql_default(default, &sql_type)
+                .starts_with('(')
+                .then(|| {
+                    format!(
+                        "column \"{table}\".\"{column}\" has the default {default}, which MySQL \
+                         {} does not take: before 8.0.13 a default is a constant, and a TEXT, \
+                         BLOB or JSON column has none. Remove `@default`, or declare a text \
+                         column `@db.VarChar(n)`",
+                        server.version
+                    )
+                })
+        })
+        .collect()
 }
 
 /// Have the indexes in the way of `diff`'s changes of columns dropped and

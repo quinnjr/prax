@@ -42,7 +42,7 @@ use prax_migrate::{
     ColumnInfo as MigrateColumn, ConstraintInfo, EnumInfo as MigrateEnum,
     IndexInfo as MigrateIndex, IntrospectionConfig, IntrospectionResult, SchemaBuilder,
     TableInfo as MigrateTable, record_column_dependent, record_column_type,
-    record_implicit_default, record_unordered_indexes,
+    record_implicit_default, record_server_version, record_unordered_indexes,
 };
 use prax_query::introspection::{
     ColumnInfo, DatabaseSchema, ForeignKeyInfo, IndexColumn, IndexInfo, NormalizedType,
@@ -70,6 +70,9 @@ pub fn schema_from_database(
         |c| udt_name_for(&c.normalized_type),
         &HashSet::new(),
     )?;
+    if let Some(version) = &db.server_version {
+        record_server_version(&mut result.schema, version);
+    }
     // The types in full, for the fields a schema gives a `@db.*` type.
     for table in &db.tables {
         for column in &table.columns {

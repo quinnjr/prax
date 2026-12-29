@@ -894,8 +894,7 @@ mod mysql {
         for (i, field) in changes {
             fields[i] = field;
             let up = table.migrate(&fields).await;
-            // Not always so for a `TIMESTAMP`: see the next test.
-            assert!(i == 11 || !up.is_empty(), "{field}");
+            assert!(!up.is_empty(), "{field}");
         }
         if expressions {
             for field in ["o String", "o String @default(uuid())"] {
@@ -941,12 +940,8 @@ mod mysql {
         let default = "a DateTime @default(now()) @db.Timestamp";
         table.migrate(&[default]).await;
         let removed = table.migrate(&["a DateTime @db.Timestamp"]).await;
-        let explicit = "SELECT @@explicit_defaults_for_timestamp + 0 AS v";
-        let explicit = table.eng.raw_sql_query(explicit, &[]).await;
-        if explicit.expect("explicit")[0].json()["v"] == 1 {
-            assert!(removed.contains("DROP DEFAULT"), "{removed}");
-            assert_eq!(table.column("a", "column_default").await, "NULL");
-        }
+        assert!(!removed.is_empty());
+        assert_eq!(table.column("a", "column_default").await, "NULL");
         table.migrate(&[default]).await;
         table.run("DROP TABLE my_impl").await;
     }
@@ -1134,6 +1129,79 @@ mod mysql {
         }
     }
 
+    /// A column's own CHECK, which MariaDB drops with a `MODIFY` that does
+    /// not say it again, is kept through every change of the column.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_column_check_is_kept() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_check").await;
+        if table.is_5_7().await {
+            eprintln!("MySQL 5.7 ignores CHECK");
+            return;
+        }
+        table
+            .run(
+                "CREATE TABLE my_check (id INT PRIMARY KEY, a INT NOT NULL CHECK (a > 0), \
+                 b VARCHAR(40) NOT NULL DEFAULT 'q' COMMENT 'x CHECK (1' \
+                 CHECK (b <> 'it''s' AND b <> ' CHECK ('), \
+                 c DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP CHECK (c > '2000-01-01'), \
+                 j JSON NOT NULL, CHECK (a < 100))",
+            )
+            .await;
+        let mut fields = [
+            "a Int",
+            "b String @default(\"q\")",
+            "c DateTime @default(now())",
+            "j Json",
+        ];
+        assert_eq!(table.up(&fields).await, "");
+        let checked = async || {
+            for row in [
+                "a = 0",
+                "a = 100",
+                "b = 'it''s'",
+                "b = ' CHECK ('",
+                "c = '1999-01-01'",
+                "j = '{'",
+            ] {
+                let valid = "id = 1, a = 1, b = 'b', c = '2020-01-01', j = '{}'";
+                let valid = valid.split(", ").filter(|v| v[..1] != row[..1]);
+                let row = [row]
+                    .into_iter()
+                    .chain(valid)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let insert = format!("INSERT INTO my_check SET {row}");
+                assert!(
+                    table.eng.raw_sql_execute(&insert, &[]).await.is_err(),
+                    "{row}"
+                );
+            }
+        };
+        checked().await;
+        for (i, field) in [
+            (0, "a Int?"),
+            (0, "a BigInt"),
+            (1, "b String? @default(\"q\")"),
+            (1, "b String @default(\"q\") @db.VarChar(80)"),
+            (1, "b String @default(\"r\") @db.VarChar(80)"),
+            (2, "c DateTime"),
+            (2, "c DateTime @default(now())"),
+            (2, "c DateTime? @default(now())"),
+            (3, "j Json?"),
+        ] {
+            fields[i] = field;
+            assert!(!table.migrate(&fields).await.is_empty(), "{field}");
+            checked().await;
+        }
+        assert_eq!(table.column("b", "column_comment").await, "x CHECK (1");
+        table.run("DROP TABLE my_check").await;
+    }
+
     /// A column is dropped with an index that keeps its name but loses it,
     /// and with one that only it was in.
     #[tokio::test]
@@ -1171,6 +1239,33 @@ mod mysql {
             .await;
         table.migrate(&["a Int", "d String @db.Text"]).await;
         table.run("DROP TABLE my_dropix").await;
+    }
+
+    /// A text column's default, which MySQL 5.7 does not take, is refused
+    /// there with a word on what to do.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_text_default_is_refused_on_5_7() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_tdef").await;
+        let source = schema_from_database(&table.read().await, IntrospectionConfig::default())
+            .expect("map")
+            .schema;
+        let fields = ["a String @db.Text @default(\"x\")"];
+        let schema = prax_schema::validate_schema(&sized_schema("my_tdef", &fields)).unwrap();
+        let diff = SchemaDiffer::new(schema)
+            .with_source(source)
+            .with_backend(prax_migrate::SqlBackend::MySql)
+            .diff();
+        if table.is_5_7().await {
+            let error = diff.expect_err("refused").to_string();
+            assert!(error.contains("@db.VarChar"), "{error}");
+        } else {
+            assert!(diff.is_ok());
+        }
     }
 }
 

@@ -42,6 +42,10 @@ pub struct DatabaseSchema {
     pub enums: Vec<EnumInfo>,
     /// Sequences discovered.
     pub sequences: Vec<SequenceInfo>,
+    /// The version of a MySQL or MariaDB server, as `SELECT VERSION()` gives
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
 }
 
 /// Information about a table.
@@ -1226,12 +1230,15 @@ fn normalize_mssql_type(
 
 /// The [`column_options`](ColumnInfo::column_options) of a MySQL or MariaDB
 /// column, from its `information_schema.columns` row: its `extra`, its
-/// `collation` when it is not the table's, and its `comment`.
+/// `collation` when it is not the table's, and its `comment`; and the
+/// condition of the `CHECK` it was defined with (`check`), which MariaDB
+/// keeps as part of the column, and comes last, as MariaDB wants it.
 #[must_use]
 pub fn mysql_column_options(
     extra: &str,
     collation: Option<&str>,
     comment: Option<&str>,
+    check: Option<&str>,
 ) -> Option<String> {
     let extra = extra.to_lowercase();
     // `DEFAULT_GENERATED` only says that the default is an expression.
@@ -1255,6 +1262,9 @@ pub fn mysql_column_options(
     if let Some(comment) = comment.filter(|c| !c.is_empty()) {
         let text = comment.replace('\\', "\\\\").replace('\'', "''");
         options.push(format!("COMMENT '{text}'"));
+    }
+    if let Some(check) = check {
+        options.push(format!("CHECK ({check})"));
     }
     Some(options.join(" "))
 }
@@ -1365,18 +1375,11 @@ pub fn mysql_ignores_index_order(version: &str) -> bool {
 /// gives a required column of `column_type` declared without one while
 /// `explicit_defaults_for_timestamp` is off: a table's first `TIMESTAMP`
 /// gets `CURRENT_TIMESTAMP`, `ON UPDATE` (in `extra`) too, and the others a
-/// zero time. MariaDB does not even drop a `CURRENT_TIMESTAMP` that was
-/// declared, so there every one is taken for its own.
+/// zero time.
 #[must_use]
-pub fn is_implicit_mysql_default(
-    default: &str,
-    column_type: &str,
-    extra: &str,
-    is_mariadb: bool,
-) -> bool {
+pub fn is_implicit_mysql_default(default: &str, column_type: &str, extra: &str) -> bool {
     column_type.to_lowercase().starts_with("timestamp")
-        && ((default == "CURRENT_TIMESTAMP"
-            && (is_mariadb || extra.to_lowercase().contains("on update")))
+        && ((default == "CURRENT_TIMESTAMP" && extra.to_lowercase().contains("on update"))
             || default.starts_with("'0000-00-00 00:00:00"))
 }
 
@@ -2630,17 +2633,11 @@ mod tests {
             ("'2020-01-01 00:00:00'", "timestamp", "", false),
         ] {
             assert_eq!(
-                is_implicit_mysql_default(default, column_type, extra, false),
+                is_implicit_mysql_default(default, column_type, extra),
                 implicit,
                 "{default} {column_type} {extra}"
             );
         }
-        assert!(is_implicit_mysql_default(
-            "CURRENT_TIMESTAMP",
-            "timestamp",
-            "",
-            true
-        ));
     }
 
     /// SQL Server puts parentheses around a default, two around a number.
@@ -2688,7 +2685,7 @@ mod tests {
             ("STORED GENERATED", None, None, None),
         ] {
             assert_eq!(
-                mysql_column_options(extra, collation, comment).as_deref(),
+                mysql_column_options(extra, collation, comment, None).as_deref(),
                 options,
                 "{extra}"
             );

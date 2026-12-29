@@ -187,7 +187,7 @@ pub use canonical::{
 };
 pub use column_types::{
     MARIADB_JSON, record_column_dependent, record_column_type, record_implicit_default,
-    record_unordered_indexes,
+    record_server_version, record_unordered_indexes,
 };
 pub use cql::{
     ClusteringKey, ClusteringOrder, CompactionStrategy, CqlDialect, CqlFieldAlterDiff,

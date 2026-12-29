@@ -2018,6 +2018,7 @@ pub mod mysql {
             // cross-table collision.
             let mut used_enum_names: HashSet<String> = HashSet::new();
             let server = Server::read(&engine, schema_ref).await?;
+            db_schema.server_version = Some(server.version.clone());
             for table in &mut db_schema.tables {
                 table.ignores_index_order = server.ignores_index_order;
                 let table_enums = populate_table(
@@ -2043,7 +2044,10 @@ pub mod mysql {
         /// Whether a required `TIMESTAMP` gets a default it is not declared
         /// with.
         implicit_defaults: bool,
-        json_columns: HashSet<(String, String)>,
+        /// The conditions of the `CHECK`s MariaDB keeps as part of a column,
+        /// by table and column.
+        column_checks: std::collections::HashMap<(String, String), String>,
+        version: String,
     }
 
     impl Server {
@@ -2054,10 +2058,10 @@ pub mod mysql {
                 .and_then(|row| json_str(row, "version"))
                 .unwrap_or_default();
             let is_mariadb = version.contains("MariaDB");
-            let json_columns = if is_mariadb {
-                mariadb_json_columns(engine, schema).await?
+            let column_checks = if is_mariadb {
+                mariadb_column_checks(engine, schema).await?
             } else {
-                HashSet::new()
+                Default::default()
             };
             let explicit = MysqlIntrospector::rows(
                 engine,
@@ -2072,17 +2076,19 @@ pub mod mysql {
                 is_mariadb,
                 ignores_index_order: prax_query::introspection::mysql_ignores_index_order(&version),
                 implicit_defaults,
-                json_columns,
+                column_checks,
+                version,
             })
         }
     }
 
-    /// The `JSON` columns of a MariaDB database, each with its table: MariaDB
-    /// makes them `longtext` with a `json_valid` check.
-    async fn mariadb_json_columns(
+    /// The `CHECK`s of a MariaDB database that are part of a column's
+    /// definition. Such a one has the column's name; since 10.5.10 `level`
+    /// tells it from a table's of that name.
+    async fn mariadb_column_checks(
         engine: &MysqlRawEngine,
         schema: Option<&str>,
-    ) -> CliResult<HashSet<(String, String)>> {
+    ) -> CliResult<std::collections::HashMap<(String, String), String>> {
         let schema = match schema {
             Some(schema) => format!("'{}'", schema.replace('\\', "\\\\").replace('\'', "''")),
             None => "DATABASE()".to_string(),
@@ -2090,19 +2096,22 @@ pub mod mysql {
         let rows = MysqlIntrospector::rows(
             engine,
             &format!(
-                "SELECT c.table_name AS table_name, c.column_name AS column_name \
-                 FROM information_schema.columns c \
-                 JOIN information_schema.check_constraints k \
-                   ON k.constraint_schema = c.table_schema AND k.table_name = c.table_name \
-                  AND k.check_clause = \
-                      CONCAT('json_valid(`', REPLACE(c.column_name, '`', '``'), '`)') \
-                 WHERE c.data_type = 'longtext' AND c.table_schema = {schema}"
+                "SELECT * FROM information_schema.check_constraints \
+                 WHERE constraint_schema = {schema}"
             ),
         )
         .await?;
         Ok(rows
             .iter()
-            .filter_map(|r| Some((json_str(r, "table_name")?, json_str(r, "column_name")?)))
+            .filter(|r| {
+                json_str(r, "level").is_none_or(|level| level.eq_ignore_ascii_case("column"))
+            })
+            .filter_map(|r| {
+                Some((
+                    (json_str(r, "table_name")?, json_str(r, "constraint_name")?),
+                    json_str(r, "check_clause")?,
+                ))
+            })
             .collect())
     }
 
@@ -2175,9 +2184,13 @@ pub mod mysql {
                 continue;
             };
             // MariaDB's JSON is a `longtext` with a check.
-            let is_json = server
-                .json_columns
-                .contains(&(table.name.clone(), name.clone()));
+            let check = server
+                .column_checks
+                .get(&(table.name.clone(), name.clone()));
+            let is_json = check.is_some_and(|check| {
+                json_str(row, "data_type").as_deref() == Some("longtext")
+                    && *check == format!("json_valid(`{}`)", name.replace('`', "``"))
+            });
             let data_type = if is_json {
                 "json".to_string()
             } else {
@@ -2198,12 +2211,7 @@ pub mod mysql {
             let implicit_default = server.implicit_defaults
                 && !nullable
                 && default.as_deref().is_some_and(|d| {
-                    is_implicit_mysql_default(
-                        d,
-                        column_type.as_deref().unwrap_or_default(),
-                        &extra,
-                        server.is_mariadb,
-                    )
+                    is_implicit_mysql_default(d, column_type.as_deref().unwrap_or_default(), &extra)
                 });
             let column_options = mysql_column_options(
                 &extra,
@@ -2211,6 +2219,8 @@ pub mod mysql {
                     !is_json && json_str(row, "table_collation").as_deref() != Some(*c)
                 }),
                 json_str(row, "comment").as_deref(),
+                // `JSON` brings its own.
+                check.filter(|_| !is_json).map(String::as_str),
             );
             let max_length = json_i32(row, "character_maximum_length");
             let precision = json_i32(row, "numeric_precision");

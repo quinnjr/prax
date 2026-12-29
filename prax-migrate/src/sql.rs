@@ -182,7 +182,7 @@ fn nullability_and_default_steps(table: &str, field: &FieldAlterDiff) -> Vec<Pai
 /// The MySQL form of a default rendered in PostgreSQL form, of a column of
 /// MySQL type `sql_type`: `uuid()`'s `gen_random_uuid()` is `(UUID())`, and
 /// a text, blob or JSON column's is in parentheses.
-fn mysql_default(default: &str, sql_type: &str) -> String {
+pub(crate) fn mysql_default(default: &str, sql_type: &str) -> String {
     let precision = crate::column_types::mysql_time_precision(sql_type);
     match (default, precision) {
         ("gen_random_uuid()", _) => "(UUID())".to_string(),
@@ -2982,7 +2982,7 @@ impl MySqlGenerator {
                 ));
             }
 
-            for step in self.alter_table_steps(alter) {
+            for step in self.alter_table_steps(alter, diff.explicit_timestamps) {
                 down.record(&step);
                 up.push(step.up);
             }
@@ -3145,7 +3145,9 @@ impl MySqlGenerator {
     /// Generate ALTER TABLE statements, each with its inverse. Column
     /// alters have none: `MODIFY COLUMN` reissues the full definition, and
     /// the old one (default included) is not fully known.
-    fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+    ///
+    /// `explicit_timestamps`: see [`SchemaDiff::explicit_timestamps`].
+    fn alter_table_steps(&self, alter: &ModelAlterDiff, explicit_timestamps: bool) -> Vec<Paired> {
         let table = &alter.table_name;
         let mut stmts = Vec::new();
         let add_key = |key: &crate::diff::PrimaryKeyDiff| {
@@ -3203,11 +3205,11 @@ impl MySqlGenerator {
 
         // Alter columns
         for field in &alter.alter_fields {
-            stmts.extend(
-                self.alter_column(table, field)
-                    .into_iter()
-                    .map(Paired::irreversible),
-            );
+            let altered = match self.alter_required_timestamp(table, field) {
+                Some(stmt) if explicit_timestamps => vec![stmt],
+                _ => self.alter_column(table, field),
+            };
+            stmts.extend(altered.into_iter().map(Paired::irreversible));
         }
 
         // The new primary key, once its columns exist.
@@ -3245,6 +3247,26 @@ impl MySqlGenerator {
         }
 
         stmts
+    }
+
+    /// The statement that makes a column a `TIMESTAMP NOT NULL` without a
+    /// default on MariaDB, which gives such a one `CURRENT_TIMESTAMP`, and
+    /// `ON UPDATE`, unless `explicit_defaults_for_timestamp` is on: it is
+    /// for the statement alone. `None` if `field` does not become or stay
+    /// one.
+    fn alter_required_timestamp(&self, table: &str, field: &FieldAlterDiff) -> Option<String> {
+        let sql_type = field.new_type.as_ref().or(field.old_type.as_ref())?;
+        let is_required = field.new_nullable.or(field.old_nullable) == Some(false);
+        let is_timestamp = mysql_column_type(sql_type)
+            .to_ascii_lowercase()
+            .starts_with("timestamp");
+        if !is_required || !is_timestamp || field.new_default.is_some() {
+            return None;
+        }
+        Some(format!(
+            "SET STATEMENT explicit_defaults_for_timestamp = 1 FOR {}",
+            self.modify_column(table, field, sql_type)
+        ))
     }
 
     /// Add foreign key `fk` to `table`.
@@ -3348,8 +3370,8 @@ impl MySqlGenerator {
                 !is_constant(default) || crate::column_types::mysql_default_is_expression(old_type)
             }
             // MariaDB ignores `DROP DEFAULT` on a `CURRENT_TIMESTAMP`. A
-            // required `TIMESTAMP` defined without one may get it back, `ON UPDATE`
-            // and all (`explicit_defaults_for_timestamp`).
+            // required `TIMESTAMP` defined without one may get it back, `ON
+            // UPDATE` and all: see `alter_required_timestamp`.
             (None, Some(old_type)) => {
                 field
                     .old_default
@@ -3388,7 +3410,16 @@ impl MySqlGenerator {
             return stmts;
         };
 
+        stmts.push(self.modify_column(table, field, sql_type));
+        stmts
+    }
+
+    /// `MODIFY COLUMN` with the full definition of `field`, of type and
+    /// options `sql_type`.
+    fn modify_column(&self, table: &str, field: &FieldAlterDiff, sql_type: &str) -> String {
         let sql_type = mysql_column_type(sql_type);
+        // MariaDB takes a `CHECK` after everything else.
+        let (sql_type, check) = crate::column_types::split_check(&sql_type);
         let mut definition = format!("`{}` {}", field.column_name, sql_type);
 
         // Unchanged nullability is not in `new_nullable`; reissue the old
@@ -3403,16 +3434,14 @@ impl MySqlGenerator {
         if let Some(new_default) = &field.new_default {
             definition.push_str(&format!(
                 " DEFAULT {}",
-                mysql_default(new_default, &sql_type)
+                mysql_default(new_default, sql_type)
             ));
         }
+        if let Some(check) = check {
+            definition.push_str(&format!(" {check}"));
+        }
 
-        stmts.push(format!(
-            "ALTER TABLE `{}` MODIFY COLUMN {};",
-            table, definition
-        ));
-
-        stmts
+        format!("ALTER TABLE `{table}` MODIFY COLUMN {definition};")
     }
 
     /// Generate CREATE INDEX statement.
