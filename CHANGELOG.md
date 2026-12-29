@@ -256,7 +256,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does writing through a relation whose key is of several columns or does not
   refer to the primary key: the key got the wrong value.
 - **codegen**: with several relations between two models, a nested write goes
-  by the relation's name. It wrote the foreign key of the first.
+  by the fields that the relation states, or else by its name. It wrote the
+  foreign key of the first.
 - **codegen**: a derived `#[prax(relation(...))]` field that is not a `Vec` is
   a clear error. It never compiled.
 - **codegen**: nested writes in macros, and the precompiled SQL constants of a
