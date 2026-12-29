@@ -2017,6 +2017,7 @@ pub mod mysql {
             let mut used_enum_names: HashSet<String> = HashSet::new();
             let server = Server::read(&engine, schema_ref).await?;
             for table in &mut db_schema.tables {
+                table.ignores_index_order = server.ignores_index_order;
                 let table_enums = populate_table(
                     &engine,
                     table,
@@ -2036,6 +2037,7 @@ pub mod mysql {
     /// What reading a table depends on besides the table.
     struct Server {
         is_mariadb: bool,
+        ignores_index_order: bool,
         /// Whether a required `TIMESTAMP` gets a default it is not declared
         /// with.
         implicit_defaults: bool,
@@ -2066,6 +2068,7 @@ pub mod mysql {
                 .is_some_and(|v| v.eq_ignore_ascii_case("on"));
             Ok(Self {
                 is_mariadb,
+                ignores_index_order: prax_query::introspection::mysql_ignores_index_order(&version),
                 implicit_defaults,
                 json_columns,
             })

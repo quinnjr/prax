@@ -6,7 +6,7 @@
 //! `@db.*` type can be compared with the column it created.
 
 use prax_schema::Schema;
-use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Field, Ident, Span};
+use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Field, Ident, IndexField, Span};
 
 use crate::dialect::SqlBackend;
 
@@ -71,6 +71,54 @@ pub fn record_implicit_default(schema: &mut Schema, table: &str, column: &str) {
 /// Whether [`record_implicit_default`] recorded `field`.
 pub(crate) fn has_implicit_default(field: &Field) -> bool {
     field.has_attribute(IMPLICIT_DEFAULT)
+}
+
+/// The attribute of an introspected model whose server ignores `DESC`.
+const UNORDERED_INDEXES: &str = "prax.unorderedIndexes";
+
+/// Record that the server of `table` in `schema` takes a `DESC` index column
+/// but indexes it ascending, as MySQL before 8.0 does: the order a target
+/// schema gives its indexes' columns is not compared.
+pub fn record_unordered_indexes(schema: &mut Schema, table: &str) {
+    if let Some(model) = schema.models.values_mut().find(|m| m.table_name() == table) {
+        let span = Span::new(0, 0);
+        let name = Ident::new(UNORDERED_INDEXES, span);
+        model
+            .attributes
+            .push(Attribute::new(name, Vec::new(), span));
+    }
+}
+
+/// `target` with the index columns of each table that `source` records with
+/// [`record_unordered_indexes`] ascending, as the server has them; `None`
+/// when that changes nothing.
+pub(crate) fn as_unordered(source: &Schema, target: &Schema) -> Option<Schema> {
+    let mut out: Option<Schema> = None;
+    for (name, model) in &target.models {
+        let is_unordered = source
+            .models
+            .values()
+            .any(|m| m.table_name() == model.table_name() && m.has_attribute(UNORDERED_INDEXES));
+        if !is_unordered {
+            continue;
+        }
+        for (i, attribute) in model.attributes.iter().enumerate() {
+            for (j, arg) in attribute.args.iter().enumerate() {
+                let AttributeValue::IndexFieldList(fields) = &arg.value else {
+                    continue;
+                };
+                let fields = fields
+                    .iter()
+                    .map(|f| IndexField::asc(f.name.clone()))
+                    .collect();
+                let schema = out.get_or_insert_with(|| target.clone());
+                if let Some(model) = schema.models.get_mut(name) {
+                    model.attributes[i].args[j].value = AttributeValue::from_index_fields(fields);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The field of `column` of `table`.
@@ -442,6 +490,31 @@ mod tests {
                 .next(),
             Some("ALTER TABLE [T] ALTER COLUMN [a] varchar(64) NULL;")
         );
+    }
+
+    /// Where the server ignores it, an index column's order is no change; a
+    /// table that is not there yet is still created with it.
+    #[test]
+    fn an_order_the_server_ignores_is_no_change() {
+        let schema = |table: &str, index: &str| {
+            let text = format!("model {table} {{\n  id Int @id\n  a Int\n  {index}\n}}\n");
+            prax_schema::parse_schema(&text).unwrap()
+        };
+        let (ascending, descending) = ("@@index([a, id])", "@@index([a(sort: Desc), id])");
+        let mut source = schema("T", ascending);
+        let up = |source: &Schema, target: Schema| {
+            let diff = SchemaDiffer::new(target)
+                .with_backend(SqlBackend::MySql)
+                .with_source(source.clone())
+                .diff()
+                .unwrap();
+            crate::MySqlGenerator.generate(&diff).up
+        };
+        assert!(up(&source, schema("T", descending)).contains("DESC"));
+        record_unordered_indexes(&mut source, "T");
+        assert_eq!(up(&source, schema("T", descending)), "");
+        assert_eq!(up(&source, schema("T", ascending)), "");
+        assert!(up(&source, schema("New", descending)).contains("DESC"));
     }
 
     /// An implicit default is no change to a field without one, but is one

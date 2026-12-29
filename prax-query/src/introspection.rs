@@ -65,6 +65,10 @@ pub struct TableInfo {
     pub unique_constraints: Vec<UniqueConstraint>,
     /// Check constraints.
     pub check_constraints: Vec<CheckConstraint>,
+    /// Whether the server takes a `DESC` index column but indexes it
+    /// ascending, and reports it so.
+    #[serde(default)]
+    pub ignores_index_order: bool,
 }
 
 /// Information about a column.
@@ -1252,6 +1256,24 @@ pub fn mysql_column_default(
     } else {
         quoted(default)
     }
+}
+
+/// Whether a MySQL or MariaDB server of `version` (`SELECT VERSION()`) takes
+/// a `DESC` index column but indexes it ascending: MySQL before 8.0 and
+/// MariaDB before 10.8 do.
+#[must_use]
+pub fn mysql_ignores_index_order(version: &str) -> bool {
+    // An old replication prefix: `5.5.5-10.6.12-MariaDB`.
+    let is_mariadb = version.contains("MariaDB");
+    let version = match version.strip_prefix("5.5.5-") {
+        Some(rest) if is_mariadb => rest,
+        _ => version,
+    };
+    let mut parts = version
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let release = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    release < if is_mariadb { (10, 8) } else { (8, 0) }
 }
 
 /// Whether `default`, as [`mysql_column_default`] reads it, is what MySQL
@@ -2484,6 +2506,22 @@ mod tests {
                 sql,
                 "{reported}"
             );
+        }
+    }
+
+    #[test]
+    fn old_mysql_servers_ignore_an_index_order() {
+        for (version, ignores) in [
+            ("5.7.44", true),
+            ("5.7.44-log", true),
+            ("8.0.36", false),
+            ("8.4.3", false),
+            ("10.6.18-MariaDB-ubu2004", true),
+            ("5.5.5-10.6.12-MariaDB-log", true),
+            ("5.5.5-10.11.6-MariaDB", false),
+            ("11.4.14-MariaDB-ubu2404", false),
+        ] {
+            assert_eq!(mysql_ignores_index_order(version), ignores, "{version}");
         }
     }
 

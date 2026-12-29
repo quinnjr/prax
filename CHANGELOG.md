@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **migrate/query**: `prax_migrate::record_unordered_indexes`, the new public
+  field `TableInfo::ignores_index_order`, and
+  `prax_query::introspection::mysql_ignores_index_order`.
 - **migrate/query**: `prax_migrate::record_implicit_default`, the new public
   field `ColumnInfo::implicit_default`, and `prax_query::introspection`'s
   `is_implicit_mysql_default` and `mssql_column_default`.
@@ -129,6 +132,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: on MySQL 5.7 and MariaDB before 10.8, which take a `DESC`
+  index column but index it ascending, such an index no longer differs from
+  the schema on every diff.
 - **migrate/cli**: on MySQL 5.7 and MariaDB without
   `explicit_defaults_for_timestamp`, the default and `ON UPDATE` the server
   gives a required `TIMESTAMP` on its own are no longer a change to undo on

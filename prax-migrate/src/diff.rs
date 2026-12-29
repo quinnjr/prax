@@ -2519,6 +2519,11 @@ impl SchemaDiffer {
         }
         let stored = enum_defaults_as_stored(&self.target);
         let target = stored.as_ref().unwrap_or(&self.target);
+        let unordered = self
+            .source
+            .as_ref()
+            .and_then(|source| crate::column_types::as_unordered(source, target));
+        let target = unordered.as_ref().unwrap_or(target);
         if names_are_truncated(target)
             && self.backend.is_none_or(|b| b == SqlBackend::Postgres)
             && let Some(target) = names_as_postgres_keeps_them(target)

@@ -64,7 +64,9 @@ fn create_descending(prefix: &str, backend: prax_migrate::SqlBackend) -> prax_mi
 }
 
 /// `db`, created by [`create_descending`]'s SQL, diffs empty against its
-/// schema, differs from the ascending one, and is pulled as descending.
+/// schema, differs from the ascending one, and is pulled as descending. On a
+/// server that ignores `DESC` (MySQL 5.7) it is ascending, and both schemas
+/// match it.
 #[allow(dead_code)]
 fn check_descending(prefix: &str, db: &prax_query::introspection::DatabaseSchema) {
     let source = schema_from_database(db, IntrospectionConfig::default())
@@ -72,10 +74,16 @@ fn check_descending(prefix: &str, db: &prax_query::introspection::DatabaseSchema
         .schema;
     let same = diff_against_source(&index_order_schema(prefix, "b(sort: Desc)"), source.clone());
     assert!(same.is_empty(), "{}", same.summary());
+    let is_kept = !db.tables[0].ignores_index_order;
     let ascending = diff_against_source(&index_order_schema(prefix, "b"), source);
-    assert_eq!(ascending.alter_models.len(), 1);
+    assert_eq!(ascending.alter_models.len(), usize::from(is_kept));
     let pulled = prax_query::introspection::generate_prax_schema(db);
-    assert!(pulled.contains("@@index([a, b(sort: Desc)])"), "{pulled}");
+    let index = if is_kept {
+        "@@index([a, b(sort: Desc)])"
+    } else {
+        "@@index([a, b])"
+    };
+    assert!(pulled.contains(index), "{pulled}");
 }
 
 /// A model of table `table` with the columns `fields`.
