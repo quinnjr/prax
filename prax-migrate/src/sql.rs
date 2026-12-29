@@ -242,15 +242,31 @@ fn mssql_drop_default(table: &str, column: &str) -> String {
     )
 }
 
+/// Whether `alter` drops or changes something of its table, and not only adds
+/// to it.
+fn takes_something_away(alter: &ModelAlterDiff) -> bool {
+    let is_key_dropped = alter
+        .primary_key
+        .as_ref()
+        .is_some_and(|change| !change.is_rename() && change.old.is_some());
+    is_key_dropped
+        || !alter.alter_fields.is_empty()
+        || !alter.drop_fields.is_empty()
+        || !alter.change_indexes.is_empty()
+        || !alter.drop_indexes.is_empty()
+        || !alter.drop_foreign_keys.is_empty()
+        || !alter.rename_foreign_keys.is_empty()
+}
+
 /// One T-SQL batch that runs `statements` in a transaction, all or none: an
 /// error rolls it back and ends the batch (`XACT_ABORT`), whatever the
 /// client does with the batches after it.
-fn mssql_transaction<'a>(statements: impl Iterator<Item = &'a str>) -> String {
+fn mssql_transaction(statements: &[&str]) -> String {
     let mut batch = vec![
         "SET XACT_ABORT ON;".to_string(),
         "BEGIN TRANSACTION;".to_string(),
     ];
-    let statements = statements.filter(|s| !s.is_empty());
+    let statements = statements.iter().filter(|s| !s.is_empty());
     batch.extend(statements.enumerate().map(|(i, s)| number_variables(s, i)));
     batch.push("COMMIT TRANSACTION;".to_string());
     batch.join("\n")
@@ -4441,13 +4457,12 @@ impl MssqlGenerator {
         let mut down = DownPlan::default();
         let mut warnings = Vec::new();
 
+        let mut tables: Vec<Paired> = Vec::new();
+
         // Foreign keys dropped, first: the index, key or table one
         // references may be dropped below.
         for alter in &diff.alter_models {
-            for step in self.drop_foreign_key_steps(alter) {
-                down.record(&step);
-                up.push(step.up);
-            }
+            tables.extend(self.drop_foreign_key_steps(alter));
         }
 
         // Create models in FK-dependency order (referenced tables first),
@@ -4455,15 +4470,15 @@ impl MssqlGenerator {
         // reference a unique index created below.
         let created = diff.ordered_create_models();
         for model in &created {
-            up.push(self.create_table(model));
-            down.undo(self.drop_table(&model.table_name));
+            tables.push(Paired::reversible(
+                self.create_table(model),
+                self.drop_table(&model.table_name),
+            ));
         }
 
         // Drop models
         for name in &diff.drop_models {
-            let stmt = self.drop_table(name);
-            down.irreversible(&stmt);
-            up.push(stmt);
+            tables.push(Paired::irreversible(self.drop_table(name)));
             warnings.push(format!(
                 "Dropping table '{}' - all data will be lost and cannot be recovered",
                 name
@@ -4492,55 +4507,61 @@ impl MssqlGenerator {
                 }
             }
 
-            let steps = self.alter_table_steps(alter);
-            // An index, or a primary key, that is dropped to be created
-            // again: all of it is done, or none.
-            let is_replaced = !alter.change_indexes.is_empty()
-                || alter
-                    .primary_key
-                    .as_ref()
-                    .is_some_and(|c| !c.is_rename() && c.old.is_some() && c.new.is_some());
-            if !is_replaced {
-                for step in steps {
-                    down.record(&step);
-                    up.push(step.up);
-                }
-                continue;
-            }
-            up.push(mssql_transaction(steps.iter().map(|step| step.up.as_str())));
-            if steps.iter().all(|step| step.down.is_some()) {
-                let inverses = steps.iter().rev().filter_map(|step| step.down.as_deref());
-                down.undo(mssql_transaction(inverses));
-            } else {
-                steps.iter().for_each(|step| down.record(step));
-            }
+            tables.extend(self.alter_table_steps(alter));
         }
 
         // Create indexes
         for index in &diff.create_indexes {
-            up.push(self.create_index(index));
-            down.undo(self.drop_index(&index.name, &index.table_name));
+            tables.push(Paired::reversible(
+                self.create_index(index),
+                self.drop_index(&index.name, &index.table_name),
+            ));
         }
 
         // Drop indexes
         for index in &diff.drop_indexes {
-            up.push(self.drop_index_of(index));
-            down.undo(self.create_index_of(index));
+            tables.push(Paired::reversible(
+                self.drop_index_of(index),
+                self.create_index_of(index),
+            ));
         }
 
         // Add foreign keys, once every column and index they reference
         // exists: the altered tables', then the new tables'.
         for alter in &diff.alter_models {
-            for step in self.add_foreign_key_steps(alter) {
-                down.record(&step);
-                up.push(step.up);
-            }
+            tables.extend(self.add_foreign_key_steps(alter));
         }
         for model in &created {
             for fk in &model.foreign_keys {
-                up.push(self.add_foreign_key(&model.table_name, fk));
-                down.undo(self.drop_foreign_key(&model.table_name, &fk.constraint_name));
+                tables.push(Paired::reversible(
+                    self.add_foreign_key(&model.table_name, fk),
+                    self.drop_foreign_key(&model.table_name, &fk.constraint_name),
+                ));
             }
+        }
+
+        // What is dropped to change a column or to be added again (an
+        // index, a default, a foreign key, which may be of another table)
+        // is not lost when a later statement fails: all the changes of
+        // tables are done, or none.
+        let is_undone = |statements: &[&str]| {
+            let takes_away = diff.alter_models.iter().any(takes_something_away);
+            takes_away && (statements.len() > 1 || statements.iter().any(|s| s.contains(";\n")))
+        };
+        let statements: Vec<&str> = tables.iter().map(|step| step.up.as_str()).collect();
+        if is_undone(&statements) {
+            up.push(mssql_transaction(&statements));
+        } else {
+            up.extend(statements.into_iter().map(str::to_string));
+        }
+        let inverses: Option<Vec<&str>> = tables
+            .iter()
+            .rev()
+            .map(|step| step.down.as_deref())
+            .collect();
+        match inverses {
+            Some(inverses) if is_undone(&inverses) => down.undo(mssql_transaction(&inverses)),
+            _ => tables.iter().for_each(|step| down.record(step)),
         }
 
         // Create views (after tables they depend on)
@@ -4743,12 +4764,18 @@ impl MssqlGenerator {
         // Add columns, a computed one once those it reads are as they will be.
         let (computed, plain): (Vec<_>, Vec<_>) =
             alter.add_fields.iter().partition(|f| f.generated.is_some());
+        let adds_plain = !plain.is_empty();
         let add_column = |field: &FieldDiff| {
-            let add = format!(
+            let mut add = format!(
                 "ALTER TABLE [{}] ADD {};",
                 table,
                 self.column_definition(table, field, &keys)
             );
+            // SQL Server looks for the columns it reads before the batch
+            // runs, which may be the one that adds them.
+            if field.generated.is_some() && adds_plain {
+                add = format!("EXEC(N'{}');", add.replace('\'', "''"));
+            }
             if field.is_primary_key {
                 return Paired::irreversible(add);
             }
@@ -11164,7 +11191,8 @@ mod key_order_tests {
     }
 
     /// SQL Server drops an index to create it again in a transaction, both
-    /// ways, and so a primary key; one that only goes, or comes, is not.
+    /// ways, and so a primary key; a statement alone needs none, nor do
+    /// changes that only add.
     #[test]
     fn mssql_replaces_an_index_in_a_transaction() {
         let model = |rest: &str| format!("model T {{\n  id Int @id\n  a Int\n  b Int\n{rest}}}\n");
@@ -11190,6 +11218,11 @@ mod key_order_tests {
         for sql in [
             migration(SqlBackend::Mssql, Some(&one), &model("")),
             migration(SqlBackend::Mssql, Some(&model("")), &one),
+            migration(
+                SqlBackend::Mssql,
+                Some(&model("")),
+                &model("  c Int?\n  @@index([c], map: \"x\")\n"),
+            ),
         ] {
             assert!(!sql.up.contains("TRANSACTION"), "{}", sql.up);
         }
@@ -11209,6 +11242,58 @@ mod key_order_tests {
         assert_eq!((declared.len(), distinct.len()), (3, 3), "{}", sql.up);
         assert!(!sql.up.contains("\nGO\n"), "{}", sql.up);
         assert_eq!(sql.irreversible.len(), 2, "{:?}", sql.irreversible);
+    }
+
+    /// All changes of tables are in the transaction, from the first foreign
+    /// key dropped to the last one added, whichever table it is of; a view,
+    /// which has to be alone in its batch, comes after.
+    #[test]
+    fn mssql_changes_tables_in_one_transaction() {
+        let model = |a: &str, action: &str| {
+            format!(
+                "model U {{\n  id Int @id\n  {a}\n  t T[]\n}}\n\
+                 model T {{\n  id Int @id\n  uId Int\n  \
+                 u U @relation(fields: [uId], references: [id]{action})\n}}\n"
+            )
+        };
+        let from = model("a Int?", "");
+        let to = model("a BigInt?", ", onDelete: Cascade");
+        let sql = migration(SqlBackend::Mssql, Some(&from), &to);
+        assert_eq!(
+            sql.up,
+            "SET XACT_ABORT ON;\nBEGIN TRANSACTION;\n\
+             ALTER TABLE [T] DROP CONSTRAINT [fk_T_uId];\n\
+             ALTER TABLE [U] ALTER COLUMN [a] BIGINT NULL;\n\
+             ALTER TABLE [T] ADD CONSTRAINT [fk_T_uId] FOREIGN KEY ([uId]) \
+             REFERENCES [U] ([id]) ON DELETE CASCADE;\nCOMMIT TRANSACTION;"
+        );
+        assert_eq!(sql.irreversible.len(), 1, "{:?}", sql.irreversible);
+
+        // The foreign key alone, both ways.
+        let to = model("a Int?", ", onDelete: Cascade");
+        let sql = migration(SqlBackend::Mssql, Some(&from), &to);
+        for sql in [&sql.up, &sql.down] {
+            assert!(sql.starts_with("SET XACT_ABORT ON;\nBEGIN"), "{sql}");
+            assert!(!sql.contains("\nGO\n"), "{sql}");
+        }
+    }
+
+    /// A computed column that may read one the same batch adds is added by a
+    /// batch of its own.
+    #[test]
+    fn mssql_adds_a_computed_column_after_those_it_reads() {
+        let model = |rest: &str| format!("model T {{\n  id Int @id\n  a Int\n{rest}}}\n");
+        let computed = |expression: &str| format!("  g Int? @generated(\"{expression}\")\n");
+        let up = |rest: &str| migration(SqlBackend::Mssql, Some(&model("")), &model(rest)).up;
+        assert_eq!(
+            up(&computed("a * 2")),
+            "ALTER TABLE [T] ADD [g] AS (a * 2) PERSISTED;"
+        );
+        let sql = up(&format!("  b Int?\n{}", computed("b + len('x')")));
+        assert!(
+            sql.ends_with("EXEC(N'ALTER TABLE [T] ADD [g] AS (b + len(''x'')) PERSISTED;');"),
+            "{sql}"
+        );
     }
 
     /// The names of prax's variables are numbered, not the same text in a

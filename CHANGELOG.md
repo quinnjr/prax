@@ -326,13 +326,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate/cli**: on SQL Server, a column under an index or unique can be
   given another type, a shorter length or precision, or be made `NOT NULL`:
   the index is dropped before and created again after, which takes time and
-  locks on a large table. SQL Server refused the change (error 5074). Where an
-  index or primary key is replaced, all changes of the table are one
-  transaction, so one that fails leaves the table as it was. What
+  locks on a large table. SQL Server refused the change (error 5074). What
   prax cannot create again as it was (a clustered, filtered or compressed
   index, one with `INCLUDE`, statistics, a primary key, a foreign key, a
   `CHECK`, a computed column, a schema-bound view) is named in a warning: drop
-  it before the migration, and create it again after.
+  it before the migration, and create it again after. A computed column the
+  migration itself drops is not.
+- **migrate**: on SQL Server, a migration that changes or drops something of a
+  table makes all its changes of tables, indexes and foreign keys in one
+  transaction (one batch, with `XACT_ABORT ON`): if one fails, every table is
+  left as it was, and the same file can be run again. An index, default or
+  foreign key dropped for a change that failed was lost. The locks are held
+  until the end. Views and procedures come after, in batches of their own.
 - **migrate**: dropping a column works when an index that covers it keeps its
   name but loses the column. On SQLite and SQL Server the old index is dropped
   first; on MySQL and MariaDB the column is dropped last, and an index removed

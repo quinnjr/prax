@@ -2832,6 +2832,8 @@ mod mssql {
         url: String,
         pool: MssqlPool,
         name: &'static str,
+        /// The tables read: this one, unless told otherwise.
+        filter: String,
     }
 
     impl Table {
@@ -2843,7 +2845,12 @@ mod mssql {
                 .build()
                 .await
                 .expect("connect mssql");
-            let table = Self { url, pool, name };
+            let table = Self {
+                url,
+                pool,
+                name,
+                filter: name.to_string(),
+            };
             table.run(&format!("DROP TABLE IF EXISTS {name}")).await;
             table
         }
@@ -2860,7 +2867,7 @@ mod mssql {
         async fn read(&self) -> prax_query::introspection::DatabaseSchema {
             let opts = IntrospectionOptions {
                 schema: Some("dbo".to_string()),
-                table_filter: Some(self.name.to_string()),
+                table_filter: Some(self.filter.clone()),
                 ..Default::default()
             };
             introspect_database("mssql", &self.url, &opts)
@@ -3165,6 +3172,160 @@ mod mssql {
             assert_eq!(table.up_to(&schema).await, "", "{up}");
         }
         table.run("DROP TABLE ms_fail").await;
+    }
+
+    /// A change SQL Server refuses leaves every table as it was, its foreign
+    /// keys and defaults too, and the same migration runs once what was in
+    /// its way is gone.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_failed_change_undoes_the_others() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let mut table = Table::new("ms_undo").await;
+        table.filter = "ms_undo*".to_string();
+        let clean = "DROP TABLE IF EXISTS ms_undo;\nDROP TABLE IF EXISTS ms_undo_a;\n\
+                     DROP TABLE IF EXISTS ms_undo_n;";
+        let state = "SELECT CONCAT((SELECT STRING_AGG(CONCAT(t.name, '.', c.name, ' ', y.name, \
+                     c.is_nullable, d.definition), ', ') WITHIN GROUP (ORDER BY t.name, c.name) \
+                     FROM sys.tables t JOIN sys.columns c ON c.object_id = t.object_id \
+                     JOIN sys.types y ON y.user_type_id = c.user_type_id \
+                     LEFT JOIN sys.default_constraints d ON d.object_id = c.default_object_id \
+                     WHERE t.name LIKE 'ms_undo%'), '; ', \
+                     (SELECT STRING_AGG(CONCAT(name, delete_referential_action), ', ') \
+                     WITHIN GROUP (ORDER BY name) FROM sys.foreign_keys \
+                     WHERE name LIKE '%ms_undo%'), '; ', \
+                     (SELECT STRING_AGG(name, ', ') WITHIN GROUP (ORDER BY name) \
+                     FROM sys.indexes WHERE name LIKE 'ms_undo_i%'))";
+        let relation = |rest: &str| {
+            format!("u U @relation(fields: [uId], references: [id]{rest}, map: \"ms_undo_f\")")
+        };
+        let set = "UPDATE ms_undo SET a = 1";
+        let mut wrong = Vec::new();
+        for (name, column, u, t, more, undo) in [
+            (
+                "a foreign key changes",
+                "a INT NULL",
+                "",
+                format!("a Int\n  {}", relation(", onDelete: Cascade")),
+                "",
+                set,
+            ),
+            (
+                "a column with a default changes",
+                "a INT NULL DEFAULT 5",
+                "",
+                format!("a BigInt @default(5)\n  {}", relation("")),
+                "",
+                set,
+            ),
+            (
+                "a column with a default goes",
+                "a INT NOT NULL DEFAULT 5 CONSTRAINT ms_undo_c CHECK (a > 0)",
+                "",
+                relation(""),
+                "",
+                "ALTER TABLE ms_undo DROP CONSTRAINT ms_undo_c",
+            ),
+            (
+                "an index goes",
+                "a INT NULL, INDEX ms_undo_i (uId)",
+                "",
+                format!("a Int\n  {}", relation("")),
+                "",
+                set,
+            ),
+            (
+                "another table gets a column",
+                "a INT NULL",
+                "z Int @default(1)\n  y String? @db.VarChar(9)",
+                format!("a Int\n  {}", relation(", onDelete: Cascade")),
+                "",
+                set,
+            ),
+            (
+                "a table is created",
+                "a INT NULL",
+                "",
+                format!(
+                    "a Int\n  b Int?\n  g Int? @generated(\"b * 2\") @stored\n  {}\n  \
+                     n N? @relation(fields: [b], references: [id], map: \"ms_undo_g\")\n  \
+                     @@index([b, a])",
+                    relation("")
+                ),
+                "model N {\n  id Int @id\n  c Int @default(2)\n  t T[]\n  \
+                 @@index([c])\n  @@map(\"ms_undo_n\")\n}\n",
+                set,
+            ),
+        ]
+        .into_iter()
+        .flat_map(|case| [(case.clone(), true), (case, false)])
+        .map(|(case, stops)| {
+            (
+                format!("{} {stops}", case.0),
+                case.1,
+                case.2,
+                case.3,
+                case.4,
+                case.5,
+            )
+        }) {
+            table.run(clean).await;
+            table
+                .run(&format!(
+                    "CREATE TABLE ms_undo_a (id INT NOT NULL PRIMARY KEY);\n\
+                     CREATE TABLE ms_undo (id INT NOT NULL PRIMARY KEY, uId INT NOT NULL \
+                     CONSTRAINT ms_undo_f REFERENCES ms_undo_a (id), {column});\n\
+                     INSERT INTO ms_undo_a VALUES (1);\n\
+                     INSERT INTO ms_undo VALUES (1, 1, NULLIF(1, \
+                     COLUMNPROPERTY(OBJECT_ID('ms_undo'), 'a', 'AllowsNull')))"
+                ))
+                .await;
+            let schema = format!(
+                "model U {{\n  id Int @id\n  {u}\n  t T[]\n  @@map(\"ms_undo_a\")\n}}\n\
+                 model T {{\n  id Int @id\n  uId Int\n  {t}\n  @@map(\"ms_undo\")\n}}\n{more}"
+            );
+            let before = table.value(state).await;
+            let source = schema_from_database(&table.read().await, IntrospectionConfig::default());
+            let diff = SchemaDiffer::new(prax_schema::validate_schema(&schema).unwrap())
+                .with_source(source.expect("map").schema)
+                .with_backend(prax_migrate::SqlBackend::Mssql)
+                .diff()
+                .expect("diff");
+            let up = prax_migrate::MssqlGenerator.generate(&diff).up;
+            // `sqlcmd` goes on after an error, unless it is told not to.
+            let stops = name.ends_with("true");
+            let mut failed = false;
+            {
+                let mut conn = table.pool.get().await.expect("conn");
+                for batch in up.split("\nGO\n").filter(|b| !b.trim().is_empty()) {
+                    if !(failed && stops) {
+                        failed |= conn.execute(batch, &[]).await.is_err();
+                    }
+                }
+            }
+            assert!(failed, "{name}: {up}");
+            let after = table.value(state).await;
+            if after != before {
+                wrong.push(format!("{name}: {before}\n -> {after}"));
+            }
+            table.run(undo).await;
+            let mut conn = table.pool.get().await.expect("conn");
+            for batch in up.split("\nGO\n").filter(|b| !b.trim().is_empty()) {
+                if let Err(e) = conn.execute(batch, &[]).await {
+                    wrong.push(format!("{name}, again: {e}"));
+                    break;
+                }
+            }
+            drop(conn);
+            if !wrong.iter().any(|w| w.starts_with(&name)) {
+                assert_eq!(table.up_to(&schema).await, "", "{name}: {up}");
+            }
+        }
+        table.run(clean).await;
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
     }
 
     /// A default that holds the name of a variable prax uses is kept as it
