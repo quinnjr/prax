@@ -7309,6 +7309,9 @@ fn make_way_for_alters(diff: &mut SchemaDiff, source: &Schema) {
                         let mut dropped = alter.drop_indexes.iter().chain(changed);
                         !dropped.any(|i| i.name == *name)
                     }
+                    // A computed column the migration drops, which it does
+                    // before.
+                    "expression" => !alter.drop_fields.iter().any(|column| column == name),
                     _ => true,
                 })
                 .collect()

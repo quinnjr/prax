@@ -2741,7 +2741,13 @@ mod mssql {
                 "",
                 "ALTER TABLE ms_dep ADD CONSTRAINT x CHECK (a <> 'z')",
             ),
-            ("expression", "", "ALTER TABLE ms_dep ADD x AS (a + 'b')"),
+            (
+                "expression",
+                "x String? @db.VarChar(21)",
+                "ALTER TABLE ms_dep ADD x AS (a + 'b')",
+            ),
+            // One the migration drops is not in the way.
+            ("", "", "ALTER TABLE ms_dep ADD x AS (a + 'b')"),
             (
                 "expression",
                 "",
@@ -2794,9 +2800,7 @@ mod mssql {
                 let mut conn = table.pool.get().await.expect("conn");
                 let mut refused = false;
                 for batch in up.split("\nGO\n").filter(|b| !b.trim().is_empty()) {
-                    // A computed column is no change of its own.
-                    let is_change = !batch.contains("DROP COLUMN [x]");
-                    refused |= is_change && conn.execute(batch, &[]).await.is_err();
+                    refused |= conn.execute(batch, &[]).await.is_err();
                 }
                 let case = format!("{what} {null} {field}: {:?}\n{up}", diff.warnings);
                 assert_eq!(refused, !diff.warnings.is_empty(), "{case}");
