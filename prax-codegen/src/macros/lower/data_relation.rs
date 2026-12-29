@@ -740,10 +740,35 @@ fn resolve_foreign_key(
     // First, try to read the FK from the `references:` clause on the
     // relation_field itself (the inverse side commonly carries this).
     let attrs = relation_field.extract_attributes();
+    let is_key = |model: &Model, name: &str| {
+        let field = model.fields.get(name);
+        field.is_some_and(|f| f.has_attribute("id") || f.has_attribute("unique"))
+    };
+    let column = |name: &str| {
+        let field = target_model.fields.get(name);
+        field.map_or_else(|| name.to_string(), column_name_of)
+    };
     if let Some(rel) = &attrs.relation
         && let Some(first) = rel.references.first()
     {
-        return Ok(first.to_string());
+        // The key is this model's own column: writing the target's would
+        // change what identifies it.
+        if let Some(own) = rel.fields.first()
+            && !relation_field.is_list()
+            && !is_key(parent_model, own)
+            && is_key(target_model, first)
+        {
+            return Err(syn::Error::new(
+                Span::call_site(),
+                format!(
+                    "`{model}.{relation}` is a foreign key of `{model}` itself: set `{own}` \
+                     instead of writing through the relation",
+                    model = parent_model.name(),
+                    relation = relation_field.name(),
+                ),
+            ));
+        }
+        return Ok(column(first));
     }
 
     // Otherwise, walk the target model for the back-pointer.
@@ -758,7 +783,7 @@ fn resolve_foreign_key(
         if let Some(rel) = target_attrs.relation
             && let Some(first) = rel.fields.first()
         {
-            return Ok(first.to_string());
+            return Ok(column(first));
         }
     }
 
@@ -874,6 +899,41 @@ mod tests {
                 "got: {s}"
             );
         }
+    }
+
+    /// A nested write is to the target's foreign key, by its column. When
+    /// this model has the key, there is none to write there.
+    #[test]
+    fn nested_writes_need_the_targets_foreign_key() {
+        let schema = prax_schema::validate_schema(
+            "model Team {\n  id Int @id\n  users User[]\n  \
+             badge Badge? @relation(fields: [id], references: [teamId])\n}\n\
+             model User {\n  id Int @id\n  teamId Int? @map(\"team_id\")\n  \
+             team Team? @relation(fields: [teamId], references: [id])\n}\n\
+             model Badge {\n  teamId Int @id @map(\"team_id\")\n  \
+             team Team @relation(fields: [teamId], references: [id])\n}\n",
+        )
+        .unwrap();
+        let lower = |model: &str, field: &str, block: TokenStream| {
+            let model = schema.get_model(model).unwrap().clone();
+            let ctx = LowerCtx::new(&schema, &model);
+            let field = model.get_field(field).unwrap();
+            let value = DslValue::Block(parse_block(block));
+            lower_create_relation(field, &value, Span::call_site(), &ctx)
+                .map(|ops| pretty(ops[0].op_expr.clone()))
+        };
+        let connected = lower("Team", "users", quote!({ connect: [{ id: 2 }] })).unwrap();
+        assert!(
+            connected.contains("foreign_key : \"team_id\""),
+            "got: {connected}"
+        );
+        let connected = lower("Team", "badge", quote!({ connect: [{ teamId: 2 }] })).unwrap();
+        assert!(
+            connected.contains("foreign_key : \"team_id\""),
+            "got: {connected}"
+        );
+        let error = lower("User", "team", quote!({ connect: [{ id: 2 }] })).unwrap_err();
+        assert!(error.to_string().contains("set `teamId`"), "got: {error}");
     }
 
     #[test]
