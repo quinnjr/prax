@@ -266,6 +266,7 @@ pub fn render_postgres_pull(
             };
             let value = if list {
                 postgres_array_elements(&stored)
+                    .filter(|_| !has_null_element(&stored))
                     .and_then(|items| items.iter().map(|i| variant(i)).collect::<Option<Vec<_>>>())
                     .map(AttributeValue::Array)
             } else {
@@ -319,7 +320,12 @@ pub fn render_postgres_pull(
                 }
                 _ => value,
             };
-            let value = if prax_schema::Validator::accepts_default(&value, field, &known) {
+            let has_scale = table
+                .and_then(|t| t.columns.iter().find(|c| c.name == column))
+                .is_some_and(|c| c.scale.is_some() || !c.db_type.eq_ignore_ascii_case("numeric"));
+            let value = if keeps_default(&value, &stored, has_scale)
+                && prax_schema::Validator::accepts_default(&value, field, &known)
+            {
                 value
             } else {
                 AttributeValue::Function("dbgenerated".into(), vec![AttributeValue::String(stored)])
@@ -986,9 +992,7 @@ fn list_default(
     use prax_schema::ast::{AttributeValue, ScalarType};
 
     // An element that is NULL, not the text.
-    let inner = text.trim().strip_prefix('{')?.strip_suffix('}')?;
-    let is_null = |item: &str| item.trim().eq_ignore_ascii_case("null");
-    if inner.split(',').any(is_null) {
+    if has_null_element(text) {
         return None;
     }
     let same =
@@ -1013,12 +1017,53 @@ fn list_default(
     Some(AttributeValue::Array(items.collect::<Option<_>>()?))
 }
 
+/// Whether array literal `text` has an element that is NULL, not the text
+/// (`"NULL"`).
+fn has_null_element(text: &str) -> bool {
+    let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}'));
+    let is_null = |item: &str| item.eq_ignore_ascii_case("null");
+    inner.is_some_and(|inner| inner.split(',').any(is_null))
+}
+
+/// Whether `value`, read from the default `stored` as PostgreSQL prints it,
+/// is all of it: no cast that cuts or rounds it (`'abc'::varchar(2)`), and
+/// a number with each of its digits. Zeros at its end count only for a
+/// column without a scale.
+fn keeps_default(value: &prax_schema::ast::AttributeValue, stored: &str, has_scale: bool) -> bool {
+    use prax_schema::ast::AttributeValue;
+
+    if matches!(value, AttributeValue::Function(name, _) if name == "dbgenerated") {
+        return true;
+    }
+    // After the literal, which can have `::` in it.
+    let after = stored.rfind('\'').map_or(0, |end| end + 1);
+    let cast = stored[after..].split_once("::").map(|(_, cast)| cast);
+    if cast.is_some_and(|cast| cast.contains('(')) {
+        return false;
+    }
+    let read = match value {
+        AttributeValue::Int(value) => value.to_string(),
+        AttributeValue::Float(value) => value.to_string(),
+        _ => return true,
+    };
+    let number = stored.split("::").next().unwrap_or_default();
+    let number = number.trim_matches(|c| matches!(c, '(' | ')' | '\''));
+    let shortest = |number: &str| match number.split_once('.') {
+        Some(_) if has_scale => {
+            let number = number.trim_end_matches('0');
+            number.trim_end_matches('.').to_string()
+        }
+        _ => number.to_string(),
+    };
+    shortest(number) == shortest(&read)
+}
+
 /// The elements of a PostgreSQL array literal (`{a,"b c"}`), unquoted;
 /// `None` when `text` is not one, or nests.
 fn postgres_array_elements(text: &str) -> Option<Vec<String>> {
-    let inner = text.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let inner = text.strip_prefix('{')?.strip_suffix('}')?;
     let mut items = Vec::new();
-    if inner.trim().is_empty() {
+    if inner.is_empty() {
         return Some(items);
     }
     let mut chars = inner.chars().peekable();
@@ -1044,7 +1089,6 @@ fn postgres_array_elements(text: &str) -> Option<Vec<String>> {
                 item.push(c);
                 chars.next();
             }
-            item = item.trim().to_string();
         }
         items.push(item);
         match chars.next() {

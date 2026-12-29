@@ -12284,6 +12284,64 @@ view Found {
         p.teardown().await;
     }
 
+    /// A default a schema's values would change is pulled as its SQL.
+    #[tokio::test]
+    async fn pulled_defaults_keep_their_value() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            r#"CREATE TYPE tri AS ENUM ('true', 'false', 'NULL', 'ok');
+               CREATE TABLE t (id int PRIMARY KEY,
+                 a numeric(20,0) DEFAULT 18446744073709551615,
+                 b numeric(30,10) DEFAULT 12345678901234567.1234567891,
+                 c numeric DEFAULT 0.1234567890123456789012345, d numeric DEFAULT 1.50,
+                 e float8 DEFAULT '-0', f date DEFAULT CURRENT_DATE, g timetz DEFAULT CURRENT_TIME,
+                 h text[] DEFAULT E'{\u00a0x}', i text[] DEFAULT '{abc}'::varchar(2)[],
+                 j text DEFAULT 'foobar'::varchar(3), k tri DEFAULT 'true', l tri DEFAULT 'ok',
+                 m tri[] DEFAULT '{ok,NULL}', n tri[] DEFAULT '{ok,"NULL"}',
+                 o numeric(6,2) DEFAULT 1.50, q numeric DEFAULT 2.5, r float8 DEFAULT 0.1,
+                 s numeric DEFAULT 1.567::numeric(4,1), u int DEFAULT -5, v numeric DEFAULT -1.25)"#,
+        )
+        .await;
+        let pulled = pull(&p);
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "@default(ok)",
+            "@default(2.5)",
+            "@default(0.1)",
+            "@default(-5)",
+            "@default(1.5)",
+            "@default(-1.25)",
+        ] {
+            assert!(flat.contains(expected), "{expected}: {pulled}");
+        }
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        let values = |defaults: Vec<(String, Option<String>)>, p: &Project| {
+            // The column has the scale.
+            let of = |d: String| if d == "1.50" { "1.5".to_string() } else { d };
+            let defaults: Vec<_> = defaults
+                .into_iter()
+                .map(|(c, d)| (c, d.map(|d| d.replace(&format!("{}.", p.schema), ""))))
+                .collect();
+            let map = defaults.into_iter().map(move |(c, d)| match c.as_str() {
+                "o" => (c, d.map(of)),
+                _ => (c, d),
+            });
+            map.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            values(column_defaults(&fresh).await, &fresh),
+            values(column_defaults(&p).await, &p)
+        );
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
     /// The default of each column of table `t`.
     async fn column_defaults(p: &Project) -> Vec<(String, Option<String>)> {
         p.client()

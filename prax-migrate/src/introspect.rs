@@ -1704,8 +1704,7 @@ pub(crate) fn parse_postgres_default(default: &str) -> Option<AttributeValue> {
         "FALSE" => Some(AttributeValue::Boolean(false)),
         "NULL" => None,
         "CURRENT_TIMESTAMP" | "NOW" => Some(AttributeValue::Function("now".into(), vec![])),
-        "CURRENT_DATE" => Some(AttributeValue::Function("current_date".into(), vec![])),
-        "CURRENT_TIME" => Some(AttributeValue::Function("current_time".into(), vec![])),
+        // `CURRENT_DATE` too, which is no function.
         _ => Some(db_generated(trimmed)),
     }
 }
