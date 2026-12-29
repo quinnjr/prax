@@ -921,6 +921,14 @@ fn parse_field(field: &syn::Field) -> Result<FieldInfo, syn::Error> {
 
     let generated = generated_expr.map(|expr| (expr, generated_stored));
 
+    if relation.is_some() && !is_list {
+        return Err(syn::Error::new_spanned(
+            field,
+            "a derived relation must be a `Vec` of the related model; a model with the foreign \
+             key declares its column",
+        ));
+    }
+
     Ok(FieldInfo {
         name,
         ty,
@@ -1260,6 +1268,18 @@ fn generate_field_module_from_derive(field: &FieldInfo) -> TokenStream {
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    /// The derive loads lists of related rows only.
+    #[test]
+    fn a_derived_relation_is_a_list() {
+        for field in [
+            parse_quote!(#[prax(relation(target = "B", foreign_key = "a_id"))] b: Option<B>),
+            parse_quote!(#[prax(relation(target = "B", foreign_key = "a_id"))] b: Box<B>),
+        ] {
+            let error = parse_field(&field).map(|_| ()).unwrap_err().to_string();
+            assert!(error.contains("must be a `Vec`"), "{error}");
+        }
+    }
 
     /// A second list would replace the first without a word.
     #[test]

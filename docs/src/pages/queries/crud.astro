@@ -142,14 +142,23 @@ let user = client
 //   .with_create_input(UserCreateInput { ... })
 //   .with_update_input(UserUpdateInput { ... })`;
 
-const relationCreate = `// Create with relation connection — .with() queues a nested
-// write that runs in the same transaction as the parent INSERT
+const relationCreate = `// The model with the foreign key sets it
 let post = client
     .post()
     .create()
     .set("title", "Hello World")
     .set("content", "My first post!")
-    .with(post::author::connect(1))  // Connect to existing user
+    .set("author_id", 1)
+    .exec()
+    .await?;
+
+// From the other side, .with() queues a nested write that runs in the
+// same transaction as the parent INSERT
+let user = client
+    .user()
+    .create()
+    .set("email", "bob@example.com")
+    .with(user::posts::connect(7))  // Take over an existing post
     .exec()
     .await?;
 

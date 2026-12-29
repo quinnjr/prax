@@ -252,7 +252,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **codegen**: writing through a relation whose foreign key the model itself
   holds (`team: { connect: ... }` on the model with `teamId`) does not compile.
   It set the primary key of the related row. Set `teamId` instead. Derived
-  models have no `connect` and `create` for such a relation any more.
+  models have no `connect` and `create` for such a relation any more. Neither
+  does writing through a relation whose key is of several columns or does not
+  refer to the primary key: the key got the wrong value.
+- **codegen**: with several relations between two models, a nested write goes
+  by the relation's name. It wrote the foreign key of the first.
+- **codegen**: a derived `#[prax(relation(...))]` field that is not a `Vec` is
+  a clear error. It never compiled.
 - **codegen**: nested writes in macros, and the precompiled SQL constants of a
   schema's models, name columns: `@map` was ignored.
 - **query**: connecting a row that does not exist is a "not found" error, also
