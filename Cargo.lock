@@ -4576,6 +4576,7 @@ dependencies = [
  "prax-sqlite",
  "predicates",
  "prettyplease",
+ "proptest",
  "regex-lite",
  "serde",
  "serde_json",

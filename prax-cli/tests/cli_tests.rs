@@ -889,6 +889,64 @@ email String @unique
 }
 
 #[test]
+fn test_format_moves_an_overlong_field_into_a_block() {
+    let temp_dir = TempDir::new().unwrap();
+    let schema_path = temp_dir.path().join("schema.prax");
+    let path = schema_path.to_str().unwrap();
+
+    let schema_content = r#"model Post {
+    id       Int  @id @auto
+    authorId Int
+    author   User @relation(fields: [authorId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+    @@index([authorId], type: BTree, where: "author_id IS NOT NULL", name: "post_author_not_null_idx")
+}
+"#;
+    fs::write(&schema_path, schema_content).unwrap();
+
+    // A line past 100 columns is what `--check` fails on.
+    prax_cmd()
+        .args(["format", "--check", "--schema", path])
+        .assert()
+        .failure();
+    assert_eq!(fs::read_to_string(&schema_path).unwrap(), schema_content);
+
+    prax_cmd()
+        .args(["format", "--schema", path])
+        .assert()
+        .success();
+    let formatted = fs::read_to_string(&schema_path).unwrap();
+    assert_eq!(
+        formatted,
+        r#"model Post {
+    id       Int @id @auto
+    authorId Int
+
+    author User {
+        relation fields: [authorId], references: [id], onDelete: Cascade, onUpdate: Restrict
+    }
+
+    @@index [authorId] {
+        type:  BTree
+        where: "author_id IS NOT NULL"
+        name:  "post_author_not_null_idx"
+    }
+}
+"#
+    );
+    for line in formatted.lines() {
+        assert!(line.chars().count() <= 100, "over 100 columns: {line}");
+    }
+
+    // The block form is what the formatter keeps, and what `--check` and
+    // `validate` accept.
+    prax_cmd()
+        .args(["format", "--check", "--schema", path])
+        .assert()
+        .success();
+}
+
+#[test]
 fn test_format_directory_with_cross_file_relations() {
     // Multi-file schemas hold relations that only resolve after merging;
     // formatting is per-file and syntactic, so it must not fail on them.

@@ -119,6 +119,33 @@ fn parse_schema(content: &str) -> CliResult<prax_schema::Schema> {
     prax_schema::parse_schema(content).map_err(|e| CliError::Schema(format!("Syntax error: {}", e)))
 }
 
+/// Schema text in the formatter's layout, for a command that builds its
+/// text by hand: the same schema, within [`MAX_WIDTH`].
+///
+/// # Errors
+///
+/// Fails if `text` does not parse.
+pub(crate) fn reformat(text: &str) -> CliResult<String> {
+    Ok(format_schema(&parse_schema(text)?))
+}
+
+/// A model-level attribute from arguments that are already text, for a
+/// command that builds its text by hand. Indented one level; one line where
+/// that fits, one argument to a line where it does not.
+pub(crate) fn model_attribute_line(name: &str, args: &[String]) -> String {
+    let pad = " ".repeat(INDENT);
+    let one_line = format!("{pad}@@{name}({})", args.join(", "));
+    if args.is_empty() || !overflows(0, &one_line) {
+        return one_line;
+    }
+    let mut wrapped = format!("{pad}@@{name}(");
+    for arg in args {
+        wrapped.push_str(&format!("\n{pad}{pad}{arg},"));
+    }
+    wrapped.push_str(&format!("\n{pad})"));
+    wrapped
+}
+
 /// Format a schema AST into a formatted string
 fn format_schema(schema: &prax_schema::ast::Schema) -> String {
     let mut output = String::new();
@@ -137,6 +164,15 @@ fn format_schema(schema: &prax_schema::ast::Schema) -> String {
             output.push('\n');
         }
         format_generator(&mut output, generator);
+        wrote_section = true;
+    }
+
+    // Server groups sit with the other connection settings.
+    for group in schema.server_groups.values() {
+        if wrote_section {
+            output.push('\n');
+        }
+        format_server_group(&mut output, group);
         wrote_section = true;
     }
 
@@ -173,6 +209,24 @@ fn format_schema(schema: &prax_schema::ast::Schema) -> String {
             output.push('\n');
         }
         format_composite(&mut output, composite);
+        wrote_section = true;
+    }
+
+    // Row-level security policies, after the models they are declared on.
+    for policy in &schema.policies {
+        if wrote_section {
+            output.push('\n');
+        }
+        format_policy(&mut output, policy);
+        wrote_section = true;
+    }
+
+    // Raw SQL last: it is the longest and the least read.
+    for raw_sql in &schema.raw_sql {
+        if wrote_section {
+            output.push('\n');
+        }
+        format_raw_sql(&mut output, raw_sql);
         wrote_section = true;
     }
 
@@ -266,6 +320,144 @@ fn format_generator(output: &mut String, generator: &prax_schema::ast::Generator
     output.push_str("}\n");
 }
 
+/// The longest line the formatter writes, in characters. A field whose
+/// attributes do not fit moves them into a `{ ... }` block; an attribute
+/// that still does not fit moves its named arguments into a block of their
+/// own. Only a single-line string longer than this is left over the limit.
+pub(crate) const MAX_WIDTH: usize = 100;
+
+/// One level of indentation.
+const INDENT: usize = 4;
+
+/// The width of the widest line of `text` when it starts at column
+/// `indent`. Lines after the first carry their own indentation.
+fn widest(indent: usize, text: &str) -> usize {
+    let mut lines = text.split('\n');
+    let first = indent + lines.next().unwrap_or_default().chars().count();
+    lines.map(|l| l.chars().count()).fold(first, usize::max)
+}
+
+/// Whether `text`, starting at column `indent`, runs past [`MAX_WIDTH`].
+fn overflows(indent: usize, text: &str) -> bool {
+    widest(indent, text) > MAX_WIDTH
+}
+
+/// A field or enum variant: a name, a type (fields only) and attributes.
+struct Member<'a> {
+    documentation: Option<&'a prax_schema::ast::Documentation>,
+    name: &'a str,
+    type_str: Option<String>,
+    attributes: &'a [prax_schema::ast::Attribute],
+}
+
+impl<'a> Member<'a> {
+    fn field(field: &'a prax_schema::ast::Field) -> Self {
+        Self {
+            documentation: field.documentation.as_ref(),
+            name: field.name(),
+            type_str: Some(format_field_type(&field.field_type, field.modifier)),
+            attributes: &field.attributes,
+        }
+    }
+
+    /// The member on one line, its name and type padded to the given
+    /// widths, without indentation.
+    fn inline(&self, name_width: usize, type_width: usize) -> String {
+        let mut line = match &self.type_str {
+            Some(type_str) => format!("{:name_width$} {type_str:type_width$}", self.name),
+            None => self.name.to_string(),
+        };
+        for attr in self.attributes {
+            line.push(' ');
+            line.push_str(&format_inline_attribute(attr));
+        }
+        line
+    }
+}
+
+/// Write the members of a body, one to a line where the line fits and as a
+/// `{ ... }` block of clauses where it does not.
+///
+/// A member whose line would hold a line break (a triple-quoted value) is
+/// a block too. Names and types are padded across the one-line members
+/// only. A block is set off by a blank line on each side.
+fn format_members(output: &mut String, members: &[Member<'_>]) {
+    let widths = |as_block: &[bool]| {
+        let inline = || members.iter().zip(as_block).filter(|(_, block)| !**block);
+        let name_width = inline().map(|(m, _)| m.name.len()).max().unwrap_or(0);
+        let type_width = inline()
+            .filter_map(|(m, _)| m.type_str.as_ref().map(String::len))
+            .max()
+            .unwrap_or(0);
+        (name_width, type_width)
+    };
+
+    // Move the longest overflowing member to block form, one at a time:
+    // a member can overflow only because of the padding another one sets,
+    // and it fits again once that one is a block.
+    let mut as_block = vec![false; members.len()];
+    loop {
+        let (name_width, type_width) = widths(&as_block);
+        let longest = members
+            .iter()
+            .enumerate()
+            .filter(|(i, m)| !as_block[*i] && !m.attributes.is_empty())
+            .map(|(i, m)| (i, m.inline(name_width, type_width)))
+            .filter(|(_, line)| line.contains('\n') || overflows(INDENT, line.trim_end()))
+            .max_by_key(|(i, line)| (line.chars().count(), usize::MAX - i));
+        match longest {
+            Some((i, _)) => as_block[i] = true,
+            None => break,
+        }
+    }
+
+    let (name_width, type_width) = widths(&as_block);
+    let pad = " ".repeat(INDENT);
+    let mut after_block = false;
+
+    for (i, member) in members.iter().enumerate() {
+        if (as_block[i] && i > 0) || after_block {
+            output.push('\n');
+        }
+        after_block = as_block[i];
+
+        if let Some(doc) = member.documentation {
+            for line in doc.text.lines() {
+                output.push_str(&format!("{pad}/// {line}\n"));
+            }
+        }
+
+        if as_block[i] {
+            match &member.type_str {
+                Some(type_str) => output.push_str(&format!("{pad}{} {type_str} {{\n", member.name)),
+                None => output.push_str(&format!("{pad}{} {{\n", member.name)),
+            }
+            for attr in member.attributes {
+                output.push_str(&format!(
+                    "{pad}{pad}{}\n",
+                    format_clause(attr, "", 2 * INDENT)
+                ));
+            }
+            output.push_str(&format!("{pad}}}\n"));
+        } else {
+            let line = member.inline(name_width, type_width);
+            output.push_str(&format!("{pad}{}\n", line.trim_end()));
+        }
+    }
+}
+
+/// Write the `@@` attributes of a body, after a blank line.
+fn format_block_attributes(output: &mut String, attributes: &[prax_schema::ast::Attribute]) {
+    if attributes.is_empty() {
+        return;
+    }
+    output.push('\n');
+    let pad = " ".repeat(INDENT);
+    for attr in attributes {
+        output.push_str(&format!("{pad}{}\n", format_clause(attr, "@@", INDENT)));
+    }
+}
+
 pub(crate) fn format_enum(output: &mut String, enum_def: &prax_schema::ast::Enum) {
     // Documentation
     if let Some(doc) = &enum_def.documentation {
@@ -276,35 +468,21 @@ pub(crate) fn format_enum(output: &mut String, enum_def: &prax_schema::ast::Enum
 
     output.push_str(&format!("enum {} {{\n", enum_def.name()));
 
-    for variant in &enum_def.variants {
-        // Documentation
-        if let Some(doc) = &variant.documentation {
-            for line in doc.text.lines() {
-                output.push_str(&format!("    /// {}\n", line));
-            }
-        }
-
-        output.push_str(&format!("    {}", variant.name()));
-
-        // Format attributes
-        for attr in &variant.attributes {
-            output.push_str(&format!(" {}", format_attribute(attr, AttrLevel::Field)));
-        }
-
-        output.push('\n');
-    }
+    let members: Vec<_> = enum_def
+        .variants
+        .iter()
+        .map(|variant| Member {
+            documentation: variant.documentation.as_ref(),
+            name: variant.name(),
+            type_str: None,
+            attributes: &variant.attributes,
+        })
+        .collect();
+    format_members(output, &members);
 
     // Enum-level attributes, after a blank line, each on a line of its own
     // (the closing brace too).
-    if !enum_def.attributes.is_empty() {
-        output.push('\n');
-    }
-    for attr in &enum_def.attributes {
-        output.push_str(&format!(
-            "    {}\n",
-            format_attribute(attr, AttrLevel::Block)
-        ));
-    }
+    format_block_attributes(output, &enum_def.attributes);
 
     output.push_str("}\n");
 }
@@ -319,56 +497,9 @@ pub(crate) fn format_model(output: &mut String, model: &prax_schema::ast::Model)
 
     output.push_str(&format!("model {} {{\n", model.name()));
 
-    // Calculate alignment for fields
-    let max_name_len = model
-        .fields
-        .values()
-        .map(|f| f.name().len())
-        .max()
-        .unwrap_or(0);
-
-    let max_type_len = model
-        .fields
-        .values()
-        .map(|f| format_field_type(&f.field_type, f.modifier).len())
-        .max()
-        .unwrap_or(0);
-
-    for field in model.fields.values() {
-        // Documentation
-        if let Some(doc) = &field.documentation {
-            for line in doc.text.lines() {
-                output.push_str(&format!("    /// {}\n", line));
-            }
-        }
-
-        let type_str = format_field_type(&field.field_type, field.modifier);
-
-        // Pad name and type for alignment
-        let padded_name = format!("{:width$}", field.name(), width = max_name_len);
-        let padded_type = format!("{:width$}", type_str, width = max_type_len);
-
-        output.push_str(&format!("    {} {}", padded_name, padded_type));
-
-        // Format attributes
-        for attr in &field.attributes {
-            output.push_str(&format!(" {}", format_attribute(attr, AttrLevel::Field)));
-        }
-
-        output.push('\n');
-    }
-
-    // Model-level attributes
-    let model_attrs: Vec<_> = model.attributes.iter().collect();
-    if !model_attrs.is_empty() {
-        output.push('\n');
-        for attr in model_attrs {
-            output.push_str(&format!(
-                "    {}\n",
-                format_attribute(attr, AttrLevel::Block)
-            ));
-        }
-    }
+    let members: Vec<_> = model.fields.values().map(Member::field).collect();
+    format_members(output, &members);
+    format_block_attributes(output, &model.attributes);
 
     output.push_str("}\n");
 }
@@ -383,45 +514,9 @@ pub(crate) fn format_view(output: &mut String, view: &prax_schema::ast::View) {
 
     output.push_str(&format!("view {} {{\n", view.name()));
 
-    // Calculate alignment for fields
-    let max_name_len = view
-        .fields
-        .values()
-        .map(|f| f.name().len())
-        .max()
-        .unwrap_or(0);
-
-    let max_type_len = view
-        .fields
-        .values()
-        .map(|f| format_field_type(&f.field_type, f.modifier).len())
-        .max()
-        .unwrap_or(0);
-
-    for field in view.fields.values() {
-        let type_str = format_field_type(&field.field_type, field.modifier);
-        let padded_name = format!("{:width$}", field.name(), width = max_name_len);
-        let padded_type = format!("{:width$}", type_str, width = max_type_len);
-
-        let mut line = format!("    {} {}", padded_name, padded_type);
-        for attr in &field.attributes {
-            line.push_str(&format!(" {}", format_attribute(attr, AttrLevel::Field)));
-        }
-        output.push_str(line.trim_end());
-        output.push('\n');
-    }
-
-    // View-level attributes
-    let view_attrs: Vec<_> = view.attributes.iter().collect();
-    if !view_attrs.is_empty() {
-        output.push('\n');
-        for attr in view_attrs {
-            output.push_str(&format!(
-                "    {}\n",
-                format_attribute(attr, AttrLevel::Block)
-            ));
-        }
-    }
+    let members: Vec<_> = view.fields.values().map(Member::field).collect();
+    format_members(output, &members);
+    format_block_attributes(output, &view.attributes);
 
     output.push_str("}\n");
 }
@@ -436,36 +531,126 @@ fn format_composite(output: &mut String, composite: &prax_schema::ast::Composite
 
     output.push_str(&format!("type {} {{\n", composite.name()));
 
-    // Calculate alignment for fields
-    let max_name_len = composite
-        .fields
-        .values()
-        .map(|f| f.name().len())
-        .max()
-        .unwrap_or(0);
+    let members: Vec<_> = composite.fields.values().map(Member::field).collect();
+    format_members(output, &members);
 
-    let max_type_len = composite
-        .fields
-        .values()
-        .map(|f| format_field_type(&f.field_type, f.modifier).len())
-        .max()
-        .unwrap_or(0);
+    output.push_str("}\n");
+}
 
-    for field in composite.fields.values() {
-        let type_str = format_field_type(&field.field_type, field.modifier);
-        let padded_name = format!("{:width$}", field.name(), width = max_name_len);
-        let padded_type = format!("{:width$}", type_str, width = max_type_len);
-
-        output.push_str(&format!("    {} {}", padded_name, padded_type));
-
-        for attr in &field.attributes {
-            output.push_str(&format!(" {}", format_attribute(attr, AttrLevel::Field)));
+fn format_server_group(output: &mut String, group: &prax_schema::ast::ServerGroup) {
+    if let Some(doc) = &group.documentation {
+        for line in doc.text.lines() {
+            output.push_str(&format!("/// {}\n", line));
         }
+    }
 
-        output.push('\n');
+    output.push_str(&format!("serverGroup {} {{\n", group.name.as_str()));
+
+    for (i, server) in group.servers.values().enumerate() {
+        if i > 0 {
+            output.push('\n');
+        }
+        output.push_str(&format!("    server {} {{\n", server.name.as_str()));
+        for property in server.properties.values() {
+            output.push_str(&format!("        {} = {}\n", property.name, property.value));
+        }
+        output.push_str("    }\n");
+    }
+
+    // Group-level attributes after the servers, as in a model. With no
+    // server before them there is nothing to set them off from.
+    if group.servers.is_empty() {
+        let pad = " ".repeat(INDENT);
+        for attr in &group.attributes {
+            output.push_str(&format!("{pad}{}\n", format_clause(attr, "@@", INDENT)));
+        }
+    } else {
+        format_block_attributes(output, &group.attributes);
     }
 
     output.push_str("}\n");
+}
+
+/// A policy expression after its keyword. The parser trims a triple-quoted
+/// expression, so one with a line break goes back between triple quotes
+/// with its inner lines as they were; any other is an ordinary string.
+fn format_policy_expression(expr: &str) -> String {
+    if expr.contains('\n') && !expr.contains("\"\"\"") && !expr.ends_with('"') {
+        format!("\"\"\"\n{expr}\n    \"\"\"")
+    } else {
+        format!("\"{}\"", prax_schema::escape_prax_string(expr))
+    }
+}
+
+/// One item, or a bracketed list of several.
+fn one_or_list(items: &[String]) -> String {
+    match items {
+        [only] => only.clone(),
+        _ => format!("[{}]", items.join(", ")),
+    }
+}
+
+fn format_policy(output: &mut String, policy: &prax_schema::ast::Policy) {
+    use prax_schema::ast::{PolicyCommand, PolicyType};
+
+    if let Some(doc) = &policy.documentation {
+        for line in doc.text.lines() {
+            output.push_str(&format!("/// {}\n", line));
+        }
+    }
+
+    output.push_str(&format!(
+        "policy {} on {} {{\n",
+        policy.name.as_str(),
+        policy.table.as_str()
+    ));
+
+    // `for ALL`, `as PERMISSIVE` and no roles are what a policy is without
+    // the clause, so they are not written.
+    if policy.commands != [PolicyCommand::All] && !policy.commands.is_empty() {
+        let commands: Vec<String> = policy.commands.iter().map(|c| c.as_str().into()).collect();
+        output.push_str(&format!("    for {}\n", one_or_list(&commands)));
+    }
+    if !policy.roles.is_empty() {
+        let roles: Vec<String> = policy.roles.iter().map(|r| r.to_string()).collect();
+        output.push_str(&format!("    to {}\n", one_or_list(&roles)));
+    }
+    if policy.policy_type == PolicyType::Restrictive {
+        output.push_str("    as RESTRICTIVE\n");
+    }
+    if let Some(expr) = &policy.using_expr {
+        output.push_str(&format!("    using {}\n", format_policy_expression(expr)));
+    }
+    if let Some(expr) = &policy.check_expr {
+        output.push_str(&format!("    check {}\n", format_policy_expression(expr)));
+    }
+    if let Some(schema) = &policy.mssql_schema {
+        output.push_str(&format!(
+            "    mssqlSchema \"{}\"\n",
+            prax_schema::escape_prax_string(schema)
+        ));
+    }
+    if !policy.mssql_block_operations.is_empty() {
+        // `as_str` is the SQL clause (`AFTER INSERT`); the schema spells it
+        // as one word.
+        let operations: Vec<String> = policy
+            .mssql_block_operations
+            .iter()
+            .map(|op| op.as_str().replace(' ', "_"))
+            .collect();
+        output.push_str(&format!("    mssqlBlock {}\n", one_or_list(&operations)));
+    }
+
+    output.push_str("}\n");
+}
+
+fn format_raw_sql(output: &mut String, raw_sql: &prax_schema::ast::RawSql) {
+    // The parser trims the SQL, so it goes back on lines of its own.
+    output.push_str(&format!(
+        "@@sql(\"{}\", \"\"\"\n{}\n\"\"\")\n",
+        prax_schema::escape_prax_string(&raw_sql.name),
+        raw_sql.sql
+    ));
 }
 
 fn format_field_type(
@@ -512,42 +697,156 @@ fn format_field_type(
     }
 }
 
-/// Attribute position: selects the `@` vs `@@` prefix.
-///
-/// Several attributes (`id`, `unique`, `map`, `index`) are legal in both
-/// positions, so the prefix must come from position, never from the name.
-#[derive(Clone, Copy)]
-enum AttrLevel {
-    Field,
-    Block,
+/// An argument as `value` or `name: value`.
+fn format_arg(arg: &prax_schema::ast::AttributeArg) -> String {
+    match &arg.name {
+        Some(name) => format!("{}: {}", name.as_str(), format_attribute_value(&arg.value)),
+        None => format_attribute_value(&arg.value),
+    }
 }
 
-fn format_attribute(attr: &prax_schema::ast::Attribute, level: AttrLevel) -> String {
-    // The prefix comes from the attribute's position (block-level `@@`
-    // vs field-level `@`), never from its name: name-based guessing
-    // corrupts field-level `@id` into `@@id`.
-    let prefix = match level {
-        AttrLevel::Block => "@@",
-        AttrLevel::Field => "@",
-    };
-
+/// A field-level attribute on its field's line: `@name` or `@name(args)`.
+fn format_inline_attribute(attr: &prax_schema::ast::Attribute) -> String {
     if attr.args.is_empty() {
-        format!("{}{}", prefix, attr.name())
+        format!("@{}", attr.name())
     } else {
-        let args: Vec<String> = attr
-            .args
-            .iter()
-            .map(|arg| {
-                if let Some(name) = &arg.name {
-                    format!("{}: {}", name.as_str(), format_attribute_value(&arg.value))
-                } else {
-                    format_attribute_value(&arg.value)
-                }
-            })
-            .collect();
-
-        format!("{}{}({})", prefix, attr.name(), args.join(", "))
+        let args: Vec<String> = attr.args.iter().map(format_arg).collect();
+        format!("@{}({})", attr.name(), args.join(", "))
     }
+}
+
+/// `value` written after `lead` characters on a line indented by `indent`.
+/// A list that does not fit there is written one item to a line.
+fn format_value_at(value: &prax_schema::ast::AttributeValue, indent: usize, lead: usize) -> String {
+    use prax_schema::ast::AttributeValue;
+
+    let flat = format_attribute_value(value);
+    if !overflows(indent + lead, &flat) {
+        return flat;
+    }
+    let items: Vec<String> = match value {
+        AttributeValue::Array(items) => items.iter().map(format_attribute_value).collect(),
+        AttributeValue::FieldRefList(fields) => fields.iter().map(|f| f.to_string()).collect(),
+        _ => return flat,
+    };
+    if items.is_empty() {
+        return flat;
+    }
+    let inner = " ".repeat(indent + INDENT);
+    let mut wrapped = String::from("[\n");
+    for item in items {
+        wrapped.push_str(&format!("{inner}{item},\n"));
+    }
+    wrapped.push_str(&format!("{}]", " ".repeat(indent)));
+    wrapped
+}
+
+/// An attribute as a clause, starting at column `indent`; lines after the
+/// first carry their own indentation.
+///
+/// `sigil` is `"@@"` for a model-level attribute and empty inside a field
+/// or variant block. In order of preference:
+///
+/// 1. one line: `map "x"`, `db.VarChar(255)`, `@@index([a], type: Hash)`
+/// 2. named arguments in a block, one to a line
+/// 3. every argument on a line of its own, in parens (a lone list is
+///    wrapped itself)
+fn format_clause(attr: &prax_schema::ast::Attribute, sigil: &str, indent: usize) -> String {
+    use prax_schema::ast::AttributeValue;
+
+    let name = attr.name();
+    if attr.args.is_empty() {
+        return format!("{sigil}{name}");
+    }
+
+    // A model-level attribute keeps its parens, as does a dotted name
+    // (`db.VarChar(255)` reads as a type); the rest drop them.
+    let flat: Vec<String> = attr.args.iter().map(format_arg).collect();
+    let one_line = if !sigil.is_empty() || name.contains('.') {
+        format!("{sigil}{name}({})", flat.join(", "))
+    } else {
+        format!("{sigil}{name} {}", flat.join(", "))
+    };
+    // A lone argument that is not a list cannot be broken up: when it does
+    // not fit, no other layout would make it fit either.
+    let unbreakable = matches!(
+        attr.args.as_slice(),
+        [only] if !matches!(
+            only.value,
+            AttributeValue::Array(_) | AttributeValue::FieldRefList(_)
+        )
+    );
+    if unbreakable || !overflows(indent, &one_line) {
+        return one_line;
+    }
+
+    let pad = " ".repeat(indent);
+    let inner = " ".repeat(indent + INDENT);
+    let mut layouts = vec![];
+
+    // Named arguments in a block. Only when every positional argument comes
+    // first: the block is read back after the clause line, so anything else
+    // would reorder the arguments.
+    let positional = attr.args.iter().take_while(|a| a.name.is_none()).count();
+    let named = &attr.args[positional..];
+    if !named.is_empty() && named.iter().all(|a| a.name.is_some()) {
+        let mut clause = if positional == 0 {
+            format!("{sigil}{name} {{")
+        } else {
+            format!("{sigil}{name} {} {{", flat[..positional].join(", "))
+        };
+        let key_width = named
+            .iter()
+            .filter_map(|a| a.name.as_ref())
+            .map(|n| n.as_str().len() + 1)
+            .max()
+            .unwrap_or(0);
+        for arg in named {
+            let key = arg.name.as_ref().map(|n| format!("{}:", n.as_str()));
+            let key = key.unwrap_or_default();
+            let value = format_value_at(&arg.value, indent + INDENT, key_width + 1);
+            clause.push_str(&format!("\n{inner}{key:key_width$} {value}"));
+        }
+        clause.push_str(&format!("\n{pad}}}"));
+        layouts.push(clause);
+    }
+
+    if let [only] = attr.args.as_slice()
+        && only.name.is_none()
+        && matches!(
+            only.value,
+            AttributeValue::Array(_) | AttributeValue::FieldRefList(_)
+        )
+    {
+        // A single list: wrap the list itself, `@@unique([` ... `])`.
+        let list = format_value_at(&only.value, indent, MAX_WIDTH);
+        layouts.push(format!("{sigil}{name}({list})"));
+    } else {
+        // Every argument on a line of its own.
+        let mut clause = format!("{sigil}{name}(");
+        for arg in &attr.args {
+            let key = arg.name.as_ref().map(|n| format!("{}: ", n.as_str()));
+            let key = key.unwrap_or_default();
+            let value = format_value_at(&arg.value, indent + INDENT, key.len() + 1);
+            clause.push_str(&format!("\n{inner}{key}{value},"));
+        }
+        clause.push_str(&format!("\n{pad})"));
+        layouts.push(clause);
+    }
+
+    // The first layout that fits. When none does (a string too long for any
+    // line), the first whose opening line fits: it still leaves that string
+    // on a line of its own.
+    let opening_fits = |layout: &String| {
+        let opening = layout.split('\n').next().unwrap_or_default();
+        !overflows(indent, opening)
+    };
+    let choice = layouts
+        .iter()
+        .position(|layout| !overflows(indent, layout))
+        .or_else(|| layouts.iter().position(opening_fits))
+        .unwrap_or(layouts.len() - 1);
+    layouts.swap_remove(choice)
 }
 
 fn format_attribute_value(value: &prax_schema::ast::AttributeValue) -> String {
@@ -556,6 +855,14 @@ fn format_attribute_value(value: &prax_schema::ast::AttributeValue) -> String {
     match value {
         // Escaped as the grammar reads it back (`\"`, `\\`), so a value
         // with a quote or a backslash survives a write and parse.
+        // A string with a line break is written triple-quoted, which keeps
+        // it byte for byte. That form has no escapes, so a string it cannot
+        // hold falls through to the quoted one.
+        AttributeValue::String(s)
+            if s.contains('\n') && !s.contains("\"\"\"") && !s.ends_with('"') =>
+        {
+            format!("\"\"\"{s}\"\"\"")
+        }
         AttributeValue::String(s) => format!("\"{}\"", prax_schema::escape_prax_string(s)),
         AttributeValue::Int(i) => i.to_string(),
         // A whole float keeps its point (`1.0`), or it would read back as
@@ -586,6 +893,602 @@ fn format_attribute_value(value: &prax_schema::ast::AttributeValue) -> String {
                     .collect::<Vec<_>>()
                     .join(", ")
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn format(src: &str) -> String {
+        let schema = parse_schema(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        format_schema(&schema)
+    }
+
+    /// What the formatter writes of a schema, as JSON without source spans.
+    fn shape(src: &str) -> serde_json::Value {
+        fn strip(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(map) => {
+                    map.remove("span");
+                    map.values_mut().for_each(strip);
+                }
+                serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+                _ => {}
+            }
+        }
+        let schema = parse_schema(src).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        let mut value = serde_json::json!({
+            "enums": schema.enums,
+            "models": schema.models,
+            "views": schema.views,
+            "types": schema.types,
+            "server_groups": schema.server_groups,
+            "policies": schema.policies,
+            "raw_sql": schema.raw_sql,
+        });
+        strip(&mut value);
+        value
+    }
+
+    /// Formatting keeps the schema, and formatting twice changes nothing.
+    fn assert_stable(src: &str) -> String {
+        let out = format(src);
+        assert_eq!(shape(src), shape(&out), "the schema changed:\n{out}");
+        assert_eq!(format(&out), out, "formatting is not idempotent:\n{out}");
+        for line in out.lines() {
+            assert_eq!(line, line.trim_end(), "trailing whitespace in:\n{out}");
+        }
+        out
+    }
+
+    fn assert_within_width(out: &str) {
+        for line in out.lines() {
+            assert!(
+                line.chars().count() <= MAX_WIDTH,
+                "{} columns: {line}\n{out}",
+                line.chars().count()
+            );
+        }
+    }
+
+    #[test]
+    fn test_short_schema_is_unchanged() {
+        let src = r#"enum Role {
+    Admin
+    Member @map("member")
+
+    @@map("user_role")
+}
+
+model User {
+    id        Int      @id @auto
+    email     String   @unique @db.VarChar(255)
+    name      String?
+    createdAt DateTime @default(now())
+    posts     Post[]
+
+    @@index([email, createdAt], name: "user_email_created")
+    @@map("users")
+}
+
+view Totals {
+    total Int
+    month Date @map("m")
+
+    @@unique([month])
+}
+
+type Address {
+    street String @map("street_line")
+    city   String
+}
+"#;
+        assert_eq!(assert_stable(src), src);
+    }
+
+    #[test]
+    fn test_field_stays_inline_at_the_limit_and_becomes_a_block_past_it() {
+        // `    f Int @map("` is 16 columns and `")` two more.
+        let at_limit = "x".repeat(MAX_WIDTH - 18);
+        let out = assert_stable(&format!("model M {{\n f Int @map(\"{at_limit}\")\n}}"));
+        let line = format!("    f Int @map(\"{at_limit}\")");
+        assert_eq!(line.chars().count(), MAX_WIDTH);
+        assert_eq!(out, format!("model M {{\n{line}\n}}\n"));
+
+        let past_limit = "x".repeat(MAX_WIDTH - 17);
+        let out = assert_stable(&format!("model M {{\n f Int @map(\"{past_limit}\")\n}}"));
+        assert_eq!(
+            out,
+            format!("model M {{\n    f Int {{\n        map \"{past_limit}\"\n    }}\n}}\n")
+        );
+        assert_within_width(&out);
+    }
+
+    #[test]
+    fn test_long_field_becomes_a_block_of_clauses() {
+        let out = assert_stable(
+            r#"
+model Post {
+    id Int @id @auto
+    slug String @unique @map("url_slug") @db.VarChar(255) @validate.slug @default("a-default-value-for-this-slug")
+    title String
+    author User @relation(fields: [authorId], references: [id], onDelete: Cascade, onUpdate: Restrict, deferrable: Deferred)
+    manager User? @relation("PostManager", fields: [managerId], references: [id], onDelete: SetNull, onUpdate: Cascade)
+    authorId Int
+}
+"#,
+        );
+        assert_eq!(
+            out,
+            r#"model Post {
+    id       Int    @id @auto
+
+    slug String {
+        unique
+        map "url_slug"
+        db.VarChar(255)
+        validate.slug
+        default "a-default-value-for-this-slug"
+    }
+
+    title    String
+
+    author User {
+        relation {
+            fields:     [authorId]
+            references: [id]
+            onDelete:   Cascade
+            onUpdate:   Restrict
+            deferrable: Deferred
+        }
+    }
+
+    manager User? {
+        relation "PostManager" {
+            fields:     [managerId]
+            references: [id]
+            onDelete:   SetNull
+            onUpdate:   Cascade
+        }
+    }
+
+    authorId Int
+}
+"#
+        );
+        assert_within_width(&out);
+    }
+
+    #[test]
+    fn test_block_fields_do_not_set_the_padding_of_inline_ones() {
+        // `b` fits on its line only once the long-named field, which
+        // would set the padding, is a block.
+        let filler = "y".repeat(70);
+        let src = format!(
+            "model M {{\n a_field_with_a_rather_long_name Int @map(\"{filler}\") @unique\n b Int @map(\"{filler}\")\n}}"
+        );
+        let out = assert_stable(&src);
+        assert!(
+            out.contains(&format!("\n    b Int @map(\"{filler}\")\n")),
+            "{out}"
+        );
+        assert!(
+            out.contains("\n    a_field_with_a_rather_long_name Int {\n"),
+            "{out}"
+        );
+        assert_within_width(&out);
+    }
+
+    #[test]
+    fn test_first_and_last_block_fields_have_no_blank_line_at_the_braces() {
+        let filler = "y".repeat(90);
+        let out = assert_stable(&format!(
+            "model M {{\n a Int @map(\"{filler}\")\n b Int\n c Int @map(\"{filler}\")\n d Int @map(\"{filler}\")\n}}"
+        ));
+        assert_eq!(
+            out,
+            format!(
+                "model M {{\n    a Int {{\n        map \"{filler}\"\n    }}\n\n    b Int\n\n    c Int {{\n        map \"{filler}\"\n    }}\n\n    d Int {{\n        map \"{filler}\"\n    }}\n}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn test_model_attributes_keep_their_spelling_until_they_overflow() {
+        let out = assert_stable(
+            r#"
+model Document {
+    id Int @id
+
+    @@index [title]
+    @@index([embedding], type: Hnsw, ops: Cosine, m: 32, ef_construction: 128, name: "doc_embedding_cosine_idx")
+    @@unique([tenantIdentifier, organizationIdentifier, externalReferenceNumber, anotherColumnName, oneMore])
+    @@index(type: Gin, [firstRatherLongColumnName, secondRatherLongColumnName, thirdRatherLongColumnName], ops: jsonb_path_ops)
+}
+"#,
+        );
+        assert_eq!(
+            out,
+            r#"model Document {
+    id Int @id
+
+    @@index([title])
+    @@index [embedding] {
+        type:            Hnsw
+        ops:             Cosine
+        m:               32
+        ef_construction: 128
+        name:            "doc_embedding_cosine_idx"
+    }
+    @@unique([
+        tenantIdentifier,
+        organizationIdentifier,
+        externalReferenceNumber,
+        anotherColumnName,
+        oneMore,
+    ])
+    @@index(
+        type: Gin,
+        [firstRatherLongColumnName, secondRatherLongColumnName, thirdRatherLongColumnName],
+        ops: jsonb_path_ops,
+    )
+}
+"#
+        );
+        assert_within_width(&out);
+    }
+
+    #[test]
+    fn test_long_list_in_a_named_block_wraps() {
+        let columns: Vec<String> = (0..8)
+            .map(|i| format!("aRatherLongColumnName{i}"))
+            .collect();
+        let src = format!(
+            "model M {{\n a Int\n\n @@index([a], include: [{}], name: \"idx\")\n}}",
+            columns.join(", ")
+        );
+        let out = assert_stable(&src);
+        assert!(
+            out.contains(
+                "    @@index [a] {\n        include: [\n            aRatherLongColumnName0,\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "            aRatherLongColumnName7,\n        ]\n        name:    \"idx\"\n    }\n"
+            ),
+            "{out}"
+        );
+        assert_within_width(&out);
+    }
+
+    #[test]
+    fn test_value_with_a_line_break_makes_a_block_and_is_kept_verbatim() {
+        let src = "model M {\n total Int @generated(\"\"\"\n  (a * b)\n    - c\n\"\"\") @stored\n id Int @id\n}";
+        let out = assert_stable(src);
+        assert_eq!(
+            out,
+            "model M {\n    total Int {\n        generated \"\"\"\n  (a * b)\n    - c\n\"\"\"\n        stored\n    }\n\n    id Int @id\n}\n"
+        );
+    }
+
+    #[test]
+    fn test_string_the_triple_quoted_form_cannot_hold_stays_quoted() {
+        // A line break inside ordinary quotes parses, so these round-trip
+        // through the escaped form.
+        for value in ["a\nb\"\"\"c", "a\nb\"", "a\n\\\"b\""] {
+            let src = format!(
+                "model M {{\n f Int @map(\"{}\")\n}}",
+                prax_schema::escape_prax_string(value)
+            );
+            let out = assert_stable(&src);
+            assert!(!out.contains("map \"\"\""), "{out}");
+        }
+    }
+
+    #[test]
+    fn test_string_too_long_for_any_line_keeps_the_simplest_layout() {
+        let long = "z".repeat(120);
+        let out = assert_stable(&format!(
+            "model M {{\n f Int @map(\"{long}\")\n\n @@map(\"{long}\")\n}}"
+        ));
+        assert_eq!(
+            out,
+            format!(
+                "model M {{\n    f Int {{\n        map \"{long}\"\n    }}\n\n    @@map(\"{long}\")\n}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn test_enum_variant_view_field_and_type_field_blocks() {
+        let long = "v".repeat(90);
+        let out = assert_stable(&format!(
+            "enum E {{\n A\n B @map(\"{long}\")\n C\n}}\n\nview V {{\n a Int @map(\"{long}\")\n}}\n\ntype T {{\n a Int @map(\"{long}\")\n}}"
+        ));
+        assert_eq!(
+            out,
+            format!(
+                "enum E {{\n    A\n\n    B {{\n        map \"{long}\"\n    }}\n\n    C\n}}\n\nview V {{\n    a Int {{\n        map \"{long}\"\n    }}\n}}\n\ntype T {{\n    a Int {{\n        map \"{long}\"\n    }}\n}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn test_dotted_attribute_keeps_parens_in_a_block() {
+        let long = "w".repeat(90);
+        let out = assert_stable(&format!(
+            "model M {{\n f Decimal @db.Decimal(18, 4) @validate.range(0, 10) @map(\"{long}\")\n}}"
+        ));
+        assert!(
+            out.contains("        db.Decimal(18, 4)\n        validate.range(0, 10)\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn test_repository_schemas_survive_formatting() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let files = [
+            "examples/schema.prax",
+            "examples/prax/schema.prax",
+            "prax/schema.prax",
+            "prax-codegen/tests/fixtures/schema.prax",
+            "prax-cli/tests/docs_index_examples.prax",
+            "tests/fixtures/basic.prax",
+            "tests/fixtures/relations.prax",
+            "tests/fixtures/scalar_lists.prax",
+        ];
+        for file in files {
+            let src =
+                std::fs::read_to_string(root.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"));
+            let out = assert_stable(&src);
+            assert_within_width(&out);
+        }
+    }
+
+    #[test]
+    fn test_policies_raw_sql_and_server_groups_are_kept() {
+        let src = r#"serverGroup Cluster {
+    server primary {
+        url = env("PRIMARY_URL")
+        role = "primary"
+        weight = 2
+    }
+
+    server replica {
+        url = "postgres://replica/db"
+        readOnly = true
+    }
+
+    @@strategy(ReadReplica)
+}
+
+model Doc {
+    id Int @id
+}
+
+/// Tenants see their own rows.
+policy TenantIsolation on Doc {
+    for [SELECT, UPDATE]
+    to [authenticated, admin]
+    as RESTRICTIVE
+    using """
+tenant_id = current_setting('app.tenant')::int
+        AND deleted_at IS NULL
+    """
+    check "tenant_id = current_setting('app.tenant')::int"
+    mssqlSchema "Security"
+    mssqlBlock [AFTER_INSERT, BEFORE_DELETE]
+}
+
+policy Open on Doc {
+    for SELECT
+    to authenticated
+    using "true"
+    mssqlBlock AFTER_UPDATE
+}
+
+policy Defaults on Doc {
+}
+
+@@sql("doc_stats", """
+CREATE VIEW doc_stats AS
+    SELECT count(*) AS n FROM docs
+""")
+"#;
+        assert_eq!(assert_stable(src), src);
+
+        // However it was laid out, nothing is dropped.
+        let loose = r#"
+@@sql("v", """   SELECT 1   """)
+policy P on Doc { for ALL
+  as PERMISSIVE
+  using """ a = 1 """ }
+serverGroup G {
+  @@strategy(ReadReplica)
+}
+model Doc {
+  id Int @id
+}
+"#;
+        assert_eq!(
+            assert_stable(loose),
+            "serverGroup G {\n    @@strategy(ReadReplica)\n}\n\nmodel Doc {\n    id Int @id\n}\n\npolicy P on Doc {\n    using \"a = 1\"\n}\n\n@@sql(\"v\", \"\"\"\nSELECT 1\n\"\"\")\n"
+        );
+    }
+
+    #[test]
+    fn test_documentation_is_kept() {
+        let long = "d".repeat(90);
+        let src = format!(
+            r#"/// An enum.
+enum E {{
+    /// First.
+    X
+    Y
+}}
+
+/// A model,
+/// on two lines.
+model A {{
+    /// The key.
+    id Int @id
+
+    /// A long one.
+    f Int {{
+        map "{long}"
+    }}
+}}
+
+/// A view.
+view V {{
+    /// Total.
+    total Int
+}}
+
+/// A type.
+type T {{
+    /// Street.
+    street String
+}}
+"#
+        );
+        assert_eq!(assert_stable(&src), src);
+    }
+
+    #[test]
+    fn test_model_attribute_line_wraps_past_the_limit() {
+        let short = vec![
+            "source: Conditions".to_string(),
+            "materializedOnly: false".to_string(),
+        ];
+        assert_eq!(
+            model_attribute_line("timescale.continuous", &short),
+            "    @@timescale.continuous(source: Conditions, materializedOnly: false)"
+        );
+        assert_eq!(model_attribute_line("ignore", &[]), "    @@ignore()");
+
+        let long = vec![
+            "source: ConditionsMeasuredAtEveryWeatherStation".to_string(),
+            "scheduleInterval: \"1 hour\"".to_string(),
+            "startOffset: \"3 hours\"".to_string(),
+            "endOffset: \"1 hour\"".to_string(),
+            "materializedOnly: false".to_string(),
+        ];
+        let wrapped = model_attribute_line("timescale.continuous", &long);
+        assert_eq!(
+            wrapped,
+            "    @@timescale.continuous(\n        source: ConditionsMeasuredAtEveryWeatherStation,\n        scheduleInterval: \"1 hour\",\n        startOffset: \"3 hours\",\n        endOffset: \"1 hour\",\n        materializedOnly: false,\n    )"
+        );
+        assert_within_width(&wrapped);
+
+        // Both spellings read back as the same attribute.
+        let model = |attr: &str| format!("view V {{\n    a Int\n{attr}\n}}");
+        let flat = format!("    @@timescale.continuous({})", long.join(", "));
+        assert_eq!(shape(&model(&wrapped)), shape(&model(&flat)));
+    }
+
+    #[test]
+    fn test_reformat_lays_out_text_built_by_hand() {
+        let long = "q".repeat(90);
+        let text = format!("model M {{\n  id Int @id\n  f String @map(\"{long}\") @unique\n}}\n");
+        let out = reformat(&text).unwrap();
+        assert_eq!(
+            out,
+            format!(
+                "model M {{\n    id Int @id\n\n    f String {{\n        map \"{long}\"\n        unique\n    }}\n}}\n"
+            )
+        );
+        assert!(reformat("model M {").is_err());
+    }
+
+    mod properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn value() -> impl Strategy<Value = String> {
+            prop_oneof![
+                "[a-z][a-zA-Z0-9_]{0,10}".prop_map(|s| s),
+                (-1000i64..1000).prop_map(|n| n.to_string()),
+                "[ a-zA-Z0-9_=<>()']{0,24}".prop_map(|s| format!("\"{s}\"")),
+                "[a-z][a-zA-Z0-9]{0,5}\n[ a-z()*+-]{0,20}x\n"
+                    .prop_map(|s| format!("\"\"\"{s}\"\"\"")),
+                prop::collection::vec("[a-z][a-zA-Z0-9]{0,14}", 1..9)
+                    .prop_map(|items| format!("[{}]", items.join(", "))),
+                "[a-z][a-zA-Z]{0,5}".prop_map(|s| format!("{s}()")),
+            ]
+        }
+
+        fn attribute() -> impl Strategy<Value = String> {
+            (
+                "[a-z][a-zA-Z]{0,8}(\\.[A-Z][a-zA-Z]{0,6})?",
+                prop::collection::vec(value(), 0..3),
+                prop::collection::btree_map("[a-z][a-zA-Z]{0,9}", value(), 0..6),
+                any::<bool>(),
+            )
+                .prop_map(|(name, positional, named, named_first)| {
+                    let named: Vec<String> = named
+                        .into_iter()
+                        .map(|(k, v)| format!("{k}: {v}"))
+                        .collect();
+                    let args: Vec<String> = if named_first {
+                        named.into_iter().chain(positional).collect()
+                    } else {
+                        positional.into_iter().chain(named).collect()
+                    };
+                    if args.is_empty() {
+                        name
+                    } else {
+                        format!("{name}({})", args.join(", "))
+                    }
+                })
+        }
+
+        fn member() -> impl Strategy<Value = (String, Vec<String>)> {
+            (
+                "[A-Z][a-zA-Z]{0,7}(\\?|\\[\\])?",
+                prop::collection::vec(attribute(), 0..6),
+            )
+        }
+
+        proptest! {
+            /// Whatever the attributes, formatting keeps the schema, is
+            /// idempotent, and writes no line past the limit: every value
+            /// generated here is short enough to fit on a line of its own.
+            #[test]
+            fn formatted_schema_is_the_same_schema_within_the_width(
+                fields in prop::collection::vec(member(), 1..6),
+                variants in prop::collection::vec(prop::collection::vec(attribute(), 0..4), 1..4),
+                model_attrs in prop::collection::vec(attribute(), 0..4),
+            ) {
+                let mut src = String::from("enum E {\n");
+                for (i, attrs) in variants.iter().enumerate() {
+                    src.push_str(&format!(" V{i}"));
+                    for attr in attrs {
+                        src.push_str(&format!(" @{attr}"));
+                    }
+                    src.push('\n');
+                }
+                src.push_str("}\n\nmodel M {\n");
+                for (i, (type_str, attrs)) in fields.iter().enumerate() {
+                    src.push_str(&format!(" field{i} {type_str}"));
+                    for attr in attrs {
+                        src.push_str(&format!(" @{attr}"));
+                    }
+                    src.push('\n');
+                }
+                for attr in &model_attrs {
+                    src.push_str(&format!(" @@{attr}\n"));
+                }
+                src.push_str("}\n");
+
+                let out = assert_stable(&src);
+                assert_within_width(&out);
+            }
         }
     }
 }

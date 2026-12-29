@@ -157,11 +157,16 @@ fn import_from_seaorm(input: &Path) -> CliResult<prax_schema::Schema> {
     }
 }
 
-/// Format a Prax schema as a string.
-///
-/// This is a simple formatter that outputs the schema in Prax DSL format.
-/// TODO: Use prax-schema's built-in formatter when available.
+/// Format an imported schema as text, in the layout `prax format` writes.
 fn format_schema(schema: &prax_schema::Schema) -> String {
+    let text = render_schema(schema);
+    // The layout pass reads the text back. Text it cannot read is written
+    // as it is, so the import still produces a file to correct by hand.
+    crate::commands::format::reformat(&text).unwrap_or(text)
+}
+
+/// Write an imported schema as schema text, one field to a line.
+fn render_schema(schema: &prax_schema::Schema) -> String {
     let mut output = String::new();
 
     // Add datasource if present
