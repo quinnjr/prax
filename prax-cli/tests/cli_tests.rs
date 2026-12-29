@@ -11498,6 +11498,110 @@ model Task {
         p.teardown().await;
     }
 
+    /// An enum of another schema is not the one of the same name in this one.
+    #[tokio::test]
+    async fn an_enum_of_another_schema_is_another_type() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let other = format!("{}_other", p.schema);
+        sql(
+            &p,
+            &format!(
+                "CREATE SCHEMA \"{other}\";
+                 CREATE TYPE \"Mood\" AS ENUM ('Good', 'Bad');
+                 CREATE TYPE \"{other}\".\"Mood\" AS ENUM ('Good', 'Bad');
+                 CREATE TABLE t (id int PRIMARY KEY, a int, mood \"Mood\",
+                     om \"{other}\".\"Mood\" DEFAULT 'Bad', oms \"{other}\".\"Mood\"[]);
+                 CREATE INDEX i1 ON t (a) WHERE om = 'Bad' AND a % 2 = 0;
+                 CREATE INDEX i2 ON t (a) WHERE om = ANY ('{{Bad,Good}}') AND a > 0;
+                 CREATE INDEX i3 ON t (a) WHERE om = 'Bad' AND mood = 'Bad'"
+            ),
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(
+            pulled.contains(&format!("Unsupported(\"{other}.Mood\")")),
+            "{pulled}"
+        );
+        let before = index_defs(&p).await;
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        // SQL in a string is the schema's to change.
+        let own = "'Bad'::\\\"Mood\\\"";
+        assert!(pulled.contains(own), "{pulled}");
+        let next = pulled
+            .replacen("  Bad\n", "  Bad @map(\"bad_v\")\n", 1)
+            .replace(own, "'bad_v'::\\\"Mood\\\"");
+        dev(&p, &next);
+        dev_no_op(&p);
+        let after = index_defs(&p).await;
+        assert_eq!(after["i1"], before["i1"]);
+        assert_eq!(after["i2"], before["i2"]);
+        assert!(after["i3"].contains("bad_v"), "{}", after["i3"]);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(index_defs(&p).await["i3"], before["i3"]);
+        sql(&p, &format!("DROP SCHEMA \"{other}\" CASCADE")).await;
+        p.teardown().await;
+    }
+
+    /// A schema that is not on the connection's search path is pulled as one
+    /// that is.
+    #[tokio::test]
+    async fn conditions_on_enums_are_pulled_from_any_schema() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        sql(
+            &p,
+            "CREATE TYPE \"Mood\" AS ENUM ('Good', 'Bad');
+             CREATE TABLE t (id int PRIMARY KEY, mood \"Mood\", CONSTRAINT c CHECK (mood <> 'Bad'));
+             CREATE INDEX i ON t (id) WHERE mood = 'Good';
+             CREATE INDEX j ON t (COALESCE(mood, 'Bad'))",
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(pulled.contains("@@check(mood <> Bad"), "{pulled}");
+        assert!(pulled.contains("where: mood = Good"), "{pulled}");
+        assert!(pulled.contains("[coalesce(mood, Bad)]"), "{pulled}");
+        p.teardown().await;
+    }
+
+    /// A comment at the end of an index's condition ends there.
+    #[tokio::test]
+    async fn an_index_condition_can_end_in_a_comment() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(
+            &p,
+            "model T {\n  id Int @id\n  a Int\n  @@index([a], where: \"a > 5 -- x\", map: \"i\")\n  \
+             @@index([a], map: \"j\")\n}\n",
+        );
+        assert!(index_defs(&p).await.contains_key("j"));
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// PostgreSQL's form of a condition prax does not read is asked for on a
     /// materialized view too.
     #[tokio::test]

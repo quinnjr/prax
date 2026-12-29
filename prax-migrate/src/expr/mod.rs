@@ -10,5 +10,5 @@ mod tests;
 
 pub(crate) use casts::{Type, with_casts, without_literal_casts};
 pub(crate) use catalog::{mentions, with_renamed_literals};
-pub use catalog::{normalized, parse_catalog};
+pub use catalog::{normalized, parse_catalog, without_schema};
 pub(crate) use render::is_condition;

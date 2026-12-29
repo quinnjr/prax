@@ -506,6 +506,9 @@ impl Validator {
                 // but we skip that here since it's likely a valid enum
             }
 
+            // The database's own, which migrations leave as it is.
+            (FieldType::Unsupported(_), _) => {}
+
             // Type mismatch
             _ => {
                 self.errors.push(SchemaError::invalid_field(
@@ -1253,6 +1256,17 @@ mod tests {
         .unwrap();
 
         assert_eq!(schema.models.len(), 1);
+    }
+
+    /// `db pull` writes the default of a column with a type prax cannot map.
+    #[test]
+    fn an_unsupported_column_has_any_default() {
+        for default in ["\"1 day\"", "5", "true"] {
+            validate_schema(&format!(
+                "model T {{\n  id Int @id\n  a Unsupported(\"interval\")? @default({default})\n}}\n"
+            ))
+            .unwrap_or_else(|e| panic!("{default}: {e:?}"));
+        }
     }
 
     /// An index column's order: its field must exist, only a B-tree index

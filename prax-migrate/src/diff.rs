@@ -4240,7 +4240,12 @@ fn read_index_options(
     match attr.get_arg("where") {
         None => {}
         Some(AttributeValue::String(predicate)) if !predicate.trim().is_empty() => {
-            index.predicate = Some(predicate.trim().to_string());
+            let mut predicate = predicate.trim().to_string();
+            // A comment at its end is not to go on into what follows.
+            if predicate.contains("--") {
+                predicate.push('\n');
+            }
+            index.predicate = Some(predicate);
         }
         // An expression, which names the model's fields: the caller's.
         Some(_) if attr.condition().is_some() => {}

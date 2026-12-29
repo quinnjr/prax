@@ -379,6 +379,7 @@ pub mod postgres {
     use std::collections::HashMap;
 
     use super::*;
+    use prax_migrate::expr::without_schema;
     use tokio_postgres::types::{FromSql, ToSql};
     use tokio_postgres::{Client, IsolationLevel, NoTls, Row, Transaction};
 
@@ -989,7 +990,7 @@ pub mod postgres {
 
         /// The indexes of one relation from its rows of the index query
         /// (one per key or `INCLUDE` column, in key order), sorted by name.
-        fn index_infos(rows: Vec<Row>) -> Vec<IndexInfo> {
+        fn index_infos(rows: Vec<Row>, schema: &str) -> Vec<IndexInfo> {
             let mut idx_map: HashMap<String, IndexInfo> = HashMap::new();
             for idx_row in rows {
                 let idx_name: String = idx_row.get(0);
@@ -998,6 +999,7 @@ pub mod postgres {
                 let is_primary: bool = idx_row.get(3);
                 let idx_type: Option<String> = idx_row.try_get(4).ok();
                 let filter: Option<String> = idx_row.try_get(5).ok().flatten();
+                let filter = filter.map(|sql| without_schema(&sql, schema));
                 let opclass: Option<String> = idx_row.try_get(7).ok().flatten();
                 let opclass_is_default: bool = idx_row.try_get(8).unwrap_or(true);
                 let options: String = idx_row.try_get(9).unwrap_or_default();
@@ -1008,6 +1010,7 @@ pub mod postgres {
                 let sort_option: i32 = idx_row.try_get(14).unwrap_or(0);
                 let collation: Option<String> = idx_row.try_get(15).ok().flatten();
                 let expression: Option<String> = idx_row.try_get(16).ok().flatten();
+                let expression = expression.map(|sql| without_schema(&sql, schema));
                 let is_exclusion: bool = idx_row.try_get(17).unwrap_or(false);
 
                 let idx = idx_map
@@ -1160,11 +1163,16 @@ pub mod postgres {
             // memory: 4 round-trips total instead of 4 per table. The table
             // name is appended as the last selected column and used as the
             // first ORDER BY key so grouped rows keep the exact per-table
-            // ordering of the original per-table queries.
+            // ordering of the original per-table queries. An enum of another
+            // schema is named with it: it is not the one of its name here.
             let cols_sql = "SELECT \
                     c.column_name, \
                     c.data_type, \
-                    c.udt_name, \
+                    CASE WHEN COALESCE(e.typtype, ty.typtype) = 'e' \
+                            AND c.udt_schema <> c.table_schema \
+                        THEN CASE WHEN e.oid IS NULL THEN '' ELSE '_' END || c.udt_schema \
+                            || '.' || COALESCE(e.typname, ty.typname) \
+                        ELSE c.udt_name::text END, \
                     c.is_nullable = 'YES' as nullable, \
                     c.column_default, \
                     c.character_maximum_length, \
@@ -1178,6 +1186,10 @@ pub mod postgres {
                       WHERE a.attrelid = (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass \
                         AND a.attname = c.column_name) as full_type \
                  FROM information_schema.columns c \
+                 LEFT JOIN pg_catalog.pg_type ty ON ty.typname = c.udt_name \
+                    AND ty.typnamespace = (SELECT oid FROM pg_catalog.pg_namespace \
+                        WHERE nspname = c.udt_schema) \
+                 LEFT JOIN pg_catalog.pg_type e ON e.oid = ty.typelem AND ty.typlen = -1 \
                  WHERE c.table_schema = $1 \
                  ORDER BY c.table_name, c.ordinal_position";
             let col_rows = client
@@ -1284,7 +1296,7 @@ pub mod postgres {
                     .or_default()
                     .push(CheckConstraint {
                         name: row.get(1),
-                        expression: row.get(2),
+                        expression: without_schema(row.get(2), schema_name),
                     });
             }
 
@@ -1488,8 +1500,10 @@ pub mod postgres {
                 table.foreign_keys = fk_map.into_values().collect();
                 table.foreign_keys.sort_by(|a, b| a.name.cmp(&b.name));
 
-                table.indexes =
-                    Self::index_infos(indexes_by_table.remove(&table.name).unwrap_or_default());
+                table.indexes = Self::index_infos(
+                    indexes_by_table.remove(&table.name).unwrap_or_default(),
+                    schema_name,
+                );
             }
 
             // Get enums
@@ -1589,7 +1603,11 @@ pub mod postgres {
                                 WHEN tn.nspname = 'pg_catalog' \
                                     THEN format_type(a.atttypid, NULL) \
                                 ELSE 'USER-DEFINED' END, \
-                            t.typname::text, NOT a.attnotnull, \
+                            CASE WHEN COALESCE(e.typtype, t.typtype) = 'e' \
+                                    AND tn.oid <> n.oid \
+                                THEN CASE WHEN e.oid IS NULL THEN '' ELSE '_' END || tn.nspname \
+                                    || '.' || COALESCE(e.typname, t.typname) \
+                                ELSE t.typname::text END, NOT a.attnotnull, \
                             information_schema._pg_char_max_length(a.atttypid, a.atttypmod), \
                             information_schema._pg_numeric_precision(a.atttypid, a.atttypmod), \
                             information_schema._pg_numeric_scale(a.atttypid, a.atttypmod), \
@@ -1600,6 +1618,7 @@ pub mod postgres {
                          JOIN pg_namespace n ON n.oid = c.relnamespace \
                          JOIN pg_type t ON t.oid = a.atttypid \
                          JOIN pg_namespace tn ON tn.oid = t.typnamespace \
+                         LEFT JOIN pg_type e ON e.oid = t.typelem AND t.typlen = -1 \
                          WHERE n.nspname = $1 AND c.relkind IN ('v', 'm') \
                             AND a.attnum > 0 AND NOT a.attisdropped \
                          ORDER BY c.relname, a.attnum",
@@ -1645,8 +1664,10 @@ pub mod postgres {
 
                 // A materialized view's indexes, read with the tables'.
                 for view in &mut db_schema.views {
-                    view.indexes =
-                        Self::index_infos(indexes_by_table.remove(&view.name).unwrap_or_default());
+                    view.indexes = Self::index_infos(
+                        indexes_by_table.remove(&view.name).unwrap_or_default(),
+                        schema_name,
+                    );
                 }
 
                 // What each view reads of the schema, exactly, as its
