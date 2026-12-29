@@ -585,7 +585,20 @@ fn parse_clause(
                     Span::new(item.as_span().start(), item.as_span().end()),
                 ));
             }
-            Rule::attribute_args | Rule::bare_args => {
+            Rule::bare_args => {
+                // `{ id auto }` would otherwise read as `id(auto)`: on the
+                // closing brace's line, arguments take parentheses.
+                let rest = &item.as_span().get_input()[item.as_span().end()..];
+                if in_block && rest.trim_start_matches([' ', '\t']).starts_with('}') {
+                    return Err(block_error(
+                        item.as_span(),
+                        "arguments without parentheses must end their line: put each \
+                         attribute of the block on its own line, or write the arguments in `( )`",
+                    ));
+                }
+                args = parse_attribute_args(item)?;
+            }
+            Rule::attribute_args => {
                 args = parse_attribute_args(item)?;
             }
             Rule::named_block => {
@@ -3638,14 +3651,27 @@ policy P on A {
         // attributes: a clause ends at the end of its line.
         let attrs = field_shapes("model M {\n a Int {\n generated \"x\"\n stored\n }\n}", "a");
         assert_eq!(attrs.len(), 2);
-        let attrs = field_shapes("model M {\n a Int { default stored }\n}", "a");
-        assert_eq!(
-            attrs,
-            vec![(
-                "default".to_string(),
-                vec![(None, AttributeValue::Ident("stored".into()))]
-            )]
+        // On the closing brace's line that reading would hide a mistake
+        // (`{ id auto }` as `id(auto)`), so it is refused.
+        for src in [
+            "model M {\n a Int { id auto }\n}",
+            "model M {\n a Int { map \"x\" }\n}",
+            "model M {\n a Int {\n unique\n default stored }\n}",
+            "enum E {\n A { map \"a\" }\n}",
+        ] {
+            let message = syntax_message(src);
+            assert!(message.contains("must end their line"), "{src}: {message}");
+        }
+        let attrs = field_shapes("model M {\n a Int { default(stored) }\n}", "a");
+        assert_eq!(attrs.len(), 1);
+        let attrs = field_shapes(
+            "model M {\n a Int { relation \"R\" { fields: [b] } }\n}",
+            "a",
         );
+        assert_eq!(attrs[0].1.len(), 2);
+        // A model-level attribute has no such neighbour to swallow.
+        let schema = parse_schema("model M { id Int @id @@map \"m\" }").unwrap();
+        assert_eq!(schema.get_model("M").unwrap().attributes[0].args.len(), 1);
     }
 
     #[test]

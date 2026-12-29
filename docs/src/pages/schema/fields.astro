@@ -575,7 +575,8 @@ const databaseTypes = `model DatabaseSpecific {
           <li>One attribute per line. Everything on a line after the attribute's name is its arguments, so parentheses are optional: <code>map "url_slug"</code> and <code>map("url_slug")</code> are the same.</li>
           <li>Named arguments can go in a nested block, one <code>key: value</code> per line. Positional arguments stay on the attribute's line: <code>relation "Manager" &#123; ... &#125;</code>.</li>
           <li>A field uses inline attributes or a block, not both.</li>
-          <li>Enum variants take the same block: <code>Suspended &#123; map "suspended" &#125;</code>.</li>
+          <li>Arguments without parentheses must end their line, so a block written on one line uses parentheses: <code>&#123; map("url_slug") &#125;</code>.</li>
+          <li>Enum variants take the same block: <code>Suspended &#123; map("suspended") &#125;</code>.</li>
         </ul>
         <CodeBlock code={fieldBlockEquivalents} lang="prax" filename="prax/schema.prax" />
         <h3 class="text-xl font-semibold mt-8 mb-4">Long Values</h3>

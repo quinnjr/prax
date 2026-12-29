@@ -48,13 +48,26 @@ use crate::types::{to_pascal_case, to_snake_case};
 pub fn generate_doc_comment(doc: Option<&str>) -> TokenStream {
     match doc {
         Some(doc) => {
-            // As rustc reads `/// text`: the line with its leading space, so
-            // that an indented code block or nested list stays indented.
+            // The text lands in the user's crate, where rustdoc compiles
+            // every code block it does not know to be something else. So
+            // no line is indented into one, and a fence that names no
+            // language is marked as text. Inside a fence lines are kept.
+            let mut fenced = false;
             let lines: Vec<String> = doc
                 .lines()
-                .map(|line| match line.trim_end() {
-                    "" => String::new(),
-                    line => format!(" {line}"),
+                .map(|line| {
+                    let trimmed = line.trim();
+                    if trimmed.starts_with("```") {
+                        fenced = !fenced;
+                        if fenced && trimmed.trim_start_matches('`').trim().is_empty() {
+                            return format!(" {trimmed}text");
+                        }
+                        return format!(" {trimmed}");
+                    }
+                    match if fenced { line.trim_end() } else { trimmed } {
+                        "" => String::new(),
+                        line => format!(" {line}"),
+                    }
                 })
                 .collect();
             let doc_lines = lines.iter().map(|line| {
@@ -169,12 +182,21 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_doc_comment_keeps_indentation() {
-        let doc = generate_doc_comment(Some("Example:\n\n    let x = 1;"));
+    fn test_generate_doc_comment_makes_no_doctest() {
+        // Nothing here may reach rustdoc as a Rust code block.
+        let doc = generate_doc_comment(Some(
+            "Example:\n\n    SELECT 1\n```\n  SELECT 2\n```\n```sql\nSELECT 3\n```",
+        ));
         let expected = quote! {
             #[doc = " Example:"]
             #[doc = ""]
-            #[doc = "     let x = 1;"]
+            #[doc = " SELECT 1"]
+            #[doc = " ```text"]
+            #[doc = "   SELECT 2"]
+            #[doc = " ```"]
+            #[doc = " ```sql"]
+            #[doc = " SELECT 3"]
+            #[doc = " ```"]
         };
         assert_eq!(doc.to_string(), expected.to_string());
     }

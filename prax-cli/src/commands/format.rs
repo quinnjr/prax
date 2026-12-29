@@ -787,7 +787,14 @@ fn format_clause(attr: &prax_schema::ast::Attribute, sigil: &str, indent: usize)
     // would reorder the arguments.
     let positional = attr.args.iter().take_while(|a| a.name.is_none()).count();
     let named = &attr.args[positional..];
-    if !named.is_empty() && named.iter().all(|a| a.name.is_some()) {
+    // Nor when a name repeats: inline that parses, in a block it is refused.
+    let mut names: Vec<_> = named
+        .iter()
+        .map(|a| a.name.as_ref().map(|n| n.as_str()))
+        .collect();
+    names.sort_unstable();
+    let repeated = names.windows(2).any(|pair| pair[0] == pair[1]);
+    if !named.is_empty() && !repeated && named.iter().all(|a| a.name.is_some()) {
         let mut clause = if positional == 0 {
             format!("{sigil}{name} {{")
         } else {
@@ -1331,6 +1338,17 @@ model A {
 }
 "#;
         assert_eq!(assert_stable(src), src);
+    }
+
+    #[test]
+    fn test_repeated_named_argument_is_not_moved_into_a_block() {
+        let long = "n".repeat(50);
+        let src = format!(
+            "model A {{\n    id Int @id\n\n    @@index([id], name: \"{long}\", name: \"{long}\")\n}}\n"
+        );
+        let out = assert_stable(&src);
+        assert!(out.contains("@@index(\n"), "{out}");
+        assert_within_width(&out);
     }
 
     #[test]

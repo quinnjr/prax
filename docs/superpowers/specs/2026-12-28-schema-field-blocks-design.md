@@ -146,8 +146,11 @@ model Post {
   clause's arguments, separated by commas, and they must end the line (or
   be followed by a block): `generated "x" stored` on one line is a syntax
   error, not two attributes. The same rule keeps `@@fulltext name String`
-  on one line reading as an attribute and a field, as it did before. A block holding a single clause may be written on one line
-  (`slug String { unique }`); the formatter never emits that.
+  on one line reading as an attribute and a field, as it did before.
+- A block holding a single clause may be written on one line
+  (`slug String { unique }`, `{ map("x") }`); the formatter never emits
+  that. Bare arguments are refused on the closing brace's line, where
+  `{ id auto }` would read as `id(auto)`.
 - Mixing the two forms on one field (`slug String @unique { ... }`) is an
   error.
 - An `@` inside a field block is an error whose message says to drop it.
@@ -318,8 +321,9 @@ Width limit: 100 columns, counted in characters, indentation included.
    parens: `db.VarChar(255)`. All others drop them: `map "x"`.
 2. If the clause fits on its line, emit it on one line.
 3. Otherwise move its named arguments into a named-argument block, one per
-   line, with values aligned. Only when every positional argument comes
-   before every named one: the block is read back after the clause line,
+   line, with values aligned. Only when no name repeats (a block refuses
+   that; inline it parses) and every positional argument comes before
+   every named one: the block is read back after the clause line,
    so any other order would be changed by it.
 4. Otherwise write every argument on a line of its own inside parens; an
    attribute whose only argument is a list wraps the list itself,
@@ -368,8 +372,9 @@ made three existing defects matter. They are fixed on this branch:
   of `///` lines above an item, with only blank lines between
   (`leading_documentation` in `parser/mod.rs`), for models, enums, types,
   views, server groups, policies, fields and variants. A line keeps its
-  indentation past `/// `, through the formatter and into generated
-  rustdoc. Now that documentation reaches them, the TypeScript generator
+  indentation past `/// ` through the formatter. Generated rustdoc
+  trims it outside fenced blocks and marks a bare fence as `text`, so a
+  schema comment never becomes a doctest in the user's crate. Now that documentation reaches them, the TypeScript generator
   escapes `*/` and the GraphQL plugin writes a `@deprecated` reason as an
   escaped string.
 - A model field with no attributes was written with trailing padding.
