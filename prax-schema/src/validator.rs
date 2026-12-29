@@ -328,7 +328,7 @@ impl Validator {
             }
             "increment_on_change" => {
                 let model = schema.models.get(model_name);
-                for problem in model.map_or(vec![], |m| counter_problems(attr, field, m)) {
+                for problem in model.map_or(vec![], |m| counter_problems(attr, field, m, schema)) {
                     let problem = format!("@increment_on_change: {problem}");
                     let error = SchemaError::invalid_field(model_name, field.name(), problem);
                     self.errors.push(error);
@@ -1409,8 +1409,31 @@ pub fn validate_schema(input: &str) -> SchemaResult<Schema> {
 }
 
 /// What is wrong with `attr`, the `@increment_on_change` of `counter`.
-fn counter_problems(attr: &Attribute, counter: &Field, model: &Model) -> Vec<String> {
+fn counter_problems(
+    attr: &Attribute,
+    counter: &Field,
+    model: &Model,
+    schema: &Schema,
+) -> Vec<String> {
     let mut problems = Vec::new();
+    let mut given = counter.attributes.iter().filter(|a| a.is(attr.name()));
+    if given.next().is_some_and(|first| first.span != attr.span) {
+        problems.push("it is given twice: list every field in one".to_string());
+    }
+    // The native types whose values the database does not compare.
+    let provider = schema.datasource.as_ref().map(|d| &d.provider);
+    let incomparable: &[(&str, &str)] = match provider {
+        None | Some(DatabaseProvider::PostgreSQL) => {
+            &[("db.Json", ": use @db.JsonB"), ("db.Xml", "")]
+        }
+        Some(DatabaseProvider::SqlServer) => &[
+            ("db.Text", ": use @db.VarChar(Max)"),
+            ("db.NText", ": use @db.NVarChar(Max)"),
+            ("db.Image", ": use @db.VarBinary(Max)"),
+            ("db.Xml", ""),
+        ],
+        _ => &[],
+    };
     let counts = matches!(
         counter.field_type,
         FieldType::Scalar(ScalarType::Int | ScalarType::BigInt)
@@ -1440,11 +1463,12 @@ fn counter_problems(attr: &Attribute, counter: &Field, model: &Model) -> Vec<Str
             Some(f) if !matches!(f.field_type, FieldType::Scalar(_) | FieldType::Enum(_)) => {
                 format!("`{name}` is not a column")
             }
-            // PostgreSQL has no equality for `json`; `jsonb` has one.
-            Some(f) if f.has_attribute("db.Json") => {
-                format!("`{name}` is `json`, which cannot be compared: use @db.JsonB")
-            }
-            Some(_) => continue,
+            Some(f) => match incomparable.iter().find(|(ty, _)| f.has_attribute(ty)) {
+                Some((ty, instead)) => {
+                    format!("`{name}` is @{ty}, which cannot be compared{instead}")
+                }
+                None => continue,
+            },
         };
         problems.push(problem);
     }
@@ -1477,7 +1501,7 @@ mod tests {
         let check = |counter: &str| {
             validate_schema(&format!(
                 "enum State {{\n  On\n  Off\n}}\nmodel A {{\n  id Int @id\n  hash String?\n  \
-                 state State\n  raw Json @db.Json\n  low String @generated(\"lower(hash)\") @stored\n  \
+                 state State\n  raw Json @db.Json\n  doc String @db.Xml\n  low String @generated(\"lower(hash)\") @stored\n  \
                  bs B[]\n  other Int @increment_on_change([hash])\n  {counter}\n}}\n\
                  model B {{\n  id Int @id\n  aId Int\n  a A @relation(fields: [aId], \
                  references: [id])\n}}\n"
@@ -1503,6 +1527,11 @@ mod tests {
             ("n Int @increment_on_change([low])", "is generated"),
             ("n Int @increment_on_change([bs])", "not a column"),
             ("n Int @increment_on_change([raw])", "cannot be compared"),
+            ("n Int @increment_on_change([doc])", "cannot be compared"),
+            (
+                "n Int @increment_on_change([hash]) @increment_on_change([state])",
+                "given twice",
+            ),
         ] {
             let error = check(bad).expect_err(bad);
             assert!(format!("{error:?}").contains(problem), "{bad}: {error:?}");

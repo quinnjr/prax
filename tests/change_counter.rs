@@ -40,6 +40,9 @@ pub struct Account {
     pub credential_epoch: i64,
     #[prax(default = "0", increment_on_change(team_id))]
     pub moves: i64,
+    pub settings: Option<serde_json::Value>,
+    #[prax(default = "0", increment_on_change(settings))]
+    pub revision: i64,
 }
 
 #[derive(Model, Debug, Clone)]
@@ -68,6 +71,10 @@ fn a_model_knows_its_counters() {
             ChangeCounter {
                 column: "moves",
                 watches: &["team_id"]
+            },
+            ChangeCounter {
+                column: "revision",
+                watches: &["settings"]
             },
         ]
     );
@@ -167,6 +174,16 @@ impl<E: QueryEngine + SupportsNestedWrites> Cases<E> {
             (14, 0),
             "the update's own value wins"
         );
+
+        // By value, however the database stores it.
+        for (settings, revision) in [
+            (serde_json::json!({"b": [1, 2], "a": "x"}), 1),
+            (serde_json::json!({"b": [1, 2], "a": "x"}), 1),
+            (serde_json::json!({"b": [2, 1], "a": "x"}), 2),
+        ] {
+            let changed = update().set("settings", FilterValue::Json(settings));
+            assert_eq!(changed.exec().await.unwrap()[0].revision, revision);
+        }
 
         // Each row for itself.
         self.add(2).await;
@@ -290,6 +307,22 @@ impl<E: QueryEngine + SupportsNestedWrites> Cases<E> {
         assert_eq!(self.counters(30).await, (0, 4), "disconnect");
         self.nested(set(vec![])).await;
         assert_eq!(self.counters(30).await, (0, 4), "set to none");
+
+        // Beside an update, and nothing is kept when a child is not there.
+        self.sql("UPDATE cc_teams SET name = 'before' WHERE id = 1")
+            .await;
+        let update = |ids: &[i32]| {
+            let update = UpdateOperation::<E, Team>::new(self.engine.clone());
+            let update = update.r#where(by_id(1)).set("name", "after");
+            ids.iter().fold(update, |u, id| u.with(connect(*id)))
+        };
+        for ids in [&[30, 999][..], &[999]] {
+            let error = update(ids).exec().await.unwrap_err();
+            assert!(error.is_not_found(), "{ids:?}: {error}");
+        }
+        assert_eq!(self.counters(30).await, (0, 4), "rolled back");
+        update(&[20, 30]).exec().await.unwrap();
+        assert_eq!(self.counters(30).await, (0, 5), "connect several");
     }
 }
 
@@ -312,7 +345,7 @@ fn url(variable: &str, default: &str) -> String {
 }
 
 /// The tables, each made afresh.
-fn tables(text: &str) -> Vec<String> {
+fn tables(text: &str, json: &str) -> Vec<String> {
     vec![
         "DROP TABLE IF EXISTS cc_accounts".to_string(),
         "DROP TABLE IF EXISTS cc_teams".to_string(),
@@ -320,7 +353,8 @@ fn tables(text: &str) -> Vec<String> {
         format!(
             "CREATE TABLE cc_accounts (id INT PRIMARY KEY, team_id INT, password_hash {text}, \
              status {text} NOT NULL, name {text}, credential_epoch BIGINT NOT NULL DEFAULT 0, \
-             moves BIGINT NOT NULL DEFAULT 0)"
+             moves BIGINT NOT NULL DEFAULT 0, settings {json}, \
+             revision BIGINT NOT NULL DEFAULT 0)"
         ),
     ]
 }
@@ -338,9 +372,24 @@ async fn counts_changes_on_sqlite() {
     let pool = prax_sqlite::SqlitePool::builder().config(config);
     let pool = pool.max_connections(2).build().await.unwrap();
     let conn = pool.get().await.unwrap();
-    conn.execute_batch(&tables("TEXT").join(";")).await.unwrap();
+    let tables = tables("TEXT", "TEXT").join(";");
+    conn.execute_batch(&tables).await.unwrap();
     drop(conn);
     let engine = prax_sqlite::SqliteEngine::new(pool);
+    Cases {
+        engine,
+        upserts: true,
+    }
+    .run()
+    .await;
+}
+
+#[tokio::test]
+async fn counts_changes_on_redb() {
+    let engine = prax_redb::RedbEngine::in_memory().await.unwrap();
+    for table in tables("TEXT", "JSON") {
+        engine.execute_raw(&table, vec![]).await.unwrap();
+    }
     Cases {
         engine,
         upserts: true,
@@ -362,7 +411,8 @@ async fn counts_changes_on_postgres() {
     let pool = prax_postgres::PgPoolBuilder::new().url(url);
     let pool = pool.connection_timeout(TIMEOUT).build().await.unwrap();
     let conn = pool.get().await.unwrap();
-    conn.batch_execute(&tables("TEXT").join(";")).await.unwrap();
+    let tables = tables("TEXT", "JSONB").join(";");
+    conn.batch_execute(&tables).await.unwrap();
     drop(conn);
     let engine = prax_postgres::PgEngine::new(pool);
     Cases {
@@ -386,7 +436,7 @@ async fn counts_changes_on_mysql() {
     let pool = prax_mysql::MysqlPoolBuilder::new().url(url);
     let pool = pool.connection_timeout(TIMEOUT).build().await.unwrap();
     let mut conn = pool.get().await.unwrap();
-    for table in tables("VARCHAR(255)") {
+    for table in tables("VARCHAR(255)", "JSON") {
         conn.execute(&table).await.unwrap();
     }
     drop(conn);
@@ -415,7 +465,7 @@ async fn counts_changes_on_mssql() {
     let pool = pool.connection_timeout(TIMEOUT).trust_cert(true);
     let pool = pool.build().await.unwrap();
     let mut conn = pool.get().await.unwrap();
-    for table in tables("NVARCHAR(255)") {
+    for table in tables("NVARCHAR(255)", "NVARCHAR(MAX)") {
         conn.batch_execute(&table).await.unwrap();
     }
     drop(conn);

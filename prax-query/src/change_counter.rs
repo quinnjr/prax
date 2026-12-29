@@ -113,8 +113,18 @@ pub(crate) fn set_clause(
         let changed: Vec<String> = counter
             .watched(updates)
             .filter_map(|(column, op)| {
-                let new = value_of(column, op);
-                dialect.distinct_sql(&current(column), &new)
+                let (old, new) = (current(column), value_of(column, op));
+                let is_json = matches!(
+                    op,
+                    WriteOp::Set(
+                        FilterValue::Json(_) | FilterValue::List(_) | FilterValue::Array(_)
+                    )
+                );
+                if is_json {
+                    dialect.distinct_sql(&dialect.json_sql(&old), &dialect.json_sql(&new))
+                } else {
+                    dialect.distinct_sql(&old, &new)
+                }
             })
             .collect();
         if !changed.is_empty() {
@@ -188,6 +198,24 @@ mod tests {
             ),
         ] {
             assert_eq!(render(&updates, dialect), (expected.to_string(), 3));
+        }
+    }
+
+    /// MySQL compares JSON with JSON, not with a string that spells it.
+    #[test]
+    fn json_is_compared_as_json() {
+        for value in [
+            FilterValue::Json(serde_json::json!({"a": 1})),
+            FilterValue::List(vec![FilterValue::Int(1)]),
+        ] {
+            let updates = [("hash".to_string(), WriteOp::Set(value))];
+            assert_eq!(
+                render(&updates, &Mysql).0,
+                "epoch = CASE WHEN NOT (JSON_EXTRACT(hash, '$') <=> JSON_EXTRACT(?, '$')) \
+                 THEN epoch + 1 ELSE epoch END, hash = ?"
+            );
+            let on_postgres = render(&updates, &Postgres).0;
+            assert!(on_postgres.contains("hash IS DISTINCT FROM $1 THEN"));
         }
     }
 

@@ -487,10 +487,10 @@ const commentExample = `model OauthState {
 
 const counterExample = `model User {
     id              Int    @id @auto
-    passwordHash    String
+    passwordHash    String @map("password_hash")
     status          String
     // Sessions made before the last change of these are no longer valid
-    credentialEpoch BigInt @default(0) @increment_on_change([passwordHash, status])
+    credentialEpoch BigInt @default(0) @map("credential_epoch") @increment_on_change([passwordHash, status])
 }`;
 
 const generatedExample = `model Page {
@@ -1533,9 +1533,10 @@ const vectorOpsTable = [
         <CodeBlock code={counterExample} lang="prax" filename="schema.prax" />
         <ul class="list-disc pl-6 text-muted space-y-2 my-4">
           <li>It counts in <code>update</code>, <code>update_many</code>, the update branch of an <code>upsert</code>, and nested writes, connecting and disconnecting included.</li>
-          <li>Writing the value a field already has does not count, and several changes in one update count once. Values are compared as the column compares them: under a case-insensitive collation, a change of case alone does not count.</li>
+          <li>Writing the value a field already has does not count, and several changes in one update count once. Values are compared as the column compares them: under a collation that ignores case or accents, a change of only those does not count.</li>
+          <li>The new value is compared as it was sent. One that the column rounds, such as microseconds in a MySQL <code>DATETIME</code> or 0.1 in a <code>FLOAT</code>, counts each time it is written.</li>
           <li>An update that sets the counter itself decides its value.</li>
-          <li>Raw SQL and other programs do not move it. Use a database trigger if they write the fields too.</li>
+          <li>Raw SQL and other programs do not move it, nor do the APIs that take a table's name instead of a model, such as batches and bulk pipelines, or a <code>NestedWriteOp</code> built by hand without <code>NestedWriteOp::counted</code>. Use a database trigger if those write the fields too.</li>
           <li>Cassandra and ScyllaDB cannot do this in one update: there, an update of a listed field is an error.</li>
         </ul>
       </section>

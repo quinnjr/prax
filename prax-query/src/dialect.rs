@@ -101,6 +101,12 @@ pub trait SqlDialect: Send + Sync + sealed::Sealed {
         Some(format!("{left} IS DISTINCT FROM {right}"))
     }
 
+    /// The JSON value of `sql`, a column or a placeholder, as one that can be
+    /// compared with another.
+    fn json_sql(&self, sql: &str) -> String {
+        sql.to_string()
+    }
+
     /// Whether an INSERT statement can use the dialect's returning clause to
     /// retrieve inserted rows in-place.
     fn insert_has_returning(&self) -> bool {
@@ -312,6 +318,12 @@ impl SqlDialect for Sqlite {
 impl SqlDialect for Mysql {
     fn distinct_sql(&self, left: &str, right: &str) -> Option<String> {
         Some(format!("NOT ({left} <=> {right})"))
+    }
+    fn json_sql(&self, sql: &str) -> String {
+        // MySQL takes a parameter for a string, and MariaDB keeps a column as
+        // the text it was written as. This is JSON to one, and the same
+        // spelling to the other.
+        format!("JSON_EXTRACT({sql}, '$')")
     }
     fn row_lock_sql(&self, lock: &RowLock) -> QueryResult<RowLockSql> {
         let mut sql = String::from(match lock.strength {

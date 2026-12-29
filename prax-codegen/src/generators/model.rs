@@ -989,14 +989,20 @@ fn generate_where_param(model: &Model) -> TokenStream {
 /// This generates `const` SQL strings that can be used directly without
 /// any runtime string construction, achieving ~5ns lookup time.
 fn generate_precompiled_sql(model: &Model, table_name: &str) -> TokenStream {
-    let pk_fields = get_primary_key_fields(model);
+    let pk_fields: Vec<String> = get_primary_key_fields(model)
+        .iter()
+        .map(|name| {
+            let field = model.fields.get(name.as_str());
+            field.map_or_else(|| name.to_string(), column_name_of)
+        })
+        .collect();
 
     // Generate column list for SELECT (all scalar fields)
     let columns: Vec<_> = model
         .fields
         .values()
         .filter(|f| !matches!(f.field_type, FieldType::Model(_)))
-        .map(|f| f.name().to_string())
+        .map(column_name_of)
         .collect();
     let column_list = columns.join(", ");
 
@@ -1005,7 +1011,7 @@ fn generate_precompiled_sql(model: &Model, table_name: &str) -> TokenStream {
         .fields
         .values()
         .filter(|f| is_mutable_scalar(f))
-        .map(|f| f.name().to_string())
+        .map(column_name_of)
         .collect();
 
     let insert_column_list = insert_columns.join(", ");
@@ -1014,15 +1020,35 @@ fn generate_precompiled_sql(model: &Model, table_name: &str) -> TokenStream {
         .collect();
     let insert_placeholder_list = insert_placeholders.join(", ");
 
-    // Generate UPDATE SET clause
+    // Generate UPDATE SET clause. It writes every column but the counters of
+    // changes, which it moves.
+    let counters = super::derive_model_trait::schema_change_counters(model);
     let update_columns: Vec<_> = model
         .fields
         .values()
         .filter(|f| is_mutable_scalar(f))
-        .enumerate()
-        .map(|(i, f)| format!("{} = ${}", f.name(), i + 1))
+        .map(column_name_of)
+        .filter(|column| !counters.iter().any(|(counter, _)| counter == column))
         .collect();
-    let update_set_clause = update_columns.join(", ");
+    let counted = counters.iter().map(|(counter, watches)| {
+        let changed: Vec<_> = update_columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| watches.contains(column))
+            .map(|(i, column)| format!("{column} IS DISTINCT FROM ${}", i + 1))
+            .collect();
+        (counter, changed.join(" OR "))
+    });
+    let counted = counted
+        .filter(|(_, changed)| !changed.is_empty())
+        .map(|(counter, changed)| {
+            format!("{counter} = CASE WHEN {changed} THEN {counter} + 1 ELSE {counter} END")
+        });
+    let assigned = update_columns
+        .iter()
+        .enumerate()
+        .map(|(i, column)| format!("{column} = ${}", i + 1));
+    let update_set_clause = counted.chain(assigned).collect::<Vec<_>>().join(", ");
 
     // Primary key WHERE clause
     let pk_where = if pk_fields.len() == 1 {
@@ -1643,6 +1669,30 @@ mod tests {
         assert!(
             code.contains("Self :: Email => \"email\""),
             "expected GroupByColumn::Email arm in:\n{code}"
+        );
+    }
+
+    /// The constants name columns, and an update of every column counts its
+    /// changes instead of writing back the counter it was read with.
+    #[test]
+    fn precompiled_sql_counts_changes_by_column() {
+        let schema = prax_schema::validate_schema(
+            "model Account {\n  id Int @id @auto @map(\"account_id\")\n  \
+             hash String @map(\"password_hash\")\n  status String\n  \
+             epoch BigInt @default(0) @map(\"credential_epoch\") \
+             @increment_on_change([hash, status])\n}\n",
+        )
+        .unwrap();
+        let model = schema.get_model("Account").unwrap();
+        let code = generate_model_module(model, &schema).unwrap().to_string();
+        assert!(
+            code.contains(
+                "SET credential_epoch = CASE WHEN password_hash IS DISTINCT FROM $1 OR status IS \
+                 DISTINCT FROM $2 THEN credential_epoch + 1 ELSE credential_epoch END, \
+                 password_hash = $1, status = $2 WHERE account_id = $3 RETURNING account_id, \
+                 password_hash, status, credential_epoch"
+            ),
+            "{code}"
         );
     }
 

@@ -6,7 +6,7 @@ use crate::change_counter::{SetStyle, check_supported, set_clause};
 use crate::error::QueryResult;
 use crate::filter::{Filter, FilterValue};
 use crate::inputs::WriteOp;
-use crate::nested::NestedWriteOp;
+use crate::nested::{NestedWriteOp, execute_all};
 use crate::traits::{Model, QueryEngine};
 use crate::types::Select;
 
@@ -231,76 +231,7 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpdateOperation<E, M> {
                 let (sql, params) = Self::build_sql_parts(&filter, &updates, &select, dialect);
                 let parent: Vec<M> = tx.execute_update::<M>(&sql, params).await?;
 
-                // Batch consecutive Connect ops with the same target.
-                let mut idx = 0;
-                while idx < nested.len() {
-                    if let NestedWriteOp::Connect {
-                        target_table: run_table,
-                        foreign_key: run_fk,
-                        target_pk: run_target_pk,
-                        ..
-                    } = &nested[idx]
-                    {
-                        let run_table = *run_table;
-                        let run_fk = *run_fk;
-                        let run_target_pk = *run_target_pk;
-                        let mut end = idx + 1;
-                        while end < nested.len() {
-                            match &nested[end] {
-                                NestedWriteOp::Connect {
-                                    target_table,
-                                    foreign_key,
-                                    target_pk,
-                                    ..
-                                } if *target_table == run_table
-                                    && *foreign_key == run_fk
-                                    && *target_pk == run_target_pk =>
-                                {
-                                    end += 1;
-                                }
-                                _ => break,
-                            }
-                        }
-
-                        if end - idx == 1 {
-                            let op = nested[idx].clone();
-                            op.execute(&tx, &parent_pk).await?;
-                        } else {
-                            let expected = (end - idx) as u64;
-                            let mut pks: Vec<FilterValue> = Vec::with_capacity(end - idx + 1);
-                            pks.push(parent_pk.clone());
-                            for op in &nested[idx..end] {
-                                if let NestedWriteOp::Connect { pk, .. } = op {
-                                    pks.push(pk.clone());
-                                }
-                            }
-                            let placeholders: Vec<String> =
-                                (2..=pks.len()).map(|i| dialect.placeholder(i)).collect();
-                            let sql = format!(
-                                "UPDATE {} SET {} = {} WHERE {} IN ({})",
-                                dialect.quote_ident(run_table),
-                                dialect.quote_ident(run_fk),
-                                dialect.placeholder(1),
-                                dialect.quote_ident(run_target_pk),
-                                placeholders.join(", "),
-                            );
-                            let affected = tx.execute_raw(&sql, pks).await?;
-                            if affected != expected {
-                                return Err(crate::error::QueryError::not_found(run_table)
-                                    .with_context("Nested Connect batch")
-                                    .with_help(format!(
-                                        "Expected {} matching rows but UPDATE affected {}",
-                                        expected, affected
-                                    )));
-                            }
-                        }
-                        idx = end;
-                    } else {
-                        let op = nested[idx].clone();
-                        op.execute(&tx, &parent_pk).await?;
-                        idx += 1;
-                    }
-                }
+                execute_all(nested, &tx, &parent_pk).await?;
                 Ok(parent)
             })
             .await

@@ -771,6 +771,13 @@ fn change_counters(fields: &[FieldInfo]) -> Result<Vec<(String, Vec<String>)>, s
         .collect()
 }
 
+/// Whether `ty` is an integer, and not an `Option` of one.
+fn is_integer(ty: &Type) -> bool {
+    const INTEGERS: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
+    matches!(ty, Type::Path(path) if path.path.segments.last()
+        .is_some_and(|name| INTEGERS.iter().any(|i| name.ident == i)))
+}
+
 /// Parse a field and its `#[prax(...)]` attributes.
 fn parse_field(field: &syn::Field) -> Result<FieldInfo, syn::Error> {
     let name = field
@@ -823,7 +830,12 @@ fn parse_field(field: &syn::Field) -> Result<FieldInfo, syn::Error> {
                 if watches.is_empty() {
                     return Err(meta.error("`increment_on_change(...)` takes the fields to watch"));
                 }
-                if is_optional || is_list {
+                if !increment_on_change.is_empty() {
+                    return Err(meta.error(
+                        "`increment_on_change(...)` is given twice: list every field in one",
+                    ));
+                }
+                if !is_integer(&ty) {
                     return Err(meta.error("a counter of changes must be a required integer"));
                 }
                 increment_on_change = watches.into_iter().collect();
@@ -1248,6 +1260,37 @@ fn generate_field_module_from_derive(field: &FieldInfo) -> TokenStream {
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    /// A second list would replace the first without a word.
+    #[test]
+    fn a_change_counter_is_one_integer_with_one_list() {
+        let field = |field: syn::Field| parse_field(&field).map(|f| f.increment_on_change.len());
+        assert_eq!(
+            field(parse_quote!(#[prax(increment_on_change(a, b))] n: std::primitive::i64)).unwrap(),
+            2
+        );
+        for (bad, problem) in [
+            (
+                parse_quote!(#[prax(increment_on_change(a))] #[prax(increment_on_change(b))] n: i64),
+                "given twice",
+            ),
+            (
+                parse_quote!(#[prax(increment_on_change(a), increment_on_change(b))] n: i64),
+                "given twice",
+            ),
+            (
+                parse_quote!(#[prax(increment_on_change(a))] n: String),
+                "integer",
+            ),
+            (
+                parse_quote!(#[prax(increment_on_change(a))] n: Option<i64>),
+                "integer",
+            ),
+        ] {
+            let error = field(bad).unwrap_err().to_string();
+            assert!(error.contains(problem), "{error}");
+        }
+    }
 
     #[test]
     fn is_u8_type_recognises_all_spellings() {

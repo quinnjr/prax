@@ -345,6 +345,18 @@ impl NestedWriteBuilder {
         }
     }
 
+    /// `foreign_key = value`, for one-to-many, and the counters of `T` it
+    /// moves, with placeholders numbered from `next`.
+    fn set_foreign_key<T: Model>(&self, value: WriteOp, next: usize) -> (String, Vec<FilterValue>) {
+        let style = SetStyle {
+            dialect: &crate::dialect::Postgres,
+            quoted: false,
+            row: None,
+        };
+        let updates = [(quote_identifier(&self.foreign_key), value)];
+        set_clause(&updates, T::CHANGE_COUNTERS, &style, next)
+    }
+
     /// Build SQL for connecting records.
     pub fn build_connect_sql<T: Model>(
         &self,
@@ -357,14 +369,15 @@ impl NestedWriteBuilder {
             // For one-to-many, update the foreign key on related records
             for filter in filters {
                 let (where_sql, mut params) = filter.to_sql(0, &crate::dialect::Postgres);
+                let (set_sql, set_params) =
+                    self.set_foreign_key::<T>(WriteOp::Set(parent_id.clone()), params.len() + 1);
                 let sql = format!(
-                    "UPDATE {} SET {} = ${} WHERE {}",
+                    "UPDATE {} SET {} WHERE {}",
                     quote_identifier(&self.related_table),
-                    quote_identifier(&self.foreign_key),
-                    params.len() + 1,
+                    set_sql,
                     where_sql
                 );
-                params.push(parent_id.clone());
+                params.extend(set_params);
                 statements.push((sql, params));
             }
         } else if let Some(join) = &self.join_table {
@@ -403,7 +416,7 @@ impl NestedWriteBuilder {
     }
 
     /// Build SQL for disconnecting records.
-    pub fn build_disconnect_sql(
+    pub fn build_disconnect_sql<T: Model>(
         &self,
         parent_id: &FilterValue,
         filters: &[Filter],
@@ -415,9 +428,9 @@ impl NestedWriteBuilder {
             for filter in filters {
                 let (where_sql, mut params) = filter.to_sql(0, &crate::dialect::Postgres);
                 let sql = format!(
-                    "UPDATE {} SET {} = NULL WHERE {} AND {} = ${}",
+                    "UPDATE {} SET {} WHERE {} AND {} = ${}",
                     quote_identifier(&self.related_table),
-                    quote_identifier(&self.foreign_key),
+                    self.set_foreign_key::<T>(WriteOp::Unset, 1).0,
                     where_sql,
                     quote_identifier(&self.foreign_key),
                     params.len() + 1
@@ -448,6 +461,9 @@ impl NestedWriteBuilder {
     }
 
     /// Build SQL for setting the relation (disconnect all, then connect specified).
+    ///
+    /// A record that stays connected is written twice, and so moves a counter
+    /// of changes of its foreign key twice.
     pub fn build_set_sql<T: Model>(
         &self,
         parent_id: &FilterValue,
@@ -458,9 +474,9 @@ impl NestedWriteBuilder {
         // First, disconnect all existing relations
         if self.is_one_to_many {
             let sql = format!(
-                "UPDATE {} SET {} = NULL WHERE {} = $1",
+                "UPDATE {} SET {} WHERE {} = $1",
                 quote_identifier(&self.related_table),
-                quote_identifier(&self.foreign_key),
+                self.set_foreign_key::<T>(WriteOp::Unset, 1).0,
                 quote_identifier(&self.foreign_key)
             );
             statements.push((sql, vec![parent_id.clone()]));
@@ -823,7 +839,108 @@ fn build_writeop_set_clause(
     Ok(set_clause(payload, counters, &style, start_ph))
 }
 
+/// Execute `ops` in order, as the children of `parent_pk`.
+///
+/// Consecutive `Connect`s to the same relation become one
+/// `UPDATE ... WHERE pk IN (...)`, for fewer round trips.
+pub(crate) async fn execute_all<E: QueryEngine>(
+    ops: Vec<NestedWriteOp>,
+    engine: &E,
+    parent_pk: &FilterValue,
+) -> QueryResult<()> {
+    let mut ops = ops.into_iter().peekable();
+    while let Some(op) = ops.next() {
+        let Some((relation, pk)) = op.connection() else {
+            op.execute(engine, parent_pk).await?;
+            continue;
+        };
+        let mut pks = vec![pk.clone()];
+        while let Some((_, pk)) = ops
+            .peek()
+            .and_then(NestedWriteOp::connection)
+            .filter(|(next, _)| *next == relation)
+        {
+            pks.push(pk.clone());
+            ops.next();
+        }
+        if pks.len() == 1 {
+            op.execute(engine, parent_pk).await?;
+            continue;
+        }
+
+        let dialect = engine.dialect();
+        let connected = [(
+            relation.foreign_key.to_string(),
+            WriteOp::Set(parent_pk.clone()),
+        )];
+        let (set_text, mut params) =
+            build_writeop_set_clause(&connected, relation.counters, dialect, None, 1)?;
+        let placeholders: Vec<String> = (1..=pks.len())
+            .map(|i| dialect.placeholder(params.len() + i))
+            .collect();
+        let sql = format!(
+            "UPDATE {} SET {} WHERE {} IN ({})",
+            dialect.quote_ident(relation.target_table),
+            set_text,
+            dialect.quote_ident(relation.target_pk),
+            placeholders.join(", "),
+        );
+        let expected = pks.len() as u64;
+        params.extend(pks);
+        let affected = engine.execute_raw(&sql, params).await?;
+        if affected != expected {
+            return Err(crate::error::QueryError::not_found(relation.target_table)
+                .with_context("Nested Connect batch")
+                .with_help(format!(
+                    "Expected {expected} matching rows but UPDATE affected {affected}"
+                )));
+        }
+    }
+    Ok(())
+}
+
+/// What a `Connect` writes to.
+#[derive(Clone, Copy, PartialEq)]
+struct Connection {
+    target_table: &'static str,
+    foreign_key: &'static str,
+    target_pk: &'static str,
+    counters: &'static [ChangeCounter],
+}
+
 impl NestedWriteOp {
+    /// What this connects, and to which relation, if it is a `Connect`.
+    fn connection(&self) -> Option<(Connection, &FilterValue)> {
+        match self {
+            NestedWriteOp::Connect {
+                relation: _,
+                target_table,
+                foreign_key,
+                target_pk,
+                pk,
+            } => {
+                let connection = Connection {
+                    target_table,
+                    foreign_key,
+                    target_pk,
+                    counters: &[],
+                };
+                Some((connection, pk))
+            }
+            NestedWriteOp::Counted { counters, op } => {
+                let (connection, pk) = op.connection()?;
+                Some((
+                    Connection {
+                        counters,
+                        ..connection
+                    },
+                    pk,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// Execute this nested write inside `engine`, using `parent_pk`
     /// as the foreign-key value to splice into each child row.
     ///
@@ -892,7 +1009,10 @@ impl NestedWriteOp {
                     dialect.quote_ident(target_pk),
                     dialect.placeholder(params.len()),
                 );
-                engine.execute_raw(&sql, params).await?;
+                if engine.execute_raw(&sql, params).await? == 0 {
+                    return Err(crate::error::QueryError::not_found(target_table)
+                        .with_context("Nested Connect"));
+                }
                 Ok(())
             }
             NestedWriteOp::Disconnect {
@@ -1666,7 +1786,7 @@ mod tests {
         let parent_id = FilterValue::Int(1);
         let filters = vec![Filter::Equals("id".into(), FilterValue::Int(10))];
 
-        let statements = builder.build_disconnect_sql(&parent_id, &filters);
+        let statements = builder.build_disconnect_sql::<TestModel>(&parent_id, &filters);
 
         assert_eq!(statements.len(), 1);
         let (sql, params) = &statements[0];
@@ -1728,7 +1848,7 @@ mod tests {
         let parent_id = FilterValue::Int(1);
         let filters = vec![Filter::Equals("id".into(), FilterValue::Int(10))];
 
-        let statements = builder.build_disconnect_sql(&parent_id, &filters);
+        let statements = builder.build_disconnect_sql::<TestModel>(&parent_id, &filters);
 
         assert_eq!(statements.len(), 1);
         let (sql, params) = &statements[0];
