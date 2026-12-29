@@ -7299,8 +7299,8 @@ fn index_fields(model: &Model, columns: &[String]) -> String {
 
 /// Which of `foreign_keys`, new ones of `model` in the order they are added,
 /// the server cannot add: it makes an index for one that none of `indexes`,
-/// the primary key nor the index of one added before begins with the columns
-/// of, named as the foreign key, and one of `indexes` has that name.
+/// the primary key nor the wider index of one added before begins with the
+/// columns of, named as the foreign key, and one of `indexes` has that name.
 fn unnameable_foreign_keys<'a>(
     model: &Model,
     foreign_keys: &'a [ForeignKeyDiff],
@@ -7311,7 +7311,11 @@ fn unnameable_foreign_keys<'a>(
         let ordered = indexes
             .iter()
             .filter(|index| index.index_type != Some(IndexType::FullText));
-        let before = foreign_keys[..at].iter().map(|fk| &fk.columns);
+        // Of two on the same columns, the server keeps the index of the later.
+        let before = foreign_keys[..at]
+            .iter()
+            .map(|earlier| &earlier.columns)
+            .filter(|columns| columns.len() > fk.columns.len());
         let mut columns = ordered.map(|i| &i.columns).chain(before).chain([&key]);
         columns.any(|columns| columns.starts_with(&fk.columns))
     };
@@ -7466,6 +7470,8 @@ fn settle_foreign_key_indexes(
         let is_taken = |name: &str| indexes.iter().any(|index| index.name == name);
         let read_key = primary_key_columns(&read);
         // The server uses no descending one, and may keep its own beside it.
+        // Known limit: nor one on the start of a text column, which a schema
+        // cannot declare and is not read as such.
         let is_somebodys = |index: &IndexDiff| {
             let mut others = existing.iter().chain(&own).filter(|other| {
                 let orders = other.column_orders();
