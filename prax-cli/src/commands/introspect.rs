@@ -2639,6 +2639,7 @@ pub mod sqlite {
 
             table.columns.push(ColumnInfo {
                 name,
+                column_type: Some(decl_type.clone()),
                 db_type: decl_type,
                 normalized_type: normalized,
                 // Nullability comes from the column's NOT NULL flag (plus the

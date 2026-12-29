@@ -253,6 +253,43 @@ pub(crate) fn mysql_column_type(sql_type: &str) -> String {
     .to_string()
 }
 
+/// The SQLite type of a column of `sql_type` (as the differ names it).
+pub(crate) fn sqlite_column_type(sql_type: &str) -> String {
+    match sql_type {
+        "BIGINT" => "INTEGER",
+        "DOUBLE PRECISION" => "REAL",
+        "TIMESTAMP WITH TIME ZONE" | "DATETIME" => "TEXT", // SQLite stores dates as TEXT
+        "BOOLEAN" => "INTEGER",
+        "BYTEA" | "BLOB" => "BLOB",
+        "JSONB" | "JSON" => "TEXT", // SQLite stores JSON as TEXT
+        // SQLite has no arrays: a list is stored as JSON text.
+        t if t.ends_with("[]") => "TEXT",
+        other => other,
+    }
+    .to_string()
+}
+
+/// Whether `default`, rendered for a column, is a constant to SQLite: a
+/// number, a string or blob literal, `TRUE`, `FALSE` or `NULL`. It refuses
+/// `ADD COLUMN` with any other on a table with rows, `CURRENT_TIMESTAMP`
+/// included.
+fn is_sqlite_constant(default: &str) -> bool {
+    let mut default = default.trim();
+    while let Some(inner) = default.strip_prefix('(').and_then(|d| d.strip_suffix(')')) {
+        default = inner.trim();
+    }
+    let literal = default.strip_prefix(['x', 'X']).unwrap_or(default);
+    let is_literal = literal
+        .strip_prefix('\'')
+        .and_then(|l| l.strip_suffix('\''))
+        .is_some_and(|text| !text.replace("''", "").contains('\''));
+    is_literal
+        || default.parse::<f64>().is_ok()
+        || ["true", "false", "null"]
+            .iter()
+            .any(|word| default.eq_ignore_ascii_case(word))
+}
+
 /// The SQL Server type of a column of `sql_type` (as the differ names it).
 ///
 /// `is_key`: whether the column is in a key or index, which SQL Server
@@ -3509,6 +3546,18 @@ impl SqliteGenerator {
                 ));
             }
 
+            for field in alter.add_fields.iter().filter(|f| {
+                f.generated.is_none()
+                    && f.default.as_deref().is_some_and(|d| !is_sqlite_constant(d))
+            }) {
+                warnings.push(format!(
+                    "Adding column '{}' to table '{}' fails if the table has rows: SQLite \
+                     does not compute a default for them. Add it optional (`Type?`) and \
+                     without the default, and fill it in, or give it a constant default",
+                    field.column_name, alter.table_name
+                ));
+            }
+
             // SQLite cannot ADD CONSTRAINT to an existing table, so adding a
             // foreign key requires a table rebuild; only warn.
             for fk in &alter.add_foreign_keys {
@@ -3671,15 +3720,7 @@ impl SqliteGenerator {
                 parts.push("INTEGER PRIMARY KEY".to_string());
                 return parts.join(" ");
             }
-            "BIGINT" => "INTEGER".to_string(),
-            "DOUBLE PRECISION" => "REAL".to_string(),
-            "TIMESTAMP WITH TIME ZONE" | "DATETIME" => "TEXT".to_string(), // SQLite stores dates as TEXT
-            "BOOLEAN" => "INTEGER".to_string(),
-            "BYTEA" | "BLOB" => "BLOB".to_string(),
-            "JSONB" | "JSON" => "TEXT".to_string(), // SQLite stores JSON as TEXT
-            // SQLite has no arrays: a list is stored as JSON text.
-            t if t.ends_with("[]") => "TEXT".to_string(),
-            other => other.to_string(),
+            other => sqlite_column_type(other),
         };
 
         // SQLite generated columns: GENERATED ALWAYS AS (<expr>) STORED|VIRTUAL

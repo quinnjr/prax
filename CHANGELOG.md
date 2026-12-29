@@ -126,6 +126,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: on SQLite, a field with a type such as `@db.VarChar(64)` or
+  `@db.Decimal(10, 2)` no longer warns on every diff that its column's type
+  changes.
+- **migrate**: on SQLite, adding a column whose default is computed (`now()`,
+  `uuid()`) warns that it fails if the table has rows, and what to do instead.
 - **migrate/cli**: on MariaDB, a `Json` field no longer repeats its `MODIFY
   COLUMN` on every diff: a `longtext` with a `json_valid` check is read as
   JSON.

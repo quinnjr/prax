@@ -1125,6 +1125,103 @@ mod sqlite {
             run(&added.down).await.expect("down");
         }
     }
+
+    /// The `up` and warnings that give table `name` of the database at `url`
+    /// the columns `fields`.
+    async fn migration(url: &str, name: &str, fields: &[&str]) -> prax_migrate::MigrationSql {
+        let db = introspect_database("sqlite", url, &IntrospectionOptions::default())
+            .await
+            .expect("introspect");
+        let source = schema_from_database(&db, IntrospectionConfig::default())
+            .expect("map")
+            .schema;
+        let target = prax_schema::parse_schema(&sized_schema(name, fields)).unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .with_backend(prax_migrate::SqlBackend::Sqlite)
+            .diff()
+            .expect("diff");
+        assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+        prax_migrate::SqliteGenerator.generate(&diff)
+    }
+
+    /// A `@db.*` type is read back as the column was declared: no change,
+    /// and no warning of one. Another length still warns.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn sized_types_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("sized.db").display());
+        let pool = SqlitePool::builder().url(&url).build().await.expect("open");
+        let eng = SqliteRawEngine::new(pool);
+        let fields = [
+            "a String @db.VarChar(64)",
+            "b Decimal @db.Decimal(10, 2)",
+            "c String @db.Char(8)",
+            "d DateTime @db.Timestamp(3)",
+            "e Int @db.SmallInt",
+            "f Float @db.DoublePrecision",
+            "g Bytes @db.VarBinary(16)",
+            "h String @db.Text",
+            "i Boolean @db.Boolean",
+            "j String",
+        ];
+        let created = migration(&url, "sq_sized", &fields).await;
+        eng.raw_sql_execute(&created.up, &[]).await.expect("create");
+        let same = migration(&url, "sq_sized", &fields).await;
+        assert_eq!((same.up.as_str(), same.warnings), ("", Vec::new()));
+        let mut longer = fields;
+        longer[0] = "a String @db.VarChar(65)";
+        let longer = migration(&url, "sq_sized", &longer).await;
+        assert_eq!(longer.warnings.len(), 1, "{:?}", longer.warnings);
+    }
+
+    /// A column whose default is not a constant is added to an empty table
+    /// and refused on one with rows, which the migration warns about.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn a_column_with_a_computed_default_is_warned_about() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("dflt.db").display());
+        let pool = SqlitePool::builder().url(&url).build().await.expect("open");
+        let eng = SqliteRawEngine::new(pool);
+        let run = async |sql: &str| eng.raw_sql_execute(sql, &[]).await;
+        run("CREATE TABLE sq_dflt (id INTEGER NOT NULL PRIMARY KEY)")
+            .await
+            .expect("create");
+        for rows in [false, true] {
+            if rows {
+                run("INSERT INTO sq_dflt VALUES (1)").await.expect("row");
+            }
+            for (field, constant) in [
+                ("a DateTime @default(now())", false),
+                ("a DateTime? @default(now())", false),
+                ("a String @default(uuid())", false),
+                ("a Int @default(dbgenerated(\"(1 + abs(-1))\"))", false),
+                ("a Int @default(-1)", true),
+                ("a Float @default(1.5)", true),
+                ("a Boolean @default(true)", true),
+                ("a String @default(\"now() (x)\")", true),
+            ] {
+                let added = migration(&url, "sq_dflt", &[field]).await;
+                let result = run(&added.up).await;
+                assert_eq!(result.is_ok(), constant || !rows, "{field}: {result:?}");
+                let warned = added.warnings.iter().any(|w| w.contains("has rows"));
+                assert_eq!(warned, !constant, "{field}: {:?}", added.warnings);
+                if result.is_ok() {
+                    run(&added.down).await.expect("down");
+                }
+            }
+        }
+    }
 }
 
 // ============================================================================

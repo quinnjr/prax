@@ -96,7 +96,8 @@ pub(crate) fn is_type(backend: SqlBackend, declared: &str, read: &str) -> Option
             crate::sql::mssql_column_type(declared, false),
             mssql_canonical,
         ),
-        SqlBackend::Postgres | SqlBackend::Sqlite | SqlBackend::DuckDb => return None,
+        SqlBackend::Sqlite => (crate::sql::sqlite_column_type(declared), sqlite_canonical),
+        SqlBackend::Postgres | SqlBackend::DuckDb => return None,
     };
     let created = canonical(&created);
     // A `TEXT` is not made of a column that holds more, and MariaDB's JSON
@@ -197,6 +198,12 @@ fn mssql_canonical(sql_type: &str) -> String {
     join(name, &args, &rest)
 }
 
+/// SQLite keeps a type as it was declared: only case and spaces vary.
+fn sqlite_canonical(sql_type: &str) -> String {
+    let (name, args, rest) = split(sql_type);
+    join(&name, &args, &rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +254,9 @@ mod tests {
             (SqlBackend::MySql, "JSON", "longtext", false),
             (SqlBackend::MySql, "LONGTEXT", MARIADB_JSON, true),
             (SqlBackend::MySql, "LONGTEXT", "json", false),
+            (SqlBackend::Sqlite, "VARCHAR(64)", "VARCHAR(64)", true),
+            (SqlBackend::Sqlite, "DECIMAL(10, 2)", "decimal(10,2)", true),
+            (SqlBackend::Sqlite, "VARCHAR(64)", "VARCHAR(65)", false),
             (SqlBackend::Mssql, "DATETIME2(3)", "datetime2(3)", true),
             (SqlBackend::Mssql, "DATETIME2(3)", "datetime2(7)", false),
             (SqlBackend::Mssql, "VARCHAR(64)", "varchar(64)", true),
