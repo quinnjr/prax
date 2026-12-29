@@ -184,6 +184,8 @@ fn resolve_ts_type(field: &Field, _schema: &Schema) -> String {
     }
 }
 
+/// Write documentation as a JSDoc block. Tag lines (`@deprecated ...`) are
+/// kept: a line that starts with `@` is a tag in JSDoc too.
 fn write_jsdoc(out: &mut String, text: &str, indent: usize) {
     let pad = " ".repeat(indent);
     out.push_str(&format!("{pad}/**\n"));

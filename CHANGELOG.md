@@ -59,8 +59,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **codegen**: the GraphQL plugin writes a `@deprecated` reason as an
   escaped string, and a bare `@deprecated` tag as the directive without a
   reason instead of `reason: ""`. In generated Rust doc comments a code
-  fence that names no language is marked `text`, so an example in a
-  schema comment is not compiled as a doctest.
+  fence that names no language, or names Rust, is marked `text`, so an
+  example in a schema comment is not compiled as a doctest. Tag lines
+  (`@deprecated ...`, `@validate: ...`) are left out of generated Rust
+  doc comments and of GraphQL descriptions.
 
 ## [0.18.1] - 2026-12-27
 

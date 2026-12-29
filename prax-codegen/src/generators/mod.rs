@@ -46,37 +46,81 @@ use crate::types::{to_pascal_case, to_snake_case};
 
 /// Generate documentation comment tokens from an optional doc string.
 pub fn generate_doc_comment(doc: Option<&str>) -> TokenStream {
-    match doc {
-        Some(doc) => {
-            // The text lands in the user's crate, where rustdoc compiles
-            // every code block it does not know to be something else. So
-            // no line is indented into one, and a fence that names no
-            // language is marked as text. Inside a fence lines are kept.
-            let mut fenced = false;
-            let lines: Vec<String> = doc
-                .lines()
-                .map(|line| {
-                    let trimmed = line.trim();
-                    if trimmed.starts_with("```") {
-                        fenced = !fenced;
-                        if fenced && trimmed.trim_start_matches('`').trim().is_empty() {
-                            return format!(" {trimmed}text");
-                        }
-                        return format!(" {trimmed}");
-                    }
-                    match if fenced { line.trim_end() } else { trimmed } {
-                        "" => String::new(),
-                        line => format!(" {line}"),
-                    }
-                })
-                .collect();
-            let doc_lines = lines.iter().map(|line| {
-                quote! { #[doc = #line] }
-            });
-            quote! { #(#doc_lines)* }
+    let lines = doc.map(rustdoc_lines).unwrap_or_default();
+    let doc_lines = lines.iter().map(|line| {
+        quote! { #[doc = #line] }
+    });
+    quote! { #(#doc_lines)* }
+}
+
+/// A schema documentation comment as the lines of a Rust doc comment.
+///
+/// Tag lines (`@hidden`, `@validate: ...`) are directives to the
+/// generators, not prose, and are left out. The rest lands in the user's
+/// crate, where rustdoc compiles every code block it takes for Rust, so no
+/// block may read as Rust: outside a fence no line keeps the indentation
+/// that would make it a code block, and a fence that names no language, or
+/// names Rust, is marked `text`. Lines inside a fence are kept as written.
+fn rustdoc_lines(doc: &str) -> Vec<String> {
+    let span = prax_schema::ast::Span::new(0, 0);
+    let prose = prax_schema::ast::EnhancedDocumentation::parse(doc, span).text;
+
+    // The open fence: its character and length.
+    let mut fence: Option<(char, usize)> = None;
+    let mut lines = Vec::new();
+    for line in prose.lines() {
+        let trimmed = line.trim();
+        let marker = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'));
+        let run = marker.map_or(0, |c| trimmed.chars().take_while(|&x| x == c).count());
+        let info = trimmed[run..].trim();
+
+        match (fence, marker) {
+            (None, Some(c)) if run >= 3 && !(c == '`' && info.contains('`')) => {
+                fence = Some((c, run));
+                let marks = &trimmed[..run];
+                if is_rust_fence(info) {
+                    lines.push(format!(" {marks}text"));
+                } else {
+                    lines.push(format!(" {marks}{info}"));
+                }
+            }
+            (Some((open, length)), Some(c)) if c == open && run >= length && info.is_empty() => {
+                fence = None;
+                lines.push(format!(" {trimmed}"));
+            }
+            (Some(_), _) => match line.trim_end() {
+                "" => lines.push(String::new()),
+                line => lines.push(format!(" {line}")),
+            },
+            (None, _) if trimmed.is_empty() => lines.push(String::new()),
+            (None, _) => lines.push(format!(" {trimmed}")),
         }
-        None => TokenStream::new(),
     }
+    lines
+}
+
+/// Whether rustdoc compiles a fence with this info string as Rust: one that
+/// names no language, only attributes of a Rust block.
+fn is_rust_fence(info: &str) -> bool {
+    info.split([',', ' ', '\t'])
+        .filter(|token| !token.is_empty())
+        .all(|token| {
+            matches!(
+                token,
+                "rust"
+                    | "should_panic"
+                    | "no_run"
+                    | "ignore"
+                    | "compile_fail"
+                    | "standalone_crate"
+                    | "test_harness"
+            ) || token.starts_with("edition")
+                || token.starts_with("ignore-")
+                || token.starts_with('{')
+                || (token.len() == 5
+                    && token.starts_with('E')
+                    && token[1..].chars().all(|c| c.is_ascii_digit()))
+        })
 }
 
 /// Generate a snake_case identifier from a name.
@@ -184,21 +228,45 @@ mod tests {
     #[test]
     fn test_generate_doc_comment_makes_no_doctest() {
         // Nothing here may reach rustdoc as a Rust code block.
-        let doc = generate_doc_comment(Some(
-            "Example:\n\n    SELECT 1\n```\n  SELECT 2\n```\n```sql\nSELECT 3\n```",
-        ));
-        let expected = quote! {
-            #[doc = " Example:"]
-            #[doc = ""]
-            #[doc = " SELECT 1"]
-            #[doc = " ```text"]
-            #[doc = "   SELECT 2"]
-            #[doc = " ```"]
-            #[doc = " ```sql"]
-            #[doc = " SELECT 3"]
-            #[doc = " ```"]
-        };
-        assert_eq!(doc.to_string(), expected.to_string());
+        let lines = rustdoc_lines(
+            "Example:\n\n    SELECT 1\n```\n  SELECT 2\n```\n```sql\nSELECT 3\n```\n\
+             ```rust,no_run\nlet a = 1;\n```\n~~~\nb\n~~~\n````edition2021\n```\nc\n````\n\
+             `inline` text",
+        );
+        assert_eq!(
+            lines,
+            [
+                " Example:",
+                "",
+                " SELECT 1",
+                " ```text",
+                "   SELECT 2",
+                " ```",
+                " ```sql",
+                " SELECT 3",
+                " ```",
+                " ```text",
+                " let a = 1;",
+                " ```",
+                " ~~~text",
+                " b",
+                " ~~~",
+                " ````text",
+                " ```",
+                " c",
+                " ````",
+                " `inline` text",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_generate_doc_comment_leaves_out_tag_lines() {
+        assert_eq!(
+            rustdoc_lines("Login address.\n@deprecated Use contactEmail\n@validate: email"),
+            [" Login address."]
+        );
+        assert!(generate_doc_comment(Some("@hidden")).is_empty());
     }
 
     #[test]

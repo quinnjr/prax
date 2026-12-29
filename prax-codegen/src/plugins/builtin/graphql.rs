@@ -109,11 +109,14 @@ impl Plugin for GraphQLPlugin {
             let rust_type = field_type_to_rust(&field.field_type, &field.modifier);
 
             // Extract metadata from field
-            let meta = if let Some(doc) = &field.documentation {
+            // The documentation's prose, without its tag lines, and the
+            // metadata those lines carry.
+            let (prose, meta) = if let Some(doc) = &field.documentation {
                 let enhanced = prax_schema::ast::EnhancedDocumentation::parse(&doc.text, doc.span);
-                enhanced.extract_metadata()
+                let meta = enhanced.extract_metadata();
+                (Some(enhanced.text).filter(|text| !text.is_empty()), meta)
             } else {
-                prax_schema::ast::FieldMetadata::new()
+                (None, prax_schema::ast::FieldMetadata::new())
             };
 
             // SDL field (skip hidden)
@@ -147,10 +150,7 @@ impl Plugin for GraphQLPlugin {
             }
 
             // Description
-            let description = meta
-                .description
-                .as_ref()
-                .or(field.documentation.as_ref().map(|d| &d.text));
+            let description = meta.description.as_ref().or(prose.as_ref());
             if let Some(desc) = description {
                 gql_attrs.push(quote! { desc = #desc });
             }
