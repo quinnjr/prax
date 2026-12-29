@@ -308,6 +308,47 @@ async fn nested_create_emits_parent_insert_then_child_inserts() {
     );
 }
 
+/// Each row is written by its own columns: a batch has rows of the same ones.
+#[tokio::test]
+async fn nested_create_keeps_rows_of_different_columns_apart() {
+    let engine = RecordingEngine::new();
+    let c = prax_orm::PraxClient::new(engine.clone());
+    let row = |columns: &[&str]| -> Vec<(String, FilterValue)> {
+        let value = |c: &&str| (c.to_string(), FilterValue::String(format!("the {c}")));
+        columns.iter().map(value).collect()
+    };
+    let _u: User = c
+        .user()
+        .create()
+        .set("email", "a@x.com")
+        .with(user::posts::create(vec![
+            row(&["title", "content"]),
+            row(&["title", "content"]),
+            row(&["title", "slug"]),
+            row(&["slug", "title"]),
+            row(&[]),
+        ]))
+        .exec()
+        .await
+        .unwrap();
+
+    let children = engine.statements().split_off(1);
+    assert_eq!(children.len(), 4, "{children:#?}");
+    let columns = [
+        "(\"title\", \"content\", \"author_id\")",
+        "(\"title\", \"slug\", \"author_id\")",
+        "(\"slug\", \"title\", \"author_id\")",
+        "(\"author_id\")",
+    ];
+    for ((sql, params), columns) in children.iter().zip(columns) {
+        assert!(sql.contains(columns), "{sql}");
+        assert_eq!(params.len(), sql.matches('$').count());
+    }
+    assert_eq!(children[0].1.len(), 6);
+    assert_eq!(children[1].1[1], FilterValue::String("the slug".into()));
+    assert_eq!(children[2].1[0], FilterValue::String("the slug".into()));
+}
+
 #[tokio::test]
 async fn nested_connect_emits_parent_insert_then_update() {
     let engine = RecordingEngine::new();

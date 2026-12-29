@@ -1415,47 +1415,38 @@ impl NestedWriteOp {
 
                 let dialect = engine.dialect();
 
-                // All rows in a single `Create` op share the same column
-                // set (codegen guarantee). Derive columns from the first
-                // row, then append the FK column once. Each row
-                // contributes its values + the parent PK.
-                let first = &payload[0];
-                let mut columns: Vec<String> = first.iter().map(|(c, _)| c.clone()).collect();
-                columns.push(foreign_key.to_string());
-                let cols_per_row = columns.len();
-
-                let quoted_cols: Vec<String> =
-                    columns.iter().map(|c| dialect.quote_ident(c)).collect();
-
-                let mut values: Vec<FilterValue> = Vec::with_capacity(payload.len() * cols_per_row);
-                let mut row_placeholders: Vec<String> = Vec::with_capacity(payload.len());
-                let mut next_placeholder = 1usize;
-
-                for child in payload {
-                    let mut row_phs: Vec<String> = Vec::with_capacity(cols_per_row);
-                    for (_, v) in child {
-                        values.push(v);
-                        row_phs.push(dialect.placeholder(next_placeholder));
-                        next_placeholder += 1;
+                // One INSERT for each run of rows with the same columns. Any
+                // failure rolls back all of them, with the parent.
+                let same_columns = |a: &Vec<(String, FilterValue)>, b: &Vec<_>| {
+                    let b: &Vec<(String, FilterValue)> = b;
+                    a.iter().map(|(c, _)| c).eq(b.iter().map(|(c, _)| c))
+                };
+                for rows in payload.chunk_by(same_columns) {
+                    let columns = rows[0].iter().map(|(c, _)| c.as_str());
+                    let columns: Vec<String> = columns
+                        .chain([foreign_key])
+                        .map(|c| dialect.quote_ident(c))
+                        .collect();
+                    let mut values = Vec::with_capacity(rows.len() * columns.len());
+                    let mut tuples = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let row = row.iter().map(|(_, v)| v).chain([parent_pk]);
+                        let placeholders: Vec<String> = row
+                            .map(|v| {
+                                values.push(v.clone());
+                                dialect.placeholder(values.len())
+                            })
+                            .collect();
+                        tuples.push(format!("({})", placeholders.join(", ")));
                     }
-                    values.push(parent_pk.clone());
-                    row_phs.push(dialect.placeholder(next_placeholder));
-                    next_placeholder += 1;
-                    row_placeholders.push(format!("({})", row_phs.join(", ")));
+                    let sql = format!(
+                        "INSERT INTO {} ({}) VALUES {}",
+                        dialect.quote_ident(target_table),
+                        columns.join(", "),
+                        tuples.join(", "),
+                    );
+                    engine.execute_raw(&sql, values).await?;
                 }
-
-                // NOTE: Combining all rows into a single multi-VALUES
-                // INSERT means any constraint failure rolls back the
-                // entire batch, not just the failing row. This matches
-                // typical Prisma semantics for nested writes.
-                let sql = format!(
-                    "INSERT INTO {} ({}) VALUES {}",
-                    dialect.quote_ident(target_table),
-                    quoted_cols.join(", "),
-                    row_placeholders.join(", "),
-                );
-
-                engine.execute_raw(&sql, values).await?;
                 Ok(())
             }
             NestedWriteOp::Set {
