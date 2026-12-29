@@ -1106,10 +1106,19 @@ fn check_drift(
             continue;
         }
         match found.checks.iter().find(|c| c.name == check.name) {
-            None => differences.push(drift(
-                &check.name,
-                "Check constraint missing in actual schema".to_string(),
-            )),
+            None => {
+                let mut description = "Check constraint missing in actual schema".to_string();
+                if !found.unmanaged.is_empty() {
+                    let mut unread: Vec<&str> =
+                        found.unmanaged.keys().map(String::as_str).collect();
+                    unread.sort_unstable();
+                    description.push_str(&format!(
+                        ", unless it is one that cannot be read: {}",
+                        unread.join(", ")
+                    ));
+                }
+                differences.push(drift(&check.name, description));
+            }
             Some(other) if normalized(&other.condition) != normalized(&check.condition) => {
                 differences.push(drift(
                     &check.name,
@@ -1718,7 +1727,11 @@ mod tests {
             found,
             [
                 ("changed", "Condition differs in actual schema"),
-                ("missing", "Check constraint missing in actual schema"),
+                (
+                    "missing",
+                    "Check constraint missing in actual schema, unless it is one that cannot be \
+                     read: unreadable"
+                ),
                 ("extra", "Extra check constraint in actual schema"),
             ]
         );

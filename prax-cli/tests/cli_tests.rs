@@ -11115,6 +11115,71 @@ model Task {
         p.teardown().await;
     }
 
+    /// A new unnamed one does not take its name.
+    #[tokio::test]
+    async fn a_new_check_does_not_replace_one_left_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TYPE st AS ENUM ('doneAt', 'open');
+             CREATE TABLE t (id int PRIMARY KEY, state st, done_at st,
+                 CONSTRAINT t_state_check CHECK (state = 'doneAt'))",
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        let next = pulled.replace("@@map(\"t\")", "@@check(state <> open)\n    @@map(\"t\")");
+        assert_ne!(next, pulled, "{pulled}");
+        dev(&p, &next);
+        assert_eq!(check_names(&p).await, ["t_state_check", "t_state_check1"]);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A list compared with a `real` column is a list of `real`s.
+    #[tokio::test]
+    async fn a_check_on_a_real_column_is_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema =
+            |check: &str| format!("model T {{\n  id Int @id\n  f4 Float @db.Real\n  {check}\n}}\n");
+        dev(&p, &schema("@@check(f4 in [16777217, -2147483648])"));
+        dev_no_op(&p);
+        dev(&p, &schema("@@check(f4 in [16777217, 7])"));
+        assert_eq!(check_names(&p).await, ["T_f4_check"]);
+        dev_no_op(&p);
+        dev(&p, &schema(""));
+        assert!(check_names(&p).await.is_empty());
+        p.teardown().await;
+    }
+
+    /// PostgreSQL's form of a condition prax does not read is asked for on a
+    /// materialized view too.
+    #[tokio::test]
+    async fn a_view_index_with_an_unread_condition_is_not_recreated() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(
+            &p,
+            "model T {\n  id Int @id\n  t String\n}\n\nview V {\n  id Int @unique\n  t String\n  \
+             @@materialized\n  @@sql(\"SELECT id, t FROM \\\"T\\\"\")\n  \
+             @@index([id], where: \"t like 'x%'\", map: \"v\")\n}\n",
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// The indexes of a materialized view, and conditions prax does not
     /// read, follow a renamed enum value too.
     #[tokio::test]

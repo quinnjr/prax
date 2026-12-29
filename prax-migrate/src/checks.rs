@@ -434,16 +434,14 @@ fn columns_of(expr: &SqlExpr, columns: &mut Vec<String>) {
 /// a drop and an add. One the schema declares under the name of one no
 /// schema can declare is taken to be it, with a warning. One on a column
 /// whose type changes (`retyped`) is replaced: PostgreSQL stored it for the
-/// old type. One that cannot be declared because of what `model` (of
-/// `schema`) calls its fields is left alone, with a warning.
+/// old type.
 pub(crate) fn pair_checks(
     source: ModelChecks,
     target: ModelChecks,
     retyped: &HashSet<&str>,
-    (model, schema): (&Model, &Schema),
+    table: &str,
     warnings: &mut Vec<String>,
 ) -> (Vec<CheckDiff>, Vec<CheckDiff>, Vec<CheckRename>) {
-    let table = model.table_name();
     let mut drops = source.checks;
     let mut adds = target.checks;
     adds.retain(|check| {
@@ -482,27 +480,52 @@ pub(crate) fn pair_checks(
         }
         found.is_none()
     });
-    drops.retain(|check| {
-        let misread = !uses_column(&check.condition, retyped)
-            && !adds.iter().any(|new| new.name == check.name)
-            && matches!(
-                declaration(&check.condition, model, schema),
-                Some(Err(Misread))
-            );
-        if misread {
-            warnings.push(format!(
-                "check constraint \"{}\" on \"{table}\" is left as it is: with the names the \
-                 fields of model {} have, an @@check of it would mean something else",
-                check.name,
-                model.name()
-            ));
-        }
-        !misread
-    });
     adds.sort_by(|a, b| a.name.cmp(&b.name));
     drops.sort_by(|a, b| a.name.cmp(&b.name));
     renames.sort_by(|a, b| a.new.name.cmp(&b.new.name));
     (adds, drops, renames)
+}
+
+/// Take out of `source` (the database's) the constraints that `model` (of
+/// `schema`) cannot declare because of what it calls its fields: they are
+/// left alone, with a warning, and keep their names, which are returned. Not
+/// one whose name (`map:`) or condition it declares.
+pub(crate) fn keep_unsayable_checks(
+    source: &mut ModelChecks,
+    retyped: &HashSet<&str>,
+    (model, schema): (&Model, &Schema),
+    warnings: &mut Vec<String>,
+) -> MigrateResult<Vec<String>> {
+    let declared = declared_checks(model, schema, &Unread::default())?.checks;
+    let named: HashSet<String> = model
+        .attributes
+        .iter()
+        .filter(|a| a.is("check"))
+        .filter_map(|a| a.get_arg("map")?.as_string().map(pg_identifier))
+        .collect();
+    let mut kept = Vec::new();
+    source.checks.retain(|check| {
+        let same = |c: &CheckDiff| normalized(&c.condition) == normalized(&check.condition);
+        let unsayable = !uses_column(&check.condition, retyped)
+            && !named.contains(&check.name)
+            && !declared.iter().any(same)
+            && matches!(
+                declaration(&check.condition, model, schema),
+                Some(Err(Misread))
+            );
+        if unsayable {
+            warnings.push(format!(
+                "check constraint \"{}\" on \"{}\" is left as it is: with the names the fields \
+                 of model {} have, an @@check of it would mean something else",
+                check.name,
+                model.table_name(),
+                model.name()
+            ));
+            kept.push(check.name.clone());
+        }
+        !unsayable
+    });
+    Ok(kept)
 }
 
 /// A condition that, written with a model's names, means something else: an

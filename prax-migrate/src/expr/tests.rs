@@ -58,7 +58,7 @@ const POSTGRES: &[(&str, &str)] = &[
     ),
     (
         "iff(state = Closed, source is not null and at is not null)",
-        "((state = 'Closed'::issue_state) = ((source IS NOT NULL) AND (at IS NOT NULL)))",
+        "((state = 'Closed'::\"State\") = ((source IS NOT NULL) AND (at IS NOT NULL)))",
     ),
     (
         "source is null or sourceId is not null",
@@ -77,7 +77,7 @@ const POSTGRES: &[(&str, &str)] = &[
     ("state not in [Draft]", "(state <> 'Draft'::\"State\")"),
     (
         "state in [Draft, Open] or source is null",
-        "((state = ANY (ARRAY['Draft'::a, 'Open'::a])) OR (source IS NULL))",
+        "((state = ANY (ARRAY['Draft'::\"State\", 'Open'::\"State\"])) OR (source IS NULL))",
     ),
     (
         "kind in [\"a\", \"it's\"]",
@@ -345,6 +345,43 @@ fn a_literals_cast_is_part_of_a_written_condition() {
     };
     for (a, b, same) in [
         ("ci = 'A'", "ci = 'A'::text", false),
+        // Types by other names, and ones that are not known.
+        ("ci = 'A'", "ci = 'A'::varchar", false),
+        ("ci in ('A','B')", "ci in ('A'::varchar,'B')", false),
+        ("ci = 'A'", "ci = 'A'::char", false),
+        ("tx = 'abc'", "tx = 'abc'::char", false),
+        ("ci = 'A'", "ci = 'A'::pg_catalog.text", false),
+        // `text = citext` is compared as text.
+        ("tx = 'A'", "tx = 'A'::public.citext", true),
+        ("ci = 'A'", "ci = 'A'::public.citext", true),
+        ("ci = 'A'", "ci = 'A'::public.other", false),
+        ("tx = 'A'", "tx = 'A'::varchar", true),
+        ("i4 = 1", "i4 = 1::int4", true),
+        // A list takes the type of a `real` column, an array does not.
+        ("f4 in (16777217, 5)", "f4 in (16777217::float8, 5)", false),
+        ("f4 in (16777217, 5)", "f4 = any(array[16777217, 5])", false),
+        (
+            "f4 in (16777217, 5)",
+            "f4 = ANY (ARRAY[(16777217)::real, (5)::real])",
+            true,
+        ),
+        (
+            "f8 in (16777217, 5)",
+            "f8 = ANY (ARRAY[(16777217)::real, (5)::real])",
+            false,
+        ),
+        (
+            "coalesce(f4, 16777217) = f4",
+            "coalesce(f4, (16777217)::real) = f4",
+            true,
+        ),
+        (
+            "coalesce(f4, 16777217) = f8",
+            "coalesce(f4, 16777217::float8) = f8",
+            false,
+        ),
+        ("ci in ('A','B')", "ci = any(array['A','B'])", false),
+        ("tx in ('A','B')", "tx = any(array['A','B'])", true),
         ("ci = 'A'", "ci = 'A'::citext", true),
         ("ci in ('A','B')", "ci in ('A'::text,'B'::text)", false),
         ("ci in ('A','B')", "ci in ('A','B'::text)", false),
@@ -374,6 +411,14 @@ fn enum_values_are_renamed_in_conditions_that_are_not_read() {
             "((mood = 'Bad'::public.\"Mood\") AND (t ~~ 'Bad'::text) AND (o = 'Bad'::\"Other\"))"
         ),
         "((mood = 'it''s'::public.\"Mood\") AND (t ~~ 'Bad'::text) AND (o = 'Bad'::\"Other\"))"
+    );
+    assert_eq!(
+        renamed("(mood = ANY ('{Good,Bad}'::\"Mood\"[]))"),
+        "(mood = ANY ('{Good,it''s}'::\"Mood\"[]))"
+    );
+    assert_eq!(
+        renamed("(mood = ANY ('{Good}'::\"Mood\"[]))"),
+        "(mood = ANY ('{Good}'::\"Mood\"[]))"
     );
     assert_eq!(
         renamed("(t ~~ '''Bad''::\"Mood\"'::text)"),

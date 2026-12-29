@@ -116,9 +116,6 @@ pub(crate) fn with_casts(expr: &SqlExpr, column: &dyn Fn(&str) -> Option<Type>) 
     Some(Casts { column }.of(expr)?.0)
 }
 
-/// The type of a text literal cast to one [`Type`] does not know.
-pub(super) const UNKNOWN: &str = "unknown";
-
 /// Whether `expr` is a literal, cast or not.
 pub(super) fn is_literal(expr: &SqlExpr) -> bool {
     match expr {
@@ -163,19 +160,23 @@ pub(crate) fn without_literal_casts(expr: &SqlExpr) -> SqlExpr {
 
 /// A literal cast to `to`: itself, unless the cast makes it another value,
 /// or it was cast before to a type that is not known.
-fn cast_literal((value, own): Typed, before: bool, to: &Type) -> Option<SqlExpr> {
+fn cast_literal((value, own): Typed, to: &Type) -> Option<SqlExpr> {
     let same = match &value {
         // What a `real` holds exactly.
-        SqlExpr::Int(value) => *to != Type::Real || value.unsigned_abs() <= 1 << 24,
+        SqlExpr::Int(value) => *to != Type::Real || !is_rounded(*value),
         // A `bpchar`'s spaces at the end are none.
         SqlExpr::Text(text) => {
             own == *to
-                || (!(before && own == Type::Unknown)
-                    && !(own == Type::Char && text.ends_with(' ')))
+                || (!matches!(own, Type::Other(_)) && !(own == Type::Char && text.ends_with(' ')))
         }
         _ => true,
     };
     same.then_some(value)
+}
+
+/// Whether a `real` holds another number in place of `value`.
+fn is_rounded(value: i64) -> bool {
+    value.unsigned_abs() > 1 << 24
 }
 
 struct Casts<'a> {
@@ -184,7 +185,41 @@ struct Casts<'a> {
 
 type Typed = (SqlExpr, Type);
 
+/// The integer in `value`, when it is one cast to a `real`, which holds
+/// another number.
+fn rounded_real(value: &SqlExpr) -> Option<i64> {
+    let SqlExpr::Cast(inner, to) = value else {
+        return None;
+    };
+    let number = match &**inner {
+        SqlExpr::Int(number) => *number,
+        SqlExpr::Cast(inner, own) if Type::named(own).is_integer() => match **inner {
+            SqlExpr::Int(number) => number,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    (Type::named(to) == Type::Real && is_rounded(number)).then_some(number)
+}
+
 impl Casts<'_> {
+    /// Values that take one type, and that type. One a `real` rounds is
+    /// itself where all are `real`s, as an uncast one becomes there.
+    fn values(&self, values: &[SqlExpr]) -> Option<(Vec<Typed>, Type)> {
+        let mut common = Type::Unknown;
+        let mut typed = Vec::new();
+        for value in values {
+            let value = match rounded_real(value) {
+                Some(number) => (SqlExpr::Int(number), Type::Real),
+                None => self.of(value)?,
+            };
+            common = common_type(common, &value.1)?;
+            typed.push(value);
+        }
+        let rounds = values.iter().any(|v| rounded_real(v).is_some());
+        (!rounds || common == Type::Real).then_some((typed, common))
+    }
+
     fn of(&self, expr: &SqlExpr) -> Option<Typed> {
         let boxed = |e| Box::new(e);
         Some(match expr {
@@ -198,15 +233,10 @@ impl Casts<'_> {
             SqlExpr::Bool(_) => (expr.clone(), Type::Boolean),
             SqlExpr::Now => (expr.clone(), Type::TimestampTz),
             SqlExpr::Cast(inner, name) => {
-                let to = if name == UNKNOWN {
-                    Type::Unknown
-                } else {
-                    Type::named(name)
-                };
-                let before = matches!(**inner, SqlExpr::Cast(..));
+                let to = Type::named(name);
                 let inner = self.of(inner)?;
                 if is_literal(&inner.0) {
-                    (cast_literal(inner, before, &to)?, to)
+                    (cast_literal(inner, &to)?, to)
                 } else {
                     (cast(inner, &to)?, to)
                 }
@@ -245,20 +275,27 @@ impl Casts<'_> {
                 values,
                 negated,
             } => {
-                let mut common = Type::Unknown;
-                let mut literals = Vec::new();
-                for value in values {
-                    let (value, own) = self.of(value)?;
-                    common = common_type(common, &own)?;
-                    literals.push(value);
-                }
+                let looked_up = self.of(expr)?;
+                let (literals, mut common) = self.values(values)?;
+                let literals = literals.into_iter().map(|v| v.0).collect();
                 // Uncast integers take the column's type.
                 let uncast = !values.iter().any(|v| matches!(v, SqlExpr::Cast(..)));
                 if uncast && common.is_number() {
-                    common = Type::Integer;
+                    common = match looked_up.1 {
+                        Type::Real => Type::Real,
+                        _ => Type::Integer,
+                    };
+                }
+                // A `real` is another number as a `double precision`.
+                let real = |kind: &Type| *kind == Type::Real;
+                let rounds = values.iter().any(|v| rounded_real(v).is_some());
+                if (common.is_number() && real(&looked_up.1) && !real(&common))
+                    || (rounds && !real(&looked_up.1))
+                {
+                    return None;
                 }
                 let value = (SqlExpr::Text(String::new()), common);
-                let (expr, _) = operands(self.of(expr)?, value)?.0;
+                let (expr, _) = operands(looked_up, value)?.0;
                 (
                     SqlExpr::In {
                         expr: boxed(expr),
@@ -269,14 +306,7 @@ impl Casts<'_> {
                 )
             }
             SqlExpr::Coalesce(values) => {
-                let values: Vec<Typed> = values
-                    .iter()
-                    .map(|value| self.of(value))
-                    .collect::<Option<_>>()?;
-                let mut common = Type::Unknown;
-                for (_, own) in &values {
-                    common = common_type(common, own)?;
-                }
+                let (values, mut common) = self.values(values)?;
                 // As text, when nothing says otherwise.
                 if common == Type::Unknown {
                     common = Type::Text;
