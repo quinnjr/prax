@@ -1,0 +1,66 @@
+---
+import DocsLayout from '../../layouts/DocsLayout.astro';
+import CodeBlock from '../../components/CodeBlock.astro';
+
+const basic = `// Numbers drawn by the application or by a default
+sequence TicketNumber {
+    start     = 1000
+    increment = 1
+    cache     = 10
+
+    @@map("ticket_number_seq")
+}
+
+model Ticket {
+    id     Int    @id @auto
+    number BigInt @unique @default(dbgenerated("nextval('ticket_number_seq')"))
+}`;
+
+const minimal = `// Every property has PostgreSQL's default
+sequence InvoiceNumber {
+}`;
+---
+
+<DocsLayout title="Sequences - Prax Schema">
+  <article class="py-12 px-6 lg:px-12">
+    <div class="max-w-4xl">
+      <header class="mb-12">
+        <h1 class="text-4xl font-bold mb-4">Sequences</h1>
+        <p class="text-xl text-muted">
+          A sequence of its own, for numbers that are not a column's <code>@auto</code>.
+          PostgreSQL only: on other databases a <code>sequence</code> is a schema error.
+        </p>
+      </header>
+
+      <section class="mb-12">
+        <h2 class="text-2xl font-semibold mb-4">Declaring a sequence</h2>
+        <CodeBlock code={basic} lang="prax" filename="schema.prax" />
+        <p class="text-muted my-4">What it leaves out is what PostgreSQL gives it:</p>
+        <CodeBlock code={minimal} lang="prax" filename="schema.prax" />
+      </section>
+
+      <section class="mb-12">
+        <h2 class="text-2xl font-semibold mb-4">Properties</h2>
+        <ul class="list-disc pl-6 text-muted space-y-2">
+          <li><code>type</code>: <code>BigInt</code> (the default), <code>Int</code> or <code>SmallInt</code>.</li>
+          <li><code>start</code>: the first value. Defaults to <code>min</code>, or to <code>max</code> when it counts down.</li>
+          <li><code>increment</code>: what each value adds, 1 by default. Negative counts down.</li>
+          <li><code>min</code>, <code>max</code>: the lowest and highest value. By default 1 and the type's highest, or the type's lowest and -1 when it counts down.</li>
+          <li><code>cache</code>: how many values a session takes at once, 1 by default.</li>
+          <li><code>cycle</code>: whether it starts again after its last value, <code>false</code> by default.</li>
+          <li><code>@@map("name")</code>: its name in the database.</li>
+        </ul>
+      </section>
+
+      <section class="mb-12">
+        <h2 class="text-2xl font-semibold mb-4">Migrations</h2>
+        <ul class="list-disc pl-6 text-muted space-y-2">
+          <li>A changed property alters the sequence, which goes on from its last value. Rolling back restores the properties, not the value.</li>
+          <li>Removing the block drops the sequence only with <code>--allow-destructive</code>: its place is lost.</li>
+          <li>A sequence the schema does not declare but a column's default uses is kept, with a warning.</li>
+          <li><code>prax db pull</code> writes every sequence but those of <code>@auto</code> columns and of extensions.</li>
+        </ul>
+      </section>
+    </div>
+  </article>
+</DocsLayout>

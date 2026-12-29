@@ -1043,6 +1043,19 @@ impl PostgresSqlGenerator {
             down.undo(self.drop_enum(&enum_diff.name));
         }
 
+        // Sequences, which a table's defaults may use.
+        for sequence in &diff.create_sequences {
+            up.push(self.create_sequence(sequence));
+            down.undo(format!(
+                "DROP SEQUENCE IF EXISTS {};",
+                quoted(&sequence.name)
+            ));
+        }
+        for (from, to) in &diff.alter_sequences {
+            up.push(self.alter_sequence(to));
+            down.undo(self.alter_sequence(from));
+        }
+
         // Alter enums: a renamed label is renamed back; PostgreSQL cannot
         // remove an added enum value.
         for alter in &diff.alter_enums {
@@ -1362,6 +1375,13 @@ impl PostgresSqlGenerator {
             if !proc_sql.up.is_empty() {
                 up.push(proc_sql.up);
             }
+        }
+
+        // After every table and column default using one. Its place is lost.
+        for name in &diff.drop_sequences {
+            let stmt = format!("DROP SEQUENCE IF EXISTS {};", quoted(name));
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Drop enums: their values are gone. After every table, column,
@@ -1990,6 +2010,43 @@ END
         clause.push_str(fk.deferrability.as_sql());
 
         clause
+    }
+
+    /// Create a sequence: what it sets, without PostgreSQL's defaults.
+    fn create_sequence(&self, sequence: &crate::diff::SequenceDiff) -> String {
+        let options = &sequence.options;
+        let mut sql = format!("CREATE SEQUENCE {}", quoted(&sequence.name));
+        for (name, _) in options.properties() {
+            let clause = match name {
+                "type" => format!("AS {}", options.data_type.sql()),
+                "start" => format!("START WITH {}", options.start),
+                "increment" => format!("INCREMENT BY {}", options.increment),
+                "min" => format!("MINVALUE {}", options.min),
+                "max" => format!("MAXVALUE {}", options.max),
+                "cache" => format!("CACHE {}", options.cache),
+                _ => "CYCLE".to_string(),
+            };
+            sql.push_str(&format!(" {clause}"));
+        }
+        sql + ";"
+    }
+
+    /// Give a sequence everything it is to set. It goes on from its last
+    /// value.
+    fn alter_sequence(&self, sequence: &crate::diff::SequenceDiff) -> String {
+        let options = &sequence.options;
+        format!(
+            "ALTER SEQUENCE {} AS {} INCREMENT BY {} MINVALUE {} MAXVALUE {} START WITH {} \
+             CACHE {} {};",
+            quoted(&sequence.name),
+            options.data_type.sql(),
+            options.increment,
+            options.min,
+            options.max,
+            options.start,
+            options.cache,
+            if options.cycle { "CYCLE" } else { "NO CYCLE" }
+        )
     }
 
     /// The column's SQL type: the quoted enum type for an enum (an array of

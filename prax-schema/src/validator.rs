@@ -65,6 +65,10 @@ impl Validator {
         // Validate computed / virtual field combinations
         self.validate_computed_fields(&schema);
 
+        for sequence in schema.sequences.values() {
+            self.validate_sequence(sequence, &schema);
+        }
+
         // Validate each enum
         for e in schema.enums.values() {
             self.validate_enum(e);
@@ -712,6 +716,33 @@ impl Validator {
                 v.name(),
                 "@@check is for models: a view has no constraints",
             ));
+        }
+    }
+
+    /// Validate a sequence: what it sets, and that the database has them.
+    fn validate_sequence(&mut self, sequence: &Sequence, schema: &Schema) {
+        let mut problem = |message: String| {
+            self.errors
+                .push(SchemaError::invalid_sequence(sequence.name(), message));
+        };
+        if let Some(datasource) = &schema.datasource
+            && datasource.provider != crate::ast::DatabaseProvider::PostgreSQL
+        {
+            problem(format!(
+                "not supported on {}, only on PostgreSQL",
+                datasource.provider.as_str()
+            ));
+        }
+        if let Err(reason) = sequence.options() {
+            problem(reason);
+        }
+        for attr in &sequence.attributes {
+            let name = attr.first_arg().and_then(|v| v.as_string());
+            if !attr.is("map") {
+                problem(format!("unknown attribute `@@{}`", attr.name()));
+            } else if name.is_none_or(str::is_empty) {
+                problem("@@map must be a non-empty string".to_string());
+            }
         }
     }
 

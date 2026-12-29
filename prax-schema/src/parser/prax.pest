@@ -5,7 +5,7 @@
 // Main entry point
 schema = {
     SOI ~
-    (documentation | datasource_def | generator_def | model_def | enum_def | type_def | view_def | server_group_def | policy_def | raw_sql_def | NEWLINE)* ~
+    (documentation | datasource_def | generator_def | model_def | enum_def | type_def | view_def | sequence_def | server_group_def | policy_def | raw_sql_def | NEWLINE)* ~
     EOI
 }
 
@@ -307,6 +307,22 @@ view_def = {
     "view" ~ identifier ~ "{" ~ NEWLINE* ~
     (model_body_item ~ NEWLINE*)* ~
     "}"
+}
+
+// ============================================================================
+// SEQUENCE DEFINITION
+// ============================================================================
+
+// Sequence block: sequence TicketNumber { start = 100 @@map("ticket_seq") }
+sequence_def = {
+    "sequence" ~ identifier ~ "{" ~ NEWLINE* ~
+    (sequence_item ~ NEWLINE*)* ~
+    "}"
+}
+
+sequence_item = {
+    server_property |
+    model_attribute
 }
 
 // ============================================================================

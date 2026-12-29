@@ -2898,6 +2898,9 @@ fn strip_destructive(
     for name in std::mem::take(&mut diff.drop_enums) {
         notes.push(format!("Drop enum \"{name}\""));
     }
+    for name in std::mem::take(&mut diff.drop_sequences) {
+        notes.push(format!("Drop sequence \"{name}\""));
+    }
     let mut kept_views = std::mem::take(&mut diff.drop_views);
     for name in &kept_views {
         notes.push(format!("Drop view \"{name}\""));

@@ -235,6 +235,7 @@ fn conflict_to_error(c: MergeConflict) -> SchemaError {
         DuplicateEnum => Enum,
         DuplicateType => Type,
         DuplicateView => View,
+        DuplicateSequence => Sequence,
         DuplicateServerGroup => ServerGroup,
         DuplicatePolicy => Policy,
         DuplicateGenerator => Generator,
@@ -258,6 +259,9 @@ pub(crate) fn stamp_source(schema: &mut Schema, source: SourceId) {
     }
     for v in schema.views.values_mut() {
         v.source_id = Some(source);
+    }
+    for s in schema.sequences.values_mut() {
+        s.source_id = Some(source);
     }
     for sg in schema.server_groups.values_mut() {
         sg.source_id = Some(source);

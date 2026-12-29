@@ -114,6 +114,17 @@ pub fn parse_schema(input: &str) -> SchemaResult<Schema> {
                 }
                 schema.add_view(v);
             }
+            Rule::sequence_def => {
+                let mut sequence = parse_sequence(pair)?;
+                if let Some(doc) = current_doc.take() {
+                    sequence = sequence.with_documentation(doc);
+                }
+                // A second one of the name replaces it otherwise.
+                if schema.sequences.contains_key(sequence.name()) {
+                    return Err(SchemaError::duplicate("sequence", sequence.name()));
+                }
+                schema.add_sequence(sequence);
+            }
             Rule::raw_sql_def => {
                 let sql = parse_raw_sql(pair)?;
                 schema.add_raw_sql(sql);
@@ -810,6 +821,31 @@ fn parse_server_group(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Ser
     }
 
     Ok(server_group)
+}
+
+/// Parse a sequence.
+fn parse_sequence(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Sequence> {
+    let span = pair.as_span();
+    let mut inner = pair.into_inner();
+    let ident = |pair: &pest::iterators::Pair<'_, Rule>| {
+        let span = pair.as_span();
+        Ident::new(pair.as_str(), Span::new(span.start(), span.end()))
+    };
+    let name = ident(&inner.next().unwrap());
+    let mut sequence = Sequence::new(name, Span::new(span.start(), span.end()));
+    for item in inner.flat_map(|item| item.into_inner()) {
+        match item.as_rule() {
+            Rule::server_property => {
+                let mut parts = item.into_inner();
+                let name = ident(&parts.next().unwrap());
+                let value = parse_attribute_value(parts.next().unwrap())?;
+                sequence.properties.push((name, value));
+            }
+            Rule::model_attribute => sequence.attributes.push(parse_attribute(item)?),
+            _ => {}
+        }
+    }
+    Ok(sequence)
 }
 
 /// Parse a server definition within a server group.

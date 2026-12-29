@@ -43,6 +43,12 @@ pub struct SchemaDiff {
     pub drop_enums: Vec<String>,
     /// Enums to alter.
     pub alter_enums: Vec<EnumAlterDiff>,
+    /// Sequences to create.
+    pub create_sequences: Vec<SequenceDiff>,
+    /// Sequences to drop (destructive: the place of each is lost).
+    pub drop_sequences: Vec<String>,
+    /// Sequences to alter: (as the database has it, as the schema does).
+    pub alter_sequences: Vec<(SequenceDiff, SequenceDiff)>,
     /// Views to create.
     pub create_views: Vec<ViewDiff>,
     /// Views to drop.
@@ -81,6 +87,15 @@ pub struct SchemaDiff {
     pub view_dependencies: Vec<ViewDependency>,
 }
 
+/// A sequence and everything it sets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SequenceDiff {
+    /// Database name.
+    pub name: String,
+    /// What it sets.
+    pub options: prax_schema::ast::SequenceOptions,
+}
+
 /// Diff for PostgreSQL extensions.
 #[derive(Debug, Clone)]
 pub struct ExtensionDiff {
@@ -103,6 +118,9 @@ impl SchemaDiff {
             && self.create_enums.is_empty()
             && self.drop_enums.is_empty()
             && self.alter_enums.is_empty()
+            && self.create_sequences.is_empty()
+            && self.drop_sequences.is_empty()
+            && self.alter_sequences.is_empty()
             && self.create_views.is_empty()
             && self.drop_views.is_empty()
             && self.alter_views.is_empty()
@@ -190,6 +208,15 @@ impl SchemaDiff {
         }
         if !self.drop_enums.is_empty() {
             parts.push(format!("Drop {} enums", self.drop_enums.len()));
+        }
+        for (what, count) in [
+            ("Create", self.create_sequences.len()),
+            ("Drop", self.drop_sequences.len()),
+            ("Alter", self.alter_sequences.len()),
+        ] {
+            if count > 0 {
+                parts.push(format!("{what} {count} sequences"));
+            }
         }
         if !self.create_views.is_empty() {
             parts.push(format!("Create {} views", self.create_views.len()));
@@ -1721,6 +1748,17 @@ fn index_checks(schema: &Schema, rules: NameRules, sequences: bool) -> Vec<Strin
         }
     }
 
+    if truncate {
+        for sequence in schema.sequences.values() {
+            declared.push(DeclaredName {
+                model: format!("sequence {}", sequence.name()),
+                name: sequence.database_name().to_string(),
+                declaration: "the sequence".to_string(),
+                kind: NameKind::Table,
+            });
+        }
+    }
+
     let kept = |name: &str| {
         if truncate {
             pg_identifier(name)
@@ -1936,6 +1974,19 @@ fn namespace_checks(schema: &Schema, backend: Option<SqlBackend>, sequences: boo
         });
     }
     if postgres {
+        for sequence in schema.sequences.values() {
+            objects.push(Object {
+                owner: format!(
+                    "sequence {} (\"{}\")",
+                    sequence.name(),
+                    sequence.database_name()
+                ),
+                name: sequence.database_name().to_string(),
+                relation: true,
+                is_type: false,
+                sequence: false,
+            });
+        }
         let mut enums: Vec<_> = schema.enums.values().collect();
         enums.sort_by_key(|e| e.name());
         for enum_def in enums {
@@ -1989,8 +2040,8 @@ fn namespace_checks(schema: &Schema, backend: Option<SqlBackend>, sequences: boo
         }
         let namespace = if first.relation && second.relation {
             if postgres {
-                "tables, views, materialized views and composite types share one namespace \
-                 per database schema"
+                "tables, views, materialized views, sequences and composite types share one \
+                 namespace per database schema"
             } else {
                 "tables and views share one namespace"
             }
@@ -2174,6 +2225,13 @@ pub fn identifier_length_problems(schema: &Schema) -> Vec<String> {
                 name,
             );
         }
+    }
+    for sequence in schema.sequences.values() {
+        check(
+            format!("sequence {}", sequence.name()),
+            "its name".to_string(),
+            sequence.database_name(),
+        );
     }
     problems.extend(clashes);
     problems
@@ -3145,6 +3203,65 @@ impl SchemaDiffer {
         Ok(())
     }
 
+    /// The sequences to create, alter and drop.
+    fn diff_sequences(&self, result: &mut SchemaDiff, target: &Schema) -> MigrateResult<()> {
+        let is_postgres = matches!(self.backend, None | Some(SqlBackend::Postgres));
+        if !is_postgres && let Some(sequence) = target.sequences.values().next() {
+            return Err(MigrationError::InvalidMigration(format!(
+                "sequence {} is declared, but sequences are supported only on PostgreSQL",
+                sequence.name()
+            )));
+        }
+        let read = |sequence: &prax_schema::ast::Sequence| {
+            let options = sequence.options().map_err(|reason| {
+                MigrationError::InvalidMigration(format!("sequence {}: {reason}", sequence.name()))
+            })?;
+            Ok::<_, MigrationError>(SequenceDiff {
+                name: sequence.database_name().to_string(),
+                options,
+            })
+        };
+        let existing: Vec<_> = match &self.source {
+            Some(source) => source.sequences.values().collect(),
+            None => Vec::new(),
+        };
+        for sequence in target.sequences.values() {
+            let wanted = read(sequence)?;
+            match existing.iter().find(|s| s.database_name() == wanted.name) {
+                None => result.create_sequences.push(wanted),
+                Some(have) => {
+                    let have = read(have)?;
+                    if have != wanted {
+                        result.alter_sequences.push((have, wanted));
+                    }
+                }
+            }
+        }
+        for sequence in existing {
+            let name = sequence.database_name();
+            let is_declared = target.sequences.values().any(|s| s.database_name() == name);
+            if is_declared || sequence.attributes.iter().any(|a| a.is("unmanaged")) {
+                continue;
+            }
+            // A default that takes its values needs it.
+            let user = target.models.values().find_map(|model| {
+                let field = model.fields.values().find(|field| {
+                    field_default_sql(field).is_some_and(|sql| takes_values_of(&sql, name))
+                })?;
+                Some(format!("{}.{}", model.name(), field.name()))
+            });
+            match user {
+                Some(user) => result.warnings.push(format!(
+                    "sequence \"{name}\" is not declared, but the default of {user} uses it: it is \
+                     left as it is. Declare it (`sequence`), or a new database has none"
+                )),
+                None => result.drop_sequences.push(name.to_string()),
+            }
+        }
+        result.drop_sequences.sort();
+        Ok(())
+    }
+
     /// [`Self::diff`] against `target` (the target schema, its derived
     /// names as the database keeps them).
     fn diff_against(&self, target: &Schema) -> MigrateResult<SchemaDiff> {
@@ -3466,6 +3583,8 @@ impl SchemaDiffer {
         result
             .drop_enums
             .extend(dropped.into_iter().map(str::to_string));
+
+        self.diff_sequences(&mut result, target)?;
 
         // Diff views. Continuous aggregates are left to `diff_timescale`: the
         // target's (views declaring `@@timescale.*`) on both sides, and the
@@ -5182,6 +5301,23 @@ fn render_default_sql_ansi(value: &prax_schema::ast::AttributeValue) -> Option<S
 /// `autoincrement()` (and MongoDB's `auto()`) make the column
 /// auto-incrementing instead.
 const CLIENT_SIDE_DEFAULTS: &[&str] = &["cuid", "cuid2", "ulid", "nanoid", "autoincrement", "auto"];
+
+/// Whether default `sql` takes a value of sequence `name`:
+/// `nextval('name'::regclass)`, `nextval('app."Name"')`.
+fn takes_values_of(sql: &str, name: &str) -> bool {
+    sql.match_indices("nextval(").any(|(at, call)| {
+        let argument = sql[at + call.len()..].trim_start();
+        let Some(text) = argument.strip_prefix('\'') else {
+            return false;
+        };
+        let text = text.split('\'').next().unwrap_or_default();
+        let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+        [name, quoted.as_str()].iter().any(|name| {
+            text.strip_suffix(name)
+                .is_some_and(|schema| schema.is_empty() || schema.ends_with('.'))
+        })
+    })
+}
 
 /// Whether the field auto-increments: `@auto`, or `@default(autoincrement())`.
 fn is_auto_increment(field: &Field) -> bool {
@@ -7326,6 +7462,45 @@ mod tests {
             .map(|f| f.column_name.as_str())
             .collect();
         assert_eq!(inline, vec!["f"]);
+    }
+
+    #[test]
+    fn a_default_names_the_sequence_it_uses() {
+        for (sql, uses) in [
+            ("nextval('codes'::regclass)", true),
+            ("nextval('app.codes')", true),
+            ("nextval('app.\"codes\"'::regclass)", true),
+            ("1 + nextval('codes')", true),
+            ("nextval('old_codes')", false),
+            ("nextval('codes_2')", false),
+            ("'codes'", false),
+        ] {
+            assert_eq!(takes_values_of(sql, "codes"), uses, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_sequence_is_postgres_and_has_a_name_of_its_own() {
+        let schema = |text: &str| prax_schema::parse_schema(text).unwrap();
+        let model = "model T {\n  id Int @id\n  a Int\n  @@index([a], map: \"t_a\")\n}\n";
+        let of = |name: &str| schema(&format!("{model}sequence S {{\n  @@map(\"{name}\")\n}}\n"));
+        let error = SchemaDiffer::new(of("s"))
+            .with_backend(SqlBackend::MySql)
+            .diff()
+            .unwrap_err();
+        assert!(error.to_string().contains("only on PostgreSQL"), "{error}");
+        for name in ["T", "t_a"] {
+            let error = SchemaDiffer::new(of(name)).diff().unwrap_err().to_string();
+            assert!(error.contains("sequence S"), "{error}");
+        }
+        assert_eq!(
+            SchemaDiffer::new(of("s"))
+                .diff()
+                .unwrap()
+                .create_sequences
+                .len(),
+            1
+        );
     }
 
     /// An enum field's default names a value; the database stores the

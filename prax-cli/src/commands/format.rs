@@ -151,6 +151,14 @@ fn format_schema(schema: &prax_schema::ast::Schema) -> String {
         wrote_section = true;
     }
 
+    for sequence in schema.sequences.values() {
+        if wrote_section {
+            output.push('\n');
+        }
+        format_sequence(&mut output, sequence);
+        wrote_section = true;
+    }
+
     // Format models
     for model in schema.models.values() {
         if wrote_section {
@@ -175,6 +183,31 @@ fn format_schema(schema: &prax_schema::ast::Schema) -> String {
             output.push('\n');
         }
         format_composite(&mut output, composite);
+        wrote_section = true;
+    }
+
+    for group in schema.server_groups.values() {
+        if wrote_section {
+            output.push('\n');
+        }
+        format_server_group(&mut output, group);
+        wrote_section = true;
+    }
+
+    for policy in &schema.policies {
+        if wrote_section {
+            output.push('\n');
+        }
+        format_policy(&mut output, policy);
+        wrote_section = true;
+    }
+
+    for raw in &schema.raw_sql {
+        if wrote_section {
+            output.push('\n');
+        }
+        let name = prax_schema::escape_prax_string(&raw.name);
+        output.push_str(&format!("@@sql(\"{name}\", \"\"\"\n{}\n\"\"\")\n", raw.sql));
         wrote_section = true;
     }
 
@@ -308,6 +341,117 @@ pub(crate) fn format_enum(output: &mut String, enum_def: &prax_schema::ast::Enum
         ));
     }
 
+    output.push_str("}\n");
+}
+
+fn format_documentation(output: &mut String, doc: Option<&prax_schema::ast::Documentation>) {
+    for line in doc.iter().flat_map(|doc| doc.text.lines()) {
+        output.push_str(&format!("/// {line}\n"));
+    }
+}
+
+fn format_server_group(output: &mut String, group: &prax_schema::ast::ServerGroup) {
+    format_documentation(output, group.documentation.as_ref());
+    output.push_str(&format!("serverGroup {} {{\n", group.name.as_str()));
+    for (i, server) in group.servers.values().enumerate() {
+        if i > 0 {
+            output.push('\n');
+        }
+        output.push_str(&format!("    server {} {{\n", server.name.as_str()));
+        let width = server.properties.keys().map(|name| name.len()).max();
+        let width = width.unwrap_or(0);
+        for property in server.properties.values() {
+            output.push_str(&format!(
+                "        {:width$} = {}\n",
+                property.name.as_str(),
+                property.value
+            ));
+        }
+        output.push_str("    }\n");
+    }
+    if !group.servers.is_empty() && !group.attributes.is_empty() {
+        output.push('\n');
+    }
+    for attr in &group.attributes {
+        let attr = format_attribute(attr, AttrLevel::Block);
+        output.push_str(&format!("    {attr}\n"));
+    }
+    output.push_str("}\n");
+}
+
+fn format_policy(output: &mut String, policy: &prax_schema::ast::Policy) {
+    use prax_schema::ast::{PolicyCommand, PolicyType};
+
+    // One alone is written without brackets.
+    let list = |items: Vec<String>| match items.as_slice() {
+        [one] => one.clone(),
+        _ => format!("[{}]", items.join(", ")),
+    };
+    // SQL of several lines keeps them.
+    let sql = |sql: &str| {
+        if sql.contains('\n') && !sql.contains("\"\"\"") && sql.trim() == sql {
+            format!("\"\"\"\n{sql}\n    \"\"\"")
+        } else {
+            format!("\"{}\"", prax_schema::escape_prax_string(sql))
+        }
+    };
+    format_documentation(output, policy.documentation.as_ref());
+    output.push_str(&format!(
+        "policy {} on {} {{\n",
+        policy.name.as_str(),
+        policy.table.as_str()
+    ));
+    let mut item = |name: &str, value: String| {
+        output.push_str(&format!("    {name} {value}\n"));
+    };
+    if policy.policy_type != PolicyType::Permissive {
+        item("as", policy.policy_type.to_string());
+    }
+    if policy.commands != [PolicyCommand::All] {
+        let commands = policy.commands.iter().map(ToString::to_string);
+        item("for", list(commands.collect()));
+    }
+    if !policy.roles.is_empty() {
+        item(
+            "to",
+            list(policy.roles.iter().map(ToString::to_string).collect()),
+        );
+    }
+    if let Some(expr) = &policy.using_expr {
+        item("using", sql(expr));
+    }
+    if let Some(expr) = &policy.check_expr {
+        item("check", sql(expr));
+    }
+    if let Some(schema) = &policy.mssql_schema {
+        let schema = prax_schema::escape_prax_string(schema);
+        item("mssqlSchema", format!("\"{schema}\""));
+    }
+    if !policy.mssql_block_operations.is_empty() {
+        let operations = policy.mssql_block_operations.iter();
+        // Named as the schema does: `AFTER_INSERT`.
+        let operations = operations.map(|op| op.as_str().replace(' ', "_"));
+        item("mssqlBlock", list(operations.collect()));
+    }
+    output.push_str("}\n");
+}
+
+pub(crate) fn format_sequence(output: &mut String, sequence: &prax_schema::ast::Sequence) {
+    format_documentation(output, sequence.documentation.as_ref());
+    output.push_str(&format!("sequence {} {{\n", sequence.name()));
+    let width = sequence.properties.iter().map(|(n, _)| n.as_str().len());
+    let width = width.max().unwrap_or(0);
+    for (name, value) in &sequence.properties {
+        let value = format_attribute_value(value);
+        output.push_str(&format!("    {:width$} = {value}\n", name.as_str()));
+    }
+    if !sequence.properties.is_empty() && !sequence.attributes.is_empty() {
+        output.push('\n');
+    }
+    for attr in &sequence.attributes {
+        let attr = format_attribute(attr, AttrLevel::Block);
+        output.push_str(&format!("    {attr}\n"));
+    }
     output.push_str("}\n");
 }
 

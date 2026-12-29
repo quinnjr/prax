@@ -87,6 +87,7 @@ pub async fn run(args: ValidateArgs) -> CliResult<()> {
     output::kv("Models", &schema.models.len().to_string());
     output::kv("Enums", &schema.enums.len().to_string());
     output::kv("Views", &schema.views.len().to_string());
+    output::kv("Sequences", &schema.sequences.len().to_string());
     output::kv("Composites", &schema.types.len().to_string());
 
     // Count fields and relations

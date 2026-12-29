@@ -494,6 +494,15 @@ pub struct SequenceInfo {
     pub max_value: Option<i64>,
     /// Whether it cycles.
     pub cycle: bool,
+    /// The type of its values, as SQL names it (`bigint`), when read.
+    #[serde(default)]
+    pub data_type: Option<String>,
+    /// How many values a session takes at once, when read.
+    #[serde(default)]
+    pub cache: Option<i64>,
+    /// The columns whose default uses it: (table, column).
+    #[serde(default)]
+    pub used_by: Vec<(String, String)>,
 }
 
 // ============================================================================

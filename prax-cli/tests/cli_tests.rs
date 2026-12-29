@@ -11847,6 +11847,225 @@ model Task {
             .collect()
     }
 
+    /// `prax format` keeps every block of a schema.
+    #[test]
+    fn format_keeps_every_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema.prax");
+        let text = r#"/// Tickets.
+sequence Ticket {
+  start=5
+  @@map("ticket_seq")
+}
+model User {
+  id Int @id
+}
+policy OwnRows on User {
+  for [SELECT, UPDATE]
+  to app
+  using "id = current_setting('app.user')::int and name <> \"x\""
+  check """
+    id > 0
+  """
+}
+serverGroup Cluster {
+  server primary {
+    url = env("PRIMARY_URL")
+    weight = 2
+  }
+  @@strategy(ReadReplica)
+}
+@@sql("extra", """
+SELECT "a" FROM b
+""")
+"#;
+        fs::write(&path, text).unwrap();
+        let format = || {
+            Command::cargo_bin("prax")
+                .unwrap()
+                .args(["format", "--schema", path.to_str().unwrap()])
+                .assert()
+                .success();
+            fs::read_to_string(&path).unwrap()
+        };
+        let once = format();
+        let strip = |mut schema: prax_schema::ast::Schema| {
+            let json = |schema: &prax_schema::ast::Schema| {
+                fn spanless(value: &mut serde_json::Value) {
+                    match value {
+                        serde_json::Value::Object(map) => {
+                            map.remove("span");
+                            map.values_mut().for_each(spanless);
+                        }
+                        serde_json::Value::Array(items) => items.iter_mut().for_each(spanless),
+                        _ => {}
+                    }
+                }
+                let mut value = serde_json::to_value(schema).unwrap();
+                spanless(&mut value);
+                value
+            };
+            schema.relations.clear();
+            json(&schema)
+        };
+        let before = strip(prax_schema::parse_schema(text).unwrap());
+        assert_eq!(
+            before,
+            strip(prax_schema::parse_schema(&once).unwrap()),
+            "{once}"
+        );
+        assert_eq!(format(), once);
+    }
+
+    /// The next value of sequence `name`.
+    async fn next_value(p: &Project, name: &str) -> i64 {
+        let query = format!("SELECT nextval('\"{}\".\"{name}\"')", p.schema);
+        p.client()
+            .await
+            .query_one(&query, &[])
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    /// The sequences of a project's schema.
+    async fn sequence_names(p: &Project) -> Vec<String> {
+        p.client()
+            .await
+            .query(
+                "SELECT sequencename::text FROM pg_sequences WHERE schemaname = $1 ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    }
+
+    /// A sequence of its own is created, read back, pulled, changed without
+    /// losing its place, and dropped only when allowed.
+    #[tokio::test]
+    async fn a_sequence_is_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let model = "model User {\n  id Int @id @auto\n  number BigInt \
+            @default(dbgenerated(\"nextval('ticket_seq')\"))\n  @@map(\"users\")\n}\n";
+        let plain = "sequence Plain {\n}\n\n";
+        let ticket = |body: &str| {
+            format!("{plain}sequence Ticket {{\n{body}  @@map(\"ticket_seq\")\n}}\n\n{model}")
+        };
+        let first = ticket("  start = 100\n  increment = 5\n  max = 1000\n");
+        dev(&p, &first);
+        dev_no_op(&p);
+        assert_eq!(next_value(&p, "ticket_seq").await, 100);
+        assert_eq!(next_value(&p, "ticket_seq").await, 105);
+        assert_eq!(next_value(&p, "Plain").await, 1);
+
+        let pulled = pull(&p);
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("sequence Plain { }"), "{pulled}");
+        assert!(
+            flat.contains(
+                "sequence TicketSeq { start = 100 increment = 5 max = 1000 @@map(\"ticket_seq\") }"
+            ),
+            "{pulled}"
+        );
+        // Not the one of the serial column.
+        assert_eq!(pulled.matches("sequence ").count(), 2, "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        assert_eq!(sequence_names(&fresh).await, sequence_names(&p).await);
+        fresh.teardown().await;
+
+        // Changed, and back.
+        dev(
+            &p,
+            &ticket(
+                "  type = Int\n  start = 100\n  increment = 2\n  min = 50\n  cache = 3\n  cycle = true\n",
+            ),
+        );
+        dev_no_op(&p);
+        assert_eq!(next_value(&p, "ticket_seq").await, 107);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        fs::remove_dir_all(p.migration_dirs().last().unwrap()).unwrap();
+        p.schema_file(&first);
+        let output = p
+            .prax(&["migrate", "diff"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(!text.contains("SEQUENCE"), "{text}");
+
+        // Not declared, it is kept until its drop is allowed.
+        let without = first.replace(plain, "");
+        p.schema_file(&without);
+        let output = p
+            .prax(&["migrate", "dev", "--name", "keep", "--skip-seed"])
+            .assert()
+            .code(5)
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(text.contains("Drop sequence \"Plain\""), "{text}");
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "drop",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        let left = sequence_names(&p).await;
+        assert!(!left.contains(&"Plain".to_string()), "{left:?}");
+        assert!(left.contains(&"ticket_seq".to_string()), "{left:?}");
+        p.teardown().await;
+    }
+
+    /// A sequence a column's default uses is the column's when it is read as
+    /// `@auto`, and else is not dropped while the default needs it.
+    #[tokio::test]
+    async fn a_sequence_a_column_uses_is_kept() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE SEQUENCE old_id_seq; CREATE SEQUENCE codes;
+             CREATE TABLE old (id int PRIMARY KEY DEFAULT nextval('old_id_seq'),
+                 code bigint NOT NULL DEFAULT nextval('codes'), n serial,
+                 i int GENERATED ALWAYS AS IDENTITY)",
+        )
+        .await;
+        let pulled = pull(&p);
+        assert_eq!(pulled.matches("\nsequence ").count(), 1, "{pulled}");
+        assert!(pulled.contains("sequence Codes"), "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        // Declared by its use only.
+        let start = pulled.find("sequence Codes").unwrap();
+        let end = start + pulled[start..].find("}\n").unwrap() + 2;
+        let undeclared = format!("{}{}", &pulled[..start], &pulled[end..]);
+        p.schema_file(&undeclared);
+        let output = p
+            .prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("sequence \"codes\""), "{text}");
+        assert!(sequence_names(&p).await.contains(&"codes".to_string()));
+        p.teardown().await;
+    }
+
     /// Each default `db pull` reads is one its field can have.
     #[tokio::test]
     async fn pulled_defaults_validate() {

@@ -26,7 +26,7 @@ use prax_query::introspection::EnumInfo;
 #[cfg(feature = "mysql")]
 use prax_query::introspection::NormalizedType;
 #[cfg(feature = "postgres")]
-use prax_query::introspection::{CheckConstraint, ViewDependencyInfo, ViewInfo};
+use prax_query::introspection::{CheckConstraint, SequenceInfo, ViewDependencyInfo, ViewInfo};
 use prax_query::sql::DatabaseType;
 
 use crate::config::Config;
@@ -1560,6 +1560,54 @@ pub mod postgres {
 
             db_schema.enums = enum_map.into_values().collect();
             db_schema.enums.sort_by(|a, b| a.name.cmp(&b.name));
+
+            // The sequences of the schema, but a serial or identity
+            // column's and an extension's.
+            let sequence_rows = client
+                .query(
+                    "SELECT c.relname::text, format_type(s.seqtypid, NULL), s.seqstart, \
+                        s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle, \
+                        ARRAY(SELECT t.relname::text FROM pg_depend d \
+                            JOIN pg_attrdef ad ON ad.oid = d.objid \
+                            JOIN pg_class t ON t.oid = ad.adrelid \
+                            WHERE d.classid = 'pg_attrdef'::regclass \
+                              AND d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid \
+                            ORDER BY ad.adrelid, ad.adnum), \
+                        ARRAY(SELECT a.attname::text FROM pg_depend d \
+                            JOIN pg_attrdef ad ON ad.oid = d.objid \
+                            JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum \
+                            WHERE d.classid = 'pg_attrdef'::regclass \
+                              AND d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid \
+                            ORDER BY ad.adrelid, ad.adnum) \
+                     FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND NOT EXISTS (SELECT 1 FROM pg_depend d \
+                         WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid \
+                           AND d.deptype IN ('a', 'i', 'e')) \
+                     ORDER BY 1",
+                    &[&schema_name],
+                )
+                .await
+                .map_err(|e| db_err("sequences", e))?;
+            db_schema.sequences = sequence_rows
+                .iter()
+                .map(|row| {
+                    let tables: Vec<String> = row.get(8);
+                    let columns: Vec<String> = row.get(9);
+                    SequenceInfo {
+                        name: row.get(0),
+                        schema: Some(schema_name.to_string()),
+                        data_type: row.get(1),
+                        start: row.get(2),
+                        increment: row.get(3),
+                        min_value: Some(row.get(4)),
+                        max_value: Some(row.get(5)),
+                        cache: Some(row.get(6)),
+                        cycle: row.get(7),
+                        used_by: tables.into_iter().zip(columns).collect(),
+                    }
+                })
+                .collect();
 
             // Get views: every view and materialized view of the schema
             // but an extension's, with PostgreSQL's definition and comment.

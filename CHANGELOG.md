@@ -74,6 +74,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **schema/migrate**: the keys of `@@index` and `@@unique` can be given as
   `fields:`, and after other arguments (`@@index(map: "a", [id])`).
 
+- **schema/migrate/cli**: a PostgreSQL sequence of its own is declared with
+  `sequence TicketNumber { start = 1000 @@map("ticket_number_seq") }`:
+  `type`, `start`, `increment`, `min`, `max`, `cache` and `cycle`, each with
+  PostgreSQL's default. Migrations create, alter and drop it (the drop needs
+  `--allow-destructive`), and `db pull` writes it. An undeclared sequence a
+  column's default uses is kept, with a warning. An undeclared one nothing
+  uses, which was ignored, is now reported as a drop held back. New:
+  `Schema::sequences`, `SchemaDiff::{create,alter,drop}_sequences`.
+
 ### Changed
 
 - **schema/import**: an unknown `provider` in a schema's `datasource`, or in
@@ -153,6 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cli**: `prax format` keeps `policy`, `serverGroup` and `@@sql` blocks. It
+  deleted them from the file.
 - **migrate/cli**: the index of an EXCLUDE constraint is left alone, with a
   warning. `migrate dev` tried to drop it, which PostgreSQL refuses, and `db
   pull` wrote it as a plain index.

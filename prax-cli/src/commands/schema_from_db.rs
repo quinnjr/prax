@@ -554,6 +554,33 @@ pub fn render_postgres_pull(
             output.push('\n');
         }
     }
+    // Named as an enum is, with `@@map` when that is not its name.
+    let mut taken = HashSet::new();
+    for sequence in schema.sequences.values() {
+        if sequence.attributes.iter().any(|a| a.is("unmanaged")) {
+            continue;
+        }
+        let mut sequence = sequence.clone();
+        let stored = sequence.database_name().to_string();
+        let base = prax_query::introspection::pascal_case(&stored);
+        let base = if base.is_empty() {
+            "V".to_string()
+        } else {
+            base
+        };
+        let name = std::iter::once(base.clone())
+            .chain((2..).map(|n| format!("{base}{n}")))
+            .find(|name| taken.insert(name.clone()))
+            .unwrap_or(base);
+        if name != stored {
+            let map = AttributeArg::positional(AttributeValue::String(stored), span);
+            let map = Attribute::new(Ident::new("map", span), vec![map], span);
+            sequence.attributes.push(map);
+        }
+        sequence.name = Ident::new(name, span);
+        crate::commands::format::format_sequence(&mut output, &sequence);
+        output.push('\n');
+    }
     for model in schema.models.values() {
         let mut text = String::new();
         crate::commands::format::format_model(&mut text, model);
@@ -1261,7 +1288,60 @@ fn build_schema(
     let mut warnings: Vec<String> = unsupported.into_iter().map(|u| u.warning).collect();
     warnings.append(&mut result.warnings);
     result.warnings = warnings;
+    for info in &db.sequences {
+        let sequence = sequence_from_database(info, &result.schema);
+        result.schema.add_sequence(sequence);
+    }
     Ok(result)
+}
+
+/// Sequence `info` as the schema declares one. One a column of `schema`
+/// takes its values from, as an `@auto` column does from its own, is marked:
+/// it is the column's, and never pulled or dropped.
+fn sequence_from_database(
+    info: &prax_query::introspection::SequenceInfo,
+    schema: &prax_schema::ast::Schema,
+) -> prax_schema::ast::Sequence {
+    use prax_schema::ast::{
+        Attribute, AttributeArg, AttributeValue, Ident, Sequence, SequenceOptions, SequenceType,
+        Span,
+    };
+
+    let span = Span::new(0, 0);
+    let mut sequence = Sequence::new(Ident::new(info.name.as_str(), span), span);
+    let data_type = info.data_type.as_deref().and_then(SequenceType::from_name);
+    let data_type = data_type.unwrap_or_default();
+    let (lowest, highest) = data_type.range();
+    let options = SequenceOptions {
+        data_type,
+        start: info.start,
+        increment: info.increment,
+        min: info.min_value.unwrap_or(lowest),
+        max: info.max_value.unwrap_or(highest),
+        cache: info.cache.unwrap_or(1),
+        cycle: info.cycle,
+    };
+    sequence.properties = options
+        .properties()
+        .into_iter()
+        .map(|(name, value)| (Ident::new(name, span), value))
+        .collect();
+    let is_auto = |(table, column): &(String, String)| {
+        let model = schema.models.values().find(|m| m.table_name() == table);
+        model.is_some_and(|m| {
+            m.fields.values().any(|f| {
+                let map = f.get_attribute("map").and_then(|a| a.first_arg());
+                let name = map.and_then(|v| v.as_string()).unwrap_or_else(|| f.name());
+                name == column && f.has_attribute("auto")
+            })
+        })
+    };
+    if info.used_by.iter().any(is_auto) {
+        let marker = AttributeArg::positional(AttributeValue::Boolean(true), span);
+        let marker = Attribute::new(Ident::new("unmanaged", span), vec![marker], span);
+        sequence.attributes.push(marker);
+    }
+    sequence
 }
 
 /// Map every discovered table (base tables only; the query layer's `db pull`
