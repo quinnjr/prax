@@ -12189,6 +12189,9 @@ SELECT 1 // not a comment
 "#;
         assert_eq!(format(&[]), expected);
         assert_eq!(format(&["--check"]), expected);
+        let view = "view V {\n    id Int @unique\n\n    @@sql(\"\"\"\nSELECT \\ AS \"id\"\n  FROM t\n    \"\"\")\n}\n";
+        fs::write(&path, view).unwrap();
+        assert_eq!(format(&["--check"]), view);
         fs::write(&path, "// only\n").unwrap();
         assert_eq!(format(&["--check"]), "// only\n");
     }
@@ -12549,17 +12552,18 @@ SELECT 1 // not a comment
             "COMMENT ON COLUMN t.g IS 'it''s doubled'; GRANT SELECT (g), UPDATE (g) ON t TO PUBLIC;
              CREATE POLICY \"both of them\" ON t AS RESTRICTIVE FOR UPDATE USING (g > 1) WITH CHECK (h > c);
              CREATE POLICY other ON t FOR INSERT TO CURRENT_USER WITH CHECK (h > 0);
-             CREATE STATISTICS stats ON g, c FROM t;
+             CREATE STATISTICS stats ON g, h FROM t; ALTER STATISTICS stats SET STATISTICS 500;
+             COMMENT ON STATISTICS stats IS 'both';
              CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
              CREATE TRIGGER late AFTER UPDATE ON t FOR EACH ROW WHEN (NEW.g > 1) EXECUTE FUNCTION f();
-             ALTER TABLE t DISABLE TRIGGER late",
+             ALTER TABLE t DISABLE TRIGGER late; COMMENT ON TRIGGER late ON t IS 'after'",
         )
         .await;
         let state = async || {
             let query = "SELECT coalesce(col_description('t'::regclass, a.attnum), '') || \
                 coalesce(a.attacl::text, '') || (SELECT string_agg(p::text, ';' ORDER BY policyname) \
-                FROM pg_policies p WHERE tablename = 't' AND schemaname = current_schema()) || (SELECT pg_get_statisticsobjdef(oid) FROM pg_statistic_ext WHERE stxrelid = 't'::regclass) \
-                || (SELECT pg_get_triggerdef(oid) || tgenabled::text FROM pg_trigger WHERE tgrelid = 't'::regclass) \
+                FROM pg_policies p WHERE tablename = 't' AND schemaname = current_schema()) || (SELECT pg_get_statisticsobjdef(oid) || stxstattarget::text || obj_description(oid, 'pg_statistic_ext') FROM pg_statistic_ext WHERE stxrelid = 't'::regclass) \
+                || (SELECT pg_get_triggerdef(oid) || tgenabled::text || obj_description(oid, 'pg_trigger') FROM pg_trigger WHERE tgrelid = 't'::regclass) \
                 FROM pg_attribute a WHERE attrelid = 't'::regclass AND attname = 'g'";
             let client = p.client().await;
             let path = format!("SET search_path TO \"{}\", public", p.schema);
@@ -12569,6 +12573,8 @@ SELECT 1 // not a comment
                 .await
                 .unwrap()
                 .get::<_, String>(0)
+                // In the order the table has them.
+                .replace("ON h, g FROM", "ON g, h FROM")
         };
         let before = state().await;
         assert!(

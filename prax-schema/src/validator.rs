@@ -1378,6 +1378,8 @@ mod tests {
         };
         assert_eq!(error("CREATE VIEW V AS SELECT 1 AS id", ""), None);
         assert_eq!(error("CREATE VIEW app.\"v\" AS SELECT 1 AS id", ""), None);
+        let mapped = "view V {\n  id Int @unique\n  @@map(\"app.v\")\n  @@sql(\"CREATE VIEW app.v AS SELECT 1 AS id\")\n}\n";
+        assert!(validate_schema(mapped).is_ok());
         assert_eq!(
             error(
                 "CREATE MATERIALIZED VIEW v AS SELECT 1 AS id",
@@ -1398,6 +1400,8 @@ mod tests {
             ),
             ("CREATE VIEW other AS SELECT 1 AS id", "", "other"),
             ("CREATE VIEW v (id) AS SELECT 1", "", "only its query"),
+            ("CREATE RECURSIVE VIEW v AS SELECT 1", "", "only its query"),
+            ("-- nothing", "", "no query"),
             (
                 "-- a\nCREATE TEMP VIEW v AS SELECT 1 AS id",
                 "",

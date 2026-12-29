@@ -2509,6 +2509,7 @@ END
             "FROM pg_statistic_ext e WHERE {}",
             on_column("pg_statistic_ext", "e.oid")
         );
+        let statistics_name = "format('%s.%I', e.stxnamespace::regnamespace, e.stxname)";
         let take = format!(
             "DO $prax_column$ DECLARE rel regclass := {rel}::regclass; col int; item record; \
              BEGIN SELECT a.attnum INTO col FROM pg_attribute a \
@@ -2532,15 +2533,28 @@ END
              || CASE WHEN obj_description(p.oid, 'pg_policy') IS NULL THEN '' ELSE \
              format(E'\\nCOMMENT ON POLICY %I ON %s IS %L;', p.polname, p.polrelid::regclass, \
              obj_description(p.oid, 'pg_policy')) END {policies} \
-             UNION ALL SELECT pg_get_statisticsobjdef(e.oid) || ';' {statistics} \
-             UNION ALL SELECT pg_get_triggerdef(t.oid) || ';' || CASE t.tgenabled WHEN 'O' THEN '' \
+             UNION ALL SELECT pg_get_statisticsobjdef(e.oid) || ';' \
+             || CASE WHEN coalesce((to_jsonb(e) ->> 'stxstattarget')::int, -1) < 0 THEN '' ELSE \
+             format(E'\\nALTER STATISTICS %s SET STATISTICS %s;', {statistics_name}, \
+             to_jsonb(e) ->> 'stxstattarget') END \
+             || CASE WHEN obj_description(e.oid, 'pg_statistic_ext') IS NULL THEN '' ELSE \
+             format(E'\\nCOMMENT ON STATISTICS %s IS %L;', {statistics_name}, \
+             obj_description(e.oid, 'pg_statistic_ext')) END \
+             || CASE WHEN pg_get_userbyid(e.stxowner) = current_user THEN '' ELSE \
+             format(E'\\nALTER STATISTICS %s OWNER TO %I;', {statistics_name}, \
+             pg_get_userbyid(e.stxowner)) END {statistics} \
+             UNION ALL SELECT pg_get_triggerdef(t.oid) || ';' \
+             || CASE WHEN obj_description(t.oid, 'pg_trigger') IS NULL THEN '' ELSE \
+             format(E'\\nCOMMENT ON TRIGGER %I ON %s IS %L;', t.tgname, t.tgrelid::regclass, \
+             obj_description(t.oid, 'pg_trigger')) END || CASE t.tgenabled WHEN 'O' THEN '' \
              ELSE format(E'\\nALTER TABLE %s %s TRIGGER %I;', t.tgrelid::regclass, \
              CASE t.tgenabled WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' \
              ELSE 'ENABLE ALWAYS' END, t.tgname) END {triggers}\
              ) kept(s)), ''), false); \
              FOR item IN SELECT format('POLICY %I ON %s', p.polname, p.polrelid::regclass) AS name \
              {policies} UNION ALL SELECT format('TRIGGER %I ON %s', t.tgname, t.tgrelid::regclass) \
-             {triggers} LOOP EXECUTE 'DROP ' || item.name; END LOOP; \
+             {triggers} UNION ALL SELECT format('STATISTICS %s', {statistics_name}) {statistics} \
+             LOOP EXECUTE 'DROP ' || item.name; END LOOP; \
              END $prax_column$;"
         );
         let put_back = format!(

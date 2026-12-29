@@ -194,7 +194,7 @@ attribute_args = {
 
 // Single attribute argument (named or positional)
 attribute_arg = {
-    where_name ~ ":" ~ (string_literal ~ &("," | ")") | expression) |
+    where_name ~ ":" ~ ((multiline_string | string_literal) ~ &("," | ")") | expression) |
     identifier ~ ":" ~ attribute_value |
     attribute_value
 }

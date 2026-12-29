@@ -403,7 +403,11 @@ impl View {
 
     /// Why its SQL, a whole statement, does not create this view.
     pub(crate) fn statement_problem(&self, schema: &Schema) -> Option<String> {
-        let Ok(statement) = ViewStatement::read(self.written_sql(schema)?)? else {
+        let sql = self.written_sql(schema)?;
+        if after_comments(sql).is_empty() {
+            return Some("its @@sql has no query".to_string());
+        }
+        let Ok(statement) = ViewStatement::read(sql)? else {
             return Some(
                 "its @@sql is a statement that says more than CREATE VIEW name AS: write only its \
                  query"
@@ -411,7 +415,9 @@ impl View {
             );
         };
         let name = self.view_name();
-        if !statement.name.eq_ignore_ascii_case(name) {
+        let unqualified = name.rsplit('.').next().unwrap_or(name);
+        let is_it = |name: &str| statement.name.eq_ignore_ascii_case(name);
+        if !is_it(name) && !is_it(unqualified) {
             return Some(format!(
                 "its @@sql creates view \"{}\", but its name is \"{name}\"",
                 statement.name
@@ -488,6 +494,19 @@ impl View {
     }
 }
 
+/// `sql` without the comments and spaces it begins with.
+fn after_comments(sql: &str) -> &str {
+    let mut sql = sql.trim_start();
+    loop {
+        let end = match sql {
+            s if s.starts_with("--") => s.find('\n'),
+            s if s.starts_with("/*") => s.find("*/").map(|end| end + 2),
+            _ => return sql,
+        };
+        sql = sql[end.unwrap_or(sql.len())..].trim_start();
+    }
+}
+
 /// A statement that creates a view, `CREATE VIEW name AS query`.
 struct ViewStatement<'a> {
     is_materialized: bool,
@@ -503,23 +522,14 @@ impl<'a> ViewStatement<'a> {
         /// `sql` after `words`, each a whole word.
         fn after<'a>(sql: &'a str, words: &[&str]) -> Option<&'a str> {
             words.iter().try_fold(sql, |sql, word| {
-                let sql = sql.trim_start();
+                let sql = after_comments(sql);
                 let is_word = sql.get(..word.len())?.eq_ignore_ascii_case(word);
                 let rest = sql.get(word.len()..)?;
                 let ends = |c: char| c.is_whitespace() || c == '(';
                 (is_word && rest.starts_with(ends)).then_some(rest)
             })
         }
-        let mut start = sql.trim_start();
-        loop {
-            let end = match start {
-                s if s.starts_with("--") => s.find('\n'),
-                s if s.starts_with("/*") => s.find("*/").map(|end| end + 2),
-                _ => break,
-            };
-            start = start[end?..].trim_start();
-        }
-        let create = after(start, &["CREATE"])?;
+        let create = after(sql, &["CREATE"])?;
         let read = || {
             let mut rest = create;
             for replace in [["OR", "REPLACE"], ["OR", "ALTER"]] {
@@ -528,21 +538,27 @@ impl<'a> ViewStatement<'a> {
             let materialized = after(rest, &["MATERIALIZED"]);
             rest = after(materialized.unwrap_or(rest), &["VIEW"])?;
             rest = after(rest, &["IF", "NOT", "EXISTS"]).unwrap_or(rest);
-            rest = rest.trim_start();
+            rest = after_comments(rest);
             let mut closing = None;
             let mut name = String::new();
-            let end = rest.find(|c: char| {
+            let end = rest.char_indices().find(|&(at, c)| {
                 match closing {
                     Some(quote) if c == quote => closing = None,
                     Some(_) => name.push(c),
                     None if matches!(c, '"' | '`') => closing = Some(c),
                     None if c == '[' => closing = Some(']'),
                     None if c == '.' => name.clear(),
-                    None if c.is_whitespace() || c == '(' => return true,
+                    // `app . view` is one name.
+                    None if c.is_whitespace() => {
+                        let is_dot = |s: &str| s.trim_end().ends_with('.');
+                        return !is_dot(&rest[..at]) && !rest[at..].trim_start().starts_with('.');
+                    }
+                    None if c == '(' => return true,
                     None => name.push(c),
                 }
                 false
-            })?;
+            });
+            let (end, _) = end?;
             Some(Self {
                 is_materialized: materialized.is_some(),
                 name,
@@ -610,6 +626,10 @@ mod tests {
         for (sql, query) in [
             ("SELECT 1", "SELECT 1"),
             ("CREATE VIEW v AS SELECT 1", "SELECT 1"),
+            (
+                "CREATE VIEW app . v /* it */\n-- so\nAS SELECT 1",
+                "SELECT 1",
+            ),
             (
                 "\n create or replace view \"My As\"\n AS\n SELECT 1",
                 "SELECT 1",

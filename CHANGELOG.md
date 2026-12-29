@@ -176,7 +176,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **schema**: the `@@sql` of a view can be its whole `CREATE VIEW name AS`
   statement. It was written after another one, which no database takes. One
   that says more, or creates another view, is an error.
-- **schema**: `@@sql("""...""")` is read inside a view, as documented.
+- **schema**: `@@sql("""...""")` is read inside a view, as documented, and an
+  index's `where:` can be in three quotes. `prax format` keeps SQL of several
+  lines in them.
 - **migrate**: an optional `@auto` column settles. Its `NOT NULL`, which
   `SERIAL` brings, was dropped by the next migration.
 - **schema**: a view can have a relation to a model on one of its fields.

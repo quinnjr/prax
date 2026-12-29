@@ -381,6 +381,15 @@ fn format_server_group(output: &mut String, group: &prax_schema::ast::ServerGrou
     output.push_str("}\n");
 }
 
+/// SQL as a string. Several lines are kept as they are.
+fn format_sql(sql: &str) -> String {
+    if sql.contains('\n') && !sql.contains("\"\"\"") && sql.trim() == sql {
+        format!("\"\"\"\n{sql}\n    \"\"\"")
+    } else {
+        format!("\"{}\"", prax_schema::escape_prax_string(sql))
+    }
+}
+
 fn format_policy(output: &mut String, policy: &prax_schema::ast::Policy) {
     use prax_schema::ast::{PolicyCommand, PolicyType};
 
@@ -389,14 +398,7 @@ fn format_policy(output: &mut String, policy: &prax_schema::ast::Policy) {
         [one] => one.clone(),
         _ => format!("[{}]", items.join(", ")),
     };
-    // SQL of several lines keeps them.
-    let sql = |sql: &str| {
-        if sql.contains('\n') && !sql.contains("\"\"\"") && sql.trim() == sql {
-            format!("\"\"\"\n{sql}\n    \"\"\"")
-        } else {
-            format!("\"{}\"", prax_schema::escape_prax_string(sql))
-        }
-    };
+    let sql = format_sql;
     format_documentation(output, policy.documentation.as_ref());
     output.push_str(&format!(
         "policy {} on {} {{\n",
@@ -688,6 +690,8 @@ fn format_attribute(attr: &prax_schema::ast::Attribute, level: AttrLevel) -> Str
             .map(|arg| {
                 if let Some(name) = &arg.name {
                     format!("{}: {}", name.as_str(), format_attribute_value(&arg.value))
+                } else if let (true, Some(sql)) = (attr.is("sql"), arg.value.as_string()) {
+                    format_sql(sql)
                 } else {
                     format_attribute_value(&arg.value)
                 }

@@ -472,6 +472,15 @@ fn parse_attribute(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Attrib
             Rule::attribute_args | Rule::check_args | Rule::index_args
         ) {
             args = parse_attribute_args(item.clone())?;
+            // SQL in three quotes begins on the next line.
+            let text = item.as_str().trim_start_matches('(').trim_start();
+            if name.as_str() == "sql" && text.starts_with("\"\"\"") {
+                for arg in &mut args {
+                    if let AttributeValue::String(sql) = &mut arg.value {
+                        *sql = sql.trim().to_string();
+                    }
+                }
+            }
             let is_search =
                 |arg: &AttributeArg| matches!(arg.value, AttributeValue::SearchVector(_));
             if name.as_str() != "generated" && args.iter().any(is_search) {
@@ -580,9 +589,8 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
             Ok(AttributeValue::String(unquote_string_literal(s)))
         }
         Rule::multiline_string => {
-            let text = pair.as_str().trim_start_matches("\"\"\"");
-            let text = text.trim_end_matches("\"\"\"").trim();
-            Ok(AttributeValue::String(text.to_string()))
+            let text = pair.as_str();
+            Ok(AttributeValue::String(text[3..text.len() - 3].to_string()))
         }
         Rule::number_literal => {
             let s = pair.as_str();
@@ -2131,6 +2139,23 @@ mod tests {
     }
 
     // ==================== Documentation Parsing ====================
+
+    #[test]
+    fn a_text_in_three_quotes_is_as_written() {
+        let schema = parse_schema(
+            "model A {\n  id Int @id\n  a String @default(\"\"\"  a \"b\" \"\"\")\n  \
+             @@index([a], where: \"\"\"id > 0, 1\"\"\")\n}\n",
+        )
+        .unwrap();
+        let model = &schema.models["A"];
+        let default = model.fields["a"].get_attribute("default").unwrap();
+        let text = default.first_arg().and_then(|v| v.as_string());
+        assert_eq!(text, Some("  a \"b\" "));
+        let condition = model.attributes[0]
+            .get_arg("where")
+            .and_then(|v| v.as_string());
+        assert_eq!(condition, Some("id > 0, 1"));
+    }
 
     #[test]
     fn a_number_too_large_is_an_error() {
