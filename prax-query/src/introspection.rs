@@ -752,20 +752,25 @@ pub mod queries {
             }
             DatabaseType::MySQL => {
                 format!(
+                    // `RESTRICT` is `NO ACTION` to InnoDB, and what MariaDB
+                    // reports of a foreign key that says neither.
                     "SELECT \
-                        constraint_name, \
-                        column_name, \
-                        referenced_table_name as referenced_table, \
-                        referenced_table_schema as referenced_schema, \
-                        referenced_column_name as referenced_column, \
-                        'NO ACTION' as delete_rule, \
-                        'NO ACTION' as update_rule \
-                     FROM information_schema.key_column_usage \
-                     WHERE referenced_table_name IS NOT NULL AND table_name = '{}' {} \
-                     ORDER BY constraint_name, ordinal_position",
+                        k.constraint_name as constraint_name, \
+                        k.column_name as column_name, \
+                        k.referenced_table_name as referenced_table, \
+                        k.referenced_table_schema as referenced_schema, \
+                        k.referenced_column_name as referenced_column, \
+                        REPLACE(r.delete_rule, 'RESTRICT', 'NO ACTION') as delete_rule, \
+                        REPLACE(r.update_rule, 'RESTRICT', 'NO ACTION') as update_rule \
+                     FROM information_schema.key_column_usage k \
+                     LEFT JOIN information_schema.referential_constraints r \
+                       ON r.constraint_schema = k.constraint_schema \
+                      AND r.constraint_name = k.constraint_name AND r.table_name = k.table_name \
+                     WHERE k.referenced_table_name IS NOT NULL AND k.table_name = '{}' {} \
+                     ORDER BY k.constraint_name, k.ordinal_position",
                     table,
                     schema
-                        .map(|s| format!("AND table_schema = '{}'", escape_literal(s)))
+                        .map(|s| format!("AND k.table_schema = '{}'", escape_literal(s)))
                         .unwrap_or_default()
                 )
             }
@@ -1181,6 +1186,10 @@ pub fn parse_mysql_enum_values(column_type: &str) -> Vec<String> {
                 }
                 break;
             }
+            // MySQL doubles a backslash here too.
+            if next == '\\' && chars.peek() == Some(&'\\') {
+                chars.next();
+            }
             value.push(next);
         }
         values.push(value);
@@ -1385,7 +1394,9 @@ pub fn is_implicit_mysql_default(default: &str, column_type: &str, extra: &str) 
 
 /// The default of a SQL Server column as SQL writes it, from the
 /// `definition` of its constraint: without the parentheses the server puts
-/// around it (`('x')`, `((0))`) and a string's `N`. `None` when it is `NULL`.
+/// around it (`('x')`, `((0))`), a string's `N` and the point it puts after
+/// a number too large for an `INT` (`((9007199254740993.))`). `None` when it
+/// is `NULL`.
 #[must_use]
 pub fn mssql_column_default(definition: &str) -> Option<String> {
     let mut default = definition.trim();
@@ -1398,10 +1409,19 @@ pub fn mssql_column_default(definition: &str) -> Option<String> {
     if default.eq_ignore_ascii_case("getdate()") {
         return Some("CURRENT_TIMESTAMP".to_string());
     }
+    if let Some(number) = default.strip_suffix('.').filter(|n| is_integer(n)) {
+        return Some(number.to_string());
+    }
     Some(match default.strip_prefix(['N', 'n']) {
         Some(literal) if literal.starts_with('\'') => literal.to_string(),
         _ => default.to_string(),
     })
+}
+
+/// Whether `text` is digits alone, but for a sign.
+fn is_integer(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// `sql` without the parentheses around it, if one pair encloses all of it.
@@ -1524,7 +1544,7 @@ pub fn generate_prax_schema_with(db: &DatabaseSchema, extras: &RenderExtras) -> 
             .model_attributes
             .get(&table.name)
             .map_or(&[][..], Vec::as_slice);
-        output.push_str(&generate_model_with(table, &db.tables, extra));
+        output.push_str(&generate_model_with(table, db, extra));
         output.push('\n');
     }
 
@@ -1660,11 +1680,8 @@ pub fn escape_map_value(raw: &str) -> String {
     raw.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn generate_model_with(
-    table: &TableInfo,
-    all_tables: &[TableInfo],
-    extra_lines: &[String],
-) -> String {
+fn generate_model_with(table: &TableInfo, db: &DatabaseSchema, extra_lines: &[String]) -> String {
+    let all_tables = &db.tables;
     let mut output = String::new();
 
     // Comment
@@ -1676,7 +1693,7 @@ fn generate_model_with(
 
     // Fields
     for col in &table.columns {
-        output.push_str(&generate_field(col, &table.primary_key));
+        output.push_str(&generate_field(col, &table.primary_key, &db.enums));
     }
 
     // Relations
@@ -1705,7 +1722,7 @@ fn generate_model_with(
     output
 }
 
-fn generate_field(col: &ColumnInfo, primary_key: &[String]) -> String {
+fn generate_field(col: &ColumnInfo, primary_key: &[String], enums: &[EnumInfo]) -> String {
     let mut attrs = Vec::new();
 
     // Single-column primary key only; a composite key is declared once with
@@ -1733,6 +1750,9 @@ fn generate_field(col: &ColumnInfo, primary_key: &[String]) -> String {
             // MySQL, SQL Server and SQLite keep a boolean as a number.
             (NormalizedType::Boolean, "1") => "true".to_string(),
             (NormalizedType::Boolean, "0") => "false".to_string(),
+            (NormalizedType::Enum(name), default) => {
+                enum_default(name, default, enums).unwrap_or_else(|| simplify_default(default))
+            }
             _ => simplify_default(default),
         };
         attrs.push(format!("@default({})", default_val));
@@ -1755,6 +1775,16 @@ fn generate_field(col: &ColumnInfo, primary_key: &[String]) -> String {
     };
 
     format!("    {} {}{}{}\n", field_name, type_str, optional, attrs_str)
+}
+
+/// The variant of enum `name` that `default`, a string literal, is, as
+/// [`generate_enum`] names it.
+fn enum_default(name: &str, default: &str, enums: &[EnumInfo]) -> Option<String> {
+    let value = default.trim().strip_prefix('\'')?.strip_suffix('\'')?;
+    let value = value.replace("''", "'");
+    let values = &enums.iter().find(|e| e.name == name)?.values;
+    let i = values.iter().position(|v| *v == value)?;
+    sanitize_variants(values).into_iter().nth(i)
 }
 
 fn generate_relation(fk: &ForeignKeyInfo, all_tables: &[TableInfo]) -> String {
@@ -2645,6 +2675,10 @@ mod tests {
     fn mssql_defaults_are_read_as_sql() {
         for (definition, sql) in [
             ("('x')", Some("'x'")),
+            ("((9007199254740993.))", Some("9007199254740993")),
+            ("((-9007199254740993.))", Some("-9007199254740993")),
+            ("('5.')", Some("'5.'")),
+            ("((1.5))", Some("1.5")),
             ("(N'x')", Some("'x'")),
             ("('it''s (b)')", Some("'it''s (b)'")),
             ("(')')", Some("')'")),
@@ -2960,7 +2994,7 @@ mod tests {
             ..Default::default()
         };
 
-        let schema = generate_model_with(&table, &[], &[]);
+        let schema = generate_model_with(&table, &DatabaseSchema::default(), &[]);
         assert!(schema.contains("model Users"));
         // `Users` != `users`, so the real table name must be pinned.
         assert!(schema.contains("@@map(\"users\")"));
@@ -2980,7 +3014,7 @@ mod tests {
             primary_key: vec!["id".to_string()],
             ..Default::default()
         };
-        let schema = generate_model_with(&table, &[], &[]);
+        let schema = generate_model_with(&table, &DatabaseSchema::default(), &[]);
         assert!(schema.contains("model Metrics"));
         assert!(schema.contains("@@map(\"metrics\")"));
     }

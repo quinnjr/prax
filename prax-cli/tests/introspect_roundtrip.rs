@@ -1202,6 +1202,65 @@ mod mysql {
         table.run("DROP TABLE my_check").await;
     }
 
+    /// The default of an `ENUM` column is pulled as the variant it is.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_pulled_enum_default_is_valid() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_edef").await;
+        table
+            .run(
+                "CREATE TABLE my_edef (id INT PRIMARY KEY, a ENUM('A','B') NOT NULL DEFAULT 'A', \
+                 b ENUM('in-progress','in_progress','it''s') NULL DEFAULT 'in-progress', \
+                 c ENUM('in-progress','in_progress','it''s') NOT NULL DEFAULT 'it''s')",
+            )
+            .await;
+        let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+        assert!(pulled.contains("@default(A)"), "{pulled}");
+        assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+        table.run("DROP TABLE my_edef").await;
+    }
+
+    /// The actions of a foreign key are read: it is no change, and another
+    /// action is one.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn foreign_key_actions_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_fka").await;
+        let schema = |actions: &str| {
+            format!(
+                "model T {{\n  id Int @id\n  up Int?\n  parent T? @relation(\"up\", fields: \
+                 [up], references: [id]{actions}, map: \"my_fka_up\")\n  children T[] \
+                 @relation(\"up\")\n  @@map(\"my_fka\")\n}}\n"
+            )
+        };
+        for (actions, changes) in [
+            (", onDelete: Cascade, onUpdate: Cascade", true),
+            (", onDelete: SetNull", true),
+            (", onDelete: SetNull, onUpdate: Restrict", false),
+            (", onDelete: Cascade", true),
+            ("", true),
+            (", onDelete: NoAction, onUpdate: NoAction", false),
+            (", onDelete: Restrict", false),
+        ] {
+            let up = table.up_to(&schema(actions)).await;
+            assert_eq!(!up.is_empty(), changes, "{actions}: {up}");
+            table.run(&up).await;
+            assert_eq!(table.up_to(&schema(actions)).await, "", "{actions}");
+            let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+            let is_cascade = actions.contains("onDelete: Cascade");
+            assert_eq!(pulled.contains("onDelete: Cascade"), is_cascade, "{pulled}");
+        }
+        table.run("DROP TABLE my_fka").await;
+    }
+
     /// A column is dropped with an index that keeps its name but loses it,
     /// and with one that only it was in.
     #[tokio::test]

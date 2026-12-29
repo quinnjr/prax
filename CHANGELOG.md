@@ -143,6 +143,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: on MySQL and MariaDB, a foreign key with `onDelete` or
+  `onUpdate` is no longer dropped and added again on every diff: its actions
+  are read, where `NO ACTION` was assumed. `db pull` writes them. A schema
+  pulled before lacks them, so the next migration would take the action off
+  the foreign key: before upgrading, pull again or add them.
+- **cli**: on MySQL and MariaDB, `db pull` writes the default of an `ENUM`
+  column as the variant, `@default(A)`; `@default("A")` was refused by prax
+  itself.
+- **migrate/cli**: on SQL Server, a default too large for an `INT`, such as
+  `@default(9007199254740993)`, no longer repeats on every diff, and `db pull`
+  no longer writes a point after it.
 - **migrate/cli**: on MariaDB, a change of a column's nullability, type or
   default keeps its `CHECK`; the `MODIFY COLUMN` deleted it without a word.
 - **migrate/cli**: on MariaDB, removing `@default(now())` from a required
