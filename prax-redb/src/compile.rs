@@ -539,12 +539,18 @@ impl<'a> Compiler<'a> {
                 else_result,
                 ..
             } => {
+                let operand = operand.as_ref().map(|e| sub(e)).transpose()?;
+                let mut operand = operand.map(|e| (Box::new(e), Vec::new()));
                 let mut whens = Vec::with_capacity(conditions.len());
                 let mut results = Vec::with_capacity(conditions.len() + 1);
                 for when in conditions {
                     let condition = sub(&when.condition)?;
-                    whens.push(match operand {
-                        Some(operand) => Expr::compare(Comparison::Eq, sub(operand)?, condition),
+                    whens.push(match &mut operand {
+                        Some((operand, types)) => {
+                            let ty = ColumnType::common([operand.ty(), condition.ty()]);
+                            types.push(ty);
+                            condition.converted(ty)
+                        }
                         None => condition,
                     });
                     results.push(sub(&when.result)?);
@@ -554,7 +560,11 @@ impl<'a> Compiler<'a> {
                 }
                 let ty = ColumnType::common(results.iter().map(Expr::ty));
                 let results = results.into_iter().map(|e| e.converted(ty)).collect();
-                Expr::Case { whens, results }
+                Expr::Case {
+                    operand,
+                    whens,
+                    results,
+                }
             }
             ast::Expr::IsNull(e) => Expr::IsNull {
                 expr: Box::new(sub(e)?),

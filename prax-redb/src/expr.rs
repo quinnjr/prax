@@ -80,9 +80,11 @@ pub(crate) enum Expr {
         b: Box<Expr>,
         negated: bool,
     },
-    /// The first of `results` whose condition in `whens` holds. One more
-    /// result than conditions is the `ELSE`.
+    /// The first of `results` whose condition in `whens` holds, or equals the
+    /// `operand`: evaluated once, and compared with each in the type given
+    /// for it. One more result than conditions is the `ELSE`.
     Case {
+        operand: Option<(Box<Expr>, Vec<Option<ColumnType>>)>,
         whens: Vec<Expr>,
         results: Vec<Expr>,
     },
@@ -322,7 +324,14 @@ impl Expr {
             | Self::IsTruth { expr: e, .. }
             | Self::InSet { expr: e, .. } => e.reaches_outside(level),
             Self::And(parts) | Self::Or(parts) | Self::Call(_, parts) => any(parts),
-            Self::Case { whens, results } => any(whens) || any(results),
+            Self::Case {
+                operand,
+                whens,
+                results,
+            } => {
+                let operand = operand.as_ref();
+                operand.is_some_and(|(e, _)| e.reaches_outside(level)) || any(whens) || any(results)
+            }
             Self::Compare(_, a, b)
             | Self::Distinct { a, b, .. }
             | Self::Arithmetic(_, a, b)
@@ -386,11 +395,30 @@ impl Expr {
                 };
                 Value::Bool(distinct != *negated)
             }
-            Self::Case { whens, results } => {
+            Self::Case {
+                operand,
+                whens,
+                results,
+            } => {
+                let operand = match operand {
+                    Some((e, types)) => Some((e.eval(env)?, types)),
+                    None => None,
+                };
                 let mut taken = results.get(whens.len());
-                for (when, result) in whens.iter().zip(results) {
-                    if when.accepts(env)? {
-                        taken = Some(result);
+                for (i, when) in whens.iter().enumerate() {
+                    let holds = match &operand {
+                        None => when.accepts(env)?,
+                        Some((value, types)) => {
+                            let value = match types[i] {
+                                Some(ty) => value.clone().convert(ty),
+                                None => value.clone(),
+                            };
+                            let when = when.eval(env)?;
+                            !value.is_null() && !when.is_null() && value.compare(&when).is_eq()
+                        }
+                    };
+                    if holds {
+                        taken = results.get(i);
                         break;
                     }
                 }

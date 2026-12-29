@@ -1382,10 +1382,17 @@ async fn case_and_null_safe_comparisons() {
         ("CASE WHEN NULL THEN 1 WHEN 2 > 1 THEN 2 ELSE 3 END", 2),
         ("CASE 3 WHEN 1 THEN 10 WHEN 3 THEN 30 END", 30),
         ("COALESCE(CASE WHEN 1 = 2 THEN 1 END, 7)", 7),
+        ("CASE NULL WHEN NULL THEN 1 ELSE 2 END", 2),
+        ("CASE '2' WHEN 1 THEN 1 WHEN '2' THEN 2 END", 2),
     ] {
         let sql = format!("SELECT {case} AS v");
         assert_eq!(vs(&e, &sql).await, ints([expected]), "{case}");
     }
+    // The operand is evaluated once, however many conditions there are.
+    let nested = (0..16).fold("1".to_string(), |inner, _| {
+        format!("CASE {inner} WHEN 7 THEN 0 WHEN 8 THEN 0 WHEN 1 THEN 1 END")
+    });
+    assert_eq!(vs(&e, &format!("SELECT {nested} AS v")).await, ints([1]));
     let update = "UPDATE users SET age = CASE WHEN age IS NOT 5 THEN 5 ELSE age + 1 END \
                   WHERE id = 1";
     ok(&e, update).await;
