@@ -73,6 +73,10 @@ pub struct TableInfo {
     /// ascending, and reports it so.
     #[serde(default)]
     pub ignores_index_order: bool,
+    /// The foreign keys that have an index the server made for them, named
+    /// as they are (MySQL): it is not in `indexes`.
+    #[serde(default)]
+    pub foreign_key_indexes: Vec<String>,
 }
 
 /// Information about a column.

@@ -259,6 +259,33 @@ pub fn record_unordered_indexes(schema: &mut Schema, table: &str) {
     }
 }
 
+/// The attribute of an introspected model that has an index of a foreign
+/// key's own.
+const FOREIGN_KEY_INDEX: &str = "prax.foreignKeyIndex";
+
+/// Record that `table` in `schema`, read from a MySQL database, has the index
+/// the server makes for foreign key `name`, which is not one of the schema's:
+/// the foreign key needs no other.
+pub fn record_foreign_key_index(schema: &mut Schema, table: &str, name: &str) {
+    if let Some(model) = schema.models.values_mut().find(|m| m.table_name() == table) {
+        let span = Span::new(0, 0);
+        let value = AttributeValue::String(name.to_string());
+        model.attributes.push(Attribute::new(
+            Ident::new(FOREIGN_KEY_INDEX, span),
+            vec![AttributeArg::positional(value, span)],
+            span,
+        ));
+    }
+}
+
+/// The foreign keys of `model` that [`record_foreign_key_index`] recorded.
+pub(crate) fn foreign_key_indexes(model: &prax_schema::ast::Model) -> Vec<String> {
+    let recorded = model.attributes.iter().filter(|a| a.is(FOREIGN_KEY_INDEX));
+    recorded
+        .filter_map(|a| a.first_arg()?.as_string().map(str::to_string))
+        .collect()
+}
+
 /// `target` with the index columns of each table that `source` records with
 /// [`record_unordered_indexes`] ascending, as the server has them; `None`
 /// when that changes nothing.
@@ -1066,6 +1093,60 @@ mod tests {
         ] {
             assert!(!up(a).contains(explicit), "{a}");
         }
+    }
+
+    /// it is there; what prax cannot do is refused.
+    #[test]
+    fn a_foreign_key_keeps_an_index() {
+        let parse = |rest: &str| {
+            let text = format!(
+                "model U {{\n  id Int @id\n  t T[]\n}}\n\
+                 model T {{\n  {rest}\n  \
+                 u U @relation(fields: [uId], references: [id], map: \"f\")\n}}\n"
+            );
+            prax_schema::parse_schema(&text).unwrap()
+        };
+        let up = |own: bool, source: &str, target: &str| {
+            let mut source = parse(source);
+            if own {
+                record_foreign_key_index(&mut source, "T", "f");
+            }
+            record_server_version(&mut source, "8.4.3");
+            SchemaDiffer::new(parse(target))
+                .with_backend(SqlBackend::MySql)
+                .with_source(source)
+                .diff()
+                .map(|diff| crate::MySqlGenerator.generate(&diff).up)
+                .map_err(|e| e.to_string())
+        };
+        let id = "id Int @id\n  uId Int @map(\"u_id\")\n  d Int";
+        let indexed = format!("{id}\n  @@index([uId, d], map: \"x\")");
+        assert_eq!(
+            up(false, &indexed, id).unwrap(),
+            "CREATE INDEX `f` ON `T`(`u_id`);\n\nDROP INDEX `x` ON `T`;"
+        );
+        assert_eq!(up(true, &indexed, id).unwrap(), "DROP INDEX `x` ON `T`;");
+        let kept = format!("{indexed}\n  @@index([uId], map: \"y\")");
+        assert_eq!(
+            up(
+                false,
+                &indexed,
+                &kept.replacen("@@index([uId, d], map: \"x\")", "", 1)
+            )
+            .unwrap(),
+            "CREATE INDEX `y` ON `T`(`u_id`);\n\nDROP INDEX `x` ON `T`;"
+        );
+
+        // The name of its own index is taken.
+        let taken = format!("{id}\n  @@index([d], map: \"f\")");
+        let error = up(false, &indexed, &taken).unwrap_err();
+        assert!(error.contains("Add `@@index([uId])`"), "{error}");
+        // The primary key goes before an index can be added.
+        let key =
+            |fields: &str| format!("id Int\n  uId Int @map(\"u_id\")\n  d Int\n  @@id([{fields}])");
+        let error = up(false, &key("uId, d"), &key("uId, id")).unwrap_err();
+        assert!(error.contains("Add `@@index([uId])`"), "{error}");
+        assert!(up(true, &key("uId, d"), &key("uId, id")).is_ok());
     }
 
     /// MySQL before 8.0.13 takes no expression as a default.

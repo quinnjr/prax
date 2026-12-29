@@ -2579,11 +2579,12 @@ pub mod mysql {
         // documented in `schema_from_db.rs`'s module doc for field names
         // and FK constraint names. Name the constraint (or the index) to
         // silence it.
-        table.indexes = idx_order
+        let (own, declared): (Vec<_>, Vec<_>) = idx_order
             .into_iter()
             .filter_map(|n| idx_map.remove(&n))
-            .filter(|idx| !is_fk_backing_index(idx, &table.foreign_keys))
-            .collect();
+            .partition(|idx| is_fk_backing_index(idx, &table.foreign_keys));
+        table.indexes = declared;
+        table.foreign_key_indexes = own.into_iter().map(|idx| idx.name).collect();
 
         Ok(enums)
     }

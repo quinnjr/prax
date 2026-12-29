@@ -3624,7 +3624,10 @@ impl SchemaDiffer {
             {
                 result.explicit_timestamps = tables_with_bare_timestamps(&result, source, target);
             }
-            let problems = refused_default_problems(&result, &server);
+            let mut problems = refused_default_problems(&result, &server);
+            if let Some(source) = &self.source {
+                problems.extend(keep_foreign_key_indexes(&mut result, source, target)?);
+            }
             if !problems.is_empty() {
                 return Err(MigrationError::InvalidMigration(problems.join("; ")));
             }
@@ -7267,6 +7270,95 @@ fn tables_with_bare_timestamps(diff: &SchemaDiff, source: &Schema, target: &Sche
         })
         .cloned()
         .collect()
+}
+
+/// Have `diff` add an index for each foreign key it keeps but leaves without
+/// one: MySQL refuses to drop the last index, or the primary key, that begins
+/// with a foreign key's columns. The index is the one the server makes for a
+/// foreign key that has none, named as the foreign key, and like that one it
+/// is left out when `source` (the database) is read. What cannot be helped so
+/// is returned as problems.
+fn keep_foreign_key_indexes(
+    diff: &mut SchemaDiff,
+    source: &Schema,
+    target: &Schema,
+) -> MigrateResult<Vec<String>> {
+    let table_of = |schema: &Schema, table: &str| {
+        let mut models = schema.models.values();
+        models.find(|m| m.table_name() == table).cloned()
+    };
+    let mut problems = Vec::new();
+    for alter in &mut diff.alter_models {
+        let key_change = alter.primary_key.as_ref().filter(|c| !c.is_rename());
+        let old_key = key_change.and_then(|c| c.old.as_ref());
+        if alter.drop_indexes.is_empty() && alter.change_indexes.is_empty() && old_key.is_none() {
+            continue;
+        }
+        let table = alter.table_name.clone();
+        let (Some(read), Some(model)) = (table_of(source, &table), table_of(target, &table)) else {
+            continue;
+        };
+        let begins = |columns: &[String], fk: &ForeignKeyDiff| columns.starts_with(&fk.columns);
+        let supports = |index: &IndexDiff, fk: &ForeignKeyDiff| {
+            index.index_type != Some(IndexType::FullText) && begins(&index.columns, fk)
+        };
+        let indexes = model_indexes(&model, target)?;
+        let existing = model_indexes(&read, source)?;
+        let own = crate::column_types::foreign_key_indexes(&read);
+        let fields_of = |fk: &ForeignKeyDiff| {
+            let names = fk.columns.iter().map(|column| {
+                let mut fields = model.fields.values().filter(|f| !f.is_relation());
+                let field = fields.find(|f| field_column_name(f) == column);
+                field.map_or(column.as_str(), |f| f.name())
+            });
+            names.collect::<Vec<_>>().join(", ")
+        };
+        for fk in extract_foreign_keys(&read, source) {
+            let is_kept = !alter
+                .drop_foreign_keys
+                .iter()
+                .chain(alter.rename_foreign_keys.iter().map(|r| &r.old))
+                .any(|dropped| dropped.constraint_name == fk.constraint_name);
+            if !is_kept || own.contains(&fk.constraint_name) {
+                continue;
+            }
+            let has_old_key = old_key.is_some_and(|key| begins(&key.columns, &fk));
+            if has_old_key && !existing.iter().any(|index| supports(index, &fk)) {
+                problems.push(format!(
+                    "{table}: the primary key cannot change while foreign key `{}` has no other \
+                     index that begins with its columns. Add `@@index([{}])` in a migration of \
+                     its own first",
+                    fk.constraint_name,
+                    fields_of(&fk)
+                ));
+                continue;
+            }
+            let has_key = old_key.is_none() && begins(&primary_key_columns(&read), &fk);
+            if has_key || indexes.iter().any(|index| supports(index, &fk)) {
+                continue;
+            }
+            if indexes.iter().any(|index| index.name == fk.constraint_name) {
+                problems.push(format!(
+                    "{table}: foreign key `{}` is left without an index that begins with its \
+                     columns, and the one MySQL makes for it would have the name of another. \
+                     Add `@@index([{}])`",
+                    fk.constraint_name,
+                    fields_of(&fk)
+                ));
+                continue;
+            }
+            let index = IndexDiff::new(fk.constraint_name.clone(), table.clone(), fk.columns);
+            let same_name = alter.drop_indexes.iter().position(|i| i.name == index.name);
+            match same_name {
+                Some(at) => {
+                    let old = alter.drop_indexes.remove(at);
+                    alter.change_indexes.push(IndexChange { old, new: index });
+                }
+                None => alter.add_indexes.push(index),
+            }
+        }
+    }
+    Ok(problems)
 }
 
 /// Have the indexes in the way of `diff`'s changes of columns dropped and

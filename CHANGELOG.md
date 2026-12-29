@@ -12,6 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate/query**: `prax_migrate::record_server_version` and the new public
   fields `DatabaseSchema::server_version` and
   `SchemaDiff::explicit_timestamps`.
+- **migrate/query**: `prax_migrate::record_foreign_key_index` and the new
+  public field `TableInfo::foreign_key_indexes`: the foreign keys of a MySQL
+  table that have an index the server made for them.
 - **migrate/query**: `prax_migrate::record_column_dependent`, the new public
   field `ColumnInfo::dependents` with its type `ColumnDependent`, and
   `prax_query::introspection::queries::dependents_query`: what SQL Server
@@ -308,6 +311,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: on MySQL and MariaDB, replacing an index that a foreign key
   needs works together with a new type of one of its columns: `DROP INDEX`,
   `MODIFY COLUMN` and `ADD INDEX` are one `ALTER TABLE`.
+- **migrate/cli**: on MySQL and MariaDB, removing the last index a foreign key
+  can use works: the migration adds the one the server would have made for it,
+  named as the foreign key. The server refused it (errors 1553 and 1025).
+  Where that cannot be done, as for a primary key that changes, the diff is an
+  error that says which `@@index` to add first.
 - **migrate/cli**: on MySQL and MariaDB, a time default with a zone, such as
   `@default("2020-01-01T10:00:00Z")`, is written in UTC without it; the server
   refused it. A `TIMESTAMP` default is read in the time zone of the session

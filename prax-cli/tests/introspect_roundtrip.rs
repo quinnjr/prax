@@ -1482,6 +1482,89 @@ mod mysql {
         }
     }
 
+    /// An index a foreign key needs goes, and nothing in the schema takes its
+    /// place: the foreign key gets the index the server would have made for
+    /// it, which the next diff does not see.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn an_index_a_foreign_key_needs_is_removed() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let mut table = Table::new("my_fkrm").await;
+        let mut wrong = Vec::new();
+        for (n, (keys, fields, kept)) in [
+            ("KEY old (uId, d)", "d Int\n  e Int", None),
+            // With a new type of its other column, or without that column.
+            ("KEY old (uId, d)", "d String @db.Text\n  e Int", None),
+            ("KEY old (uId, d)", "e Int", None),
+            ("UNIQUE KEY old (uId, d)", "d Int\n  e Int", None),
+            // One named as the foreign key.
+            ("KEY my_fkrm_f (uId, d)", "d Int\n  e Int", None),
+            ("KEY my_fkrm_f (uId, d)", "d BigInt\n  e Int", None),
+            // One that stays, but no longer begins with the foreign key's.
+            (
+                "KEY old (uId, d)",
+                "d Int\n  e Int\n  @@index([d, uId], map: \"old\")",
+                None,
+            ),
+            // The foreign key has another it can use.
+            (
+                "KEY my_fkrm_f (uId), KEY old (uId, d)",
+                "d Int\n  e Int",
+                Some("my_fkrm_f"),
+            ),
+            (
+                "KEY other (uId, e), KEY old (uId, d)",
+                "d Int\n  e Int\n  @@index([uId, e], map: \"other\")",
+                Some("other"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("my_fkrm{n}");
+            table.filter = format!("{name}*");
+            table
+                .run(&format!(
+                    "DROP TABLE IF EXISTS {name};\nDROP TABLE IF EXISTS {name}_u;\n\
+                     CREATE TABLE {name}_u (id INT PRIMARY KEY) STATS_PERSISTENT=0;\n\
+                     CREATE TABLE {name} (id INT PRIMARY KEY, uId INT NOT NULL, \
+                     d INT NOT NULL, e INT NOT NULL, {keys}, CONSTRAINT my_fkrm_f \
+                     FOREIGN KEY (uId) REFERENCES {name}_u (id)) STATS_PERSISTENT=0"
+                ))
+                .await;
+            let schema = format!(
+                "model U {{\n  id Int @id\n  t T[]\n  @@map(\"{name}_u\")\n}}\n\
+                 model T {{\n  id Int @id\n  uId Int\n  u U @relation(fields: [uId], \
+                 references: [id], map: \"my_fkrm_f\")\n  {fields}\n  @@map(\"{name}\")\n}}\n"
+            );
+            let up = table.up_to(&schema).await;
+            for statement in up.split(";\n").filter(|s| !s.trim().is_empty()) {
+                let statement = statement.trim().trim_end_matches(';');
+                if let Err(e) = table.eng.raw_sql_execute(statement, &[]).await {
+                    wrong.push(format!("{n} {keys} {fields}: {e}: {up}"));
+                }
+            }
+            let again = table.up_to(&schema).await;
+            let sql = format!(
+                "SELECT GROUP_CONCAT(DISTINCT index_name) AS v FROM information_schema.statistics \
+                 WHERE table_schema = DATABASE() AND table_name = '{name}' AND seq_in_index = 1 \
+                 AND column_name = 'uId'"
+            );
+            let rows = table.eng.raw_sql_query(&sql, &[]).await.expect("query");
+            let index = rows[0].json()["v"].as_str().unwrap_or("NULL").to_string();
+            if !again.is_empty() || index != kept.unwrap_or("my_fkrm_f") {
+                wrong.push(format!("{n} {keys} {fields}: {index}: {up}: {again}"));
+            }
+            table
+                .run(&format!("DROP TABLE {name};\nDROP TABLE {name}_u"))
+                .await;
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+    }
+
     /// A required `TIMESTAMP` without a default does not get one from
     /// MariaDB when prax changes something else of its table.
     #[tokio::test]

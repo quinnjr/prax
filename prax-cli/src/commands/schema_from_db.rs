@@ -44,7 +44,8 @@ use prax_migrate::{
     ColumnInfo as MigrateColumn, ConstraintInfo, EnumInfo as MigrateEnum,
     IndexInfo as MigrateIndex, IntrospectionConfig, IntrospectionResult, SchemaBuilder,
     TableInfo as MigrateTable, record_column_dependent, record_column_type,
-    record_implicit_default, record_server_version, record_unordered_indexes,
+    record_foreign_key_index, record_implicit_default, record_server_version,
+    record_unordered_indexes,
 };
 use prax_query::introspection::{
     ColumnInfo, DatabaseSchema, ForeignKeyInfo, IndexColumn, IndexInfo, NormalizedType,
@@ -99,6 +100,9 @@ pub fn schema_from_database(
             if column.implicit_default {
                 record_implicit_default(&mut result.schema, &table.name, &column.name);
             }
+        }
+        for name in &table.foreign_key_indexes {
+            record_foreign_key_index(&mut result.schema, &table.name, name);
         }
         if table.ignores_index_order {
             record_unordered_indexes(&mut result.schema, &table.name);
