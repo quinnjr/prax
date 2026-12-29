@@ -506,3 +506,86 @@ fn an_expression_key_needs_postgresql() {
         assert_eq!(crate::validate_schema(&schema).is_ok(), ok, "{provider}");
     }
 }
+
+/// The model of `fields` and `attribute`, or the error.
+fn keyed(fields: &str, attribute: &str) -> Result<crate::ast::Model, String> {
+    let schema = format!("model T {{\n  id Int @id\n  {fields}\n  {attribute}\n}}\n");
+    crate::validate_schema(&schema)
+        .map(|s| s.models["T"].clone())
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// The keys of the only index of `model`.
+fn keys_of(model: &crate::ast::Model) -> Vec<crate::ast::IndexKey> {
+    let list = model.attributes[0].index_key_list().unwrap();
+    list.index_keys().unwrap()
+}
+
+/// A field with the name of an order is one a function can take.
+#[test]
+fn a_field_named_as_an_order_can_be_in_a_key() {
+    let fields = "desc String\n  asc String";
+    for keys in ["[lower(desc)]", "[id, lower(asc)]"] {
+        keyed(fields, &format!("@@index({keys})")).unwrap_or_else(|e| panic!("{keys}: {e}"));
+    }
+}
+
+/// `true` is a field where there is one of that name, else the constant.
+#[test]
+fn a_field_named_as_a_constant_is_the_key() {
+    use crate::ast::IndexKey;
+    let model = keyed("true Boolean", "@@unique([id, true(sort: Desc)])").unwrap();
+    assert!(matches!(&keys_of(&model)[1], IndexKey::Field(f) if f.name == "true"));
+    let model = keyed("email String", "@@unique([true, lower(email)])").unwrap();
+    assert_eq!(keys_of(&model)[0], IndexKey::Expr(SchemaExpr::Bool(true)));
+    let error = keyed("email String", "@@index([true(sort: Desc)])").unwrap_err();
+    assert!(error.contains("no `sort:`"), "{error}");
+}
+
+/// The keys can be given as `fields:`, anywhere; an index has some.
+#[test]
+fn the_keys_of_an_index_can_be_named() {
+    for attribute in [
+        "@@unique(fields: [id, lower(email)])",
+        "@@unique(map: \"u\", fields: [id, lower(email)])",
+        "@@unique(map: \"u\", [id, lower(email)])",
+    ] {
+        let model = keyed("email String", attribute).unwrap_or_else(|e| panic!("{attribute}: {e}"));
+        assert_eq!(keys_of(&model).len(), 2, "{attribute}");
+    }
+    for attribute in [
+        "@@index(map: \"u\")",
+        "@@unique([])",
+        "@@index(email)",
+        "@@index",
+    ] {
+        let error = keyed("email String", attribute).unwrap_err();
+        assert!(error.contains("needs a list"), "{attribute}: {error}");
+    }
+}
+
+/// Whether two times are the same, one with a time zone and one without,
+/// depends on the session's.
+#[test]
+fn an_index_does_not_depend_on_the_sessions_time_zone() {
+    let fields = "a DateTime?\n  b DateTime? @db.Date\n  c DateTime? @db.Timestamp";
+    for (key, ok) in [
+        ("coalesce(a, b)", false),
+        ("a > c", false),
+        ("is_distinct_from(c, a)", false),
+        ("coalesce(coalesce(c, b), a) is null", false),
+        ("coalesce(c, b)", true),
+        ("coalesce(a, a)", true),
+        ("a is null and c is null", true),
+    ] {
+        let found = keyed(fields, &format!("@@index([{key}])"));
+        assert_eq!(found.is_ok(), ok, "{key}: {found:?}");
+        if key.starts_with("coalesce") && !key.ends_with("null") {
+            continue;
+        }
+        let found = keyed(fields, &format!("@@index([id], where: {key})"));
+        assert_eq!(found.is_ok(), ok, "where: {key}: {found:?}");
+    }
+    // A constraint can.
+    keyed(fields, "@@check(a > c)").unwrap();
+}

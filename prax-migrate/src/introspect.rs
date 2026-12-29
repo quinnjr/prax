@@ -1353,12 +1353,6 @@ fn is_numeric_cast(cast: &str) -> bool {
     )
 }
 
-/// The `@@index` / `@@unique` options describing `index` (whose method,
-/// lowercased, is `method`): `type:` unless B-tree, `ops:` (a non-default
-/// operator class) or `defaultOps:` (the default one, which an explicit
-/// `ops:` naming it matches), `where:`, `nulls: NotDistinct`, `constraint:
-/// true` (a UNIQUE constraint's), and the storage parameters `m:`,
-/// `ef_construction:` and `lists:`.
 /// What an index has that no schema can declare, when it is its key.
 const EXPRESSION_KEY: &str = "a key that is an expression";
 
@@ -1407,6 +1401,12 @@ pub fn unmanaged_index_attribute(name: &str) -> Attribute {
     )
 }
 
+/// The `@@index` / `@@unique` options describing `index` (whose method,
+/// lowercased, is `method`): `type:` unless B-tree, `ops:` (a non-default
+/// operator class) or `defaultOps:` (the default one, which an explicit
+/// `ops:` naming it matches), `where:`, `nulls: NotDistinct`, `constraint:
+/// true` (a UNIQUE constraint's), and the storage parameters `m:`,
+/// `ef_construction:` and `lists:`.
 fn index_option_args(index: &IndexInfo, method: &str, span: Span) -> Vec<AttributeArg> {
     let named = |name: &str, value: AttributeValue| {
         AttributeArg::named(Ident::new(name, span), value, span)

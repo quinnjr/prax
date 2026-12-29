@@ -757,7 +757,10 @@ impl Validator {
         let problem = if condition.any(&is_now) {
             Some("`now()` changes, and an index's condition must not".to_string())
         } else {
-            condition.resolve(fields, schema).err()
+            condition
+                .resolve(fields, schema)
+                .and_then(|_| condition.check_time_zones(fields))
+                .err()
         };
         if let Some(reason) = problem {
             self.errors.push(SchemaError::invalid_model(
@@ -779,8 +782,19 @@ impl Validator {
         fields: &IndexMap<SmolStr, Field>,
         schema: &Schema,
     ) {
-        let keys = attr.first_arg().and_then(AttributeValue::index_keys);
+        let keys = attr.index_key_list().and_then(AttributeValue::index_keys);
         let Some(keys) = keys else {
+            // How introspection writes one no schema can declare.
+            let unmanaged = Some(&AttributeValue::Boolean(true));
+            if attr.get_arg("unmanaged") != unmanaged {
+                self.errors.push(SchemaError::invalid_model(
+                    owner,
+                    format!(
+                        "@@{0} needs a list of fields, as in `@@{0}([id])`",
+                        attr.name()
+                    ),
+                ));
+            }
             return;
         };
         let mut expressions = Vec::new();
@@ -820,7 +834,16 @@ impl Validator {
         }
         .filter(|method| !method.eq_ignore_ascii_case("btree"));
         for field in columns {
-            if !fields.contains_key(&field.name) {
+            if matches!(field.name.as_str(), "true" | "false") && !fields.contains_key(&field.name)
+            {
+                self.errors.push(SchemaError::invalid_model(
+                    owner,
+                    format!(
+                        "@@{} key `{field}`: a constant takes no `sort:` or `nulls:`",
+                        attr.name()
+                    ),
+                ));
+            } else if !fields.contains_key(&field.name) {
                 self.errors.push(SchemaError::invalid_model(
                     owner,
                     format!(

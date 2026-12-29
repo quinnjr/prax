@@ -78,7 +78,8 @@ impl SchemaExpr {
     /// # Errors
     ///
     /// It names something that is not a field, has a value an index cannot
-    /// sort, changes with time, or is a constant other than `true`.
+    /// sort, changes with time or the time zone, or is a constant other than
+    /// `true` and `false`.
     pub fn resolve_key(
         &self,
         fields: &IndexMap<SmolStr, Field>,
@@ -87,7 +88,13 @@ impl SchemaExpr {
         if self.any(&|e| matches!(e, Self::Call(Function::Now, _))) {
             return Err("`now()` changes, and an index's key must not".to_string());
         }
+        if let Self::Bool(value) = self
+            && fields.contains_key(value.to_string().as_str())
+        {
+            return Err(format!("`{self}` is a field"));
+        }
         let (key, kind) = Scope { fields, schema }.value(self, None)?;
+        self.check_time_zones(fields)?;
         if kind == Kind::Incomparable {
             return Err(format!("`{self}` cannot be compared, so not be indexed"));
         }
@@ -96,6 +103,63 @@ impl SchemaExpr {
             return Err(format!("`{self}` names no field"));
         }
         Ok(key)
+    }
+}
+
+/// Whether a time is one with a time zone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    Zoned,
+    /// A date, or a time without one.
+    Plain,
+}
+
+impl SchemaExpr {
+    /// Check that no time with a time zone meets one without: which is the
+    /// earlier depends on the session's, so PostgreSQL has no such index.
+    pub(crate) fn check_time_zones(&self, fields: &IndexMap<SmolStr, Field>) -> Result<(), String> {
+        let meet = match self {
+            Self::Binary(_, op, _) => !matches!(op, BinaryOp::And | BinaryOp::Or),
+            Self::Call(function, _) => {
+                matches!(function, Function::Coalesce | Function::IsDistinctFrom)
+            }
+            _ => false,
+        };
+        let operands = self.operands();
+        let has = |moment| operands.iter().any(|e| e.moment(fields) == Some(moment));
+        if meet && has(Moment::Zoned) && has(Moment::Plain) {
+            return Err(format!(
+                "`{self}` depends on the session's time zone, and an index must not: one time \
+                 has a time zone and another has none"
+            ));
+        }
+        operands.iter().try_for_each(|e| e.check_time_zones(fields))
+    }
+
+    fn moment(&self, fields: &IndexMap<SmolStr, Field>) -> Option<Moment> {
+        match self {
+            Self::Name(name) => {
+                let field = fields.get(name)?;
+                let native = field
+                    .attributes
+                    .iter()
+                    .find_map(|a| a.name().strip_prefix("db."));
+                match (&field.field_type, native) {
+                    (FieldType::Scalar(ScalarType::Date), _)
+                    | (FieldType::Scalar(ScalarType::DateTime), Some("Date" | "Timestamp")) => {
+                        Some(Moment::Plain)
+                    }
+                    (FieldType::Scalar(ScalarType::DateTime), None | Some("Timestamptz")) => {
+                        Some(Moment::Zoned)
+                    }
+                    _ => None,
+                }
+            }
+            Self::Call(Function::Now, _) => Some(Moment::Zoned),
+            // Checked itself: all are the same.
+            Self::Call(Function::Coalesce, args) => args.iter().find_map(|e| e.moment(fields)),
+            _ => None,
+        }
     }
 }
 

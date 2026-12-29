@@ -148,7 +148,9 @@ index_name = @{ ("index" | "unique") ~ !(ASCII_ALPHANUMERIC | "_" | ".") }
 index_args = {
     "(" ~ (index_arg ~ ("," ~ index_arg)*)? ~ ")"
 }
-index_arg = _{ index_keys | attribute_arg }
+index_arg = _{ index_keys | index_fields_arg | attribute_arg }
+index_fields_arg = { index_fields_name ~ ":" ~ index_keys }
+index_fields_name = @{ "fields" ~ !(ASCII_ALPHANUMERIC | "_") }
 index_keys = { field_ref_list | index_field_list | index_key_list }
 index_key_list = {
     "[" ~ index_key ~ ("," ~ index_key)* ~ "]"

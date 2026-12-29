@@ -67,12 +67,14 @@ pub(crate) fn declared_key(sql: &str, model: &Model, schema: &Schema) -> Option<
 }
 
 /// `key`, of an index of the database, as `model` (of `schema`) declares
-/// it. `None` when it cannot.
-pub(crate) fn key_declaration(key: &SqlExpr, model: &Model, schema: &Schema) -> Option<SchemaExpr> {
-    let expr = Declaration { model, schema }.of(key)?;
-    let read = SchemaExpr::parse(&expr.to_string()).ok()?;
-    let read = read.resolve_key(&model.fields, schema).ok()?;
-    (normalized(&read) == normalized(key)).then_some(expr)
+/// it. `None` when it uses what the schema no longer has.
+pub(crate) fn key_declaration(
+    key: &SqlExpr,
+    model: &Model,
+    schema: &Schema,
+) -> Option<Result<SchemaExpr, Misread>> {
+    let resolve = |expr: &SchemaExpr| expr.resolve_key(&model.fields, schema).ok();
+    written(key, model, schema, &resolve)
 }
 
 fn declared_expression(
@@ -556,7 +558,7 @@ pub(crate) fn keep_unsayable_checks(
 
 /// A condition that, written with a model's names, means something else: an
 /// enum's value has the name of a field, or a field that of a keyword.
-struct Misread;
+pub(crate) struct Misread;
 
 /// `condition` as `model` (of `schema`) declares it. `None` when it uses
 /// what the schema no longer has.
@@ -565,10 +567,20 @@ fn declaration(
     model: &Model,
     schema: &Schema,
 ) -> Option<Result<SchemaExpr, Misread>> {
+    let resolve = |expr: &SchemaExpr| expr.resolve(&model.fields, schema).ok();
+    written(condition, model, schema, &resolve)
+}
+
+fn written(
+    condition: &SqlExpr,
+    model: &Model,
+    schema: &Schema,
+    resolve: &dyn Fn(&SchemaExpr) -> Option<SqlExpr>,
+) -> Option<Result<SchemaExpr, Misread>> {
     let expr = Declaration { model, schema }.of(condition)?;
     let read = SchemaExpr::parse(&expr.to_string()).ok();
     let same = read
-        .and_then(|read| read.resolve(&model.fields, schema).ok())
+        .and_then(|read| resolve(&read))
         .is_some_and(|read| normalized(&read) == normalized(condition));
     Some(if same { Ok(expr) } else { Err(Misread) })
 }

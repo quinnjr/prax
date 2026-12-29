@@ -4,6 +4,7 @@ mod grammar;
 
 use std::path::Path;
 
+use indexmap::IndexMap;
 use pest::Parser;
 use smol_str::SmolStr;
 use tracing::{debug, info};
@@ -212,7 +213,46 @@ fn parse_model(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Model> {
         }
     }
 
+    name_constant_keys(&mut model.attributes, &model.fields);
     Ok(model)
+}
+
+/// Read a key `true` or `false` of an index as the constant, where no field
+/// has that name. One with an order stays a field, for the validator to
+/// refuse.
+fn name_constant_keys(attributes: &mut [Attribute], fields: &IndexMap<SmolStr, Field>) {
+    let constant = |key: &IndexKey| match key {
+        IndexKey::Field(field)
+            if field.order().is_default() && !fields.contains_key(&field.name) =>
+        {
+            match field.name.as_str() {
+                "true" => Some(IndexKey::Expr(SchemaExpr::Bool(true))),
+                "false" => Some(IndexKey::Expr(SchemaExpr::Bool(false))),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    for attr in attributes {
+        if !attr.is("index") && !attr.is("unique") {
+            continue;
+        }
+        for arg in &mut attr.args {
+            if arg.name.as_ref().is_some_and(|n| n.as_str() != "fields") {
+                continue;
+            }
+            if let Some(mut keys) = arg.value.index_keys()
+                && keys.iter().any(|key| constant(key).is_some())
+            {
+                for key in &mut keys {
+                    if let Some(constant) = constant(key) {
+                        *key = constant;
+                    }
+                }
+                arg.value = AttributeValue::from_index_keys(keys);
+            }
+        }
+    }
 }
 
 /// Parse an enum definition.
@@ -348,6 +388,7 @@ fn parse_view(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<View> {
         }
     }
 
+    name_constant_keys(&mut v.attributes, &v.fields);
     Ok(v)
 }
 
@@ -495,6 +536,7 @@ fn parse_attribute_args(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<V
     for item in pair.into_inner() {
         match item.as_rule() {
             Rule::attribute_arg | Rule::check_arg => args.push(parse_attribute_arg(item)?),
+            Rule::index_fields_arg => args.push(parse_attribute_arg(item)?),
             Rule::index_keys => {
                 let span = Span::new(item.as_span().start(), item.as_span().end());
                 args.push(AttributeArg::positional(parse_attribute_value(item)?, span));
@@ -574,22 +616,7 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
                 .collect();
             Ok(AttributeValue::FieldRefList(refs))
         }
-        Rule::index_keys => {
-            let keys = parse_attribute_value(pair.into_inner().next().unwrap())?;
-            // `[true]` is the constant, not a field.
-            let constant = |name: &str| matches!(name, "true" | "false");
-            Ok(match keys.index_fields() {
-                Some(fields) if fields.iter().any(|f| constant(&f.name)) => {
-                    let key = |field: IndexField| match field.name.as_str() {
-                        "true" => IndexKey::Expr(SchemaExpr::Bool(true)),
-                        "false" => IndexKey::Expr(SchemaExpr::Bool(false)),
-                        _ => IndexKey::Field(field),
-                    };
-                    AttributeValue::from_index_keys(fields.into_iter().map(key).collect())
-                }
-                _ => keys,
-            })
-        }
+        Rule::index_keys => parse_attribute_value(pair.into_inner().next().unwrap()),
         Rule::index_field_list => {
             let fields: SchemaResult<Vec<_>> = pair.into_inner().map(parse_index_field).collect();
             Ok(AttributeValue::IndexFieldList(fields?))
@@ -624,6 +651,7 @@ fn parse_index_key(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<IndexK
     let call = key.as_str().trim().strip_suffix(')');
     if let Some((column, order)) = call.and_then(|call| call.split_once('('))
         && matches!(order.trim().to_ascii_lowercase().as_str(), "asc" | "desc")
+        && SchemaExpr::parse(key.as_str()).is_err()
     {
         return Err(error_at(
             &key,

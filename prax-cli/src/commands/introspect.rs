@@ -1008,6 +1008,7 @@ pub mod postgres {
                 let sort_option: i32 = idx_row.try_get(14).unwrap_or(0);
                 let collation: Option<String> = idx_row.try_get(15).ok().flatten();
                 let expression: Option<String> = idx_row.try_get(16).ok().flatten();
+                let is_exclusion: bool = idx_row.try_get(17).unwrap_or(false);
 
                 let idx = idx_map
                     .entry(idx_name.clone())
@@ -1025,6 +1026,7 @@ pub mod postgres {
                             .filter(|o| !o.is_empty())
                             .map(str::to_string)
                             .collect(),
+                        is_exclusion,
                         has_expressions,
                         include: Vec::new(),
                     });
@@ -1295,7 +1297,8 @@ pub mod postgres {
             // column is a key or an INCLUDE one;
             // its sort options (`indoption`: 1 DESC, 2 NULLS FIRST); and
             // the collation it uses when that is not the column's own (for an
-            // expression, the default: 100). A
+            // expression, that of the columns in it: the one that is not the
+            // default, 100). A
             // partition's index attached to its table's (`relispartition`)
             // is part of that one.
             let idx_sql = "SELECT \
@@ -1319,9 +1322,13 @@ pub mod postgres {
                     COALESCE(ix.indoption[k.pos], 0)::int4 as sort_option, \
                     (SELECT coll.collname::text FROM pg_collation coll \
                         WHERE coll.oid = ix.indcollation[k.pos] \
-                          AND coll.oid <> COALESCE(a.attcollation, 100)) as collation, \
+                          AND coll.oid <> COALESCE(a.attcollation, own.collation, 100)) \
+                        as collation, \
                     CASE WHEN ix.indkey[k.pos] = 0 \
-                        THEN pg_get_indexdef(ix.indexrelid, k.pos + 1, false) END as expression \
+                        THEN pg_get_indexdef(ix.indexrelid, k.pos + 1, false) END as expression, \
+                    EXISTS (SELECT 1 FROM pg_constraint co \
+                        WHERE co.conindid = ix.indexrelid AND co.conrelid = ix.indrelid \
+                          AND co.contype = 'x') as is_exclusion \
                  FROM pg_index ix \
                  JOIN pg_class t ON t.oid = ix.indrelid \
                  JOIN pg_class i ON i.oid = ix.indexrelid \
@@ -1331,6 +1338,16 @@ pub mod postgres {
                  LEFT JOIN pg_attribute a \
                     ON a.attrelid = t.oid AND a.attnum > 0 AND a.attnum = ix.indkey[k.pos] \
                  LEFT JOIN pg_opclass oc ON oc.oid = ix.indclass[k.pos] \
+                 LEFT JOIN LATERAL (SELECT CASE WHEN count(DISTINCT c.attcollation) = 1 \
+                            THEN min(c.attcollation) END AS collation \
+                        FROM pg_attribute c \
+                        WHERE ix.indkey[k.pos] = 0 AND c.attrelid = t.oid AND c.attnum > 0 \
+                          AND NOT c.attisdropped AND c.attcollation NOT IN (0, 100) \
+                          AND pg_get_indexdef(ix.indexrelid, k.pos + 1, false) ~ \
+                            ('(^|[^[:alnum:]_$\"])' \
+                             || regexp_replace(quote_ident(c.attname), \
+                                '([^[:alnum:]_])', '\\\\\\1', 'g') \
+                             || '([^[:alnum:]_$\"]|$)')) own ON true \
                  WHERE n.nspname = $1 AND NOT i.relispartition \
                  ORDER BY t.relname, i.relname, k.pos";
             let idx_rows = client

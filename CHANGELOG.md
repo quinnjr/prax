@@ -71,6 +71,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `migrate dev` and `migrate diff` create, compare and drop such an index,
   and `db pull` writes it. Such a `@@unique` is a unique index, not a
   constraint, and is no key a relation can reference.
+- **schema/migrate**: the keys of `@@index` and `@@unique` can be given as
+  `fields:`, and after other arguments (`@@index(map: "a", [id])`).
 
 ### Changed
 
@@ -107,9 +109,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and yours does not, is dropped by the next `migrate dev`, which left it
   alone until now. `migrate dev` and `migrate diff` warn about each, with the
   `@@index` or `@@unique` line that keeps it.
+- **schema**: an `@@index` or `@@unique` without a list of fields is an
+  error. It was skipped, and nothing was created.
+- **schema**: an index's `where:` that compares a time with a time zone and
+  one without is an error: PostgreSQL refuses such an index.
 - **schema/migrate**: new variant `ast::AttributeValue::IndexKeyList`, and new
   fields `IndexDiff::expressions`, `prax_migrate::IndexInfo::expressions` and
-  `prax_query`'s `IndexColumn::expression`: code that matches the values
+  `prax_query`'s `IndexColumn::expression` and `IndexInfo::is_exclusion`: code that matches the values
   exhaustively, or builds these by hand, needs updating.
 - **migrate/cli**: a CHECK constraint that the schema does not declare, and
   could, is now **dropped** by `migrate dev`: until 0.18.1 migrations ignored
@@ -147,6 +153,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: the index of an EXCLUDE constraint is left alone, with a
+  warning. `migrate dev` tried to drop it, which PostgreSQL refuses, and `db
+  pull` wrote it as a plain index.
 - **migrate/cli**: a partial index of a materialized view is no longer dropped
   and created again by every `migrate dev` when PostgreSQL writes its `where:`
   another way.

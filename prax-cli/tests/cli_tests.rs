@@ -7612,7 +7612,7 @@ model Thing {
             .code(5)
             .stdout(predicate::str::contains(
                 "Drop index \"idx_oldest_n\" of materialized view \"oldest\" (the schema does \
-                 not declare it)",
+                 not declare it; to keep it, declare `@@",
             ));
         p.prax(&[
             "migrate",
@@ -7670,7 +7670,7 @@ model Thing {
             .code(5)
             .stdout(predicate::str::contains(
                 "Drop index \"tallies_id\" of materialized view \"tallies\" (the schema does \
-                 not declare it)",
+                 not declare it; to keep it, declare `@@",
             ));
         assert_eq!(indexes_on(&p, "tallies").await, ["tallies_id"]);
         p.prax(&[
@@ -11268,6 +11268,138 @@ model Task {
         p.schema_file(&pulled);
         dev_no_op(&p);
         assert_eq!(index_list(&p).await, before);
+        p.teardown().await;
+    }
+
+    fn pull(p: &Project) -> String {
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap()
+    }
+
+    /// An EXCLUDE constraint's index is the constraint's.
+    #[tokio::test]
+    async fn an_exclusion_constraint_is_left_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = KEYED.replace("INDEXES", "");
+        dev(&p, &schema);
+        sql(
+            &p,
+            "ALTER TABLE users ADD CONSTRAINT a EXCLUDE USING btree (lower(email) WITH =),
+                 ADD CONSTRAINT b EXCLUDE USING btree (email WITH =) WHERE (id > 0)",
+        )
+        .await;
+        let before = index_list(&p).await;
+        dev_no_op(&p);
+        let pulled = pull(&p);
+        for name in ["a", "b"] {
+            let comment = format!("// index \"{name}\" has an EXCLUDE constraint");
+            assert!(pulled.contains(&comment), "{pulled}");
+        }
+        p.schema_file(&pulled);
+        dev_no_op(&p);
+        assert_eq!(index_list(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// Columns with the names of orders and constants are pulled as columns.
+    #[tokio::test]
+    async fn index_keys_on_oddly_named_columns_round_trip() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TABLE t (id int PRIMARY KEY, \"desc\" text, \"true\" bool);
+             CREATE INDEX a ON t (lower(\"desc\"));
+             CREATE INDEX b ON t (id, \"true\");
+             CREATE INDEX c ON t ((true))",
+        )
+        .await;
+        let before = index_list(&p).await;
+        let pulled = pull(&p);
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        assert_eq!(index_list(&p).await, before, "{pulled}");
+        p.teardown().await;
+    }
+
+    /// A value of an enum goes with the index that uses it.
+    #[tokio::test]
+    async fn an_enum_value_is_removed_with_its_index() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(
+            &p,
+            &KEYED.replace("INDEXES", "@@index([coalesce(mood, Bad)], map: \"i\")"),
+        );
+        p.schema_file(&KEYED.replace("INDEXES", "").replace("  Bad\n}", "}"));
+        p.prax(&["migrate", "dev", "--name", "next", "--allow-destructive"])
+            .assert()
+            .success();
+        assert!(index_list(&p).await.is_empty());
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// An expression has the collation of its column.
+    #[tokio::test]
+    async fn an_expression_on_a_collated_column_is_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |keys: &str| {
+            format!(
+                "model T {{\n  id Int @id\n  a String\n  b String\n  \
+                 @@index([{keys}], map: \"i\")\n  @@map(\"t\")\n}}\n"
+            )
+        };
+        sql(
+            &p,
+            "CREATE TABLE t (id int PRIMARY KEY, a text COLLATE \"C\" NOT NULL, b text NOT NULL);
+             CREATE INDEX i ON t (lower(a), lower(b));
+             CREATE INDEX j ON t (lower(a) COLLATE \"default\");
+             CREATE INDEX k ON t (lower(b) COLLATE \"C\")",
+        )
+        .await;
+        p.schema_file(&schema("lower(a), lower(b)"));
+        dev_no_op(&p);
+        dev(&p, &schema("lower(b), id"));
+        dev_no_op(&p);
+        let defs = index_list(&p).await;
+        assert_eq!(defs.len(), 3);
+        assert_eq!(defs[0], "CREATE INDEX i ON t USING btree (lower(b), id)");
+        p.teardown().await;
+    }
+
+    /// Dropping a materialized view's says how to keep it.
+    #[tokio::test]
+    async fn a_views_undeclared_expression_index_says_how_to_keep_it() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let view = "\nview V {\n  id Int @unique\n  email String\n  @@materialized\n  \
+            @@sql(\"SELECT id, email FROM users\")\n}\n";
+        let schema = KEYED.replace("INDEXES", "") + view;
+        dev(&p, &schema);
+        sql(&p, "CREATE INDEX v ON \"V\" (lower(email))").await;
+        let keep = "declare `@@index([lower(email)], map: \"v\")` on view V";
+        for args in [
+            &["migrate", "diff"][..],
+            &["migrate", "diff", "--allow-destructive"],
+        ] {
+            let output = p.prax(args).assert().success().get_output().clone();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr);
+            assert!(text.contains(keep), "{args:?}: {text}");
+        }
         p.teardown().await;
     }
 

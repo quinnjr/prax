@@ -2595,7 +2595,11 @@ pub fn generate_migration_sql(
     let skipped = if allow_destructive {
         Vec::new()
     } else {
-        one_line_safe(strip_destructive(&mut diff, source_schema.as_ref()))
+        one_line_safe(strip_destructive(
+            &mut diff,
+            source_schema.as_ref(),
+            Some(schema),
+        ))
     };
 
     if backend == prax_migrate::SqlBackend::Sqlite {
@@ -2735,9 +2739,12 @@ fn split_enum_values(
 /// `alter_views` is intentionally **kept**: a view alter recreates the view
 /// (drop + create), but views hold no data, so recreation is non-destructive
 /// and safe under the additive-only default.
+///
+/// A note on an index says how `target`, the schema, declares it.
 fn strip_destructive(
     diff: &mut prax_migrate::SchemaDiff,
     source: Option<&prax_schema::ast::Schema>,
+    target: Option<&prax_schema::ast::Schema>,
 ) -> Vec<String> {
     let mut notes = Vec::new();
 
@@ -2929,8 +2936,12 @@ fn strip_destructive(
         {
             return true;
         }
+        let keep = target
+            .and_then(|target| prax_migrate::view_index_declaration(index, target))
+            .map(|keep| format!("; to keep it, {keep}"))
+            .unwrap_or_default();
         notes.push(format!(
-            "Drop index \"{}\" of materialized view \"{}\" (the schema does not declare it)",
+            "Drop index \"{}\" of materialized view \"{}\" (the schema does not declare it{keep})",
             index.name, index.table_name
         ));
         false
@@ -3718,7 +3729,7 @@ mod tests {
             relation: "people".to_string(),
             column: Some("age".to_string()),
         }];
-        let notes = strip_destructive(&mut diff, None);
+        let notes = strip_destructive(&mut diff, None, None);
         assert_eq!(
             notes,
             [
@@ -3774,7 +3785,7 @@ mod tests {
             dep("adults", "people", "age"),
             dep("other", "people", "size"),
         ];
-        let notes = strip_destructive(&mut diff, None);
+        let notes = strip_destructive(&mut diff, None, None);
         assert_eq!(
             notes,
             [
@@ -3828,7 +3839,7 @@ mod tests {
             relation: "people".to_string(),
             column: None,
         }];
-        let notes = strip_destructive(&mut diff, None);
+        let notes = strip_destructive(&mut diff, None, None);
         assert_eq!(notes.len(), 3, "{notes:?}");
         assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
     }
@@ -3889,7 +3900,7 @@ mod tests {
             dep("both", "things", "qty"),
             dep("both", "things", "size"),
         ];
-        let notes = strip_destructive(&mut diff, None);
+        let notes = strip_destructive(&mut diff, None, None);
         assert_eq!(
             notes,
             [
@@ -3926,7 +3937,7 @@ mod tests {
             |name: &str| prax_migrate::IndexDiff::new(name, "stats", vec!["id".to_string()]);
         diff.drop_view_indexes = vec![index("stats_hand"), index("stats_id")];
         diff.create_indexes = vec![index("stats_id")];
-        let notes = strip_destructive(&mut diff, None);
+        let notes = strip_destructive(&mut diff, None, None);
         assert_eq!(
             notes,
             [
@@ -3954,7 +3965,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        strip_destructive(&mut diff, None);
+        strip_destructive(&mut diff, None, None);
         // With only drops, the procedure diff is emptied and cleared entirely.
         assert!(
             diff.procedures.is_none(),
@@ -4259,7 +4270,7 @@ mod tests {
             .diff()
             .unwrap();
         assert_eq!(diff.alter_models[0].drop_indexes[0].name, "Org_code_key");
-        let notes = strip_destructive(&mut diff, Some(&source));
+        let notes = strip_destructive(&mut diff, Some(&source), None);
         assert!(
             diff.alter_models.iter().all(|a| a.drop_indexes.is_empty()),
             "{diff:?}"
@@ -4281,7 +4292,7 @@ mod tests {
             .with_source(source.clone())
             .diff()
             .unwrap();
-        strip_destructive(&mut diff, Some(&source));
+        strip_destructive(&mut diff, Some(&source), None);
         assert_eq!(diff.alter_models[0].drop_indexes[0].name, "Org_code_key");
     }
 
@@ -4325,7 +4336,7 @@ mod tests {
             ..Default::default()
         };
 
-        strip_destructive(&mut diff, None);
+        strip_destructive(&mut diff, None, None);
 
         assert!(diff.drop_models.is_empty());
         assert!(diff.drop_enums.is_empty());
@@ -4734,7 +4745,7 @@ mod tests {
                 }),
             })
         );
-        let notes = strip_destructive(&mut diff, Some(&source));
+        let notes = strip_destructive(&mut diff, Some(&source), None);
         assert!(
             org(&diff).is_none_or(|a| a.primary_key.is_none()),
             "{diff:#?}"
@@ -4799,7 +4810,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let notes = strip_destructive(&mut diff, None);
+        let notes = strip_destructive(&mut diff, None, None);
         // Index and foreign key drops lose no data (and roll back): they
         // stay.
         assert_eq!(diff.drop_indexes.len(), 1);

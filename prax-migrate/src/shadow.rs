@@ -1058,7 +1058,7 @@ fn model_index_signatures(model: &prax_schema::Model, schema: &Schema) -> Vec<In
             )
         })
         .filter_map(|attr| {
-            let keys = attr.first_arg()?.index_keys()?;
+            let keys = attr.index_key_list()?.index_keys()?;
 
             let columns: Vec<String> = keys
                 .iter()

@@ -281,6 +281,10 @@ pub struct IndexInfo {
     /// SQL Server), which `DROP INDEX` cannot drop.
     #[serde(default)]
     pub is_constraint: bool,
+    /// Whether the index is an EXCLUDE constraint's (PostgreSQL), which
+    /// `DROP INDEX` cannot drop either.
+    #[serde(default)]
+    pub is_exclusion: bool,
     /// Whether any key of the index is an expression (`lower(name)`,
     /// PostgreSQL), which `columns` does not list.
     #[serde(default)]
@@ -293,7 +297,7 @@ pub struct IndexInfo {
 
 impl IndexInfo {
     /// Why a Prax schema cannot declare this index as it is, when it
-    /// cannot: a key that is an expression which was not read (whether a
+    /// cannot: an EXCLUDE constraint, a key that is an expression which was not read (whether a
     /// schema can declare one that was is for its reader to tell), `INCLUDE`
     /// columns, a column with
     /// a collation other than its own, or storage parameters other than
@@ -309,7 +313,9 @@ impl IndexInfo {
                 "m" | "ef_construction" | "lists"
             )
         };
-        if self.has_expressions && self.columns.iter().all(|c| c.expression.is_none()) {
+        if self.is_exclusion {
+            Some("an EXCLUDE constraint")
+        } else if self.has_expressions && self.columns.iter().all(|c| c.expression.is_none()) {
             Some("a key that is an expression")
         } else if !self.include.is_empty() {
             Some("INCLUDE columns")

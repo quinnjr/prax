@@ -202,6 +202,7 @@ pub use diff::{
     ViewDependency, ViewDiff, ViewReach, check_sqlite_column_drops, extensions_created_by,
     foreign_keys_of, identifier_length_problems, index_name_conflicts, lost_index_order_warnings,
     name_conflicts, namespace_conflicts, relation_reference_problems, sequence_name_warnings,
+    view_index_declaration,
 };
 pub use engine::{
     DevResult, MigrationConfig, MigrationEngine, MigrationPlan, MigrationResult, MigrationStatus,

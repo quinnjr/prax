@@ -277,6 +277,17 @@ impl Attribute {
         self.args.first().map(|a| &a.value)
     }
 
+    /// What an `@@index` or `@@unique` gives as its keys: the list without
+    /// a name, or `fields:`.
+    #[must_use]
+    pub fn index_key_list(&self) -> Option<&AttributeValue> {
+        let own = |a: &&AttributeArg| {
+            a.name.as_ref().is_none_or(|n| n.as_str() == "fields") && a.value.index_keys().is_some()
+        };
+        let list = self.args.iter().find(own).map(|a| &a.value);
+        list.or_else(|| self.first_arg())
+    }
+
     /// The condition this attribute declares, an `@@check`'s only
     /// positional argument or an index's `where:`, unless it is SQL in a
     /// string.
