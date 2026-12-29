@@ -74,6 +74,18 @@ pub(crate) enum Expr {
     And(Vec<Expr>),
     Or(Vec<Expr>),
     Compare(Comparison, Box<Expr>, Box<Expr>),
+    /// `IS [NOT] DISTINCT FROM`: a comparison to which NULL is a value.
+    Distinct {
+        a: Box<Expr>,
+        b: Box<Expr>,
+        negated: bool,
+    },
+    /// The first of `results` whose condition in `whens` holds. One more
+    /// result than conditions is the `ELSE`.
+    Case {
+        whens: Vec<Expr>,
+        results: Vec<Expr>,
+    },
     Arithmetic(Arithmetic, Box<Expr>, Box<Expr>),
     Concat(Box<Expr>, Box<Expr>),
     IsNull {
@@ -250,10 +262,14 @@ impl Expr {
                 }
                 Function::NullIf => args[0].ty(),
             },
+            Self::Case { results, .. } => {
+                ColumnType::common(results.iter().map(Self::ty)).unwrap_or(ColumnType::Any)
+            }
             Self::Not(_)
             | Self::And(_)
             | Self::Or(_)
             | Self::Compare(..)
+            | Self::Distinct { .. }
             | Self::IsNull { .. }
             | Self::IsTruth { .. }
             | Self::InSet { .. }
@@ -282,6 +298,16 @@ impl Expr {
         Self::Compare(op, Box::new(a.converted(ty)), Box::new(b.converted(ty)))
     }
 
+    /// `a IS [NOT] DISTINCT FROM b`, in their common type.
+    pub(crate) fn distinct(a: Self, b: Self, negated: bool) -> Self {
+        let ty = ColumnType::common([a.ty(), b.ty()]);
+        Self::Distinct {
+            a: Box::new(a.converted(ty)),
+            b: Box::new(b.converted(ty)),
+            negated,
+        }
+    }
+
     /// Whether this refers to a query more than `level` queries out.
     pub(crate) fn reaches_outside(&self, level: usize) -> bool {
         let any = |parts: &[Self]| parts.iter().any(|e| e.reaches_outside(level));
@@ -296,7 +322,9 @@ impl Expr {
             | Self::IsTruth { expr: e, .. }
             | Self::InSet { expr: e, .. } => e.reaches_outside(level),
             Self::And(parts) | Self::Or(parts) | Self::Call(_, parts) => any(parts),
+            Self::Case { whens, results } => any(whens) || any(results),
             Self::Compare(_, a, b)
+            | Self::Distinct { a, b, .. }
             | Self::Arithmetic(_, a, b)
             | Self::Concat(a, b)
             | Self::Like {
@@ -349,6 +377,27 @@ impl Expr {
                     return Ok(Value::Null);
                 }
                 Value::Bool(op.holds(a.compare(&b)))
+            }
+            Self::Distinct { a, b, negated } => {
+                let (a, b) = (a.eval(env)?, b.eval(env)?);
+                let distinct = match (a.is_null(), b.is_null()) {
+                    (false, false) => !a.compare(&b).is_eq(),
+                    (a, b) => a != b,
+                };
+                Value::Bool(distinct != *negated)
+            }
+            Self::Case { whens, results } => {
+                let mut taken = results.get(whens.len());
+                for (when, result) in whens.iter().zip(results) {
+                    if when.accepts(env)? {
+                        taken = Some(result);
+                        break;
+                    }
+                }
+                match taken {
+                    Some(result) => result.eval(env)?,
+                    None => Value::Null,
+                }
             }
             Self::Between {
                 expr,

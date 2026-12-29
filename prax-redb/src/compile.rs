@@ -513,6 +513,8 @@ impl<'a> Compiler<'a> {
                     BinaryOperator::LtEq => Some(Comparison::Le),
                     BinaryOperator::Gt => Some(Comparison::Gt),
                     BinaryOperator::GtEq => Some(Comparison::Ge),
+                    BinaryOperator::Is => return Ok(Expr::distinct(a, b, true)),
+                    BinaryOperator::IsNot => return Ok(Expr::distinct(a, b, false)),
                     _ => None,
                 };
                 if let Some(comparison) = comparison {
@@ -528,6 +530,31 @@ impl<'a> Compiler<'a> {
                     BinaryOperator::StringConcat => Expr::Concat(a, b),
                     _ => return unsupported(format!("operator {op}")),
                 }
+            }
+            ast::Expr::IsDistinctFrom(a, b) => Expr::distinct(sub(a)?, sub(b)?, false),
+            ast::Expr::IsNotDistinctFrom(a, b) => Expr::distinct(sub(a)?, sub(b)?, true),
+            ast::Expr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                let mut whens = Vec::with_capacity(conditions.len());
+                let mut results = Vec::with_capacity(conditions.len() + 1);
+                for when in conditions {
+                    let condition = sub(&when.condition)?;
+                    whens.push(match operand {
+                        Some(operand) => Expr::compare(Comparison::Eq, sub(operand)?, condition),
+                        None => condition,
+                    });
+                    results.push(sub(&when.result)?);
+                }
+                if let Some(e) = else_result {
+                    results.push(sub(e)?);
+                }
+                let ty = ColumnType::common(results.iter().map(Expr::ty));
+                let results = results.into_iter().map(|e| e.converted(ty)).collect();
+                Expr::Case { whens, results }
             }
             ast::Expr::IsNull(e) => Expr::IsNull {
                 expr: Box::new(sub(e)?),
