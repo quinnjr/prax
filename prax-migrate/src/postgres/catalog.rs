@@ -232,8 +232,12 @@ async fn read(
     set(engine, &SETTINGS.map(|(n, v)| (n, v.to_string()))).await?;
     let version = "SELECT current_setting('server_version') AS text";
     let version = text(engine, version, Vec::new()).await?.unwrap_or_default();
-    let objects = objects(engine, schemas).await?;
-    set(engine, &before).await?;
+    let objects = objects(engine, schemas).await;
+    let restored = set(engine, &before).await;
+    // Its error comes first: it may have aborted the transaction, and then
+    // nothing could be restored.
+    let objects = objects?;
+    restored?;
     Ok((version, objects))
 }
 

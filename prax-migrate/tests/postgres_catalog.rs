@@ -514,6 +514,7 @@ async fn a_locked_table_fails_the_reading() {
             assert_eq!(error.sqlstate(), Some("55P03"), "{error}");
             assert!(error.to_string().contains("another session"), "{error}");
 
+            let carried_on = &std::sync::atomic::AtomicBool::new(false);
             let (locked, is_locked) = tokio::sync::oneshot::channel();
             let read = reader.transaction(|reader| async move {
                 let lock = "LOCK TABLE l IN ACCESS EXCLUSIVE MODE";
@@ -521,6 +522,9 @@ async fn a_locked_table_fails_the_reading() {
                 locked.send(()).unwrap();
                 let error = Catalog::of_database(&reader).await.unwrap_err();
                 assert_eq!(error.sqlstate(), Some("55P03"), "{error}");
+                // The transaction goes on with its own settings.
+                reader.batch_execute("SELECT * FROM l").await?;
+                carried_on.store(true, std::sync::atomic::Ordering::SeqCst);
                 Err::<(), _>(QueryError::internal("roll back"))
             });
             let write = async {
@@ -529,6 +533,10 @@ async fn a_locked_table_fails_the_reading() {
             };
             let (read, written) = tokio::join!(read, write);
             assert!(read.is_err());
+            assert!(
+                carried_on.load(std::sync::atomic::Ordering::SeqCst),
+                "{read:?}"
+            );
             written
         })
         .await
