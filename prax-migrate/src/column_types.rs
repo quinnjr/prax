@@ -1485,6 +1485,14 @@ mod tests {
         assert!(both(&last, &named, Some("")).is_err());
         both(&last, &named, None).unwrap();
         assert!(both(&named, wide, None).is_err());
+        // Of two on the same columns, the server keeps the index of the later.
+        let same = wide.replace("[uId, d]", "[uId]").replace("[id, x]", "[id]");
+        for own in [Some(""), None] {
+            assert!(both(&same, &named, own).is_err());
+        }
+        let third = same.replace("u2", "u3").replace("\"a\"", "\"b\"");
+        let three = format!("{wide}\n  {third}");
+        both(&three, &named, None).unwrap();
         // A renamed one is added before the others.
         let f = named.replace("\"g\"", "\"f\"").replace("\"n\", ", "");
         assert!(both(wide, &named, Some(&f)).is_err());
