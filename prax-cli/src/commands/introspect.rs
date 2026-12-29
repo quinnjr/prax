@@ -2196,7 +2196,12 @@ pub mod mysql {
             let implicit_default = server.implicit_defaults
                 && !nullable
                 && default.as_deref().is_some_and(|d| {
-                    is_implicit_mysql_default(d, column_type.as_deref().unwrap_or_default(), &extra)
+                    is_implicit_mysql_default(
+                        d,
+                        column_type.as_deref().unwrap_or_default(),
+                        &extra,
+                        server.is_mariadb,
+                    )
                 });
             let column_options = mysql_column_options(
                 &extra,

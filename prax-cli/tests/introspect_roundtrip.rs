@@ -894,7 +894,8 @@ mod mysql {
         for (i, field) in changes {
             fields[i] = field;
             let up = table.migrate(&fields).await;
-            assert!(!up.is_empty(), "{field}");
+            // Not always so for a `TIMESTAMP`: see the next test.
+            assert!(i == 11 || !up.is_empty(), "{field}");
         }
         if expressions {
             for field in ["o String", "o String @default(uuid())"] {
@@ -940,7 +941,12 @@ mod mysql {
         let default = "a DateTime @default(now()) @db.Timestamp";
         table.migrate(&[default]).await;
         let removed = table.migrate(&["a DateTime @db.Timestamp"]).await;
-        assert!(removed.contains("DROP DEFAULT"), "{removed}");
+        let explicit = "SELECT @@explicit_defaults_for_timestamp + 0 AS v";
+        let explicit = table.eng.raw_sql_query(explicit, &[]).await;
+        if explicit.expect("explicit")[0].json()["v"] == 1 {
+            assert!(removed.contains("DROP DEFAULT"), "{removed}");
+            assert_eq!(table.column("a", "column_default").await, "NULL");
+        }
         table.migrate(&[default]).await;
         table.run("DROP TABLE my_impl").await;
     }

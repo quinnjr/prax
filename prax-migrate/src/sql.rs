@@ -3350,6 +3350,17 @@ impl MySqlGenerator {
             (Some(default), Some(old_type)) => {
                 !is_constant(default) || crate::column_types::mysql_default_is_expression(old_type)
             }
+            // MariaDB ignores `DROP DEFAULT` on a `CURRENT_TIMESTAMP`. A
+            // required `TIMESTAMP` defined without one may get it back, `ON UPDATE`
+            // and all (`explicit_defaults_for_timestamp`).
+            (None, Some(old_type)) => {
+                field
+                    .old_default
+                    .as_deref()
+                    .is_some_and(|d| !is_constant(d))
+                    && (field.old_nullable == Some(true)
+                        || !old_type.to_ascii_lowercase().starts_with("timestamp"))
+            }
             _ => false,
         };
 

@@ -1280,11 +1280,18 @@ pub fn mysql_ignores_index_order(version: &str) -> bool {
 /// gives a required column of `column_type` declared without one while
 /// `explicit_defaults_for_timestamp` is off: a table's first `TIMESTAMP`
 /// gets `CURRENT_TIMESTAMP`, `ON UPDATE` (in `extra`) too, and the others a
-/// zero time.
+/// zero time. MariaDB does not even drop a `CURRENT_TIMESTAMP` that was
+/// declared, so there every one is taken for its own.
 #[must_use]
-pub fn is_implicit_mysql_default(default: &str, column_type: &str, extra: &str) -> bool {
+pub fn is_implicit_mysql_default(
+    default: &str,
+    column_type: &str,
+    extra: &str,
+    is_mariadb: bool,
+) -> bool {
     column_type.to_lowercase().starts_with("timestamp")
-        && ((default == "CURRENT_TIMESTAMP" && extra.to_lowercase().contains("on update"))
+        && ((default == "CURRENT_TIMESTAMP"
+            && (is_mariadb || extra.to_lowercase().contains("on update")))
             || default.starts_with("'0000-00-00 00:00:00"))
 }
 
@@ -2538,11 +2545,17 @@ mod tests {
             ("'2020-01-01 00:00:00'", "timestamp", "", false),
         ] {
             assert_eq!(
-                is_implicit_mysql_default(default, column_type, extra),
+                is_implicit_mysql_default(default, column_type, extra, false),
                 implicit,
                 "{default} {column_type} {extra}"
             );
         }
+        assert!(is_implicit_mysql_default(
+            "CURRENT_TIMESTAMP",
+            "timestamp",
+            "",
+            true
+        ));
     }
 
     /// SQL Server puts parentheses around a default, two around a number.

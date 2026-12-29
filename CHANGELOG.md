@@ -132,6 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: on MariaDB 10.6, removing a `@default(now())` works: the server
+  ignores `DROP DEFAULT` for one, so the column is defined again without it.
 - **migrate/cli**: on MySQL 5.7 and MariaDB before 10.8, which take a `DESC`
   index column but index it ascending, such an index no longer differs from
   the schema on every diff.
