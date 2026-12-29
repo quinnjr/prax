@@ -350,10 +350,10 @@ impl NestedWriteBuilder {
     fn set_foreign_key<T: Model>(&self, value: WriteOp, next: usize) -> (String, Vec<FilterValue>) {
         let style = SetStyle {
             dialect: &crate::dialect::Postgres,
-            quoted: false,
+            quoted: true,
             row: None,
         };
-        let updates = [(quote_identifier(&self.foreign_key), value)];
+        let updates = [(self.foreign_key.clone(), value)];
         set_clause(&updates, T::CHANGE_COUNTERS, &style, next)
     }
 
@@ -1758,6 +1758,33 @@ mod tests {
         }
     }
 
+    /// The builder's statements move the counters of the related model.
+    #[test]
+    fn test_builder_counts_changes_of_the_foreign_key() {
+        struct Counted;
+        impl Model for Counted {
+            const MODEL_NAME: &'static str = "Post";
+            const TABLE_NAME: &'static str = "posts";
+            const PRIMARY_KEY: &'static [&'static str] = &["id"];
+            const COLUMNS: &'static [&'static str] = &["id", "userId", "movesMade"];
+            const CHANGE_COUNTERS: &'static [ChangeCounter] = &[ChangeCounter {
+                column: "movesMade",
+                watches: &["userId"],
+            }];
+        }
+        let builder =
+            NestedWriteBuilder::one_to_many("users", vec!["id".into()], "posts", "userId");
+        let filters = [Filter::Equals("id".into(), FilterValue::Int(10))];
+        let (sql, params) =
+            builder.build_connect_sql::<Counted>(&FilterValue::Int(1), &filters)[0].clone();
+        assert_eq!(
+            sql,
+            "UPDATE posts SET \"movesMade\" = CASE WHEN \"userId\" IS DISTINCT FROM $2 THEN \
+             \"movesMade\" + 1 ELSE \"movesMade\" END, \"userId\" = $3 WHERE \"id\" = $1"
+        );
+        assert_eq!(params, [10, 1, 1].map(FilterValue::Int));
+    }
+
     #[test]
     fn test_builder_one_to_many_connect() {
         let builder =
@@ -1772,7 +1799,7 @@ mod tests {
         let (sql, params) = &statements[0];
         // Filter binds first ($1); the parent id takes the slot right after
         // the filter's params ($2) — no collision, no unreferenced $1.
-        assert_eq!(sql, "UPDATE posts SET user_id = $2 WHERE \"id\" = $1");
+        assert_eq!(sql, "UPDATE posts SET \"user_id\" = $2 WHERE \"id\" = $1");
         assert_eq!(params.len(), 2);
         assert_eq!(params[0], FilterValue::Int(10));
         assert_eq!(params[1], FilterValue::Int(1));
@@ -1794,7 +1821,7 @@ mod tests {
         // right after the filter's params ($2).
         assert_eq!(
             sql,
-            "UPDATE posts SET user_id = NULL WHERE \"id\" = $1 AND user_id = $2"
+            "UPDATE posts SET \"user_id\" = NULL WHERE \"id\" = $1 AND user_id = $2"
         );
         assert_eq!(params.len(), 2);
         assert_eq!(params[0], FilterValue::Int(10));
