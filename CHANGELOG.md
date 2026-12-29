@@ -318,9 +318,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Where that cannot be done, as for a primary key that changes, the diff is an
   error that says which `@@index` to add first.
 - **migrate/cli**: on MySQL and MariaDB, a time default with a zone, such as
-  `@default("2020-01-01T10:00:00Z")`, is written in UTC without it; the server
-  refused it. A `TIMESTAMP` default is read in the time zone of the session
-  that runs the migration, so run it in UTC.
+  `@default("2020-01-01T10:00:00Z")` or, of a `Time`, `@default("10:00:00Z")`,
+  is written in UTC without it; the server refused it. A `TIMESTAMP` default
+  is read in the time zone of the session that runs the migration, so run it
+  in UTC.
 - **migrate/cli**: on MySQL and MariaDB, the default of a `BIT` column no
   longer repeats on every diff, and `db pull` writes `@default(true)` or
   `@default(false)` for a `BIT(1)`.

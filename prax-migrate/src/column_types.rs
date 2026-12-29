@@ -635,16 +635,24 @@ fn mysql_bit_literal(default: &str) -> Option<String> {
 
 /// `default`, a string literal of a time with a zone (`Z`, `+02:00`), as the
 /// same time in UTC without one, for a `DATETIME` or `TIMESTAMP` column, and
-/// as its date for a `DATE`: a zone is an error there, but for an offset
-/// since MySQL 8.0.19. `None` for any other default.
+/// as its date for a `DATE`, or its time of day for a `TIME`: a zone is an
+/// error there, but for an offset since MySQL 8.0.19. `None` for any other
+/// default.
 pub(crate) fn mysql_utc_literal(default: &str, sql_type: &str) -> Option<String> {
     let created = crate::sql::mysql_column_type(sql_type).to_ascii_lowercase();
     let is_date = created == "date";
-    if !is_date && !created.starts_with("datetime") && !created.starts_with("timestamp") {
+    let is_time = created == "time" || created.starts_with("time(");
+    if !is_date && !is_time && !created.starts_with("datetime") && !created.starts_with("timestamp")
+    {
         return None;
     }
     let text = default.strip_prefix('\'')?.strip_suffix('\'')?;
-    let (date, clock) = text.split_once([' ', 'T', 't'])?;
+    let (date, clock) = match text.split_once([' ', 'T', 't']) {
+        Some(parts) => parts,
+        // Of a time alone, the date it moves does not matter.
+        None if is_time => ("2000-01-01", text),
+        None => return None,
+    };
     let zone_at = clock.find(['Z', 'z', '+', '-'])?;
     let (clock, zone) = clock.split_at(zone_at);
     let number = |text: &str| -> Option<i64> {
@@ -705,6 +713,9 @@ pub(crate) fn mysql_utc_literal(default: &str, sql_type: &str) -> Option<String>
         return Some(format!("'{year:04}-{month:02}-{day:02}'"));
     }
     let time = time.rem_euclid(24 * 60);
+    if is_time {
+        return Some(format!("'{:02}:{:02}:{seconds}'", time / 60, time % 60));
+    }
     Some(format!(
         "'{year:04}-{month:02}-{day:02} {:02}:{:02}:{seconds}'",
         time / 60,
@@ -1270,6 +1281,19 @@ mod tests {
             assert_eq!(got.as_deref(), utc, "{default}");
         }
         assert_eq!(mysql_utc_literal("'2020-01-01T10:00:00Z'", "TEXT"), None);
+        for (default, utc) in [
+            ("'10:00:00Z'", Some("'10:00:00'")),
+            ("'01:30+02:00'", Some("'23:30:00'")),
+            ("'23:30:00.5-01:00'", Some("'00:30:00.5'")),
+            ("'2020-01-01T10:00:00Z'", Some("'10:00:00'")),
+            ("'10:00:00'", None),
+            ("'-10:00:00'", None),
+        ] {
+            for sql_type in ["TIME", "TIME(3)"] {
+                let got = mysql_utc_literal(default, sql_type);
+                assert_eq!(got.as_deref(), utc, "{default}");
+            }
+        }
         assert_eq!(
             mysql_utc_literal("'2020-01-01T01:00:00+02:00'", "DATE").as_deref(),
             Some("'2019-12-31'")

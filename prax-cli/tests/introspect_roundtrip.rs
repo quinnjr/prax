@@ -1793,6 +1793,46 @@ mod mysql {
         table.run("DROP TABLE my_zone").await;
     }
 
+    /// So is one of a `TIME` column, which has no date to move.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_default_time_of_day_with_a_zone_is_in_utc() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_zonet").await;
+        let mut wrong = Vec::new();
+        for (field, value) in [
+            ("a Time @default(\"10:00:00Z\")", "10:00:00"),
+            ("a Time @default(\"01:30:00+02:00\")", "23:30:00"),
+            ("a Time @default(\"23:30-01:00\")", "00:30:00"),
+            (
+                "a Time @default(\"10:00:00.25Z\") @db.Time(3)",
+                "10:00:00.250",
+            ),
+            ("a Time @default(\"10:00:00\")", "10:00:00"),
+        ] {
+            table.run("DROP TABLE IF EXISTS my_zonet").await;
+            let up = table.up(&[field]).await;
+            if let Err(e) = table
+                .eng
+                .raw_sql_execute(up.trim_end_matches(';'), &[])
+                .await
+            {
+                wrong.push(format!("{field}: {e}"));
+                continue;
+            }
+            let read = table.column("a", "column_default").await;
+            let again = table.up(&[field]).await;
+            if read.trim_matches('\'') != value || !again.is_empty() {
+                wrong.push(format!("{field}: {read} {again}"));
+            }
+        }
+        table.run("DROP TABLE IF EXISTS my_zonet").await;
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// The default of a `BIT` column is read as a boolean.
     #[tokio::test]
     #[ignore = "requires running MySQL via docker-compose"]
