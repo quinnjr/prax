@@ -1774,7 +1774,10 @@ fn generate_model_with(table: &TableInfo, db: &DatabaseSchema, extra_lines: &[St
 
     // Comment
     if let Some(ref comment) = table.comment {
-        output.push_str(&format!("/// {}\n", comment));
+        for line in comment.lines() {
+            output.push_str(format!("/// {line}").trim_end());
+            output.push('\n');
+        }
     }
 
     output.push_str(&format!("model {} {{\n", pascal_case(&table.name)));
@@ -2547,6 +2550,18 @@ mod tests {
             "{out}"
         );
         assert_eq!(out.matches("@@index([tenantId])").count(), 1, "{out}");
+    }
+
+    /// Each line of a table's comment is documentation, not schema text.
+    #[test]
+    fn a_comment_of_several_lines_is_documentation() {
+        let mut db = extras_fixture();
+        db.tables[0].comment = Some("one\ntwo }\r\n\nthree".into());
+        let out = generate_prax_schema(&db);
+        assert!(
+            out.contains("/// one\n/// two }\n///\n/// three\nmodel "),
+            "{out}"
+        );
     }
 
     #[test]

@@ -12726,6 +12726,123 @@ SELECT 1 // not a comment
         p.teardown().await;
     }
 
+    /// The comments on the project's tables and columns, as `table.column`.
+    async fn comments(p: &Project) -> std::collections::BTreeMap<String, String> {
+        let sql = "SELECT concat_ws('.', c.relname, a.attname), d.description \
+                   FROM pg_description d JOIN pg_class c ON c.oid = d.objoid \
+                   JOIN pg_namespace n ON n.oid = c.relnamespace \
+                   LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.objsubid \
+                   AND d.objsubid > 0 \
+                   WHERE d.classoid = 'pg_class'::regclass AND n.nspname = $1 \
+                   AND c.relkind = 'r'";
+        let rows = p.client().await.query(sql, &[&p.schema]).await.unwrap();
+        rows.iter().map(|r| (r.get(0), r.get(1))).collect()
+    }
+
+    /// `@comment` and `@@comment` are PostgreSQL's comments: set with the
+    /// table or column, changed, put back by a rollback, pulled, and left
+    /// alone when the schema does not have them.
+    #[tokio::test]
+    async fn comments_are_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |id: &str, name: &str, table: &str| {
+            format!(
+                "model User {{\n  id Int @id {id}\n  fullName String @map(\"full_name\") {name}\n  \
+                 {table}\n  @@map(\"users\")\n}}\n"
+            )
+        };
+        let nasty = "It's; -- \\\"quoted\\\" \\\\ $$x$$\n  second /* line";
+        let text = "It's; -- \"quoted\" \\ $$x$$\n  second /* line";
+        let first = schema(
+            "",
+            &format!("@comment(\"{nasty}\")"),
+            "@@comment(\"People\")",
+        );
+        dev(&p, &first);
+        dev_no_op(&p);
+        let map = |items: &[(&str, &str)]| {
+            let items = items.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            items.collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = map(&[("users", "People"), ("users.full_name", text)]);
+        assert_eq!(comments(&p).await, before);
+
+        // Changed, added, removed, and on a new column; then back.
+        let second = schema(
+            "@comment(\"Key\")",
+            "@comment(\"\")",
+            "age Int? @comment(\"Years\")\n  @@comment(\"Users\")",
+        );
+        dev(&p, &second);
+        dev_no_op(&p);
+        let after = map(&[
+            ("users", "Users"),
+            ("users.age", "Years"),
+            ("users.id", "Key"),
+        ]);
+        assert_eq!(comments(&p).await, after);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(comments(&p).await, before);
+        dev_no_op_after_rollback(&p, &first);
+
+        // Pulled with `--comments`.
+        let pulled = pull(&p);
+        assert!(!pulled.contains("comment("), "{pulled}");
+        let all = ["db", "pull", "--schema", &p.schema, "--comments", "--force"];
+        p.prax(&all).assert().success();
+        let pulled = fs::read_to_string(p.dir.path().join("prax/schema.prax")).unwrap();
+        assert!(
+            pulled.contains(&format!("@comment(\"{nasty}\")")),
+            "{pulled}"
+        );
+        assert!(pulled.contains("@@comment(\"People\")"), "{pulled}");
+        dev_no_op(&p);
+        p.prax(&["format"]).assert().success();
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        assert_eq!(comments(&fresh).await, before);
+        fresh.teardown().await;
+
+        // Not declared: kept, and said.
+        p.schema_file(&schema("", "", ""));
+        let output = p.prax(&["migrate", "diff"]).assert().success();
+        let output = output.get_output().clone();
+        let out = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(!out.contains("COMMENT ON"), "{out}");
+        assert!(out.contains("users, users.full_name"), "{out}");
+        assert_eq!(comments(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// A comment outlives a change of its column's type and the rebuild of a
+    /// generated one, and changes with it.
+    #[tokio::test]
+    async fn comments_stay_with_a_changed_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |kind: &str, by: &str, note: &str| {
+            format!(
+                "model T {{\n  id Int @id\n  n {kind} @comment(\"N\")\n  g BigInt \
+                 @generated(\"n * {by}\") @stored @comment(\"{note}\")\n}}\n"
+            )
+        };
+        dev(&p, &schema("Int", "2", "Twice"));
+        dev(&p, &schema("BigInt", "2", "Twice"));
+        let read = comments(&p).await;
+        assert_eq!((read["T.n"].as_str(), read["T.g"].as_str()), ("N", "Twice"));
+        dev(&p, &schema("BigInt", "3", "Thrice"));
+        dev_no_op(&p);
+        let read = comments(&p).await;
+        assert_eq!(
+            (read["T.n"].as_str(), read["T.g"].as_str()),
+            ("N", "Thrice")
+        );
+        p.teardown().await;
+    }
+
     /// A sequence a column's default uses is the column's when it is read as
     /// `@auto`, and else is not dropped while the default needs it.
     #[tokio::test]

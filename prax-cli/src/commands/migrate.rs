@@ -2849,6 +2849,9 @@ fn strip_destructive(
             held_columns.push((table_name.clone(), field.column_name.clone()));
             false
         });
+        alter
+            .comments
+            .retain(|c| c.column.as_ref().is_none_or(|c| !new_columns.contains(c)));
     }
     let held = |table: &str, columns: &[String]| {
         columns
@@ -4401,6 +4404,7 @@ mod tests {
                 add_checks: Vec::new(),
                 drop_checks: Vec::new(),
                 rename_checks: Vec::new(),
+                comments: Vec::new(),
             }],
             ..Default::default()
         };
@@ -4789,8 +4793,9 @@ mod tests {
              model Member {\n  id Int @id @auto\n  orgId Int\n  \
              org Org @relation(fields: [orgId], references: [id], map: \"m_org\")\n}\n",
         );
-        let target =
-            parse("model Org {\n  id Int @unique @auto\n  uid String @id @default(uuid())\n}\n");
+        let target = parse(
+            "model Org {\n  id Int @unique @auto\n  uid String @id @default(uuid()) @comment(\"Key\")\n}\n",
+        );
         let mut diff: SchemaDiff = SchemaDiffer::new(target)
             .with_source(source.clone())
             .diff()
@@ -4828,6 +4833,10 @@ mod tests {
         // The new key's column is held back with it: no half-applied key.
         assert!(
             org(&diff).is_none_or(|a| a.add_fields.is_empty()),
+            "{diff:#?}"
+        );
+        assert!(
+            org(&diff).is_none_or(|a| a.comments.is_empty()),
             "{diff:#?}"
         );
         assert!(
@@ -4873,6 +4882,7 @@ mod tests {
                 add_checks: Vec::new(),
                 drop_checks: Vec::new(),
                 rename_checks: Vec::new(),
+                comments: Vec::new(),
             }],
             procedures: Some(ProcedureDiff {
                 drop: vec!["p".into()],

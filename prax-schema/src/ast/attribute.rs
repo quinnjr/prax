@@ -362,6 +362,7 @@ impl Attribute {
                 | "generated"
                 | "stored"
                 | "virtual"
+                | "comment"
                 | "count"
                 | "sum"
                 | "avg"
@@ -374,7 +375,7 @@ impl Attribute {
     pub fn is_model_attribute(&self) -> bool {
         matches!(
             self.name(),
-            "map" | "index" | "unique" | "id" | "search" | "sql" | "check"
+            "map" | "index" | "unique" | "id" | "search" | "sql" | "check" | "comment"
         )
     }
 }

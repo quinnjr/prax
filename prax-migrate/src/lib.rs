@@ -156,6 +156,7 @@ pub mod bootstrap;
 pub mod canonical;
 pub mod checks;
 mod column_types;
+pub mod comments;
 pub mod cql;
 pub mod dialect;
 pub mod diff;

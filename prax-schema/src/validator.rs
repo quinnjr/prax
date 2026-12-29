@@ -315,6 +315,17 @@ impl Validator {
         schema: &Schema,
     ) {
         match attr.name() {
+            "comment" => {
+                let problem = if field.field_type.is_relation() {
+                    Some("@comment is of a column, and a relation has none".to_string())
+                } else {
+                    comment_problem("@", attr, &field.attributes)
+                };
+                if let Some(problem) = problem {
+                    let error = SchemaError::invalid_field(model_name, field.name(), problem);
+                    self.errors.push(error);
+                }
+            }
             "id" => {
                 // @id should be on a scalar or composite type, not a relation
                 if field.field_type.is_relation() {
@@ -552,6 +563,12 @@ impl Validator {
     fn validate_model_attribute(&mut self, attr: &Attribute, model: &Model, schema: &Schema) {
         match attr.name() {
             "check" => self.validate_check(attr, model, schema),
+            "comment" => {
+                if let Some(problem) = comment_problem("@@", attr, &model.attributes) {
+                    let error = SchemaError::invalid_model(model.name(), problem);
+                    self.errors.push(error);
+                }
+            }
             "index" | "unique" => {
                 self.validate_index_condition(attr, model.name(), &model.fields, schema);
                 self.validate_index_columns(attr, model.name(), &model.fields, schema);
@@ -1363,9 +1380,51 @@ pub fn validate_schema(input: &str) -> SchemaResult<Schema> {
     validator.validate(schema)
 }
 
+/// What is wrong with comment `attr`, one of `attributes`: it is one text,
+/// given once.
+fn comment_problem(at: &str, attr: &Attribute, attributes: &[Attribute]) -> Option<String> {
+    let one_text = matches!(
+        attr.args.as_slice(),
+        [arg] if arg.name.is_none() && matches!(arg.value, AttributeValue::String(_))
+    );
+    if !one_text {
+        return Some(format!("{at}comment takes one text: {at}comment(\"...\")"));
+    }
+    let first = attributes.iter().find(|a| a.is("comment"));
+    first
+        .filter(|first| first.span != attr.span)
+        .map(|_| format!("{at}comment is given twice"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A comment is one text, on a table or a column, given once.
+    #[test]
+    fn a_comment_is_one_text() {
+        let check = |field: &str, relation: &str, model: &str| {
+            validate_schema(&format!(
+                "model A {{\n  id Int @id {field}\n  bs B[] {relation}\n  {model}\n}}\n\
+                 model B {{\n  id Int @id\n  aId Int\n  a A @relation(fields: [aId], \
+                 references: [id])\n}}\n"
+            ))
+        };
+        assert!(check("@comment(\"x\")", "", "@@comment(\"\")").is_ok());
+        for (field, relation, model) in [
+            ("@comment", "", ""),
+            ("@comment(1)", "", ""),
+            ("@comment(\"a\", \"b\")", "", ""),
+            ("@comment(\"a\") @comment(\"b\")", "", ""),
+            ("", "@comment(\"a\")", ""),
+            ("", "", "@@comment"),
+            ("", "", "@@comment(text: \"a\")"),
+            ("", "", "@@comment(\"a\")\n  @@comment(\"b\")"),
+        ] {
+            let error = check(field, relation, model).expect_err(&format!("{field}{model}"));
+            assert!(format!("{error:?}").contains("comment"), "{error:?}");
+        }
+    }
 
     /// A view's SQL that is a statement creates that view, and nothing else.
     #[test]

@@ -28,9 +28,13 @@ struct DownPlan {
 }
 
 impl DownPlan {
-    /// Record the inverse of the `up` statement just emitted.
+    /// Record the inverse of the `up` statement just emitted: an empty one
+    /// when undoing the others is enough.
     fn undo(&mut self, inverse: impl Into<String>) {
-        self.inverses.push(inverse.into());
+        let inverse = inverse.into();
+        if !inverse.is_empty() {
+            self.inverses.push(inverse);
+        }
     }
 
     /// Record an `up` statement that has no safe inverse.
@@ -1421,6 +1425,15 @@ impl PostgresSqlGenerator {
         for model in &created {
             steps.extend(self.add_foreign_key_steps(&model.table_name, &model.foreign_keys));
         }
+        // Comments, once every table and column is as it will be.
+        let of_created = created.iter().map(|m| (&m.table_name, &m.comments));
+        let of_altered = diff
+            .alter_models
+            .iter()
+            .map(|m| (&m.table_name, &m.comments));
+        for (table, comments) in of_created.chain(of_altered) {
+            steps.extend(comments.iter().map(|c| self.comment_step(table, c)));
+        }
         for step in steps {
             down.record(&step);
             up.push(step.up);
@@ -2088,6 +2101,27 @@ END
             sql.push_str(&statement);
         }
         sql
+    }
+
+    /// Set, change or remove a comment. One on something this migration makes
+    /// goes with it.
+    fn comment_step(&self, table: &str, comment: &crate::comments::CommentDiff) -> Paired {
+        let on = match &comment.column {
+            Some(column) => format!("COLUMN {}.{}", quoted(table), quoted(column)),
+            None => format!("TABLE {}", quoted(table)),
+        };
+        let set = |text: &Option<String>| {
+            let text = text.as_ref().map_or("NULL".to_string(), |text| {
+                format!("'{}'", text.replace('\'', "''"))
+            });
+            format!("COMMENT ON {on} IS {text};")
+        };
+        let undo = if comment.with_column {
+            String::new()
+        } else {
+            set(&comment.old)
+        };
+        Paired::reversible(set(&comment.new), undo)
     }
 
     /// `CONSTRAINT "name" CHECK (condition)`.
@@ -5662,6 +5696,7 @@ mod tests {
                 add_checks: Vec::new(),
                 drop_checks: Vec::new(),
                 rename_checks: Vec::new(),
+                comments: Vec::new(),
             });
             diff.timescale.changes.push(TimescaleChange::ungated(
                 TimescaleChangeKind::ReplaceRetentionPolicy {
@@ -5908,6 +5943,7 @@ mod tests {
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let sql = generator.create_table(&model);
@@ -6019,6 +6055,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let stmts = generator.alter_table(&alter);
@@ -6143,6 +6180,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
         let sql = PostgresSqlGenerator.generate(&diff);
         assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
@@ -6577,6 +6615,7 @@ mod tests {
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            comments: Vec::new(),
         };
         assert_eq!(
             g.create_table(&model),
@@ -6804,6 +6843,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
         let sql = g.generate(&diff);
         assert_eq!(
@@ -6865,6 +6905,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
         let sql = PostgresSqlGenerator.generate(&diff);
         assert!(sql.down.ends_with(create), "{}", sql.down);
@@ -7137,6 +7178,7 @@ mod tests {
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let sql = generator.create_table(&model);
@@ -7318,6 +7360,7 @@ mod tests {
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let sql = generator.create_table(&model);
@@ -7362,6 +7405,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -7418,6 +7462,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -7466,6 +7511,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -7501,6 +7547,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -7595,6 +7642,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -7664,6 +7712,7 @@ mod tests {
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = SqliteGenerator.generate(&diff);
@@ -7756,6 +7805,7 @@ mod tests {
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = SqliteGenerator.generate(&diff);
@@ -7806,6 +7856,7 @@ mod tests {
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = SqliteGenerator.generate(&diff);
@@ -7909,6 +7960,7 @@ mod tests {
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let sql = generator.create_table(&model);
@@ -8068,6 +8120,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -8124,6 +8177,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -8173,6 +8227,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -8946,6 +9001,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let up = generator.generate(&diff).up;
@@ -9014,6 +9070,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -9070,6 +9127,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -9119,6 +9177,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -9175,6 +9234,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -9231,6 +9291,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -9280,6 +9341,7 @@ mod tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -9343,6 +9405,7 @@ mod tests {
                 })
                 .collect(),
             checks: Vec::new(),
+            comments: Vec::new(),
         }
     }
 
@@ -9874,6 +9937,7 @@ mod duckdb_tests {
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let sql = generator.create_table(&model);
@@ -9922,6 +9986,7 @@ mod duckdb_tests {
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let sql = generator.create_table(&model);
@@ -9976,6 +10041,7 @@ mod duckdb_tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let statements = generator.alter_table(&alter);
@@ -10007,6 +10073,7 @@ mod duckdb_tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let migration = generator.generate(&diff);
@@ -10049,6 +10116,7 @@ mod duckdb_tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let migration = generator.generate(&diff);
@@ -10186,6 +10254,7 @@ mod duckdb_tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let migration = generator.generate(&diff);
@@ -10231,6 +10300,7 @@ mod duckdb_tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let stmts = generator.alter_table(&alter);
@@ -10475,6 +10545,7 @@ mod down_inverse_tests {
             add_checks: Vec::new(),
             drop_checks: Vec::new(),
             rename_checks: Vec::new(),
+            comments: Vec::new(),
         }
     }
 
@@ -10492,6 +10563,7 @@ mod down_inverse_tests {
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            comments: Vec::new(),
         }
     }
 

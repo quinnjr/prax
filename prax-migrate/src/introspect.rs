@@ -618,6 +618,18 @@ impl SchemaBuilder {
 
     /// Build a model from table info. Each index a schema cannot declare
     /// adds its warning to `unmanaged`, keyed by (table, index).
+    /// The `comment` attribute for `text`, on PostgreSQL.
+    fn comment(&self, text: Option<&str>) -> Option<Attribute> {
+        let text = text.filter(|t| self.postgres_native_types && !t.is_empty())?;
+        let span = Span::new(0, 0);
+        let text = AttributeArg::positional(AttributeValue::String(text.to_string()), span);
+        Some(Attribute::new(
+            Ident::new("comment", span),
+            vec![text],
+            span,
+        ))
+    }
+
     fn build_model(
         &self,
         table: &TableInfo,
@@ -648,6 +660,9 @@ impl SchemaBuilder {
             )],
             span,
         ));
+        model
+            .attributes
+            .extend(self.comment(table.comment.as_deref()));
 
         // Get columns for this table
         let columns = self.columns.get(&table.name).cloned().unwrap_or_default();
@@ -1169,6 +1184,8 @@ impl SchemaBuilder {
                 span,
             ));
         }
+
+        attributes.extend(self.comment(column.comment.as_deref()));
 
         Ok(Field::new(name, field_type, modifier, attributes, span))
     }

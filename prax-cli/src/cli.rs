@@ -431,7 +431,8 @@ pub struct DbPullArgs {
     #[arg(long, default_value = "100")]
     pub sample_size: usize,
 
-    /// Include column comments in schema
+    /// Include the comments of tables and columns (on PostgreSQL as
+    /// `@@comment` and `@comment`)
     #[arg(long)]
     pub comments: bool,
 }

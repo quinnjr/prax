@@ -478,6 +478,13 @@ model SearchDocument {
 }`;
 
 // TimescaleDB
+const commentExample = `model OauthState {
+    id       String @id @default(uuid())
+    verifier String @comment("Single-use PKCE verifier. Empty for legacy rows.")
+
+    @@comment("Pending sign-ins. Stores hashes only.")
+}`;
+
 const generatedExample = `model Page {
     id      Int     @id @auto
     title   String
@@ -1503,6 +1510,22 @@ const vectorOpsTable = [
           <li>A changed expression drops the column and adds it again, with its indexes, CHECK constraints and the views that read it. The table is rewritten, and locked meanwhile.</li>
           <li>Without <code>@generated</code>, the column keeps its values and becomes an ordinary one. This has no rollback.</li>
           <li>With <code>@generated</code> added to an ordinary column, its values are lost, so it needs <code>--allow-destructive</code>.</li>
+        </ul>
+      </section>
+
+      <section id="comments">
+        <h2 class="text-2xl font-semibold mb-4">Database Comments</h2>
+        <p class="text-muted mb-4">
+          <code>@comment("...")</code> on a field and <code>@@comment("...")</code> on a model are
+          the comments PostgreSQL keeps on a column and a table (<code>COMMENT ON</code>).
+          Documentation written with <code>///</code> stays in the schema and the generated client.
+        </p>
+        <CodeBlock code={commentExample} lang="prax" filename="schema.prax" />
+        <ul class="list-disc pl-6 text-muted space-y-2 my-4">
+          <li>A changed text changes the comment in place, and an empty one, <code>@comment("")</code>, removes it.</li>
+          <li>A comment the schema does not declare is left as it is, with a warning.</li>
+          <li><code>prax db pull --comments</code> writes the database's comments.</li>
+          <li>On other databases <code>@comment</code> is an error.</li>
         </ul>
       </section>
 

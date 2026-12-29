@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **schema/migrate/cli**: `@comment("...")` and `@@comment("...")` are the
+  comments of a column and a table on PostgreSQL. Migrations set, change and
+  (with an empty text) remove them; one the schema does not declare is left,
+  with a warning. `prax db pull --comments` writes them. New:
+  `prax_migrate::comments::CommentDiff` and the public field `comments` of
+  `ModelDiff` and `ModelAlterDiff`.
 - **migrate/query**: `prax_migrate::record_server_version` and the new public
   fields `DatabaseSchema::server_version` and
   `SchemaDiff::explicit_timestamps`.
@@ -217,6 +223,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **query/cli**: `prax db pull --comments` writes each line of a table's
+  comment as documentation. A comment of several lines made a schema that
+  does not parse.
 - **schema**: the `@@sql` of a view can be its whole `CREATE VIEW name AS`
   statement. It was written after another one, which no database takes. One
   that says more, or creates another view, is an error.

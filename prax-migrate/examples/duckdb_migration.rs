@@ -87,6 +87,7 @@ fn example_basic_table(generator: &DuckDbSqlGenerator) {
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
         checks: Vec::new(),
+        comments: Vec::new(),
     });
 
     diff.create_indexes.push(
@@ -161,6 +162,7 @@ fn example_analytical_types(generator: &DuckDbSqlGenerator) {
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
         checks: Vec::new(),
+        comments: Vec::new(),
     });
 
     let migration = generator.generate(&diff);
@@ -254,6 +256,7 @@ fn example_enums_and_views(generator: &DuckDbSqlGenerator) {
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
         checks: Vec::new(),
+        comments: Vec::new(),
     });
 
     // Regular (non-materialized) view
@@ -345,6 +348,7 @@ fn example_warnings(generator: &DuckDbSqlGenerator) {
         add_checks: Vec::new(),
         drop_checks: Vec::new(),
         rename_checks: Vec::new(),
+        comments: Vec::new(),
     });
 
     let migration = generator.generate(&diff);

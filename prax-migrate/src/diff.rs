@@ -406,6 +406,8 @@ pub struct ModelDiff {
     pub foreign_keys: Vec<ForeignKeyDiff>,
     /// CHECK constraints (`@@check`).
     pub checks: Vec<CheckDiff>,
+    /// The comments on the table and its columns.
+    pub comments: Vec<crate::comments::CommentDiff>,
 }
 
 /// Diff for altering a model.
@@ -467,6 +469,8 @@ pub struct ModelAlterDiff {
     /// CHECK constraints the schema names differently, with the same
     /// condition.
     pub rename_checks: Vec<CheckRename>,
+    /// The comments that change, on the table and its columns.
+    pub comments: Vec<crate::comments::CommentDiff>,
 }
 
 /// A generated column dropped and added again, with what is dropped with it
@@ -571,6 +575,7 @@ impl ModelAlterDiff {
             && self.add_checks.is_empty()
             && self.drop_checks.is_empty()
             && self.rename_checks.is_empty()
+            && self.comments.is_empty()
     }
 }
 
@@ -3449,6 +3454,9 @@ impl SchemaDiffer {
                         model.name()
                     )));
                 }
+                if backend != SqlBackend::Postgres {
+                    problems.extend(crate::comments::unsupported(model, backend));
+                }
                 if backend == SqlBackend::MySql {
                     problems.extend(mysql_text_key_problems(model, target)?);
                 }
@@ -3495,7 +3503,11 @@ impl SchemaDiffer {
         // out in the same order every run.
         let mut sorted_targets: Vec<(&&str, &&Model)> = target_models.iter().collect();
         sorted_targets.sort_by_key(|(name, _)| **name);
+        let mut undeclared = Vec::new();
         for (name, target_model) in sorted_targets {
+            if let Some(source_model) = source_models.get(name) {
+                undeclared.extend(crate::comments::undeclared(source_model, target_model));
+            }
             if let Some(source_model) = source_models.get(name)
                 && let Some(alter) = diff_models(
                     source_model,
@@ -3509,6 +3521,13 @@ impl SchemaDiffer {
             {
                 result.alter_models.push(alter);
             }
+        }
+        if !undeclared.is_empty() {
+            result.warnings.push(format!(
+                "the database has comments the schema does not declare, which are left as they \
+                 are: {}. `prax db pull --comments` writes them; `@comment(\"\")` removes one",
+                undeclared.join(", ")
+            ));
         }
 
         // A primary key that changes (not only its name) cannot be dropped
@@ -4103,6 +4122,7 @@ fn model_to_diff(model: &Model, schema: &Schema, rules: NameRules) -> MigrateRes
         unique_constraints,
         foreign_keys,
         checks: declared_checks(model, schema, &Unread::default())?.checks,
+        comments: crate::comments::of_new_table(model),
     })
 }
 
@@ -6528,12 +6548,15 @@ fn diff_models(
             .collect();
     }
 
+    let comments = crate::comments::changes(source, target);
+
     if add_fields.is_empty()
         && recreate_fields.is_empty()
         && drop_expressions.is_empty()
         && add_checks.is_empty()
         && drop_checks.is_empty()
         && rename_checks.is_empty()
+        && comments.is_empty()
         && drop_fields.is_empty()
         && alter_fields.is_empty()
         && add_indexes.is_empty()
@@ -6568,6 +6591,7 @@ fn diff_models(
             add_checks,
             drop_checks,
             rename_checks,
+            comments,
         }))
     }
 }
@@ -7980,6 +8004,7 @@ mod tests {
                 add_checks: Vec::new(),
                 drop_checks: Vec::new(),
                 rename_checks: Vec::new(),
+                comments: Vec::new(),
             }
         }
 
@@ -8748,6 +8773,7 @@ mod tests {
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
             checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let summary = diff.summary();
@@ -8909,6 +8935,7 @@ mod tests {
                 })
                 .collect(),
             checks: Vec::new(),
+            comments: Vec::new(),
         }
     }
 
