@@ -186,17 +186,15 @@ let user = client
     .user()
     .update()
     .where(user::id::equals(1))
-    .data(data! { role: Role::ADMIN })
+    .set("role", Role::ADMIN.to_filter_value()) // prax_query::filter::ToFilterValue
     .exec()
     .await?;
 
 // Create with enum default
 let user = client
     .user()
-    .create(data! {
-        email: "user@example.com",
-        // role defaults to USER
-    })
+    .create()
+    .set("email", "user@example.com") // role defaults to USER
     .exec()
     .await?;`;
 

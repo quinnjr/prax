@@ -290,23 +290,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = PraxClient::new().await?;
 
     // Create admin user
-    client.user().create(
-        data! {
-            email: "admin@example.com",
-            name: "Administrator",
-            role: Role::Admin
-        }
-    ).exec().await?;
+    client
+        .user()
+        .create()
+        .set("email", "admin@example.com")
+        .set("name", "Administrator")
+        .set("role", Role::Admin.to_filter_value()) // prax_query::filter::ToFilterValue
+        .exec()
+        .await?;
 
     // Create sample data
     for i in 1..=10 {
-        client.post().create(
-            data! {
-                title: format!("Sample Post {}", i),
-                content: "Lorem ipsum...",
-                published: true
-            }
-        ).exec().await?;
+        client
+            .post()
+            .create()
+            .set("title", format!("Sample Post {}", i))
+            .set("content", "Lorem ipsum...")
+            .set("published", true)
+            .exec()
+            .await?;
     }
 
     println!("✓ Database seeded successfully");

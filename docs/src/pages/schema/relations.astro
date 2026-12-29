@@ -282,60 +282,50 @@ let authors = client
     .exec()
     .await?;`;
 
-const nestedWrites = `use prax_query::data;
-
-// Create with nested relation
+const nestedWrites = `// Create a user and their posts in one transaction: the foreign key of
+// each post is filled in
 let user = client
     .user()
-    .create(data! {
-        email: "alice@example.com",
-        name: "Alice",
-        // Create related profile
-        profile: {
-            create: {
-                bio: "Software engineer",
-                avatar: "https://example.com/alice.jpg"
-            }
-        },
-        // Create multiple posts
-        posts: {
-            create: [
-                { title: "Hello World", content: "My first post" },
-                { title: "Second Post", published: true }
-            ]
-        }
-    })
+    .create()
+    .set("email", "alice@example.com")
+    .set("name", "Alice")
+    .with(user::posts::create(vec![
+        vec![
+            ("title".to_string(), "Hello World".into()),
+            ("content".to_string(), "My first post".into()),
+        ],
+        vec![
+            ("title".to_string(), "Second Post".into()),
+            ("published".to_string(), true.into()),
+        ],
+    ]))
     .exec()
     .await?;
 
 // Connect from the side without the foreign key...
 client
     .user()
-    .update(data! {
-        where: { id: 1 },
-        data: { posts: { connect: [{ id: 7 }] } }
-    })
+    .update()
+    .where(user::id::equals(1))
+    .with(user::posts::connect(7))
     .exec()
     .await?;
 
-// ...and from the side with it
+// ...and from the side with it, by setting it
 let post = client
     .post()
-    .create(data! {
-        title: "New Post",
-        // Post has the foreign key: set it
-        authorId: 1
-    })
+    .create()
+    .set("title", "New Post")
+    .set("author_id", 1)
     .exec()
     .await?;
 
 // Many-to-many links are rows of the join model: tag the post...
 client
     .post_tag()
-    .create(data! {
-        postId: post.id,
-        tagId: 1
-    })
+    .create()
+    .set("post_id", post.id)
+    .set("tag_id", 1)
     .exec()
     .await?;
 

@@ -98,7 +98,7 @@ let err = QueryError::not_found("User")
     .with_suggestion("Check the email address is correct")
     .with_code_suggestion(
         "Register the user first",
-        "client.user().create(data! { email, password }).exec().await"
+        "client.user().create().set(\\"email\\", email).exec().await"
     )
     .with_help("Users must be registered before they can log in");
 

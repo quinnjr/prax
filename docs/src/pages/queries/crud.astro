@@ -242,20 +242,17 @@ let user = client
       <section id="update">
         <h2 class="text-2xl font-semibold mb-4">Update</h2>
         <p class="text-muted mb-4">
-          Update records with field operations like increment, decrement, and more.
+          Update records with field operations like increment, decrement, and more. <code>WriteOp</code> is in <code>prax_query::inputs</code>.
         </p>
         <CodeBlock code={updateCode} lang="rust" filename="Update Records" />
 
         <div class="mt-4 p-4 bg-blue-900/30 border border-blue-700 rounded-lg">
           <h4 class="font-semibold text-blue-400 mb-2">💡 Available Operations</h4>
           <ul class="text-sm text-muted space-y-1">
-            <li>• <code class="text-primary-400">increment!(n)</code> - Add to numeric field</li>
-            <li>• <code class="text-primary-400">decrement!(n)</code> - Subtract from numeric field</li>
-            <li>• <code class="text-primary-400">.multiply("field", n)</code> - Multiply numeric field</li>
-            <li>• <code class="text-primary-400">.divide("field", n)</code> - Divide numeric field</li>
-            <li>• <code class="text-primary-400">.push("field", val)</code> - Append to array</li>
-            <li>• <code class="text-primary-400">.set_null("field")</code> - Set to NULL</li>
-            <li>• <code class="text-primary-400">.unset("field")</code> - Remove field</li>
+            <li>• <code class="text-primary-400">.set("field", value)</code> - Set a value</li>
+            <li>• <code class="text-primary-400">.increment("field", n)</code> - Add a whole number</li>
+            <li>• <code class="text-primary-400">.set_op("field", WriteOp::Decrement(n.into()))</code> - Subtract; <code>Increment</code>, <code>Multiply</code> and <code>Divide</code> work alike</li>
+            <li>• <code class="text-primary-400">.set_op("field", WriteOp::Unset)</code> - Set to NULL</li>
           </ul>
         </div>
       </section>
