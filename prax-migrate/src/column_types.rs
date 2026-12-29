@@ -1376,10 +1376,13 @@ mod tests {
                 "ALTER TABLE `T` DROP INDEX `x`, DROP INDEX `f`, ADD INDEX `f` (`u_id`);",
             ),
             // The foreign key goes: its index does with it, unless declared.
+            // Then it is made one the server does not drop later.
             (
                 "@@index([uId], map: \"f\")".to_string(),
-                "ALTER TABLE `T` DROP FOREIGN KEY `f`;",
-                "ALTER TABLE `T` ADD CONSTRAINT `f` FOREIGN KEY (`u_id`) REFERENCES `U` (`id`);",
+                "ALTER TABLE `T` DROP FOREIGN KEY `f`;\n\n\
+                 ALTER TABLE `T` DROP INDEX `f`, ADD INDEX `f` (`u_id`);",
+                "ALTER TABLE `T` DROP INDEX `f`, ADD INDEX `f` (`u_id`);\n\n\
+                 ALTER TABLE `T` ADD CONSTRAINT `f` FOREIGN KEY (`u_id`) REFERENCES `U` (`id`);",
             ),
             (
                 String::new(),
@@ -1402,6 +1405,148 @@ mod tests {
         let of = |rest: &str| format!("{f}\n  {rest}");
         let error = up(&of("@@index([d], map: \"f\")")).unwrap_err();
         assert!(error.contains("Add `@@index([uId])`"), "{error}");
+    }
+
+    /// Nor can the index the server makes for a new one have the name of
+    /// another, of a new table neither.
+    #[test]
+    fn the_index_of_a_new_foreign_key_needs_its_name() {
+        let taken = |rest: &str| format!("{}\n  {rest}", relation("g"));
+        let clash = taken("@@index([d], map: \"g\")");
+        for source in [relation("f"), String::new()] {
+            let error = foreign_key_migration(source.contains("\"f\""), &source, &clash);
+            let error = error.unwrap_err();
+            assert!(error.contains("Add `@@index([uId])`"), "{error}");
+        }
+        for rest in [
+            "@@index([d], map: \"g\")\n  @@index([uId, e], map: \"x\")",
+            "@@index([uId, d], map: \"g\")",
+        ] {
+            foreign_key_migration(false, "", &taken(rest)).unwrap();
+        }
+        let create = |rest: &str| {
+            let mut source = prax_schema::parse_schema("model U {\n  id Int @id\n}\n").unwrap();
+            record_server_version(&mut source, "8.4.3");
+            let text = format!(
+                "model U {{\n  id Int @id\n  t T[]\n}}\nmodel T {{\n  id Int @id\n  uId Int\n  \
+                 d Int\n  {rest}\n}}\n"
+            );
+            SchemaDiffer::new(prax_schema::parse_schema(&text).unwrap())
+                .with_backend(SqlBackend::MySql)
+                .with_source(source)
+                .diff()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        let error = create(&clash).unwrap_err();
+        assert!(error.contains("Add `@@index([uId])`"), "{error}");
+        create(&relation("g")).unwrap();
+        create(&taken("@@index([uId], map: \"g\")")).unwrap();
+    }
+
+    /// Another foreign key, or the primary key, takes over from the server's
+    /// own index: what the schema has is made again, before.
+    #[test]
+    fn a_new_key_takes_over() {
+        let f = relation("f");
+        let own = "@@index([uId], map: \"f\")";
+        let again = "DROP INDEX `f`, ADD INDEX `f` (`u_id`)";
+        let up = |target: &str| foreign_key_migration(true, &f, target).unwrap().up;
+        let renamed = up(&format!("{}\n  {own}", relation("g")));
+        assert!(
+            renamed.contains(&format!("ALTER TABLE `T` {again};")),
+            "{renamed}"
+        );
+        // Statements for each primary key of `T` after the old one is gone.
+        let key = |own: &str| {
+            let parse = |id: &str, rest: &str| {
+                let text = format!(
+                    "model U {{\n  id Int @id\n  t T[]\n}}\nmodel T {{\n  id Int\n  \
+                     uId Int @map(\"u_id\")\n  d Int\n  {f}\n  {rest}\n  @@id([{id}])\n}}\n"
+                );
+                prax_schema::parse_schema(&text).unwrap()
+            };
+            let mut source = parse("id", "");
+            record_foreign_key_index(&mut source, "T", "f");
+            record_server_version(&mut source, "8.4.3");
+            let diff = SchemaDiffer::new(parse("uId, d", own))
+                .with_backend(SqlBackend::MySql)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            let sql = crate::MySqlGenerator.generate(&diff);
+            (sql.up, sql.down)
+        };
+        let expected = |up: &str, down: &str| {
+            (
+                format!("ALTER TABLE `T` DROP PRIMARY KEY;\n\nALTER TABLE `T` {up};"),
+                format!("ALTER TABLE `T` {down};\n\nALTER TABLE `T` ADD PRIMARY KEY (`id`);"),
+            )
+        };
+        assert_all_eq(vec![
+            (
+                "left out".into(),
+                key(""),
+                expected(
+                    "DROP INDEX `f`, ADD PRIMARY KEY (`u_id`, `d`)",
+                    "DROP PRIMARY KEY, ADD INDEX `f` (`u_id`)",
+                ),
+            ),
+            (
+                "declared".into(),
+                key(own),
+                expected(
+                    "DROP INDEX `f`, ADD PRIMARY KEY (`u_id`, `d`), ADD INDEX `f` (`u_id`)",
+                    "DROP INDEX `f`, DROP PRIMARY KEY, ADD INDEX `f` (`u_id`)",
+                ),
+            ),
+        ]);
+    }
+
+    /// Full-text indexes whose names others take go first, and the down adds
+    /// each back in a statement of its own.
+    #[test]
+    fn full_text_indexes_give_up_their_names() {
+        let text = |name: &str, column: &str| {
+            format!("@@index([{column}], map: \"{name}\", type: FullText)\n  ")
+        };
+        let plain = |name: &str, column: &str| format!("@@index([{column}], map: \"{name}\")\n  ");
+        let columns = "s String @db.VarChar(9)\n  z String @db.VarChar(9)\n  ";
+        let mut cases = Vec::new();
+        for (source, target, up, down) in [
+            (
+                text("a", "s") + &text("c", "z"),
+                plain("a", "s") + &plain("c", "z"),
+                "ALTER TABLE `T` DROP INDEX `a`, DROP INDEX `c`, ADD INDEX `a` (`s`), \
+                 ADD INDEX `c` (`z`);",
+                "ALTER TABLE `T` DROP INDEX `a`, DROP INDEX `c`, ADD FULLTEXT INDEX `a` (`s`);\n\n\
+                 CREATE FULLTEXT INDEX `c` ON `T`(`z`);",
+            ),
+            (
+                text("a", "s"),
+                text("z1", "s") + &plain("a", "d"),
+                "ALTER TABLE `T` DROP INDEX `a`, ADD INDEX `a` (`d`);\n\n\
+                 CREATE FULLTEXT INDEX `z1` ON `T`(`s`);",
+                "DROP INDEX `z1` ON `T`;\n\n\
+                 ALTER TABLE `T` DROP INDEX `a`, ADD FULLTEXT INDEX `a` (`s`);",
+            ),
+            // One nobody wants the name of is replaced in one statement.
+            (
+                text("a", "s"),
+                text("z1", "s"),
+                "ALTER TABLE `T` DROP INDEX `a`, ADD FULLTEXT INDEX `z1` (`s`);",
+                "ALTER TABLE `T` DROP INDEX `z1`, ADD FULLTEXT INDEX `a` (`s`);",
+            ),
+        ] {
+            let of = |rest: &str| format!("{columns}{rest}");
+            let sql = foreign_key_migration(false, &of(&source), &of(&target)).unwrap();
+            cases.push((
+                format!("{source}{target}"),
+                (sql.up, sql.down),
+                (up.to_string(), down.to_string()),
+            ));
+        }
+        assert_all_eq(cases);
     }
 
     /// Renamed, the foreign key gets another index from the server.
