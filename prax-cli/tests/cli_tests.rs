@@ -12087,6 +12087,138 @@ view Found {
         p.teardown().await;
     }
 
+    /// `prax format` keeps each comment with what it is about.
+    #[test]
+    fn format_keeps_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema.prax");
+        let text = r#"// The whole file.
+
+datasource db { // which one
+  // from the environment
+  provider = "postgresql" // always
+  url = env("DATABASE_URL")
+}
+
+/// A user.
+/// Of the app.
+model User {
+  // first
+  /// Its id.
+  id Int @id // trailing
+
+  // -- names --
+  name String @default("a // b")
+  // before the index
+  @@index([name]) // named
+  // last in User
+} // end of User
+
+// ---- roles ----
+
+/// Roles.
+enum Role {
+  /// Boss.
+  ADMIN // all
+  // no one
+}
+
+policy P on User {
+  // reads
+  for SELECT
+  using "id > 0" // mine
+}
+@@sql("x", """
+SELECT 1 // not a comment
+""")
+// the end
+"#;
+        fs::write(&path, text).unwrap();
+        let format = |extra: &[&str]| {
+            Command::cargo_bin("prax")
+                .unwrap()
+                .args(["format", "--schema", path.to_str().unwrap()])
+                .args(extra)
+                .assert()
+                .success();
+            fs::read_to_string(&path).unwrap()
+        };
+        let expected = r#"// The whole file.
+
+datasource db {
+    // which one
+    // from the environment
+    provider = "postgresql" // always
+    url      = env("DATABASE_URL")
+}
+
+// ---- roles ----
+
+/// Roles.
+enum Role {
+    /// Boss.
+    ADMIN // all
+    // no one
+}
+
+/// A user.
+/// Of the app.
+model User {
+    // first
+    /// Its id.
+    id   Int    @id // trailing
+
+    // -- names --
+    name String @default("a // b")
+
+    // before the index
+    @@index([name]) // named
+    // last in User
+} // end of User
+
+policy P on User {
+    // reads
+    for SELECT
+    using "id > 0" // mine
+}
+
+@@sql("x", """
+SELECT 1 // not a comment
+""")
+// the end
+"#;
+        assert_eq!(format(&[]), expected);
+        assert_eq!(format(&["--check"]), expected);
+    }
+
+    /// A serial column that is no key is one in a new database too.
+    #[tokio::test]
+    async fn a_serial_column_is_pulled_as_one() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TABLE t (id uuid PRIMARY KEY, n serial, \"Big\" bigserial, opt int);
+             CREATE SEQUENCE mine; CREATE TABLE u (id int PRIMARY KEY, n int DEFAULT nextval('mine'))",
+        )
+        .await;
+        let pulled = pull(&p);
+        assert_eq!(pulled.matches("@auto").count(), 2, "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        for name in ["mine", "t_Big_seq", "t_n_seq"] {
+            assert!(
+                sequence_names(&fresh).await.iter().any(|n| n == name),
+                "{name}"
+            );
+        }
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
     /// The next value of sequence `name`.
     async fn next_value(p: &Project, name: &str) -> i64 {
         let query = format!("SELECT nextval('\"{}\".\"{name}\"')", p.schema);

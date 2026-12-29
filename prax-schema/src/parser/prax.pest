@@ -5,7 +5,7 @@
 // Main entry point
 schema = {
     SOI ~
-    (documentation | datasource_def | generator_def | model_def | enum_def | type_def | view_def | sequence_def | server_group_def | policy_def | raw_sql_def | NEWLINE)* ~
+    (datasource_def | generator_def | model_def | enum_def | type_def | view_def | sequence_def | server_group_def | policy_def | raw_sql_def | NEWLINE)* ~
     EOI
 }
 
@@ -80,9 +80,8 @@ WHITESPACE = _{ " " | "\t" }
 NEWLINE = _{ "\r\n" | "\n" | "\r" }
 COMMENT = _{ "//" ~ (!NEWLINE ~ ANY)* }
 
-// Documentation comments (triple slash)
-documentation = { (doc_line ~ NEWLINE?)+ }
-doc_line = @{ "///" ~ (!NEWLINE ~ ANY)* }
+// Documentation comments (`///`) are comments here: the parser gives them to
+// the item below them (see `comments`).
 
 // ============================================================================
 // LITERALS

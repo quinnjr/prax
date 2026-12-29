@@ -173,6 +173,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cli**: `prax format` keeps comments, each with the item it is above, or
+  after on its line. It deleted every comment from the file.
+- **schema**: `///` lines are the documentation of the item right below them,
+  as documented: they are in the generated code. They were ignored.
+- **cli**: `db pull` writes a serial column that is no key as `@auto`. It
+  wrote its `nextval(...)`, whose sequence a new database does not have.
 - **postgres**: a `String @db.TsVector` field is read, as PostgreSQL prints
   it. Reading a row with one failed.
 - **codegen/typegen**: create and update inputs leave out `@generated` and

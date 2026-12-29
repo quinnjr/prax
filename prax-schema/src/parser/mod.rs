@@ -1,5 +1,6 @@
 //! Schema parser for `.prax` files.
 
+mod comments;
 mod grammar;
 
 use std::path::Path;
@@ -13,6 +14,7 @@ use crate::ast::*;
 use crate::error::{SchemaError, SchemaResult};
 use crate::expr::SchemaExpr;
 
+pub use comments::{with_comments_of, without_documentation};
 pub use grammar::{PraxParser, Rule};
 
 use crate::ast::{
@@ -67,58 +69,30 @@ pub fn parse_schema(input: &str) -> SchemaResult<Schema> {
     let pairs = PraxParser::parse(Rule::schema, input).map_err(|e| syntax_error(input, &e))?;
 
     let mut schema = Schema::new();
-    let mut current_doc: Option<Documentation> = None;
 
     // The top-level parse result contains a single "schema" rule - get its inner pairs
     let schema_pair = pairs.into_iter().next().unwrap();
 
     for pair in schema_pair.into_inner() {
         match pair.as_rule() {
-            Rule::documentation => {
-                let span = pair.as_span();
-                let text = pair
-                    .into_inner()
-                    .map(|p| p.as_str().trim_start_matches("///").trim())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                current_doc = Some(Documentation::new(
-                    text,
-                    Span::new(span.start(), span.end()),
-                ));
-            }
             Rule::model_def => {
-                let mut model = parse_model(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    model = model.with_documentation(doc);
-                }
+                let model = parse_model(pair)?;
                 schema.add_model(model);
             }
             Rule::enum_def => {
-                let mut e = parse_enum(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    e = e.with_documentation(doc);
-                }
+                let e = parse_enum(pair)?;
                 schema.add_enum(e);
             }
             Rule::type_def => {
-                let mut t = parse_composite_type(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    t = t.with_documentation(doc);
-                }
+                let t = parse_composite_type(pair)?;
                 schema.add_type(t);
             }
             Rule::view_def => {
-                let mut v = parse_view(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    v = v.with_documentation(doc);
-                }
+                let v = parse_view(pair)?;
                 schema.add_view(v);
             }
             Rule::sequence_def => {
-                let mut sequence = parse_sequence(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    sequence = sequence.with_documentation(doc);
-                }
+                let sequence = parse_sequence(pair)?;
                 // A second one of the name replaces it otherwise.
                 if schema.sequences.contains_key(sequence.name()) {
                     return Err(SchemaError::duplicate("sequence", sequence.name()));
@@ -130,33 +104,27 @@ pub fn parse_schema(input: &str) -> SchemaResult<Schema> {
                 schema.add_raw_sql(sql);
             }
             Rule::server_group_def => {
-                let mut sg = parse_server_group(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    sg.set_documentation(doc);
-                }
+                let sg = parse_server_group(pair)?;
                 schema.add_server_group(sg);
             }
             Rule::policy_def => {
-                let mut policy = parse_policy(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    policy = policy.with_documentation(doc);
-                }
+                let policy = parse_policy(pair)?;
                 schema.add_policy(policy);
             }
             Rule::datasource_def => {
                 let ds = parse_datasource(pair)?;
                 schema.set_datasource(ds);
-                current_doc = None;
             }
             Rule::generator_def => {
                 let generator = parse_generator(pair)?;
                 schema.add_generator(generator);
-                current_doc = None;
             }
             Rule::EOI => {}
             _ => {}
         }
     }
+
+    comments::document(&mut schema, input);
 
     info!(
         models = schema.models.len(),
@@ -2154,6 +2122,30 @@ mod tests {
     }
 
     // ==================== Documentation Parsing ====================
+
+    #[test]
+    fn a_doc_comment_is_of_what_follows_it() {
+        let schema = parse_schema(
+            "/// Lost.\n\n/// A user.\n/// Of the app.\nmodel User {\n  /// Its id.\n  id Int @id \
+             // key\n  // plain\n  name String\n}\n\n/// Roles.\nenum Role {\n  /// Boss.\n  ADMIN\n  \
+             USER\n}\n/// Tickets.\nsequence S {\n}\n/// Mine.\npolicy P on User {\n  for SELECT\n}\n",
+        )
+        .unwrap();
+        let text = |doc: &Option<Documentation>| doc.as_ref().map(|d| d.text.to_string());
+        let user = &schema.models["User"];
+        assert_eq!(text(&user.documentation).unwrap(), "A user.\nOf the app.");
+        assert_eq!(text(&user.fields["id"].documentation).unwrap(), "Its id.");
+        assert_eq!(text(&user.fields["name"].documentation), None);
+        let role = &schema.enums["Role"];
+        assert_eq!(text(&role.documentation).unwrap(), "Roles.");
+        assert_eq!(text(&role.variants[0].documentation).unwrap(), "Boss.");
+        assert_eq!(text(&role.variants[1].documentation), None);
+        assert_eq!(
+            text(&schema.sequences["S"].documentation).unwrap(),
+            "Tickets."
+        );
+        assert_eq!(text(&schema.policies[0].documentation).unwrap(), "Mine.");
+    }
 
     #[test]
     fn test_parse_model_documentation() {

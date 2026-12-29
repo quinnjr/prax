@@ -277,6 +277,36 @@ pub fn render_postgres_pull(
             }
         }
 
+        // One that is no key is too, when the sequence is its own.
+        for field in model.fields.values_mut() {
+            let column = field
+                .get_attribute("map")
+                .and_then(|a| a.first_arg())
+                .and_then(|v| v.as_string())
+                .unwrap_or_else(|| field.name());
+            let is_serial = |c: &&ColumnInfo| {
+                let own = format!("{table_name}_{column}_seq");
+                let default = c.default.as_deref().unwrap_or_default();
+                c.name == column
+                    && ["int4", "int8"].contains(&c.udt_name.as_deref().unwrap_or_default())
+                    && [
+                        format!("{own}'::regclass)"),
+                        format!("\"{own}\"'::regclass)"),
+                    ]
+                    .iter()
+                    .any(|end| {
+                        let rest = default.strip_suffix(end.as_str());
+                        rest.is_some_and(|r| r.starts_with("nextval('") && r.ends_with(['\'', '.']))
+                    })
+                    && !db.sequences.iter().any(|s| s.name == own)
+            };
+            let has_serial = table.is_some_and(|t| t.columns.iter().find(is_serial).is_some());
+            if has_serial && !field.has_attribute("auto") {
+                let auto = Attribute::simple(Ident::new("auto", span), span);
+                field.attributes.insert(0, auto);
+            }
+        }
+
         // A serial column is `@auto`: its sequence default is what `@auto`
         // makes, not a default of its own.
         for field in model.fields.values_mut() {

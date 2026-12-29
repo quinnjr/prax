@@ -90,7 +90,10 @@ enum FormatOutcome {
 fn format_one(path: &Path, check: bool) -> CliResult<FormatOutcome> {
     let content = std::fs::read_to_string(path)?;
     let schema = parse_schema(&content)?;
-    let formatted = format_schema(&schema);
+    // Documentation is written back with the other comments.
+    let schema = prax_schema::parser::without_documentation(schema);
+    let formatted = prax_schema::parser::with_comments_of(&content, &format_schema(&schema))
+        .map_err(|e| CliError::Format(format!("{}: {e}", path.display())))?;
     let changed = formatted != content;
 
     if check {
