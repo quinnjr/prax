@@ -164,7 +164,11 @@ impl MysqlConfig {
         let mut builder = OptsBuilder::default()
             .ip_or_hostname(&self.host)
             .tcp_port(self.port)
-            .db_name(Some(&self.database));
+            .db_name(Some(&self.database))
+            // An update counts the rows it finds, as on every other
+            // database. MySQL's own count leaves out rows that already have
+            // the values, and they would seem not to exist.
+            .client_found_rows(true);
 
         if let Some(ref user) = self.username {
             builder = builder.user(Some(user));
