@@ -153,6 +153,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **cli**: `db pull` writes a default as SQL (`dbgenerated`) when a value of
+  the schema would not be all of it: a number with more digits than a float
+  keeps, a cast that cuts or rounds (`'abc'::varchar(2)`), `CURRENT_DATE`,
+  an enum value named `true`, a list of enum values with a NULL.
 - **migrate/cli**: the index of an EXCLUDE constraint is left alone, with a
   warning. `migrate dev` tried to drop it, which PostgreSQL refuses, and `db
   pull` wrote it as a plain index.

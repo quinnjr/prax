@@ -38,9 +38,13 @@ impl Validator {
     /// of `schema`'s.
     #[must_use]
     pub fn accepts_default(value: &AttributeValue, field: &Field, schema: &Schema) -> bool {
-        // Written, `NaN` is a name, and an infinity nothing.
-        let is_written =
-            |v: &AttributeValue| !matches!(v, AttributeValue::Float(f) if !f.is_finite());
+        // Written, `NaN` is a name, an infinity nothing, and an enum's value
+        // named `true` a boolean.
+        let is_written = |v: &AttributeValue| match v {
+            AttributeValue::Float(f) => f.is_finite(),
+            AttributeValue::Ident(name) => !matches!(name.as_str(), "true" | "false"),
+            _ => true,
+        };
         let items_are_written = |v: &AttributeValue| !matches!(v, AttributeValue::Array(i) if !i.iter().all(is_written));
         let mut validator = Self::new();
         validator.validate_default_value(value, field, "", schema);
