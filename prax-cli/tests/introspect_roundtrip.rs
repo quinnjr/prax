@@ -64,7 +64,9 @@ fn create_descending(prefix: &str, backend: prax_migrate::SqlBackend) -> prax_mi
 }
 
 /// `db`, created by [`create_descending`]'s SQL, diffs empty against its
-/// schema, differs from the ascending one, and is pulled as descending.
+/// schema, differs from the ascending one, and is pulled as descending. On a
+/// server that ignores `DESC` (MySQL 5.7) it is ascending, and both schemas
+/// match it.
 #[allow(dead_code)]
 fn check_descending(prefix: &str, db: &prax_query::introspection::DatabaseSchema) {
     let source = schema_from_database(db, IntrospectionConfig::default())
@@ -72,10 +74,16 @@ fn check_descending(prefix: &str, db: &prax_query::introspection::DatabaseSchema
         .schema;
     let same = diff_against_source(&index_order_schema(prefix, "b(sort: Desc)"), source.clone());
     assert!(same.is_empty(), "{}", same.summary());
+    let is_kept = !db.tables[0].ignores_index_order;
     let ascending = diff_against_source(&index_order_schema(prefix, "b"), source);
-    assert_eq!(ascending.alter_models.len(), 1);
+    assert_eq!(ascending.alter_models.len(), usize::from(is_kept));
     let pulled = prax_query::introspection::generate_prax_schema(db);
-    assert!(pulled.contains("@@index([a, b(sort: Desc)])"), "{pulled}");
+    let index = if is_kept {
+        "@@index([a, b(sort: Desc)])"
+    } else {
+        "@@index([a, b])"
+    };
+    assert!(pulled.contains(index), "{pulled}");
 }
 
 /// A model of table `table` with the columns `fields`.
@@ -84,6 +92,15 @@ fn sized_schema(table: &str, fields: &[&str]) -> String {
     format!(
         "model Sized {{\n  id Int @id\n  {}\n  @@map(\"{table}\")\n}}\n",
         fields.join("\n  ")
+    )
+}
+
+/// [`sized_schema`] with an enum `Status` its fields may be of.
+#[allow(dead_code)]
+fn with_status(table: &str, fields: &[&str]) -> String {
+    format!(
+        "enum Status {{\n  Open\n  Closed\n}}\n{}",
+        sized_schema(table, fields)
     )
 }
 
@@ -550,7 +567,9 @@ mod mysql {
         ] {
             fields[i] = field;
             let (up, _) = migrate(&schema(&fields)).await;
-            assert_eq!(up, change, "{field}");
+            // The table has a `TIMESTAMP` without a default: MariaDB's.
+            let explicit = "SET STATEMENT explicit_defaults_for_timestamp = 1 FOR ";
+            assert_eq!(up.trim_start_matches(explicit), change, "{field}");
             run(&up).await;
             assert_eq!(migrate(&schema(&fields)).await.0, "", "{field}");
         }
@@ -559,6 +578,1147 @@ mod mysql {
         fields[0] = "a String";
         assert_eq!(migrate(&schema(&fields)).await.0, "");
         run("DROP TABLE my_sized").await;
+    }
+
+    /// One table of a live database, migrated to one schema after another.
+    struct Table {
+        url: String,
+        eng: MysqlRawEngine,
+        name: &'static str,
+        /// The tables read: this one, unless told otherwise.
+        filter: String,
+    }
+
+    impl Table {
+        /// The table `name`, not there yet.
+        async fn new(name: &'static str) -> Self {
+            let url = url().expect("MYSQL_URL required");
+            let eng = engine(&url).await;
+            let table = Self {
+                url,
+                eng,
+                name,
+                filter: name.to_string(),
+            };
+            table.run(&format!("DROP TABLE IF EXISTS {name}")).await;
+            table
+        }
+
+        async fn run(&self, sql: &str) {
+            for stmt in sql.split(";\n").filter(|s| !s.trim().is_empty()) {
+                self.eng
+                    .raw_sql_execute(stmt.trim().trim_end_matches(';'), &[])
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}: {stmt}"));
+            }
+        }
+
+        /// The table as it is.
+        async fn read(&self) -> prax_query::introspection::DatabaseSchema {
+            let name = self.url.rsplit('/').next().unwrap();
+            let opts = IntrospectionOptions {
+                schema: Some(name.split('?').next().unwrap().to_string()),
+                table_filter: Some(self.filter.clone()),
+                ..Default::default()
+            };
+            introspect_database("mysql", &self.url, &opts)
+                .await
+                .expect("introspect")
+        }
+
+        /// The `up` that gives the table the columns `fields`.
+        async fn up(&self, fields: &[&str]) -> String {
+            self.up_to(&with_status(self.name, fields)).await
+        }
+
+        /// The `up` that makes the table the one of `schema`.
+        async fn up_to(&self, schema: &str) -> String {
+            let source = schema_from_database(&self.read().await, IntrospectionConfig::default())
+                .expect("map")
+                .schema;
+            let diff = SchemaDiffer::new(prax_schema::validate_schema(schema).unwrap())
+                .with_source(source)
+                .with_backend(prax_migrate::SqlBackend::MySql)
+                .diff()
+                .expect("diff");
+            assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+            prax_migrate::MySqlGenerator.generate(&diff).up
+        }
+
+        /// Migrate to `fields`, once: the next diff is empty.
+        async fn migrate(&self, fields: &[&str]) -> String {
+            let up = self.up(fields).await;
+            self.run(&up).await;
+            assert_eq!(self.up(fields).await, "", "after {up}");
+            up
+        }
+
+        /// `expr` of the `information_schema` row of `column`.
+        async fn column(&self, column: &str, expr: &str) -> String {
+            let sql = format!(
+                "SELECT CAST({expr} AS CHAR) AS v FROM information_schema.columns \
+                 WHERE table_schema = DATABASE() AND table_name = '{}' AND column_name = '{column}'",
+                self.name
+            );
+            let rows = self.eng.raw_sql_query(&sql, &[]).await.expect("query");
+            rows[0].json()["v"].as_str().unwrap_or("NULL").to_string()
+        }
+
+        async fn is_mariadb(&self) -> bool {
+            let rows = self.eng.raw_sql_query("SELECT VERSION() AS v", &[]).await;
+            let rows = rows.expect("version");
+            rows[0].json()["v"].as_str().unwrap().contains("MariaDB")
+        }
+
+        /// MySQL 5.7, whose text and JSON columns take no default.
+        async fn is_5_7(&self) -> bool {
+            let rows = self.eng.raw_sql_query("SELECT VERSION() AS v", &[]).await;
+            rows.expect("version")[0].json()["v"]
+                .as_str()
+                .unwrap()
+                .starts_with("5.7")
+        }
+    }
+
+    /// Only the nullability of a column without a `@db.*` type changes: its
+    /// type, default, collation, comment and `ON UPDATE` are kept.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn nullability_alone_is_changed() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_null").await;
+        table
+            .run(
+                "CREATE TABLE my_null (id INT PRIMARY KEY, \
+                 a VARCHAR(40) COLLATE utf8mb4_bin NOT NULL DEFAULT 'x' COMMENT 'it''s (a)', \
+                 b INT NOT NULL, c TEXT NOT NULL, \
+                 d TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, \
+                 e VARCHAR(20) NOT NULL DEFAULT 'y') DEFAULT CHARSET=utf8mb4",
+            )
+            .await;
+        let required = [
+            "a String @default(\"x\")",
+            "b Int",
+            "c String",
+            "d DateTime @default(now())",
+            "e String @default(\"y\") @db.VarChar(20)",
+        ];
+        assert_eq!(table.up(&required).await, "");
+        let kept = async || {
+            for (column, expr, value) in [
+                ("a", "column_type", "varchar(40)"),
+                ("a", "collation_name", "utf8mb4_bin"),
+                ("a", "column_comment", "it's (a)"),
+                ("c", "column_type", "text"),
+                ("d", "column_type", "timestamp"),
+                ("e", "column_type", "varchar(20)"),
+            ] {
+                assert_eq!(table.column(column, expr).await, value, "{column} {expr}");
+            }
+            for (column, value) in [("a", "x"), ("e", "y")] {
+                let default = table.column(column, "column_default").await;
+                assert_eq!(default.trim_matches('\''), value);
+            }
+            let extra = table.column("d", "extra").await.to_lowercase();
+            assert!(extra.contains("on update current_timestamp"), "{extra}");
+        };
+        let optional = [
+            "a String? @default(\"x\")",
+            "b Int?",
+            "c String?",
+            "d DateTime? @default(now())",
+            "e String? @default(\"y\") @db.VarChar(20)",
+        ];
+        table.migrate(&optional).await;
+        kept().await;
+        table.run("INSERT INTO my_null (id) VALUES (1)").await;
+        table.run("DELETE FROM my_null").await;
+        table.migrate(&required).await;
+        kept().await;
+        table.run("DROP TABLE my_null").await;
+    }
+
+    /// A column given another scalar type gets the type `CREATE TABLE`
+    /// gives it, not PostgreSQL's.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_column_is_retyped() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_retype").await;
+        for (from, to, column_type) in [
+            ("a Int?", "a DateTime?", "datetime"),
+            ("a Int?", "a String?", "varchar(255)"),
+            ("a Int?", "a Float?", "double"),
+            ("a String?", "a Bytes?", "blob"),
+            ("a Int?", "a Status?", "varchar(255)"),
+        ] {
+            table.migrate(&[from]).await;
+            let up = table.migrate(&[to]).await;
+            assert!(up.contains("MODIFY COLUMN"), "{up}");
+            assert_eq!(table.column("a", "column_type").await, column_type);
+            table.run("DROP TABLE my_retype").await;
+        }
+    }
+
+    /// `@db.Text` is a `TEXT` column, in a new table and one that has it as
+    /// the `VARCHAR(255)` prax used to create.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn db_text_is_text() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_text").await;
+        let default = if table.is_5_7().await {
+            "b String? @db.Text"
+        } else {
+            "b String @db.Text @default(\"it's\")"
+        };
+        let fields = ["a String @db.Text", default];
+        table.migrate(&fields).await;
+        assert_eq!(table.column("a", "column_type").await, "text");
+        assert_eq!(table.column("b", "column_type").await, "text");
+        table
+            .run("INSERT INTO my_text (id, a) VALUES (1, REPEAT('x', 300))")
+            .await;
+        if !table.is_5_7().await {
+            let rows = table.eng.raw_sql_query("SELECT b FROM my_text", &[]).await;
+            assert_eq!(rows.expect("rows")[0].json()["b"], "it's");
+            // The default alone.
+            table
+                .migrate(&["a String @db.Text", "b String @db.Text @default(\"z\")"])
+                .await;
+        }
+        table.run("DROP TABLE my_text").await;
+
+        table.migrate(&["a String", "b String?"]).await;
+        assert_eq!(table.column("a", "column_type").await, "varchar(255)");
+        table.migrate(&["a String @db.Text", "b String?"]).await;
+        assert_eq!(table.column("a", "column_type").await, "text");
+        // One that holds more is left alone.
+        table
+            .run("ALTER TABLE my_text MODIFY a LONGTEXT NOT NULL")
+            .await;
+        assert_eq!(table.up(&["a String @db.Text", "b String?"]).await, "");
+        table.run("DROP TABLE my_text").await;
+    }
+
+    /// A `Json` column is read back as one, on MariaDB too, where it is a
+    /// `longtext` with a check. A plain `longtext` is not JSON.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn json_columns_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_json").await;
+        table.migrate(&["a Json", "b Json? @db.Json"]).await;
+        table.migrate(&["a Json?", "b Json @db.Json"]).await;
+        assert!(
+            table
+                .eng
+                .raw_sql_execute("INSERT INTO my_json VALUES (1, '{', '{}')", &[])
+                .await
+                .is_err()
+        );
+        let maria = table.column("a", "column_type").await == "longtext";
+        if maria {
+            // Declared as the text it was read as until now.
+            assert_eq!(table.up(&["a String?", "b Json @db.Json"]).await, "");
+        }
+        table.run("DROP TABLE my_json").await;
+        table.migrate(&["a String @db.LongText"]).await;
+        let up = table.up(&["a Json"]).await;
+        assert!(up.contains("MODIFY COLUMN `a` JSON NOT NULL"), "{up}");
+        table.run("DROP TABLE my_json").await;
+    }
+
+    /// Every kind of default is read back as the one the schema gives, set
+    /// and removed on its own, and pulled as one the same table is made of.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn defaults_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_dflt").await;
+        let mut fields = vec![
+            "a String @default(\"x\")",
+            "b String @default(\"it's a \\\\ b\")",
+            "c String @default(\"5\")",
+            "d String @default(\"CURRENT_TIMESTAMP\")",
+            "e String @default(\"\")",
+            "f Int @default(-5)",
+            "g Float @default(1.5)",
+            "h Decimal @default(2.5) @db.Decimal(10, 2)",
+            "i Boolean @default(true)",
+            "j Boolean @default(false)",
+            "k DateTime @default(now())",
+            "l DateTime @default(now()) @db.Timestamp(3)",
+            "m Status @default(Open)",
+            "n DateTime? @default(now()) @db.Timestamp(6)",
+        ];
+        let expressions = !table.is_5_7().await;
+        if expressions {
+            fields.push("o String @default(uuid())");
+            fields.push("p String @db.Text @default(\"true\")");
+        }
+        table.migrate(&fields).await;
+        table.run("INSERT INTO my_dflt (id) VALUES (1)").await;
+        let row = "SELECT b, c, d, e, m FROM my_dflt";
+        let row = table.eng.raw_sql_query(row, &[]).await.expect("row")[0]
+            .json()
+            .clone();
+        for (column, value) in [
+            ("b", "it's a \\ b"),
+            ("c", "5"),
+            ("d", "CURRENT_TIMESTAMP"),
+            ("e", ""),
+            ("m", "Open"),
+        ] {
+            assert_eq!(row[column], value, "{column}");
+        }
+
+        // Pulled, it is the same table.
+        let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+        assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+
+        // The default alone, changed and removed.
+        let changes = [
+            (0, "a String @default(\"y\")"),
+            (0, "a String"),
+            (0, "a String @default(\"7\")"),
+            (5, "f Int"),
+            (8, "i Boolean @default(false)"),
+            (10, "k DateTime"),
+            (10, "k DateTime @default(now())"),
+            (11, "l DateTime @db.Timestamp(3)"),
+            (11, "l DateTime @default(now()) @db.Timestamp(3)"),
+            (13, "n DateTime? @db.Timestamp(6)"),
+            (13, "n DateTime? @default(now()) @db.Timestamp(6)"),
+        ];
+        for (i, field) in changes {
+            fields[i] = field;
+            let up = table.migrate(&fields).await;
+            assert!(!up.is_empty(), "{field}");
+        }
+        if expressions {
+            for field in ["o String", "o String @default(uuid())"] {
+                fields[14] = field;
+                assert!(!table.migrate(&fields).await.is_empty(), "{field}");
+            }
+        }
+        table.run("DROP TABLE my_dflt").await;
+    }
+
+    /// Without `explicit_defaults_for_timestamp` (off on MySQL 5.7) the
+    /// server gives the first required `TIMESTAMP` a default and an `ON
+    /// UPDATE` of its own: no change. One the schema gives is still set and
+    /// removed.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn an_implicit_timestamp_default_is_no_change() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_impl").await;
+        for field in [
+            "a DateTime @db.Timestamp",
+            "a DateTime? @db.Timestamp",
+            "a DateTime @db.Timestamp",
+            "a DateTime @db.Timestamp(3)",
+            "a DateTime? @default(now()) @db.Timestamp(3)",
+            "a DateTime @default(now()) @db.Timestamp(3)",
+        ] {
+            table.migrate(&[field]).await;
+        }
+        table.run("DROP TABLE my_impl").await;
+        // A second one gets a zero time, where the server allows it.
+        let mode = "SELECT @@sql_mode AS mode";
+        let mode = table.eng.raw_sql_query(mode, &[]).await.expect("mode");
+        let mode = mode[0].json()["mode"].as_str().unwrap().to_string();
+        if !mode.contains("NO_ZERO_DATE") {
+            let two = ["a DateTime @db.Timestamp", "b DateTime @db.Timestamp(3)"];
+            table.migrate(&two).await;
+            table.run("DROP TABLE my_impl").await;
+        }
+        let default = "a DateTime @default(now()) @db.Timestamp";
+        table.migrate(&[default]).await;
+        let removed = table.migrate(&["a DateTime @db.Timestamp"]).await;
+        assert!(!removed.is_empty());
+        assert_eq!(table.column("a", "column_default").await, "NULL");
+        table.migrate(&[default]).await;
+        table.run("DROP TABLE my_impl").await;
+    }
+
+    /// Another type leaves the rest of the column as it is: its collation,
+    /// comment, `ON UPDATE`, `AUTO_INCREMENT` and `INVISIBLE`, those that
+    /// the new type can have.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_type_change_keeps_the_column() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_keep").await;
+        let invisible = if table.is_5_7().await {
+            ""
+        } else {
+            "INVISIBLE"
+        };
+        table
+            .run(&format!(
+                "CREATE TABLE my_keep (id INT AUTO_INCREMENT PRIMARY KEY, \
+                 a VARCHAR(40) COLLATE utf8mb4_bin NOT NULL DEFAULT 'x' COMMENT 'it''s (a)', \
+                 b VARCHAR(40) COLLATE utf8mb4_bin COMMENT 'b', \
+                 c TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, \
+                 d TIMESTAMP NULL ON UPDATE CURRENT_TIMESTAMP, \
+                 e INT NULL {invisible} COMMENT 'e', \
+                 f VARCHAR(40) COLLATE utf8mb4_bin) DEFAULT CHARSET=utf8mb4"
+            ))
+            .await;
+        let model = |id: &str, fields: &[&str]| {
+            sized_schema("my_keep", fields).replace("id Int @id", &format!("id {id} @id @auto"))
+        };
+        let plain = [
+            "a String @default(\"x\")",
+            "b String?",
+            "c DateTime @default(now())",
+            "d DateTime?",
+            "e Int?",
+            "f String?",
+        ];
+        assert_eq!(table.up_to(&model("Int", &plain)).await, "");
+        let retyped = model(
+            "BigInt",
+            &[
+                "a String @default(\"x\") @db.VarChar(80)",
+                "b Int?",
+                "c DateTime @default(now()) @db.Timestamp(3)",
+                "d String?",
+                "e BigInt?",
+                "f String? @db.Text",
+            ],
+        );
+        let up = table.up_to(&retyped).await;
+        table.run(&up).await;
+        assert_eq!(table.up_to(&retyped).await, "", "after {up}");
+        let mut lost = Vec::new();
+        for (column, expr, value) in [
+            ("id", "SUBSTR(column_type, 1, 6)", "bigint"),
+            ("id", "extra", "auto_increment"),
+            ("a", "column_type", "varchar(80)"),
+            ("a", "collation_name", "utf8mb4_bin"),
+            ("a", "column_comment", "it's (a)"),
+            ("b", "SUBSTR(column_type, 1, 3)", "int"),
+            ("b", "column_comment", "b"),
+            ("c", "column_type", "timestamp(3)"),
+            ("d", "column_type", "varchar(255)"),
+            ("d", "extra", ""),
+            ("e", "SUBSTR(column_type, 1, 6)", "bigint"),
+            ("e", "column_comment", "e"),
+            ("e", "extra", invisible),
+            ("f", "column_type", "text"),
+            ("f", "collation_name", "utf8mb4_bin"),
+        ] {
+            let is = table.column(column, expr).await;
+            if is != value {
+                lost.push(format!("{column} {expr}: {is}, was {value}"));
+            }
+        }
+        let extra = table.column("c", "extra").await.to_lowercase();
+        if !extra.contains("on update current_timestamp(3)") {
+            lost.push(format!("c extra: {extra}"));
+        }
+        assert!(lost.is_empty(), "{lost:#?}");
+        table.run("DROP TABLE my_keep").await;
+    }
+
+    /// An `INVISIBLE` column stays one, and an `AUTO_INCREMENT` one counts
+    /// on, through a change of nullability or default.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn invisible_and_auto_increment_columns_are_restated() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_restate").await;
+        if table.is_5_7().await {
+            eprintln!("MySQL 5.7 has no INVISIBLE columns");
+        } else {
+            table
+                .run(
+                    "CREATE TABLE my_restate (id INT PRIMARY KEY, \
+                     a INT NOT NULL DEFAULT 3 INVISIBLE COMMENT 'a')",
+                )
+                .await;
+            for field in [
+                "a Int? @default(3)",
+                "a Int @default(3)",
+                "a Int @default(4)",
+            ] {
+                assert!(!table.migrate(&[field]).await.is_empty(), "{field}");
+                assert_eq!(table.column("a", "extra").await, "INVISIBLE");
+                assert_eq!(table.column("a", "column_comment").await, "a");
+            }
+            table.run("DROP TABLE my_restate").await;
+        }
+
+        table
+            .run("CREATE TABLE my_restate (id INT PRIMARY KEY, n INT AUTO_INCREMENT UNIQUE)")
+            .await;
+        for field in [
+            "n Int? @auto @unique(map: \"n\")",
+            "n Int @auto @unique(map: \"n\")",
+        ] {
+            table.migrate(&[field]).await;
+            assert_eq!(table.column("n", "extra").await, "auto_increment");
+        }
+        table
+            .run("INSERT INTO my_restate (id) VALUES (1), (2)")
+            .await;
+        let rows = "SELECT CAST(MAX(n) AS CHAR) AS n FROM my_restate";
+        let rows = table.eng.raw_sql_query(rows, &[]).await.expect("max");
+        assert_eq!(rows[0].json()["n"], "2");
+        table.run("DROP TABLE my_restate").await;
+    }
+
+    /// What `@db.Text` is refused for, MySQL refuses.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_text_key_is_refused() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_tkey").await;
+        let rows = table.eng.raw_sql_query("SELECT VERSION() AS v", &[]).await;
+        let maria = rows.expect("version")[0].json()["v"]
+            .as_str()
+            .unwrap()
+            .contains("MariaDB");
+        for (fields, ddl) in [
+            (vec!["a String @unique @db.Text"], "UNIQUE (a)"),
+            (vec!["a String @db.Text", "@@index([a])"], "INDEX (a)"),
+            (
+                vec!["a String @db.Text", "@@index([id, a])"],
+                "INDEX (id, a)",
+            ),
+            (
+                vec!["a String @db.Text", "@@index([a], type: FullText)"],
+                "FULLTEXT (a)",
+            ),
+        ] {
+            let schema = prax_schema::validate_schema(&sized_schema("my_tkey", &fields)).unwrap();
+            let refused = SchemaDiffer::new(schema)
+                .with_backend(prax_migrate::SqlBackend::MySql)
+                .diff()
+                .is_err();
+            let ddl = format!("CREATE TABLE my_tkey (id INT PRIMARY KEY, a TEXT NOT NULL, {ddl})");
+            let result = table.eng.raw_sql_execute(&ddl, &[]).await;
+            println!("{ddl}: {result:?}");
+            if !maria {
+                assert_eq!(result.is_err(), refused, "{ddl}: {result:?}");
+            }
+            table.run("DROP TABLE IF EXISTS my_tkey").await;
+        }
+        for ddl in [
+            "CREATE TABLE my_tkey (a TEXT NOT NULL, PRIMARY KEY (a))",
+            "CREATE TABLE my_tkey (id VARCHAR(255) PRIMARY KEY, a TEXT NOT NULL, \
+             FOREIGN KEY (a) REFERENCES my_tkey (id))",
+        ] {
+            let result = table.eng.raw_sql_execute(ddl, &[]).await;
+            assert!(result.is_err(), "{ddl}");
+        }
+    }
+
+    /// A column's own CHECK, which MariaDB drops with a `MODIFY` that does
+    /// not say it again, is kept through every change of the column.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_column_check_is_kept() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_check").await;
+        if table.is_5_7().await {
+            eprintln!("MySQL 5.7 ignores CHECK");
+            return;
+        }
+        table
+            .run(
+                "CREATE TABLE my_check (id INT PRIMARY KEY, a INT NOT NULL CHECK (a > 0), \
+                 b VARCHAR(40) NOT NULL DEFAULT 'q' COMMENT 'x CHECK (1' \
+                 CHECK (b <> 'it''s' AND b <> ' CHECK ('), \
+                 c DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP CHECK (c > '2000-01-01'), \
+                 j JSON NOT NULL, CHECK (a < 100))",
+            )
+            .await;
+        let mut fields = [
+            "a Int",
+            "b String @default(\"q\")",
+            "c DateTime @default(now())",
+            "j Json",
+        ];
+        assert_eq!(table.up(&fields).await, "");
+        let checked = async || {
+            for row in [
+                "a = 0",
+                "a = 100",
+                "b = 'it''s'",
+                "b = ' CHECK ('",
+                "c = '1999-01-01'",
+                "j = '{'",
+            ] {
+                let valid = "id = 1, a = 1, b = 'b', c = '2020-01-01', j = '{}'";
+                let valid = valid.split(", ").filter(|v| v[..1] != row[..1]);
+                let row = [row]
+                    .into_iter()
+                    .chain(valid)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let insert = format!("INSERT INTO my_check SET {row}");
+                assert!(
+                    table.eng.raw_sql_execute(&insert, &[]).await.is_err(),
+                    "{row}"
+                );
+            }
+        };
+        checked().await;
+        for (i, field) in [
+            (0, "a Int?"),
+            (0, "a BigInt"),
+            (1, "b String? @default(\"q\")"),
+            (1, "b String @default(\"q\") @db.VarChar(80)"),
+            (1, "b String @default(\"r\") @db.VarChar(80)"),
+            (2, "c DateTime"),
+            (2, "c DateTime @default(now())"),
+            (2, "c DateTime? @default(now())"),
+            (3, "j Json?"),
+        ] {
+            fields[i] = field;
+            assert!(!table.migrate(&fields).await.is_empty(), "{field}");
+            checked().await;
+        }
+        assert_eq!(table.column("b", "column_comment").await, "x CHECK (1");
+        table.run("DROP TABLE my_check").await;
+    }
+
+    /// The default of an `ENUM` column is pulled as the variant it is.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_pulled_enum_default_is_valid() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_edef").await;
+        table
+            .run(
+                "CREATE TABLE my_edef (id INT PRIMARY KEY, a ENUM('A','B') NOT NULL DEFAULT 'A', \
+                 b ENUM('in-progress','in_progress','it''s') NULL DEFAULT 'in-progress', \
+                 c ENUM('in-progress','in_progress','it''s') NOT NULL DEFAULT 'it''s')",
+            )
+            .await;
+        let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+        assert!(pulled.contains("@default(A)"), "{pulled}");
+        assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+        table.run("DROP TABLE my_edef").await;
+    }
+
+    /// A variant a schema adds is added to an `ENUM` column, whose own stay;
+    /// one it removes is left in it.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn an_enum_column_gets_new_variants() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_venum").await;
+        table
+            .run(
+                "CREATE TABLE my_venum (id INT PRIMARY KEY, \
+                 a ENUM('A','it''s') COLLATE utf8mb4_bin NOT NULL DEFAULT 'A' COMMENT 'a', \
+                 b ENUM('A','B','x\\\\y') NULL) DEFAULT CHARSET=utf8mb4",
+            )
+            .await;
+        table
+            .run("INSERT INTO my_venum VALUES (1, 'it''s', 'B')")
+            .await;
+        let schema = |variants: &str, default: &str| {
+            format!(
+                "enum E {{\n  A\n  {variants}\n}}\n{}",
+                sized_schema("my_venum", &[&format!("a E @default({default})"), "b E?"])
+            )
+        };
+        let same = schema("Its @map(\"it's\")\n  B\n  Xy @map(\"x\\\\y\")", "A");
+        let up = table.up_to(&same).await;
+        table.run(&up).await;
+        assert_eq!(table.up_to(&same).await, "", "after {up}");
+        assert_eq!(
+            table.column("a", "column_type").await,
+            r"enum('A','it''s','B','x\\y')"
+        );
+        assert_eq!(table.column("a", "collation_name").await, "utf8mb4_bin");
+        assert_eq!(table.column("a", "column_comment").await, "a");
+        assert_eq!(
+            table.column("b", "column_type").await,
+            r"enum('A','B','x\\y','it''s')"
+        );
+        let more = schema("Its @map(\"it's\")\n  B\n  C\n  Xy @map(\"x\\\\y\")", "C");
+        let up = table.up_to(&more).await;
+        table.run(&up).await;
+        assert_eq!(table.up_to(&more).await, "", "after {up}");
+        assert_eq!(
+            table.column("a", "column_default").await.replace('\'', ""),
+            "C"
+        );
+        assert_eq!(table.up_to(&schema("C", "C")).await, "");
+        let rows = "SELECT a, b FROM my_venum";
+        let rows = table.eng.raw_sql_query(rows, &[]).await.expect("rows");
+        assert_eq!(
+            (&rows[0].json()["a"], &rows[0].json()["b"]),
+            (&"it's".into(), &"B".into())
+        );
+        table.run("DROP TABLE my_venum").await;
+    }
+
+    /// Lists, stored as JSON, and dates and times, which the server
+    /// completes, are read back as declared.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn lists_and_times_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_list").await;
+        let mut fields = vec![
+            "a String[]",
+            "b Int[]",
+            "c Status[]",
+            "d Json",
+            "e DateTime @default(\"2020-01-01\")",
+            "f DateTime @default(\"2020-01-01 10:00\") @db.Timestamp(3)",
+            "g Time @default(\"10:00\")",
+            "h Date @default(\"2020-01-01\")",
+            "i DateTime @default(\"2020-01-01T10:00:00.5\") @db.Timestamp(3)",
+            "j Decimal @default(1.5) @db.Decimal(10, 4)",
+            "k BigInt @default(9007199254740993)",
+        ];
+        if !table.is_5_7().await {
+            fields.extend([
+                "l String[] @default([\"a\", \"it's\"])",
+                "m Int[] @default([1, 2])",
+                "n Status[] @default([Open])",
+                "o String[] @default([])",
+                "p Json @default(\"{}\")",
+            ]);
+        }
+        table.migrate(&fields).await;
+        if !table.is_5_7().await {
+            table
+                .run("INSERT INTO my_list (id, a, b, c, d) VALUES (1, '[]', '[]', '[]', '1')")
+                .await;
+            let row = "SELECT CONCAT(l, m, n, o) AS v FROM my_list";
+            let row = table.eng.raw_sql_query(row, &[]).await.expect("row");
+            let row = row[0].json()["v"].as_str().unwrap().replace(' ', "");
+            assert_eq!(row, "[\"a\",\"it's\"][1,2][\"Open\"][]");
+        }
+        table.run("DROP TABLE my_list").await;
+    }
+
+    /// The actions of a foreign key are read: it is no change, and another
+    /// action is one.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn foreign_key_actions_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_fka").await;
+        let schema = |actions: &str| {
+            format!(
+                "model T {{\n  id Int @id\n  up Int?\n  parent T? @relation(\"up\", fields: \
+                 [up], references: [id]{actions}, map: \"my_fka_up\")\n  children T[] \
+                 @relation(\"up\")\n  @@map(\"my_fka\")\n}}\n"
+            )
+        };
+        for (actions, changes) in [
+            (", onDelete: Cascade, onUpdate: Cascade", true),
+            (", onDelete: SetNull", true),
+            (", onDelete: SetNull, onUpdate: Restrict", false),
+            (", onDelete: Cascade", true),
+            ("", true),
+            (", onDelete: NoAction, onUpdate: NoAction", false),
+            (", onDelete: Restrict", false),
+        ] {
+            let up = table.up_to(&schema(actions)).await;
+            assert_eq!(!up.is_empty(), changes, "{actions}: {up}");
+            table.run(&up).await;
+            assert_eq!(table.up_to(&schema(actions)).await, "", "{actions}");
+            let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+            let is_cascade = actions.contains("onDelete: Cascade");
+            assert_eq!(pulled.contains("onDelete: Cascade"), is_cascade, "{pulled}");
+        }
+        table.run("DROP TABLE my_fka").await;
+    }
+
+    /// A column is dropped with an index that keeps its name but loses it,
+    /// and with one that only it was in.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_column_of_a_changed_index_is_dropped() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_dropix").await;
+        table
+            .migrate(&[
+                "a Int",
+                "b Int",
+                "c Int",
+                "@@index([a, b], map: \"my_dropix_1\")",
+                "@@index([b], map: \"my_dropix_2\")",
+                "@@index([c], map: \"my_dropix_3\")",
+                "@@unique([a, c], map: \"my_dropix_4\")",
+            ])
+            .await;
+        table
+            .run("INSERT INTO my_dropix VALUES (1, 1, 1, 1), (2, 1, 2, 2)")
+            .await;
+        table
+            .migrate(&[
+                "a Int",
+                "@@index([a], map: \"my_dropix_1\")",
+                "@@index([a, id], map: \"my_dropix_2\")",
+            ])
+            .await;
+        // An index is dropped with its column made one MySQL does not index.
+        table
+            .migrate(&["a Int", "d String", "@@index([d], map: \"my_dropix_5\")"])
+            .await;
+        table.migrate(&["a Int", "d String @db.Text"]).await;
+        table.run("DROP TABLE my_dropix").await;
+    }
+
+    /// An index a foreign key needs is replaced along with a change of
+    /// another of its columns, to a type MySQL indexes and to one it does
+    /// not, whichever way the index changes.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn an_index_a_foreign_key_needs_is_replaced() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let mut table = Table::new("my_fkix").await;
+        table.filter = "my_fkix*".to_string();
+        let schema = |rest: &str| {
+            format!(
+                "model U {{\n  id Int @id\n  t T[]\n  @@map(\"my_fkix_u\")\n}}\n\
+                 model T {{\n  id Int @id\n  uId Int\n  u U @relation(fields: [uId], \
+                 references: [id], map: \"my_fkix_f\")\n  e Int\n  {rest}\n  \
+                 @@map(\"my_fkix\")\n}}\n"
+            )
+        };
+        for (d, index) in [
+            // Another index, whose column does not change or does.
+            ("d BigInt", "@@index([uId, e], map: \"new\")"),
+            ("d String @db.Text", "@@index([uId, e], map: \"new\")"),
+            ("d Json", "@@index([uId], map: \"new\")"),
+            ("d BigInt", "@@index([uId, d], map: \"new\")"),
+            // The same index, without the column.
+            ("d String @db.Text", "@@index([uId], map: \"old\")"),
+            ("d BigInt", "@@index([uId(sort: Desc), d], map: \"old\")"),
+            // A value too long for the old index.
+            (
+                "d String @db.VarChar(2000)",
+                "@@index([uId, e], map: \"new\")",
+            ),
+        ] {
+            table
+                .run(
+                    "DROP TABLE IF EXISTS my_fkix;\nDROP TABLE IF EXISTS my_fkix_u;\n\
+                     CREATE TABLE my_fkix_u (id INT PRIMARY KEY);\n\
+                     CREATE TABLE my_fkix (id INT PRIMARY KEY, uId INT NOT NULL, \
+                     d VARCHAR(20) NOT NULL, e INT NOT NULL, KEY old (uId, d), \
+                     CONSTRAINT my_fkix_f FOREIGN KEY (uId) REFERENCES my_fkix_u (id));\n\
+                     INSERT INTO my_fkix_u VALUES (1);\nINSERT INTO my_fkix VALUES (1, 1, '7', 1)",
+                )
+                .await;
+            let target = schema(&format!("{d}\n  {index}"));
+            let up = table.up_to(&target).await;
+            table.run(&up).await;
+            let again = table.up_to(&target).await;
+            assert_eq!(again, "", "{d} {index}: {up}");
+        }
+        table.run("DROP TABLE my_fkix;\nDROP TABLE my_fkix_u").await;
+    }
+
+    /// A required `TIMESTAMP` without a default does not get one from
+    /// MariaDB when prax changes something else of its table.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_timestamp_without_a_default_stays_so() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let mut table = Table::new("my_ts").await;
+        if table.is_5_7().await {
+            return;
+        }
+        table
+            .run("CREATE TABLE IF NOT EXISTS my_ts_u (id INT PRIMARY KEY)")
+            .await;
+        let base = ["c DateTime @db.Timestamp", "b Int"];
+        table
+            .migrate(&["c DateTime @db.Timestamp @default(now())", "b Int"])
+            .await;
+        table.migrate(&base).await;
+        assert_eq!(table.column("c", "column_default").await, "NULL");
+        for fields in [
+            &["c DateTime @db.Timestamp", "b Int", "z Int?"][..],
+            &["c DateTime @db.Timestamp", "b BigInt", "z Int?"],
+            &[
+                "c DateTime @db.Timestamp",
+                "b BigInt",
+                "z Int?",
+                "@@index([b], map: \"i\")",
+            ],
+            &[
+                "c DateTime @db.Timestamp",
+                "b BigInt",
+                "z Int?",
+                "@@index([z], map: \"i\")",
+            ],
+            &["c DateTime @db.Timestamp", "b BigInt @default(3)", "z Int?"],
+            &["c DateTime @db.Timestamp", "z Int?"],
+            &["c DateTime @db.Timestamp(3)", "z Int?"],
+        ] {
+            let up = table.migrate(fields).await;
+            assert_eq!(table.column("c", "column_default").await, "NULL", "{up}");
+            let extra = table.column("c", "extra").await.to_lowercase();
+            assert!(!extra.contains("on update"), "{up}");
+        }
+        // Nor when a foreign key is added.
+        table.filter = "my_ts*".to_string();
+        let schema = "model U {\n  id Int @id\n  t T[]\n  @@map(\"my_ts_u\")\n}\nmodel T {\n  \
+                      id Int @id\n  c DateTime @db.Timestamp(3)\n  z Int?\n  u U? \
+                      @relation(fields: [z], references: [id], map: \"my_ts_f\")\n  \
+                      @@map(\"my_ts\")\n}\n";
+        let up = table.up_to(schema).await;
+        assert!(up.contains("FOREIGN KEY"), "{up}");
+        table.run(&up).await;
+        assert_eq!(table.column("c", "column_default").await, "NULL", "{up}");
+        table.run("DROP TABLE my_ts;\nDROP TABLE my_ts_u").await;
+    }
+
+    /// A MariaDB `LONGTEXT` whose `CHECK` asks for JSON, and for more, is the
+    /// `Json` a schema says it is, and one that asks for something else
+    /// becomes it, once.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_checked_json_column_round_trips() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_jchk").await;
+        for (check, schema_type) in [
+            ("json_valid(j) AND j <> '1'", "Json"),
+            ("j <> '1' AND json_valid(j)", "Json"),
+            ("json_valid(j)", "Json"),
+            ("j <> '1'", "Json"),
+            ("j <> '1' OR json_valid(j)", "Json"),
+            ("json_valid(j) AND j <> '1'", "String"),
+            ("json_valid(j) AND j <> '1'", "String @db.LongText"),
+            ("json_valid(j) AND j <> '1'", "Json @db.Json"),
+        ] {
+            table.run("DROP TABLE IF EXISTS my_jchk").await;
+            table
+                .run(&format!(
+                    "CREATE TABLE my_jchk (id INT PRIMARY KEY, j LONGTEXT NOT NULL \
+                     CHECK ({check}))"
+                ))
+                .await;
+            let mut fields = format!("j {schema_type}");
+            table.migrate(&[&fields]).await;
+            fields.insert(2 + schema_type.find(' ').unwrap_or(schema_type.len()), '?');
+            table.migrate(&[&fields]).await;
+            let is_maria = table.is_mariadb().await;
+            let bad = "INSERT INTO my_jchk (id, j) VALUES (1, '1')";
+            if is_maria && !check.contains(" OR ") && check != "json_valid(j)" {
+                let refused = table.eng.raw_sql_execute(bad, &[]).await.is_err();
+                assert!(refused, "{check} {schema_type}");
+            }
+            let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+            assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+        }
+        table.run("DROP TABLE my_jchk").await;
+    }
+
+    /// A unique key on a MariaDB `TEXT` column, which it makes with a hash,
+    /// is the one a plain `String @unique` declares, as the error for
+    /// `@db.Text` there says.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_unique_text_column_is_a_plain_string() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_utext").await;
+        if !table.is_mariadb().await {
+            return;
+        }
+        table
+            .run(
+                "CREATE TABLE my_utext (id INT PRIMARY KEY, a TEXT NOT NULL, \
+                 b VARCHAR(2000) NOT NULL, UNIQUE KEY my_utext_a_key (a), UNIQUE KEY u (b, id))",
+            )
+            .await;
+        for fields in [["a String @unique", "b String", "@@unique([b, id])"]] {
+            assert_eq!(table.up(&fields).await, "");
+        }
+        table.run("DROP TABLE my_utext").await;
+    }
+
+    /// A time with a zone, which MySQL does not take as a default, is
+    /// written in UTC.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_default_time_with_a_zone_is_in_utc() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_zone").await;
+        table
+            .migrate(&[
+                "a DateTime @default(\"2020-01-01T10:00:00Z\")",
+                "b DateTime @default(\"2020-01-01T01:30:00.25+02:00\") @db.Timestamp(3)",
+                "c DateTime @default(\"2019-12-31T23:30:00-01:00\")",
+                "d DateTime @default(\"2020-01-01T01:00:00+02:00\") @db.Date",
+            ])
+            .await;
+        for (column, value) in [
+            ("a", "2020-01-01 10:00:00"),
+            ("b", "2019-12-31 23:30:00.250"),
+            ("c", "2020-01-01 00:30:00"),
+            ("d", "2019-12-31"),
+        ] {
+            let read = table.column(column, "column_default").await;
+            assert_eq!(read.trim_matches('\''), value, "{column}");
+        }
+        table
+            .migrate(&[
+                "a DateTime @default(\"2020-01-01T12:00:00+02:00\")",
+                "b DateTime @default(\"2020-02-29T23:59:59-00:01\") @db.Timestamp(3)",
+                "c DateTime",
+                "d DateTime @default(\"2020-01-01T10:00:00Z\") @db.Date",
+            ])
+            .await;
+        table.run("DROP TABLE my_zone").await;
+    }
+
+    /// The default of a `BIT` column is read as a boolean.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_bit_default_round_trips() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_bit").await;
+        table
+            .run(
+                "CREATE TABLE my_bit (id INT PRIMARY KEY, a BIT(1) NOT NULL DEFAULT b'1', \
+                 b BIT(1) NULL DEFAULT b'0', c BIT(8) NOT NULL DEFAULT b'101')",
+            )
+            .await;
+        let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+        assert!(pulled.contains("a Boolean @default(true)"), "{pulled}");
+        assert!(pulled.contains("b Boolean? @default(false)"), "{pulled}");
+        assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+        // As pulled before.
+        let fields = [
+            "a Boolean @default(dbgenerated(\"b'1'\"))",
+            "b Boolean? @default(false)",
+            "c Boolean @default(dbgenerated(\"b'101'\"))",
+        ];
+        assert_eq!(table.up(&fields).await, "");
+        table.run("DROP TABLE my_bit").await;
+    }
+
+    /// Two foreign keys to one table are pulled as two relations, with names
+    /// of their own.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn two_foreign_keys_to_a_table_are_pulled() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_twofk").await;
+        table
+            .run(
+                "CREATE TABLE my_twofk (id INT PRIMARY KEY, a INT NOT NULL, b INT NULL, \
+                 my_twofk INT, c_id INT, c INT, KEY i (a), KEY j (b), KEY k (c_id), \
+                 CONSTRAINT my_twofk_1 FOREIGN KEY (a) REFERENCES my_twofk (id) \
+                 ON DELETE CASCADE, \
+                 CONSTRAINT my_twofk_2 FOREIGN KEY (b) REFERENCES my_twofk (id), \
+                 CONSTRAINT my_twofk_3 FOREIGN KEY (c_id) REFERENCES my_twofk (id))",
+            )
+            .await;
+        let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+        assert_eq!(pulled.matches("@relation(").count(), 3, "{pulled}");
+        assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+        table.run("DROP TABLE my_twofk").await;
+    }
+
+    /// A text column's default, which MySQL 5.7 does not take, is refused
+    /// there with a word on what to do.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_text_default_is_refused_on_5_7() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_tdef").await;
+        let source = schema_from_database(&table.read().await, IntrospectionConfig::default())
+            .expect("map")
+            .schema;
+        let fields = ["a String @db.Text @default(\"x\")"];
+        let schema = prax_schema::validate_schema(&sized_schema("my_tdef", &fields)).unwrap();
+        let diff = SchemaDiffer::new(schema)
+            .with_source(source)
+            .with_backend(prax_migrate::SqlBackend::MySql)
+            .diff();
+        if table.is_5_7().await {
+            let error = diff.expect_err("refused").to_string();
+            assert!(error.contains("@db.VarChar"), "{error}");
+        } else {
+            assert!(diff.is_ok());
+        }
     }
 }
 
@@ -871,6 +2031,179 @@ mod sqlite {
             assert!(added.warnings.is_empty(), "{:?}", added.warnings);
             run(&added.up).await.expect(field);
             run(&added.down).await.expect("down");
+        }
+    }
+
+    /// The `up` and warnings that give table `name` of the database at `url`
+    /// the columns `fields`.
+    async fn migration(url: &str, name: &str, fields: &[&str]) -> prax_migrate::MigrationSql {
+        let db = introspect_database("sqlite", url, &IntrospectionOptions::default())
+            .await
+            .expect("introspect");
+        let source = schema_from_database(&db, IntrospectionConfig::default())
+            .expect("map")
+            .schema;
+        let target = prax_schema::validate_schema(&with_status(name, fields)).unwrap();
+        let diff = SchemaDiffer::new(target)
+            .with_source(source)
+            .with_backend(prax_migrate::SqlBackend::Sqlite)
+            .diff()
+            .expect("diff");
+        assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+        prax_migrate::SqliteGenerator.generate(&diff)
+    }
+
+    /// A `@db.*` type is read back as the column was declared: no change,
+    /// and no warning of one. Another length still warns.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn sized_types_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("sized.db").display());
+        let pool = SqlitePool::builder().url(&url).build().await.expect("open");
+        let eng = SqliteRawEngine::new(pool);
+        let fields = [
+            "a String @db.VarChar(64)",
+            "b Decimal @db.Decimal(10, 2)",
+            "c String @db.Char(8)",
+            "d DateTime @db.Timestamp(3)",
+            "e Int @db.SmallInt",
+            "f Float @db.DoublePrecision",
+            "g Bytes @db.VarBinary(16)",
+            "h String @db.Text",
+            "i Boolean @db.Boolean",
+            "j String",
+        ];
+        let created = migration(&url, "sq_sized", &fields).await;
+        eng.raw_sql_execute(&created.up, &[]).await.expect("create");
+        let same = migration(&url, "sq_sized", &fields).await;
+        assert_eq!((same.up.as_str(), same.warnings), ("", Vec::new()));
+        let mut longer = fields;
+        longer[0] = "a String @db.VarChar(65)";
+        let longer = migration(&url, "sq_sized", &longer).await;
+        assert_eq!(longer.warnings.len(), 1, "{:?}", longer.warnings);
+    }
+
+    /// A column whose default is not a constant is added to an empty table
+    /// and refused on one with rows, which the migration warns about.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn a_column_with_a_computed_default_is_warned_about() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("dflt.db").display());
+        let pool = SqlitePool::builder().url(&url).build().await.expect("open");
+        let eng = SqliteRawEngine::new(pool);
+        let run = async |sql: &str| eng.raw_sql_execute(sql, &[]).await;
+        run("CREATE TABLE sq_dflt (id INTEGER NOT NULL PRIMARY KEY)")
+            .await
+            .expect("create");
+        for rows in [false, true] {
+            if rows {
+                run("INSERT INTO sq_dflt VALUES (1)").await.expect("row");
+            }
+            for (field, constant) in [
+                ("a DateTime @default(now())", false),
+                ("a DateTime? @default(now())", false),
+                ("a String @default(uuid())", false),
+                ("a Int @default(dbgenerated(\"(1 + abs(-1))\"))", false),
+                ("a Int @default(-1)", true),
+                ("a Float @default(1.5)", true),
+                ("a Boolean @default(true)", true),
+                ("a String @default(\"now() (x)\")", true),
+            ] {
+                let added = migration(&url, "sq_dflt", &[field]).await;
+                let result = run(&added.up).await;
+                assert_eq!(result.is_ok(), constant || !rows, "{field}: {result:?}");
+                let warned = added.warnings.iter().any(|w| w.contains("has rows"));
+                assert_eq!(warned, !constant, "{field}: {:?}", added.warnings);
+                if result.is_ok() {
+                    run(&added.down).await.expect("down");
+                }
+            }
+        }
+    }
+
+    /// An enum field is the text column it created, and a text column may
+    /// become one.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn an_enum_is_text() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("enum.db").display());
+        let pool = SqlitePool::builder().url(&url).build().await.expect("open");
+        let eng = SqliteRawEngine::new(pool);
+        let created = migration(&url, "sq_enum", &["a Status @default(Open)", "b String"]).await;
+        eng.raw_sql_execute(&created.up, &[]).await.expect("create");
+        for fields in [
+            ["a Status @default(Open)", "b String"],
+            ["a String @default(\"Open\")", "b Status"],
+        ] {
+            let same = migration(&url, "sq_enum", &fields).await;
+            assert_eq!((same.up.as_str(), same.warnings), ("", Vec::new()));
+        }
+    }
+
+    /// `Json` and lists, stored as text, are read back as declared.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn lists_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("file:{}", dir.path().join("list.db").display());
+        let pool = SqlitePool::builder().url(&url).build().await.expect("open");
+        let eng = SqliteRawEngine::new(pool);
+        let fields = [
+            "a String[]",
+            "b Int[] @default([1, 2])",
+            "c Status[]",
+            "d Json",
+            "e Status[] @default([Open])",
+        ];
+        let created = migration(&url, "sq_list", &fields).await;
+        assert!(created.up.contains("DEFAULT '[1, 2]'"), "{}", created.up);
+        eng.raw_sql_execute(&created.up, &[]).await.expect("create");
+        let same = migration(&url, "sq_list", &fields).await;
+        assert_eq!((same.up.as_str(), same.warnings), ("", Vec::new()));
+    }
+
+    /// A column is dropped with an index that keeps its name but loses it.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn a_column_of_a_changed_index_is_dropped() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("file:{}", dir.path().join("dropix.db").display());
+        let pool = SqlitePool::builder().url(&url).build().await.expect("open");
+        let eng = SqliteRawEngine::new(pool);
+        for fields in [
+            vec!["a Int", "b Int", "@@index([a, b], map: \"dropix_1\")"],
+            vec!["a Int", "@@index([a], map: \"dropix_1\")"],
+        ] {
+            let up = migration(&url, "dropix", &fields).await.up;
+            for stmt in up.split(";\n").filter(|s| !s.trim().is_empty()) {
+                eng.raw_sql_execute(stmt, &[])
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}: {stmt}"));
+            }
+            assert_eq!(migration(&url, "dropix", &fields).await.up, "");
         }
     }
 }
@@ -1242,13 +2575,16 @@ mod mssql {
             "m String",
             "n String @db.NVarChar(20)",
             "o DateTime @db.DateTime2",
+            "u DateTime @db.DateTime2(3)",
             "p String @db.NVarChar",
             "q Decimal @db.Money",
             "r String @db.Xml",
             "s String @unique @db.NVarChar(50)",
             "t Decimal",
         ];
-        run(&migrate(&schema(&fields)).await.0).await;
+        let created = migrate(&schema(&fields)).await.0;
+        assert!(created.contains("[u] DATETIME2(3) NOT NULL"), "{created}");
+        run(&created).await;
         let (up, warnings) = migrate(&schema(&fields)).await;
         assert_eq!((up.as_str(), warnings), ("", Vec::new()));
 
@@ -1286,5 +2622,624 @@ mod mssql {
         fields[0] = "a String";
         assert_eq!(migrate(&schema(&fields)).await.0, "");
         run("DROP TABLE ms_sized").await;
+    }
+
+    /// Only the nullability of a column without a `@db.*` type changes: its
+    /// type and collation are kept.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn nullability_alone_is_changed() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let url = url().expect("MSSQL_URL required");
+        let pool = MssqlPool::builder()
+            .connection_string(url.clone())
+            .build()
+            .await
+            .expect("connect mssql");
+        let run = async |sql: &str| {
+            let mut conn = pool.get().await.expect("conn");
+            for batch in sql.split("\nGO\n").filter(|s| !s.trim().is_empty()) {
+                conn.execute(batch, &[])
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}: {batch}"));
+            }
+        };
+        let up = async |fields: &[&str]| {
+            let opts = IntrospectionOptions {
+                schema: Some("dbo".to_string()),
+                table_filter: Some("ms_null".to_string()),
+                ..Default::default()
+            };
+            let db = introspect_database("mssql", &url, &opts)
+                .await
+                .expect("introspect");
+            let source = schema_from_database(&db, IntrospectionConfig::default())
+                .expect("map")
+                .schema;
+            let target = prax_schema::parse_schema(&sized_schema("ms_null", fields)).unwrap();
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .with_backend(prax_migrate::SqlBackend::Mssql)
+                .diff()
+                .expect("diff");
+            prax_migrate::MssqlGenerator.generate(&diff).up
+        };
+        run("DROP TABLE IF EXISTS ms_null").await;
+        run("CREATE TABLE ms_null (id INT NOT NULL PRIMARY KEY, \
+             a NVARCHAR(40) COLLATE Latin1_General_BIN2 NOT NULL, b INT NOT NULL, \
+             c NVARCHAR(MAX) NOT NULL)")
+        .await;
+        let required = ["a String", "b Int", "c String"];
+        let optional = ["a String?", "b Int?", "c String?"];
+        assert_eq!(up(&required).await, "");
+        for fields in [optional, required] {
+            let sql = up(&fields).await;
+            assert!(
+                sql.contains("[a] nvarchar(40) COLLATE Latin1_General_BIN2")
+                    && sql.contains("[b] int")
+                    && sql.contains("[c] nvarchar(max)"),
+                "{sql}"
+            );
+            run(&sql).await;
+            assert_eq!(up(&fields).await, "");
+        }
+        run("INSERT INTO ms_null (id, a, b, c) VALUES (1, 'a', 1, 'c')").await;
+        run("DROP TABLE ms_null").await;
+    }
+
+    /// What SQL Server refuses to change a column under, and a schema does
+    /// not say all of, is named in a warning, which comes whenever the
+    /// change fails and never else.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_refused_change_is_warned_about() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_dep").await;
+        let clean = "DROP VIEW IF EXISTS ms_dep_v\nGO\nDROP TABLE IF EXISTS ms_dep_f\nGO\n\
+                     DROP TABLE IF EXISTS ms_dep\nGO\nDROP TABLE IF EXISTS ms_dep_p";
+        let index = "@@index([a], map: \"x\")";
+        // Fields of the model, and another model.
+        let parent = "p P? @relation(fields: [a], references: [a], map: \"x\")|\
+                      model P {\n  a String @id @db.VarChar(20)\n  s Sized[]\n  \
+                      @@map(\"ms_dep_p\")\n}\n";
+        let child = "f F[]\n  @@unique([a], map: \"ms_dep_u\")|\
+                     model F {\n  id Int @id\n  a String? @db.VarChar(20)\n  s Sized? \
+                     @relation(fields: [a], references: [a], map: \"x\")\n  \
+                     @@map(\"ms_dep_f\")\n}\n";
+        for (what, declared, setup) in [
+            ("", "", ""),
+            (
+                "index",
+                "@@index([b], map: \"x\")",
+                "CREATE INDEX x ON ms_dep (b) INCLUDE (a)",
+            ),
+            ("index", index, "CREATE CLUSTERED INDEX x ON ms_dep (a)"),
+            (
+                "index",
+                index,
+                "CREATE INDEX x ON ms_dep (a) WITH (DATA_COMPRESSION = PAGE)",
+            ),
+            ("statistics", "", "CREATE STATISTICS x ON ms_dep (a)"),
+            (
+                "check",
+                "",
+                "ALTER TABLE ms_dep ADD CONSTRAINT x CHECK (a <> 'z')",
+            ),
+            ("expression", "", "ALTER TABLE ms_dep ADD x AS (a + 'b')"),
+            (
+                "expression",
+                "",
+                "EXEC('CREATE VIEW ms_dep_v WITH SCHEMABINDING AS SELECT a FROM dbo.ms_dep')",
+            ),
+            (
+                "foreign key",
+                parent,
+                "CREATE TABLE ms_dep_p (a VARCHAR(20) PRIMARY KEY)\nGO\n\
+                 ALTER TABLE ms_dep ADD CONSTRAINT x FOREIGN KEY (a) REFERENCES ms_dep_p (a)",
+            ),
+            (
+                "referencing foreign key",
+                child,
+                "ALTER TABLE ms_dep ADD CONSTRAINT ms_dep_u UNIQUE (a)\nGO\n\
+                 CREATE TABLE ms_dep_f (id INT NOT NULL PRIMARY KEY, a VARCHAR(20) \
+                 CONSTRAINT x REFERENCES ms_dep (a))",
+            ),
+        ] {
+            for (null, field) in [
+                ("NOT NULL", "a String? @db.VarChar(20)"),
+                ("NULL", "a String @db.VarChar(20)"),
+                ("NOT NULL", "a String @db.VarChar(40)"),
+                ("NOT NULL", "a String @db.VarChar(10)"),
+                ("NOT NULL", "a String @db.NVarChar(20)"),
+            ] {
+                table.run(clean).await;
+                table
+                    .run(&format!(
+                        "CREATE TABLE ms_dep (id INT NOT NULL CONSTRAINT ms_dep_pk PRIMARY KEY \
+                         NONCLUSTERED, a VARCHAR(20) {null}, b INT NULL)\nGO\n{setup}"
+                    ))
+                    .await;
+                let opts = IntrospectionOptions {
+                    schema: Some("dbo".to_string()),
+                    table_filter: Some("ms_dep*".to_string()),
+                    ..Default::default()
+                };
+                let read = introspect_database("mssql", &table.url, &opts).await;
+                let source =
+                    schema_from_database(&read.expect("read"), IntrospectionConfig::default());
+                let (declared, other) = declared.split_once('|').unwrap_or((declared, ""));
+                let target = sized_schema("ms_dep", &[field, "b Int?", declared]) + other;
+                let diff = SchemaDiffer::new(prax_schema::parse_schema(&target).unwrap())
+                    .with_source(source.expect("map").schema)
+                    .with_backend(prax_migrate::SqlBackend::Mssql)
+                    .diff()
+                    .expect("diff");
+                let up = prax_migrate::MssqlGenerator.generate(&diff).up;
+                let mut conn = table.pool.get().await.expect("conn");
+                let mut refused = false;
+                for batch in up.split("\nGO\n").filter(|b| !b.trim().is_empty()) {
+                    // A computed column is no change of its own.
+                    let is_change = !batch.contains("DROP COLUMN [x]");
+                    refused |= is_change && conn.execute(batch, &[]).await.is_err();
+                }
+                let case = format!("{what} {null} {field}: {:?}\n{up}", diff.warnings);
+                assert_eq!(refused, !diff.warnings.is_empty(), "{case}");
+                if refused {
+                    assert!(diff.warnings[0].contains(&format!("{what} \"")), "{case}");
+                }
+            }
+        }
+        // The primary key itself.
+        table.run(clean).await;
+        table.migrate(&[]).await;
+        let source = schema_from_database(&table.read().await, IntrospectionConfig::default());
+        let target = sized_schema("ms_dep", &[]).replace("id Int", "id BigInt");
+        let diff = SchemaDiffer::new(prax_schema::parse_schema(&target).unwrap())
+            .with_source(source.expect("map").schema)
+            .with_backend(prax_migrate::SqlBackend::Mssql)
+            .diff()
+            .expect("diff");
+        assert!(
+            diff.warnings[0].contains("primary key \""),
+            "{:?}",
+            diff.warnings
+        );
+        let up = prax_migrate::MssqlGenerator.generate(&diff).up;
+        let mut conn = table.pool.get().await.expect("conn");
+        assert!(conn.execute(&up, &[]).await.is_err(), "{up}");
+        drop(conn);
+        table.run(clean).await;
+    }
+
+    /// One table of a live database, migrated to one schema after another.
+    struct Table {
+        url: String,
+        pool: MssqlPool,
+        name: &'static str,
+    }
+
+    impl Table {
+        /// The table `name`, not there yet.
+        async fn new(name: &'static str) -> Self {
+            let url = url().expect("MSSQL_URL required");
+            let pool = MssqlPool::builder()
+                .connection_string(url.clone())
+                .build()
+                .await
+                .expect("connect mssql");
+            let table = Self { url, pool, name };
+            table.run(&format!("DROP TABLE IF EXISTS {name}")).await;
+            table
+        }
+
+        async fn run(&self, sql: &str) {
+            let mut conn = self.pool.get().await.expect("conn");
+            for batch in sql.split("\nGO\n").filter(|s| !s.trim().is_empty()) {
+                conn.execute(batch, &[])
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}: {batch}"));
+            }
+        }
+
+        async fn read(&self) -> prax_query::introspection::DatabaseSchema {
+            let opts = IntrospectionOptions {
+                schema: Some("dbo".to_string()),
+                table_filter: Some(self.name.to_string()),
+                ..Default::default()
+            };
+            introspect_database("mssql", &self.url, &opts)
+                .await
+                .expect("introspect")
+        }
+
+        /// The `up` that makes the table the one of `schema`.
+        async fn up_to(&self, schema: &str) -> String {
+            let source = schema_from_database(&self.read().await, IntrospectionConfig::default())
+                .expect("map")
+                .schema;
+            let diff = SchemaDiffer::new(prax_schema::validate_schema(schema).unwrap())
+                .with_source(source)
+                .with_backend(prax_migrate::SqlBackend::Mssql)
+                .diff()
+                .expect("diff");
+            assert!(diff.warnings.is_empty(), "{:?}", diff.warnings);
+            prax_migrate::MssqlGenerator.generate(&diff).up
+        }
+
+        /// Migrate to `fields`, once: the next diff is empty.
+        async fn migrate(&self, fields: &[&str]) -> String {
+            let schema = with_status(self.name, fields);
+            let up = self.up_to(&schema).await;
+            self.run(&up).await;
+            assert_eq!(self.up_to(&schema).await, "", "after {up}");
+            up
+        }
+
+        /// The value of the query `sql`, one string.
+        async fn value(&self, sql: &str) -> String {
+            let mut conn = self.pool.get().await.expect("conn");
+            let rows = conn.query(sql, &[]).await.expect("query");
+            rows[0].get::<&str, _>(0).unwrap_or("NULL").to_string()
+        }
+    }
+
+    /// Every kind of default is read back as the one the schema gives, set
+    /// and removed on its own, and pulled as one the same table is made of.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn defaults_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_dflt").await;
+        let mut fields = vec![
+            "a String @default(\"x\")",
+            "b String @default(\"it's (b)\")",
+            "c String @default(\"5\")",
+            "d String @default(\"\")",
+            "e Int @default(-5)",
+            "f Float @default(1.5)",
+            "g Decimal @default(2.5) @db.Decimal(10, 2)",
+            "h Boolean @default(true)",
+            "i Boolean @default(false)",
+            "j DateTime @default(now())",
+            "k String @default(uuid())",
+            "l DateTime @default(dbgenerated(\"dateadd(day, 1, getdate())\"))",
+            "m Status @default(Open)",
+        ];
+        let created = table.up_to(&with_status("ms_dflt", &fields)).await;
+        table.run(&created).await;
+        // The server spells an expression its own way, and the schema has to.
+        fields[11] = "l DateTime @default(dbgenerated(\"dateadd(day,(1),getdate())\"))";
+        assert_eq!(table.migrate(&fields).await, "");
+        table.run("INSERT INTO ms_dflt (id) VALUES (1)").await;
+        let row =
+            "SELECT CONCAT(a, '|', b, '|', c, '|', d, '|', e, '|', h, i, '|', m) FROM ms_dflt";
+        assert_eq!(table.value(row).await, "x|it's (b)|5||-5|10|Open");
+        let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+        assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+
+        for (i, field) in [
+            (0, "a String? @default(\"x\")"),
+            (0, "a String @default(\"x\")"),
+            (0, "a String @default(\"y\")"),
+            (0, "a String"),
+            (4, "e Int? @default(-5)"),
+            (7, "h Boolean @default(false)"),
+            (9, "j DateTime? @default(now())"),
+            (10, "k String"),
+        ] {
+            let before = fields[i];
+            fields[i] = field;
+            let up = table.migrate(&fields).await;
+            assert!(!up.is_empty(), "{field}");
+            // A change of nullability leaves the default be.
+            if before.replace('?', "") == field.replace('?', "") {
+                assert!(!up.contains("DROP CONSTRAINT"), "{up}");
+            }
+        }
+        table
+            .run("INSERT INTO ms_dflt (id, a, k) VALUES (2, 'a', 'k')")
+            .await;
+        let row = "SELECT CONCAT(e, '|', IIF(j IS NULL, 'null', 'set')) FROM ms_dflt WHERE id = 2";
+        assert_eq!(table.value(row).await, "-5|set");
+        table.run("DROP TABLE ms_dflt").await;
+    }
+
+    /// Another length keeps the column's collation, and another type its
+    /// default, which SQL Server refuses to change the type under.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_type_change_keeps_the_collation() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_keep").await;
+        table
+            .run(
+                "CREATE TABLE ms_keep (id INT NOT NULL PRIMARY KEY, \
+                 a NVARCHAR(40) COLLATE Latin1_General_BIN2 NOT NULL, \
+                 b NVARCHAR(40) COLLATE Latin1_General_BIN2 NULL, \
+                 c INT NOT NULL DEFAULT 5)",
+            )
+            .await;
+        table
+            .migrate(&[
+                "a String @db.NVarChar(80)",
+                "b Int?",
+                "c BigInt @default(5)",
+            ])
+            .await;
+        let collation = "SELECT collation_name FROM sys.columns \
+                         WHERE object_id = OBJECT_ID('ms_keep') AND name = 'a'";
+        assert_eq!(table.value(collation).await, "Latin1_General_BIN2");
+        table
+            .run("INSERT INTO ms_keep (id, a) VALUES (1, 'a')")
+            .await;
+        let c = "SELECT CAST(c AS NVARCHAR(9)) FROM ms_keep";
+        assert_eq!(table.value(c).await, "5");
+        table.run("DROP TABLE ms_keep").await;
+    }
+
+    /// An enum field is the text column it created, and a text column may
+    /// become one.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn an_enum_is_text() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_enum").await;
+        table.migrate(&["a Status", "b String", "c Int?"]).await;
+        assert_eq!(table.migrate(&["a String", "b Status", "c Int?"]).await, "");
+        table.migrate(&["a Status", "b Status", "c Status?"]).await;
+        table
+            .run("INSERT INTO ms_enum VALUES (1, 'Open', 'Open', 'Closed')")
+            .await;
+        table.run("DROP TABLE ms_enum").await;
+    }
+
+    /// `Json` and lists, stored as text, and a number too large for an
+    /// `INT` are read back as declared.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn lists_and_large_numbers_round_trip() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_list").await;
+        let mut fields = vec![
+            "a String[]",
+            "b Int[]",
+            "c Status[]",
+            "d Json",
+            "e Json?",
+            "f BigInt @default(9007199254740993)",
+            "g BigInt @default(-9007199254740993)",
+            "h DateTime @default(\"2020-01-01\")",
+            "i String[] @default([\"a\", \"it's\"])",
+            "j Json @default(\"{}\")",
+            "k String @default(\"5.\")",
+            "l Decimal @default(1.5) @db.Decimal(10, 4)",
+        ];
+        table.migrate(&fields).await;
+        let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+        assert!(pulled.contains("@default(9007199254740993)"), "{pulled}");
+        assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+        fields[3] = "d Json?";
+        assert!(!table.migrate(&fields).await.is_empty());
+        table.run("DROP TABLE ms_list").await;
+    }
+
+    /// A column is dropped with an index that keeps its name but loses it.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_column_of_a_changed_index_is_dropped() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_dropix").await;
+        table
+            .migrate(&[
+                "a Int",
+                "b Int",
+                "@@index([a, b], map: \"ms_dropix_1\")",
+                "@@index([b], map: \"ms_dropix_2\")",
+            ])
+            .await;
+        table
+            .migrate(&[
+                "a Int",
+                "c Int?",
+                "@@index([a], map: \"ms_dropix_1\")",
+                "@@index([c], map: \"ms_dropix_2\")",
+            ])
+            .await;
+        table.run("DROP TABLE ms_dropix").await;
+    }
+
+    /// A change SQL Server refuses leaves the table as it was, its indexes
+    /// and primary key too, and works once what is in the way is gone.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_failed_change_keeps_the_indexes() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_fail").await;
+        let names = "SELECT STRING_AGG(CONCAT(name, is_unique, is_unique_constraint), ',') \
+                     WITHIN GROUP (ORDER BY name) FROM sys.indexes \
+                     WHERE object_id = OBJECT_ID('ms_fail')";
+        let unique = "CONSTRAINT ms_fail_a_key UNIQUE (a)";
+        for (case, stops) in [
+            (
+                format!("a VARCHAR(20) NOT NULL CONSTRAINT ms_fail_c CHECK (a <> 'q'), {unique}"),
+                "id Int @id",
+                "a String @unique @db.NVarChar(20)",
+                "ALTER TABLE ms_fail DROP CONSTRAINT ms_fail_c",
+            ),
+            (
+                format!("a INT NULL, {unique}"),
+                "id Int @id",
+                "a Int @unique @default(3)",
+                "UPDATE ms_fail SET a = id",
+            ),
+            // The new index is refused: the values are not unique.
+            (
+                "a INT NOT NULL, b INT NOT NULL DEFAULT 1, CONSTRAINT x UNIQUE (a, b)".to_string(),
+                "id Int @id",
+                "a Int\n  b Int @default(2)\n  @@unique([b], map: \"x\")",
+                "DELETE FROM ms_fail WHERE id = 2",
+            ),
+            (
+                format!("a INT NOT NULL, {unique}"),
+                "id Int",
+                "a Int @unique\n  n Int? @id",
+                "",
+            ),
+        ]
+        .into_iter()
+        .flat_map(|case| [(case.clone(), true), (case, false)])
+        {
+            let (create, id, field, undo) = case;
+            table.run("DROP TABLE IF EXISTS ms_fail").await;
+            table
+                .run(&format!(
+                    "CREATE TABLE ms_fail (id INT NOT NULL CONSTRAINT ms_fail_pk PRIMARY KEY, \
+                     {create})\nGO\nINSERT INTO ms_fail (id, a) VALUES (1, NULLIF(2, \
+                     COLUMNPROPERTY(OBJECT_ID('ms_fail'), 'a', 'AllowsNull') * 2)), (2, 3)"
+                ))
+                .await;
+            let schema = format!("model T {{\n  {id}\n  {field}\n  @@map(\"ms_fail\")\n}}\n");
+            let before = table.value(names).await;
+            let source = schema_from_database(&table.read().await, IntrospectionConfig::default());
+            let Ok(diff) = SchemaDiffer::new(prax_schema::parse_schema(&schema).unwrap())
+                .with_source(source.expect("map").schema)
+                .with_backend(prax_migrate::SqlBackend::Mssql)
+                .diff()
+            else {
+                panic!("{schema}");
+            };
+            let up = prax_migrate::MssqlGenerator.generate(&diff).up;
+            // `sqlcmd` goes on after an error, unless it is told not to.
+            let mut conn = table.pool.get().await.expect("conn");
+            let mut failed = false;
+            for batch in up.split("\nGO\n").filter(|b| !b.trim().is_empty()) {
+                if !(failed && stops) {
+                    failed |= conn.execute(batch, &[]).await.is_err();
+                }
+            }
+            drop(conn);
+            if undo.is_empty() {
+                // A nullable column made the primary key.
+                assert!(failed, "{up}");
+                assert_eq!(table.value(names).await, before, "{up}");
+                continue;
+            }
+            assert!(failed, "{up}");
+            assert_eq!(table.value(names).await, before, "{up}");
+            table.run(undo).await;
+            table.run(&up).await;
+            assert_eq!(table.up_to(&schema).await, "", "{up}");
+        }
+        table.run("DROP TABLE ms_fail").await;
+    }
+
+    /// An index is replaced by one on a column the same migration adds, in
+    /// one transaction, and back.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_replaced_index_takes_a_new_column() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_ixnew").await;
+        let schema = |fields: &[&str]| sized_schema("ms_ixnew", fields);
+        let old = schema(&["a Int", "@@index([a], map: \"ms_ixnew_x\")"]);
+        let new = schema(&[
+            "a Int",
+            "z Int @default(2)",
+            "y Int? @unique",
+            "@@index([a, z], map: \"ms_ixnew_x\")",
+        ]);
+        let other = schema(&["a BigInt", "@@index([a], map: \"ms_ixnew_x\")"]);
+        table.run(&table.up_to(&old).await).await;
+        table
+            .run("INSERT INTO ms_ixnew (id, a) VALUES (1, 1)")
+            .await;
+        let source = schema_from_database(&table.read().await, IntrospectionConfig::default());
+        let diff = SchemaDiffer::new(prax_schema::parse_schema(&new).unwrap())
+            .with_source(source.expect("map").schema)
+            .with_backend(prax_migrate::SqlBackend::Mssql)
+            .diff()
+            .expect("diff");
+        let sql = prax_migrate::MssqlGenerator.generate(&diff);
+        assert!(sql.up.contains("BEGIN TRANSACTION"), "{}", sql.up);
+        table.run(&sql.up).await;
+        assert_eq!(table.up_to(&new).await, "", "{}", sql.up);
+        table.run(&sql.down).await;
+        assert_eq!(table.up_to(&old).await, "", "{}", sql.down);
+        // Two columns with a default go, and one is changed.
+        table.run(&sql.up).await;
+        let up = table.up_to(&other).await;
+        table.run(&up).await;
+        assert_eq!(table.up_to(&other).await, "", "{up}");
+        table.run("DROP TABLE ms_ixnew").await;
+    }
+
+    /// A column SQL Server refuses to change under its indexes changes:
+    /// they are dropped first and created again as they were.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn an_indexed_column_is_changed() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_ixalter").await;
+        let indexes = [
+            "@@index([a(sort: Desc), b], map: \"ms_ixalter_1\")",
+            "@@unique([b, c], map: \"ms_ixalter_2\")",
+        ];
+        let with = |fields: &[&'static str]| [fields, &indexes].concat();
+        let mut types = [
+            "a DateTime @db.DateTime2",
+            "b String @db.VarChar(40)",
+            "c Int?",
+            "d String @unique @db.VarChar(40)",
+        ];
+        table.migrate(&with(&types)).await;
+        let names = "SELECT STRING_AGG(CONCAT(name, is_unique, is_unique_constraint), ',') \
+                     WITHIN GROUP (ORDER BY name) FROM sys.indexes \
+                     WHERE object_id = OBJECT_ID('ms_ixalter') AND is_primary_key = 0";
+        let before = table.value(names).await;
+        for (i, field, recreated) in [
+            (0, "a DateTime @db.DateTime2(3)", 1),
+            (1, "b String @db.VarChar(20)", 2),
+            (1, "b String @db.VarChar(60)", 0),
+            (1, "b String? @db.VarChar(60)", 0),
+            (1, "b String @db.NVarChar(60)", 2),
+            (2, "c Int", 1),
+            (3, "d String @unique @db.VarChar(20)", 1),
+        ] {
+            types[i] = field;
+            let up = table.migrate(&with(&types)).await;
+            assert_eq!(up.matches("DROP INDEX").count(), recreated, "{up}");
+            assert_eq!(table.value(names).await, before, "{up}");
+        }
+        table.run("DROP TABLE ms_ixalter").await;
     }
 }

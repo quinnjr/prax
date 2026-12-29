@@ -1551,16 +1551,16 @@ fn parse_default_value(default: &str) -> Option<AttributeValue> {
     }
 
     // Handle function calls (e.g., now(), uuid_generate_v4())
-    if trimmed.ends_with("()") || trimmed.contains('(') {
-        let func_name = if let Some(paren_pos) = trimmed.find('(') {
-            &trimmed[..paren_pos]
-        } else {
-            &trimmed[..trimmed.len() - 2]
-        };
-        return Some(AttributeValue::Function(
-            func_name.to_string().into(),
-            vec![],
-        ));
+    if let Some(name) = bare_call(trimmed) {
+        return Some(AttributeValue::Function(name.into(), vec![]));
+    }
+    // An expression, kept whole, and so a bit literal of MySQL.
+    let is_bits = trimmed
+        .strip_prefix("b'")
+        .and_then(|t| t.strip_suffix('\''))
+        .is_some_and(|bits| bits.bytes().all(|b| matches!(b, b'0' | b'1')));
+    if trimmed.contains('(') || is_bits {
+        return Some(db_generated(trimmed));
     }
 
     // Bare SQL keyword defaults (no parens) — `CURRENT_TIMESTAMP`, `now`,

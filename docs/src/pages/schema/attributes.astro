@@ -1264,6 +1264,7 @@ const vectorOpsTable = [
           <div class="p-4 bg-surface-elevated rounded-lg">
             <h4 class="font-semibold mb-2">MySQL Types</h4>
             <ul class="text-sm space-y-1 text-muted">
+              <li><code>&#64;db.Text</code> - 64 KB (a plain <code>String</code> is <code>VARCHAR(255)</code>); not in a key or index, and with no default before MySQL 8.0.13</li>
               <li><code>&#64;db.TinyText</code> - 255 bytes</li>
               <li><code>&#64;db.MediumText</code> - 16 MB</li>
               <li><code>&#64;db.LongText</code> - 4 GB</li>
@@ -1365,7 +1366,8 @@ const vectorOpsTable = [
           B-tree index has one: with another <code>type:</code> it is an error. A
           <code>@@unique</code> with an order is a unique index rather than a UNIQUE constraint,
           which cannot have one. MySQL (8.0 and later), SQLite and SQL Server take
-          <code>sort: Desc</code> but not <code>nulls:</code>; DuckDB takes neither. What a
+          <code>sort: Desc</code> but not <code>nulls:</code>; DuckDB takes neither. MySQL before 8.0 and
+          MariaDB before 10.8 accept <code>sort: Desc</code> but index ascending. What a
           database does not take is an error naming the index.
         </p>
 

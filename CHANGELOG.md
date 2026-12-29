@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **migrate/query**: `prax_migrate::record_server_version` and the new public
+  fields `DatabaseSchema::server_version` and
+  `SchemaDiff::explicit_timestamps`.
+- **migrate/query**: `prax_migrate::record_column_dependent`, the new public
+  field `ColumnInfo::dependents` with its type `ColumnDependent`, and
+  `prax_query::introspection::queries::dependents_query`: what SQL Server
+  refuses to change a column under.
+- **migrate/query**: `prax_migrate::record_unordered_indexes`, the new public
+  field `TableInfo::ignores_index_order`, and
+  `prax_query::introspection::mysql_ignores_index_order`.
+- **migrate/query**: `prax_migrate::record_implicit_default`, the new public
+  field `ColumnInfo::implicit_default`, and `prax_query::introspection`'s
+  `is_implicit_mysql_default` and `mssql_column_default`.
+- **migrate/query**: `prax_migrate::MARIADB_JSON`, the new public field
+  `ColumnInfo::column_options`, and `prax_query::introspection`'s
+  `mysql_column_options` and `mysql_column_default`.
 - **schema/cli**: SQL Server and DuckDB are providers of a schema's
   `datasource` and of `PraxConfig`: `provider = "mssql"` (or `"sqlserver"`,
   `"sql_server"`) and `"duckdb"`. `"pg"`, `"sqlite3"` and `"mongo"` are read
@@ -96,6 +112,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **migrate**: on MySQL, MariaDB, SQL Server and SQLite, the default of a list
+  is the JSON array it is stored as (`'["a"]'`), not PostgreSQL's `'{a}'`. The
+  next migration changes the default of existing columns (on SQLite, which
+  cannot, it warns); rows that got the old one keep it, and have to be
+  updated by hand.
+- **migrate**: on MySQL before 8.0.13, a default it cannot take, that is
+  `@default(uuid())` or any on a text or JSON column, is an error that says
+  what to declare instead; the migration failed with a syntax error (1064). A
+  `@db.Text` with a default, a `VARCHAR(255)` until 0.18.1, is one: before
+  upgrading, declare such a field `@db.VarChar(n)` or remove the default.
+- **migrate**: **breaking** on SQL Server: `@db.DateTime2(n)` creates a
+  `DATETIME2(n)`; the precision was ignored, for 7. The next migration changes
+  existing columns, rounding their values to `n` digits.
+- **migrate**: **breaking** on MySQL and MariaDB: `@db.Text` is a `TEXT`
+  column; it was created as `VARCHAR(255)`. The next migration changes
+  existing ones to `TEXT` (a `MEDIUMTEXT` or `LONGTEXT` is left alone). In a
+  primary key, unique, index or foreign key, where MySQL refuses `TEXT`, it
+  is an error. Remove `@db.Text` there: a plain `String` keeps an existing
+  column as it is, whatever its type. Or declare `@db.VarChar(n)`, with `n` no
+  less than the longest value: the migration fails on a longer one.
+- **migrate/cli**: on MySQL and SQL Server, a change of nullability alone is
+  applied; it was a comment in the migration. The next migration makes the
+  changes left out until now, and one to `NOT NULL` fails if there are NULLs.
+- **cli**: on MariaDB, `db pull` writes `Json` for a `JSON` column, not
+  `String`. A schema with `String` there still matches.
 - **schema/import**: an unknown `provider` in a schema's `datasource`, or in
   an imported Prisma schema, is an error that lists the accepted names. It
   was read as PostgreSQL without a word. Prisma's `cockroachdb` is still
@@ -194,7 +235,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate**: `@auto` on a `@db.SmallInt` column is a `SMALLSERIAL`. It had
   no sequence.
 - **migrate**: a generated column is added after the columns it reads and
-  their type changes, and dropped before them. PostgreSQL refused the others.
+  their type changes, and dropped before them. PostgreSQL and SQL Server
+  refused the others.
 - **typegen**: documentation with `*/` in it does not end its comment.
 - **schema**: a whole number that is too large is an error. It panicked.
 - **postgres**: a `String @db.TsVector` field is read, as PostgreSQL prints
@@ -232,6 +274,110 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **migrate/cli**: a partial index of a materialized view is no longer dropped
   and created again by every `migrate dev` when PostgreSQL writes its `where:`
   another way.
+- **migrate**: on MySQL and MariaDB, a variant added to an enum is added to a
+  native `ENUM` column of it; the diff reported no changes, and a default of
+  the new variant failed (error 1067). Variants the schema lacks stay. One
+  that differs from an existing one in case only is warned about.
+- **migrate**: on MySQL and MariaDB, a time default such as
+  `@default("2020-01-01")` no longer repeats on every diff: it is compared as
+  the server completes it, `2020-01-01 00:00:00`.
+- **migrate**: `Json` and list fields such as `String[]` no longer repeat on
+  every diff on SQL Server, nor lists on MySQL, MariaDB and SQLite.
+- **migrate/cli**: on MySQL and MariaDB, a foreign key with `onDelete` or
+  `onUpdate` is no longer dropped and added again on every diff: its actions
+  are read, where `NO ACTION` was assumed. `db pull` writes them. A schema
+  pulled before lacks them, so the next migration would take the action off
+  the foreign key: before upgrading, pull again or add them.
+- **cli**: on MySQL and MariaDB, `db pull` writes the default of an `ENUM`
+  column as the variant, `@default(A)`; `@default("A")` was refused by prax
+  itself.
+- **migrate/cli**: on SQL Server, a default too large for an `INT`, such as
+  `@default(9007199254740993)`, no longer repeats on every diff, and `db pull`
+  no longer writes a point after it.
+- **migrate/cli**: on MariaDB, a change of a column's nullability, type or
+  default keeps its `CHECK`; the `MODIFY COLUMN` deleted it without a word.
+- **migrate/cli**: on MariaDB, removing `@default(now())` from a required
+  `TIMESTAMP` removes it (`SET STATEMENT explicit_defaults_for_timestamp = 1
+  FOR ALTER TABLE ...`); it was reported as no change. This needs MariaDB
+  10.3.36, 10.4.26, 10.5.17, 10.6.9 or later. Where the setting is off, as it
+  is by default before 10.10, almost any later change of the table, such as
+  `ADD COLUMN` or `CREATE INDEX`, makes the server give the default back.
+  Every statement prax writes for such a table therefore has the prefix; a
+  change made without prax needs it too, for prax does not report that the
+  default is back.
+- **migrate**: on MySQL and MariaDB, replacing an index that a foreign key
+  needs works together with a new type of one of its columns: `DROP INDEX`,
+  `MODIFY COLUMN` and `ADD INDEX` are one `ALTER TABLE`.
+- **migrate/cli**: on MySQL and MariaDB, a time default with a zone, such as
+  `@default("2020-01-01T10:00:00Z")`, is written in UTC without it; the server
+  refused it. A `TIMESTAMP` default is read in the time zone of the session
+  that runs the migration, so run it in UTC.
+- **migrate/cli**: on MySQL and MariaDB, the default of a `BIT` column no
+  longer repeats on every diff, and `db pull` writes `@default(true)` or
+  `@default(false)` for a `BIT(1)`.
+- **cli**: `db pull` gives each foreign key a field name of its own; two to
+  the same table had the same, and the next diff dropped them and added one
+  back. It also writes the name of a foreign key that is not prax's default
+  (`map:`), where the next diff renamed it, or dropped it and added it again.
+- **migrate/cli**: on MariaDB, a `Json` field on a `LONGTEXT` whose `CHECK`
+  asks for more than `json_valid`, and a `@unique` on a `TEXT` column, no
+  longer repeat on every diff. A column changed to `Json` that keeps a `CHECK`
+  of its own is given `json_valid` too.
+- **migrate/cli**: on SQL Server, a column under an index or unique can be
+  given another type, a shorter length or precision, or be made `NOT NULL`:
+  the index is dropped before and created again after, which takes time and
+  locks on a large table. SQL Server refused the change (error 5074). Where an
+  index or primary key is replaced, all changes of the table are one
+  transaction, so one that fails leaves the table as it was. What
+  prax cannot create again as it was (a clustered, filtered or compressed
+  index, one with `INCLUDE`, statistics, a primary key, a foreign key, a
+  `CHECK`, a computed column, a schema-bound view) is named in a warning: drop
+  it before the migration, and create it again after.
+- **migrate**: dropping a column works when an index that covers it keeps its
+  name but loses the column. On SQLite and SQL Server the old index is dropped
+  first; on MySQL and MariaDB the column is dropped last, and an index removed
+  with a change of its column to `TEXT` is dropped in the same statement.
+- **migrate**: on MySQL and MariaDB, a column given another type keeps its
+  collation, comment, `ON UPDATE`, `AUTO_INCREMENT` and `INVISIBLE`, as far as
+  the new type can have them; the migration dropped them. On SQL Server it
+  keeps its collation, and one with a default can be given another type.
+- **migrate**: on MariaDB 10.6, removing a `@default(now())` from a `DateTime`
+  works: the server ignores `DROP DEFAULT` for one, so the column is defined
+  again without it.
+- **migrate/cli**: on MySQL 5.7 and MariaDB before 10.8, which take a `DESC`
+  index column but index it ascending, such an index no longer differs from
+  the schema on every diff.
+- **migrate/cli**: on MySQL 5.7 and MariaDB without
+  `explicit_defaults_for_timestamp`, the default and `ON UPDATE` the server
+  gives a required `TIMESTAMP` on its own are no longer a change to undo on
+  every diff. An optional one is now created as `TIMESTAMP NULL`; it came out
+  required there.
+- **migrate/cli**: on SQL Server and MariaDB, defaults no longer repeat on
+  every diff: they are read without the server's own spelling of them
+  (`('x')`, `((0))`, `(getdate())`, `current_timestamp()`). On MySQL and
+  MariaDB, neither do a string default that looks like a number or a keyword,
+  `@default(uuid())`, or a plain `Boolean` field. `db pull` writes such
+  defaults as values, not as `dbgenerated(...)`.
+- **migrate**: on SQL Server, `@default(true)` is written as `1`; `TRUE` was an
+  error. A change of nullability alone no longer drops the default and adds it
+  again.
+- **migrate**: on MySQL, `@default(now())` works with `@db.Timestamp(n)`, whose
+  precision the default must repeat, and can be set on an existing column. A
+  backslash in a string default is kept.
+- **migrate/cli**: on SQLite, a field with a type such as `@db.VarChar(64)` or
+  `@db.Decimal(10, 2)` no longer warns on every diff that its column's type
+  changes.
+- **migrate**: on SQLite, adding a column whose default is computed (`now()`,
+  `uuid()`) warns that it fails if the table has rows, and what to do instead.
+- **migrate/cli**: on MariaDB, a `Json` field no longer repeats its `MODIFY
+  COLUMN` on every diff: a `longtext` with a `json_valid` check is read as
+  JSON.
+- **migrate**: on MySQL, a column given another type gets the type `CREATE
+  TABLE` would give it, not PostgreSQL's name for it (`TIMESTAMP WITH TIME
+  ZONE`), which MySQL refuses. On MySQL, SQL Server and SQLite an enum field
+  is text, and no longer differs from the text column it created.
+- **migrate**: on MySQL, the default of a text or JSON column is written as an
+  expression, `DEFAULT ('x')`, the only form MySQL takes (since 8.0.13).
 - **migrate**: on SQLite, adding a required column without a default warns
   that it fails if the table has rows, and what to do instead. On an empty
   table it works, as on PostgreSQL.

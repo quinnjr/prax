@@ -6,7 +6,9 @@
 //! `@db.*` type can be compared with the column it created.
 
 use prax_schema::Schema;
-use prax_schema::ast::{Attribute, AttributeArg, AttributeValue, Field, Ident, Span};
+use prax_schema::ast::{
+    Attribute, AttributeArg, AttributeValue, Field, Ident, IndexField, RawSql, Span,
+};
 
 use crate::dialect::SqlBackend;
 
@@ -14,55 +16,722 @@ use crate::dialect::SqlBackend;
 /// schema declares it.
 const COLUMN_TYPE: &str = "prax.columnType";
 
-/// Record that `column` of `table` in `schema`, read from a MySQL, MariaDB
-/// or SQL Server database, is of type `sql_type` there (`varchar(64)`,
-/// `decimal(10,2)`), for [`SchemaDiffer`](crate::SchemaDiffer) to compare
-/// with the `@db.*` type a target schema gives it.
+/// The type of a MariaDB `JSON` column, a `longtext` checked to be JSON, as
+/// [`record_column_type`] takes it. MySQL reports its own `json` type in
+/// lower case; unlike that one, this is also the text a `String` declares.
+pub const MARIADB_JSON: &str = "JSON";
+
+/// Record that `column` of `table` in `schema`, read from a MySQL, MariaDB,
+/// SQL Server or SQLite database, is of type `sql_type` there
+/// (`varchar(64)`, `decimal(10,2)`), for
+/// [`SchemaDiffer`](crate::SchemaDiffer) to compare with the `@db.*` type a
+/// target schema gives it.
 ///
-/// A field without one is compared by its scalar type alone, so a plain
-/// `String` still accepts a column of any length.
-pub fn record_column_type(schema: &mut Schema, table: &str, column: &str, sql_type: &str) {
+/// `options` is what else (`COLLATE ...`, `COMMENT '...'`, last MariaDB's
+/// `CHECK (...)`, or nothing) has to be said to state the column again as it
+/// is, which MySQL and SQL Server need to change its nullability; `None`
+/// when it cannot be.
+///
+/// A field without a recorded type is compared by its scalar type alone, and
+/// so is one the target gives no `@db.*` type: a plain `String` accepts a
+/// column of any length.
+pub fn record_column_type(
+    schema: &mut Schema,
+    table: &str,
+    column: &str,
+    sql_type: &str,
+    options: Option<&str>,
+) {
     let span = Span::new(0, 0);
-    let field = schema
-        .models
-        .values_mut()
-        .find(|m| m.table_name() == table)
-        .and_then(|m| {
-            m.fields
-                .values_mut()
-                .find(|f| !f.is_relation() && crate::diff::field_column_name(f) == column)
-        });
-    if let Some(field) = field {
+    if let Some(field) = field_mut(schema, table, column) {
+        let args = std::iter::once(sql_type)
+            .chain(options)
+            .map(|text| AttributeArg::positional(AttributeValue::String(text.to_string()), span))
+            .collect();
+        field
+            .attributes
+            .push(Attribute::new(Ident::new(COLUMN_TYPE, span), args, span));
+    }
+}
+
+/// The attribute of an introspected field whose default nobody declared.
+const IMPLICIT_DEFAULT: &str = "prax.implicitDefault";
+
+/// Record that the default of `column` of `table` in `schema`, and its `ON
+/// UPDATE`, are the ones MySQL gives a required `TIMESTAMP` declared without
+/// (`explicit_defaults_for_timestamp` is off): a target schema that gives
+/// the column no default matches it.
+pub fn record_implicit_default(schema: &mut Schema, table: &str, column: &str) {
+    if let Some(field) = field_mut(schema, table, column) {
+        let span = Span::new(0, 0);
+        let name = Ident::new(IMPLICIT_DEFAULT, span);
+        field
+            .attributes
+            .push(Attribute::new(name, Vec::new(), span));
+    }
+}
+
+/// Whether [`record_implicit_default`] recorded `field`.
+pub(crate) fn has_implicit_default(field: &Field) -> bool {
+    field.has_attribute(IMPLICIT_DEFAULT)
+}
+
+/// The attribute of an introspected field that something depends on.
+const DEPENDENT: &str = "prax.dependent";
+
+/// Record that `name`, a `kind` of thing, depends on `column` of `table` in
+/// `schema`, read from a SQL Server database, which refuses some changes of
+/// the column while it is there: an `index` (one a schema cannot say all
+/// of), `statistics`, a `primary key`, a `foreign key`, a `referencing
+/// foreign key`, a `check`, or an `expression` (a computed column, a view, a
+/// function).
+pub fn record_column_dependent(
+    schema: &mut Schema,
+    table: &str,
+    column: &str,
+    kind: &str,
+    name: &str,
+) {
+    if let Some(field) = field_mut(schema, table, column) {
+        let span = Span::new(0, 0);
+        let args = [kind, name]
+            .map(|text| AttributeArg::positional(AttributeValue::String(text.to_string()), span));
         field.attributes.push(Attribute::new(
-            Ident::new(COLUMN_TYPE, span),
-            vec![AttributeArg::positional(
-                AttributeValue::String(sql_type.to_string()),
-                span,
-            )],
+            Ident::new(DEPENDENT, span),
+            args.to_vec(),
             span,
         ));
     }
 }
 
-/// The type [`record_column_type`] recorded for `field`.
-pub(crate) fn recorded(field: &Field) -> Option<&str> {
-    field.get_attribute(COLUMN_TYPE)?.first_arg()?.as_string()
+/// What [`record_column_dependent`] recorded of `field`: kinds and names.
+pub(crate) fn dependents(field: &Field) -> impl Iterator<Item = (&str, &str)> {
+    field
+        .attributes
+        .iter()
+        .filter(|a| a.is(DEPENDENT))
+        .filter_map(|a| {
+            let text = |i: usize| a.args.get(i)?.value.as_string();
+            Some((text(0)?, text(1)?))
+        })
+}
+
+/// A change of a SQL Server column's type or nullability.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MssqlChange {
+    /// To another type than a shorter or longer one of the same.
+    retyped: bool,
+    shortened: bool,
+    lengthened: bool,
+    /// To `NOT NULL`.
+    required: bool,
+    /// To `NULL`.
+    optional: bool,
+}
+
+impl MssqlChange {
+    /// The change of a column of type `old` to `new` (`None`: the same),
+    /// each as the differ or the server spells it, and of its nullability to
+    /// `nullable`, if that changes.
+    pub(crate) fn new(old: &str, new: Option<&str>, nullable: Option<bool>) -> Self {
+        let mut change = Self {
+            required: nullable == Some(false),
+            optional: nullable == Some(true),
+            ..Self::default()
+        };
+        let spelled = |sql_type: &str| {
+            let sql_type = sql_type.split(" COLLATE ").next().unwrap_or(sql_type);
+            mssql_canonical(&crate::sql::mssql_column_type(sql_type, true))
+        };
+        let Some(new) = new.map(spelled).filter(|new| *new != spelled(old)) else {
+            return change;
+        };
+        let ((old_name, old_args, _), (new_name, new_args, _)) =
+            (split(&spelled(old)), split(&new));
+        let length = |args: &[String]| args.first().and_then(|a| a.parse::<u32>().ok());
+        match (length(&old_args), length(&new_args)) {
+            (Some(old), Some(new))
+                if old_name == new_name && old_name.contains("var") && old != new =>
+            {
+                change.shortened = new < old;
+                change.lengthened = new > old;
+            }
+            _ => change.retyped = true,
+        }
+        change
+    }
+
+    /// Whether SQL Server refuses it while a dependent of `kind` (see
+    /// [`record_column_dependent`]) is there.
+    pub(crate) fn is_refused_under(self, kind: &str) -> bool {
+        self.retyped
+            || match kind {
+                "index" | "statistics" => self.shortened || self.required,
+                "primary key" => self.shortened || self.optional,
+                "foreign key" => self.shortened || self.lengthened,
+                "referencing foreign key" => self.shortened || self.lengthened || self.required,
+                "check" => false,
+                _ => self.shortened || self.lengthened || self.required || self.optional,
+            }
+    }
+}
+
+/// The name [`record_server_version`] keeps the version under.
+const SERVER_VERSION: &str = "prax.serverVersion";
+
+/// Record the version (`SELECT VERSION()`) of the MySQL or MariaDB server
+/// `schema` was read from.
+pub fn record_server_version(schema: &mut Schema, version: &str) {
+    schema.add_raw_sql(RawSql::new(SERVER_VERSION, version));
+}
+
+/// The release of a MySQL or MariaDB server.
+pub(crate) struct MySqlServer<'a> {
+    pub(crate) version: &'a str,
+    is_mariadb: bool,
+    release: (u32, u32, u32),
+}
+
+impl<'a> MySqlServer<'a> {
+    /// The server [`record_server_version`] recorded for `schema`.
+    pub(crate) fn of(schema: &'a Schema) -> Option<Self> {
+        let recorded = schema.raw_sql.iter().find(|r| r.name == SERVER_VERSION)?;
+        let version = recorded.sql.as_str();
+        let is_mariadb = version.contains("MariaDB");
+        // An old replication prefix: `5.5.5-10.6.12-MariaDB`.
+        let release = match version.strip_prefix("5.5.5-") {
+            Some(rest) if is_mariadb => rest,
+            _ => version,
+        };
+        let mut parts = release
+            .split(|c: char| !c.is_ascii_digit())
+            .map(|part| part.parse().unwrap_or(0));
+        let mut part = || parts.next().unwrap_or(0);
+        Some(Self {
+            version,
+            is_mariadb,
+            release: (part(), part(), part()),
+        })
+    }
+
+    /// Whether a default may be an expression, the only kind a text, blob or
+    /// JSON column can have.
+    pub(crate) fn has_expression_defaults(&self) -> bool {
+        let since = if self.is_mariadb {
+            (10, 2, 1)
+        } else {
+            (8, 0, 13)
+        };
+        self.release >= since
+    }
+
+    /// Whether one statement can be run with
+    /// `explicit_defaults_for_timestamp`, by `SET STATEMENT`: on MariaDB,
+    /// since the variable can be set.
+    pub(crate) fn sets_explicit_timestamps(&self) -> bool {
+        let (major, minor, patch) = self.release;
+        let since = match (major, minor) {
+            (10, 3) => 36,
+            (10, 4) => 26,
+            (10, 5) => 17,
+            (10, 6) => 9,
+            (10, 7) => 5,
+            (10, 8) => 4,
+            _ => 0,
+        };
+        self.is_mariadb && (major, minor) >= (10, 3) && patch >= since
+    }
+}
+
+/// The attribute of an introspected model whose server ignores `DESC`.
+const UNORDERED_INDEXES: &str = "prax.unorderedIndexes";
+
+/// Record that the server of `table` in `schema` takes a `DESC` index column
+/// but indexes it ascending, as MySQL before 8.0 does: the order a target
+/// schema gives its indexes' columns is not compared.
+pub fn record_unordered_indexes(schema: &mut Schema, table: &str) {
+    if let Some(model) = schema.models.values_mut().find(|m| m.table_name() == table) {
+        let span = Span::new(0, 0);
+        let name = Ident::new(UNORDERED_INDEXES, span);
+        model
+            .attributes
+            .push(Attribute::new(name, Vec::new(), span));
+    }
+}
+
+/// `target` with the index columns of each table that `source` records with
+/// [`record_unordered_indexes`] ascending, as the server has them; `None`
+/// when that changes nothing.
+pub(crate) fn as_unordered(source: &Schema, target: &Schema) -> Option<Schema> {
+    let mut out: Option<Schema> = None;
+    for (name, model) in &target.models {
+        let is_unordered = source
+            .models
+            .values()
+            .any(|m| m.table_name() == model.table_name() && m.has_attribute(UNORDERED_INDEXES));
+        if !is_unordered {
+            continue;
+        }
+        for (i, attribute) in model.attributes.iter().enumerate() {
+            for (j, arg) in attribute.args.iter().enumerate() {
+                let AttributeValue::IndexFieldList(fields) = &arg.value else {
+                    continue;
+                };
+                let fields = fields
+                    .iter()
+                    .map(|f| IndexField::asc(f.name.clone()))
+                    .collect();
+                let schema = out.get_or_insert_with(|| target.clone());
+                if let Some(model) = schema.models.get_mut(name) {
+                    model.attributes[i].args[j].value = AttributeValue::from_index_fields(fields);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The field of `column` of `table`.
+fn field_mut<'a>(schema: &'a mut Schema, table: &str, column: &str) -> Option<&'a mut Field> {
+    let model = schema
+        .models
+        .values_mut()
+        .find(|m| m.table_name() == table)?;
+    model
+        .fields
+        .values_mut()
+        .find(|f| !f.is_relation() && crate::diff::field_column_name(f) == column)
+}
+
+/// `definition`, a type and options, without the `CHECK (...)` that ends it,
+/// and that `CHECK`: MariaDB wants it after everything else.
+pub(crate) fn split_check(definition: &str) -> (&str, Option<&str>) {
+    let mut in_quotes = false;
+    for (at, c) in definition.char_indices() {
+        if c == '\'' {
+            in_quotes = !in_quotes;
+        } else if !in_quotes
+            && definition[at..].starts_with("CHECK (")
+            && (at == 0 || definition[..at].ends_with(' '))
+        {
+            return (definition[..at].trim_end(), Some(&definition[at..]));
+        }
+    }
+    (definition, None)
+}
+
+/// `definition`, of a column to be MariaDB's `JSON`, whose `CHECK`, if it has
+/// one, asks for JSON too: `JSON` alone brings that check, but not to a
+/// column that states one.
+pub(crate) fn with_json_check(definition: &str, column: &str) -> String {
+    match split_check(definition) {
+        (rest, Some(check)) => {
+            let condition = check.strip_prefix("CHECK ").unwrap_or(check);
+            let column = column.replace('`', "``");
+            format!("{rest} CHECK (json_valid(`{column}`) and {condition})")
+                .trim_start()
+                .to_string()
+        }
+        (_, None) => definition.to_string(),
+    }
+}
+
+/// The options of [`record_column_type`] one by one: `COMMENT`, whose text
+/// may hold any of the others, comes last but for `CHECK`.
+fn split_options(options: &str) -> Vec<&str> {
+    let (options, check) = split_check(options);
+    let (options, comment) = match options.find("COMMENT '") {
+        Some(at) => options.split_at(at),
+        None => (options, ""),
+    };
+    let mut split = Vec::new();
+    let mut rest = options.trim();
+    while !rest.is_empty() {
+        let words = match rest {
+            r if r.starts_with("ON UPDATE ") => 3,
+            r if r.starts_with("COLLATE ") => 2,
+            _ => 1,
+        };
+        let end = rest
+            .match_indices(' ')
+            .nth(words - 1)
+            .map_or(rest.len(), |(at, _)| at);
+        split.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    if !comment.is_empty() {
+        split.push(comment);
+    }
+    split.extend(check);
+    split
+}
+
+/// The type of an `ENUM` column of MySQL type `sql_type` that also takes
+/// `values`, its own staying first, if it does not already; and those of
+/// `values` it has in another case, which are left out: most collations take
+/// the two for one. `None` for a column of another type.
+pub(crate) fn enum_with(sql_type: &str, values: &[&str]) -> Option<(Option<String>, Vec<String>)> {
+    let is_enum = sql_type
+        .get(..5)
+        .is_some_and(|name| name.eq_ignore_ascii_case("enum("));
+    let end = sql_type.rfind(')').filter(|_| is_enum)?;
+    // Each value as the type spells it, quotes and backslashes doubled.
+    let mut existing = Vec::new();
+    let mut rest = &sql_type[5..end];
+    while let Some(start) = rest.find('\'') {
+        let mut close = start + 1;
+        while let Some(at) = rest[close..].find('\'') {
+            close += at + 1;
+            if !rest[close..].starts_with('\'') {
+                break;
+            }
+            close += 1;
+        }
+        existing.push(&rest[start..close]);
+        rest = &rest[close..];
+    }
+    let mut added = String::new();
+    let mut other_case = Vec::new();
+    for value in values {
+        let quoted = format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"));
+        if existing.contains(&quoted.as_str()) {
+            continue;
+        }
+        if existing
+            .iter()
+            .any(|e| e.to_lowercase() == quoted.to_lowercase())
+        {
+            other_case.push((*value).to_string());
+        } else {
+            added.push(',');
+            added.push_str(&quoted);
+        }
+    }
+    let widened =
+        (!added.is_empty()).then(|| format!("{}{added}{}", &sql_type[..end], &sql_type[end..]));
+    Some((widened, other_case))
+}
+
+/// What [`record_column_type`] recorded of a column.
+#[derive(Clone, Copy)]
+pub(crate) struct Recorded<'a> {
+    /// The column's type.
+    pub(crate) sql_type: &'a str,
+    options: Option<&'a str>,
+}
+
+impl Recorded<'_> {
+    /// The type and options, to state the column again; its `ON UPDATE` only
+    /// if `on_update`.
+    pub(crate) fn restated(&self, on_update: bool) -> Option<String> {
+        let mut parts = vec![self.sql_type];
+        parts.extend(
+            split_options(self.options?)
+                .into_iter()
+                .filter(|o| on_update || !o.starts_with("ON UPDATE ")),
+        );
+        Some(parts.join(" "))
+    }
+
+    /// `declared` (a type as the differ names it) as the generator of
+    /// `backend` is to write it for this column: with the options of the
+    /// column that it can keep.
+    pub(crate) fn retyped(&self, backend: SqlBackend, declared: &str, on_update: bool) -> String {
+        let Some(options) = self.options.filter(|o| !o.is_empty()) else {
+            return declared.to_string();
+        };
+        match backend {
+            // `MYSQL_TEXT` is the generator's to write.
+            SqlBackend::MySql if declared == MYSQL_TEXT => retyped(declared, options, on_update),
+            SqlBackend::MySql => {
+                retyped(&crate::sql::mysql_column_type(declared), options, on_update)
+            }
+            // A `String`'s length depends on the column's keys: the type is
+            // left as the differ names it, and only text has a `COLLATE`.
+            SqlBackend::Mssql => {
+                let created = crate::sql::mssql_column_type(declared, false).to_ascii_lowercase();
+                if created.contains("char") {
+                    format!("{declared} {options}")
+                } else {
+                    declared.to_string()
+                }
+            }
+            SqlBackend::Sqlite | SqlBackend::Postgres | SqlBackend::DuckDb => declared.to_string(),
+        }
+    }
+}
+
+/// `created`, the type a column recorded with `options` is given instead of
+/// its own, with those of its options the type can have: a `COLLATE` for
+/// text, `AUTO_INCREMENT` for a number, and `ON UPDATE` for a time, at its
+/// precision; unless `on_update` is false.
+fn retyped(created: &str, options: &str, on_update: bool) -> String {
+    let (name, ..) = split(created);
+    let name = name.split_whitespace().next().unwrap_or_default();
+    let mut parts = vec![created.to_string()];
+    for option in split_options(options) {
+        if option.starts_with("COLLATE ") {
+            if name.ends_with("char") || name.ends_with("text") || name == "enum" {
+                parts.push(option.to_string());
+            }
+        } else if option.starts_with("ON UPDATE ") {
+            if on_update && matches!(name, "timestamp" | "datetime") {
+                let precision = mysql_time_precision(created)
+                    .map(|p| format!("({p})"))
+                    .unwrap_or_default();
+                parts.push(format!("ON UPDATE CURRENT_TIMESTAMP{precision}"));
+            }
+        } else if option == "AUTO_INCREMENT" {
+            if name.ends_with("int") || name == "integer" {
+                parts.push(option.to_string());
+            }
+        } else {
+            parts.push(option.to_string());
+        }
+    }
+    parts.join(" ")
+}
+
+/// What [`record_column_type`] recorded for `field`.
+pub(crate) fn recorded(field: &Field) -> Option<Recorded<'_>> {
+    let attribute = field.get_attribute(COLUMN_TYPE)?;
+    let text = |i: usize| attribute.args.get(i)?.value.as_string();
+    Some(Recorded {
+        sql_type: text(0)?,
+        options: text(1),
+    })
 }
 
 /// Whether a column `backend` reports as `read` is of the type it creates
 /// for `declared` (a type as the differ names it). `None` for a backend
 /// whose types are not recorded.
 pub(crate) fn is_type(backend: SqlBackend, declared: &str, read: &str) -> Option<bool> {
-    let canonical: fn(&str) -> String = match backend {
-        SqlBackend::MySql => mysql_canonical,
-        SqlBackend::Mssql => mssql_canonical,
-        SqlBackend::Postgres | SqlBackend::Sqlite | SqlBackend::DuckDb => return None,
+    let (created, canonical): (String, fn(&str) -> String) = match backend {
+        SqlBackend::MySql => (crate::sql::mysql_column_type(declared), mysql_canonical),
+        SqlBackend::Mssql => (
+            crate::sql::mssql_column_type(declared, false),
+            mssql_canonical,
+        ),
+        SqlBackend::Sqlite => (crate::sql::sqlite_column_type(declared), sqlite_canonical),
+        SqlBackend::Postgres | SqlBackend::DuckDb => return None,
     };
-    let created = match backend {
-        SqlBackend::MySql => crate::sql::mysql_column_type(declared),
-        _ => crate::sql::mssql_column_type(declared, false),
+    let created = canonical(&created);
+    // A `TEXT` is not made of a column that holds more, and MariaDB's JSON
+    // is a `longtext`.
+    if backend == SqlBackend::MySql
+        && ((created == MYSQL_TEXT
+            && (read == MARIADB_JSON || matches!(read, "mediumtext" | "longtext")))
+            || (created == "longtext" && read == MARIADB_JSON))
+    {
+        return Some(true);
+    }
+    Some(created == canonical(read))
+}
+
+/// MySQL's `TEXT` as `@db.Text` declares it: in lower case, as MySQL reports
+/// it, for `TEXT` is what the differ names a plain `String`, which MySQL
+/// gets as `VARCHAR(255)`.
+pub(crate) const MYSQL_TEXT: &str = "text";
+
+/// Whether MySQL takes a default for a column of type `sql_type` only as an
+/// expression in parentheses (since 8.0.13; before, not at all).
+pub(crate) fn mysql_default_is_expression(sql_type: &str) -> bool {
+    let (name, ..) = split(sql_type);
+    let name = name.split_whitespace().next().unwrap_or_default();
+    name.ends_with("text") || name.ends_with("blob") || name == "json"
+}
+
+/// The fractional seconds a MySQL `TIMESTAMP` or `DATETIME` keeps, if
+/// `sql_type`, options included, is one and gives it any.
+pub(crate) fn mysql_time_precision(sql_type: &str) -> Option<&str> {
+    let name_end = sql_type.find(|c: char| !c.is_ascii_alphanumeric())?;
+    let (name, rest) = sql_type.split_at(name_end);
+    let is_time = ["timestamp", "datetime"]
+        .iter()
+        .any(|t| name.eq_ignore_ascii_case(t));
+    let (precision, _) = rest.strip_prefix('(')?.split_once(')')?;
+    (is_time && precision != "0").then_some(precision)
+}
+
+/// `default`, of a column of type `sql_type`, in the form defaults are
+/// compared in on `backend`, whose spellings of one are the same: `TRUE` is
+/// `1`, `getdate()` is `CURRENT_TIMESTAMP`, and `(UUID())` is the
+/// `gen_random_uuid()` a `uuid()` renders as.
+pub(crate) fn canonical_default(backend: SqlBackend, default: String, sql_type: &str) -> String {
+    let mut text = default.trim();
+    while let Some(inner) = text.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+        // `(a) + (b)` is not in parentheses.
+        if inner.find(')') < inner.find('(') {
+            break;
+        }
+        text = inner.trim();
+    }
+    let lower = text.to_ascii_lowercase();
+    let now = match backend {
+        SqlBackend::MySql => {
+            let precision = mysql_time_precision(sql_type).unwrap_or_default();
+            ["current_timestamp", "now"].iter().any(|name| {
+                lower.strip_prefix(name).is_some_and(|args| {
+                    args == "()" || args.is_empty() || args == format!("({precision})")
+                })
+            })
+        }
+        SqlBackend::Mssql => lower == "getdate()" || lower == "current_timestamp",
+        SqlBackend::Sqlite => lower == "current_timestamp",
+        SqlBackend::Postgres | SqlBackend::DuckDb => return default,
     };
-    Some(canonical(&created) == canonical(read))
+    match lower.as_str() {
+        _ if now => "CURRENT_TIMESTAMP",
+        "true" => "1",
+        "false" => "0",
+        "uuid()" | "newid()" | "gen_random_uuid()" => "gen_random_uuid()",
+        _ if backend == SqlBackend::MySql => {
+            if let Some(number) = mysql_bit_literal(text) {
+                return number;
+            }
+            let utc = mysql_utc_literal(text, sql_type);
+            let text = utc.as_deref().unwrap_or(text);
+            return mysql_time_literal(text, sql_type).unwrap_or_else(|| text.to_string());
+        }
+        _ => text,
+    }
+    .to_string()
+}
+
+/// The number `default` is, if it is a bit literal (`b'101'`), as MySQL
+/// reports the default of a `BIT` column.
+fn mysql_bit_literal(default: &str) -> Option<String> {
+    let bits = default.strip_prefix(['b', 'B'])?;
+    let bits = bits.strip_prefix('\'')?.strip_suffix('\'')?;
+    u64::from_str_radix(bits, 2).ok().map(|n| n.to_string())
+}
+
+/// `default`, a string literal of a time with a zone (`Z`, `+02:00`), as the
+/// same time in UTC without one, for a `DATETIME` or `TIMESTAMP` column, and
+/// as its date for a `DATE`: a zone is an error there, but for an offset
+/// since MySQL 8.0.19. `None` for any other default.
+pub(crate) fn mysql_utc_literal(default: &str, sql_type: &str) -> Option<String> {
+    let created = crate::sql::mysql_column_type(sql_type).to_ascii_lowercase();
+    let is_date = created == "date";
+    if !is_date && !created.starts_with("datetime") && !created.starts_with("timestamp") {
+        return None;
+    }
+    let text = default.strip_prefix('\'')?.strip_suffix('\'')?;
+    let (date, clock) = text.split_once([' ', 'T', 't'])?;
+    let zone_at = clock.find(['Z', 'z', '+', '-'])?;
+    let (clock, zone) = clock.split_at(zone_at);
+    let number = |text: &str| -> Option<i64> {
+        let is_number = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        text.parse().ok().filter(|_| is_number)
+    };
+    let offset = if zone.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let digits = zone[1..].replace(':', "");
+        if !digits.is_ascii() {
+            return None;
+        }
+        let (hours, minutes) = match digits.len() {
+            2 => (number(&digits)?, 0),
+            4 => (number(&digits[..2])?, number(&digits[2..])?),
+            _ => return None,
+        };
+        (hours * 60 + minutes) * if zone.starts_with('-') { -1 } else { 1 }
+    };
+
+    let mut parts = date.split('-').map(number);
+    let mut part = || parts.next().flatten();
+    let (mut year, mut month, mut day) = (part()?, part()?, part()?);
+    // The seconds, and their fraction, are the same in any zone.
+    let mut parts = clock.trim_end().splitn(3, ':');
+    let (hour, minute) = (number(parts.next()?)?, number(parts.next()?)?);
+    let seconds = parts.next().unwrap_or("00");
+    let time = hour * 60 + minute - offset;
+    let days_in = |year: i64, month: i64| match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    // An offset is less than a day: the date moves by one at most.
+    if time < 0 {
+        day -= 1;
+    } else if time >= 24 * 60 {
+        day += 1;
+    }
+    if day < 1 {
+        (year, month) = if month == 1 {
+            (year - 1, 12)
+        } else {
+            (year, month - 1)
+        };
+        day = days_in(year, month);
+    } else if day > days_in(year, month) && time >= 24 * 60 {
+        (year, month) = if month == 12 {
+            (year + 1, 1)
+        } else {
+            (year, month + 1)
+        };
+        day = 1;
+    }
+    if is_date {
+        return Some(format!("'{year:04}-{month:02}-{day:02}'"));
+    }
+    let time = time.rem_euclid(24 * 60);
+    Some(format!(
+        "'{year:04}-{month:02}-{day:02} {:02}:{:02}:{seconds}'",
+        time / 60,
+        time % 60
+    ))
+}
+
+/// `default`, a string literal, as MySQL completes it for a column of type
+/// `sql_type`, if that holds a time: `'2020-1-1'` is `'2020-01-01
+/// 00:00:00'`. Zeros that end a fraction are left out. `None` for another
+/// column, or a literal of another form (with a time zone, say).
+fn mysql_time_literal(default: &str, sql_type: &str) -> Option<String> {
+    let text = default.strip_prefix('\'')?.strip_suffix('\'')?;
+    let created = crate::sql::mysql_column_type(sql_type).to_ascii_lowercase();
+    let name = created.split(['(', ' ']).next().unwrap_or_default();
+    let numbers = |text: &str, separator: char, widths: [usize; 3]| {
+        let mut parts = text.split(separator);
+        let padded: Option<Vec<String>> = widths
+            .iter()
+            .map(|width| {
+                let part = parts.next().unwrap_or("0");
+                let is_number = !part.is_empty()
+                    && part.len() <= *width
+                    && part.bytes().all(|b| b.is_ascii_digit());
+                is_number.then(|| format!("{part:0>width$}"))
+            })
+            .collect();
+        padded
+            .filter(|_| parts.next().is_none())
+            .map(|p| p.join(&separator.to_string()))
+    };
+    let time = |text: &str| {
+        let (time, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let fraction = fraction.trim_end_matches('0');
+        if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let time = numbers(time, ':', [2, 2, 2])?;
+        Some(if fraction.is_empty() {
+            time
+        } else {
+            format!("{time}.{fraction}")
+        })
+    };
+    match name {
+        "datetime" | "timestamp" => {
+            let (date, clock) = text.split_once([' ', 'T']).unwrap_or((text, "0:0"));
+            let date = numbers(date, '-', [4, 2, 2])?;
+            Some(format!("'{date} {}'", time(clock)?))
+        }
+        // `10` alone is ten seconds.
+        "time" if text.contains(':') => Some(format!("'{}'", time(text)?)),
+        _ => None,
+    }
 }
 
 /// `NAME(args) rest` in lower case, as `(name, args, rest)`.
@@ -138,6 +807,12 @@ fn mssql_canonical(sql_type: &str) -> String {
     join(name, &args, &rest)
 }
 
+/// SQLite keeps a type as it was declared: only case and spaces vary.
+fn sqlite_canonical(sql_type: &str) -> String {
+    let (name, args, rest) = split(sql_type);
+    join(&name, &args, &rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,7 +826,7 @@ mod tests {
     /// `read` there, to a schema declaring `target`.
     fn diff(backend: SqlBackend, source: &str, read: &str, target: &str) -> SchemaDiff {
         let mut source = schema(source);
-        record_column_type(&mut source, "T", "a", read);
+        record_column_type(&mut source, "T", "a", read, Some(""));
         SchemaDiffer::new(schema(target))
             .with_backend(backend)
             .with_source(source)
@@ -179,6 +854,20 @@ mod tests {
             (SqlBackend::MySql, "REAL", "double", true),
             (SqlBackend::MySql, "TIME", "time", true),
             (SqlBackend::MySql, "TIME(6)", "time", false),
+            (SqlBackend::MySql, "text", "text", true),
+            (SqlBackend::MySql, "text", "longtext", true),
+            (SqlBackend::MySql, "text", "tinytext", false),
+            (SqlBackend::MySql, "text", "varchar(255)", false),
+            (SqlBackend::MySql, "JSON", "json", true),
+            (SqlBackend::MySql, "JSON", MARIADB_JSON, true),
+            (SqlBackend::MySql, "JSON", "longtext", false),
+            (SqlBackend::MySql, "LONGTEXT", MARIADB_JSON, true),
+            (SqlBackend::MySql, "LONGTEXT", "json", false),
+            (SqlBackend::Sqlite, "VARCHAR(64)", "VARCHAR(64)", true),
+            (SqlBackend::Sqlite, "DECIMAL(10, 2)", "decimal(10,2)", true),
+            (SqlBackend::Sqlite, "VARCHAR(64)", "VARCHAR(65)", false),
+            (SqlBackend::Mssql, "DATETIME2(3)", "datetime2(3)", true),
+            (SqlBackend::Mssql, "DATETIME2(3)", "datetime2(7)", false),
             (SqlBackend::Mssql, "VARCHAR(64)", "varchar(64)", true),
             (SqlBackend::Mssql, "VARCHAR(64)", "nvarchar(64)", false),
             (SqlBackend::Mssql, "NVARCHAR(MAX)", "nvarchar(max)", true),
@@ -195,6 +884,376 @@ mod tests {
             );
         }
         assert_eq!(is_type(SqlBackend::Postgres, "TEXT", "text"), None);
+
+        // The type the differ names a field's is the one with its arguments.
+        for (field, read, same) in [
+            ("a DateTime @db.DateTime2(3)", "datetime2(3)", true),
+            ("a DateTime @db.DateTime2(3)", "datetime2(7)", false),
+            ("a DateTime @db.DateTime2", "datetime2(7)", true),
+            ("a String @db.NVarChar(20)", "nvarchar(20)", true),
+            ("a Bytes @db.VarBinary(32)", "varbinary(32)", true),
+        ] {
+            let schema = schema(field);
+            let declared = crate::diff::column_type(&schema.models["T"].fields["a"]);
+            let crate::diff::ColumnType::Sql(declared) = declared else {
+                panic!("{field}");
+            };
+            assert_eq!(
+                is_type(SqlBackend::Mssql, &declared, read),
+                Some(same),
+                "{field}: {declared} / {read}"
+            );
+        }
+    }
+
+    /// A `CHECK` is split off whole, and only where it is one.
+    #[test]
+    fn a_check_is_split_from_a_definition() {
+        for (definition, rest, check) in [
+            ("int CHECK (`a` > 0)", "int", Some("CHECK (`a` > 0)")),
+            (
+                r"varchar(9) COMMENT 'it''s CHECK (1)' CHECK (`b` <> 'it\'s')",
+                "varchar(9) COMMENT 'it''s CHECK (1)'",
+                Some(r"CHECK (`b` <> 'it\'s')"),
+            ),
+            ("enum('a CHECK (','b')", "enum('a CHECK (','b')", None),
+            ("CHECK (1)", "", Some("CHECK (1)")),
+        ] {
+            assert_eq!(split_check(definition), (rest, check));
+        }
+        assert_eq!(
+            split_options("COLLATE x COMMENT 'c' CHECK (`a` in (1,2))"),
+            ["COLLATE x", "COMMENT 'c'", "CHECK (`a` in (1,2))"]
+        );
+    }
+
+    /// Every `MODIFY` of a column states its `CHECK` again, last.
+    #[test]
+    fn a_check_is_restated() {
+        let up = |source: &str, read: &str, target: &str| {
+            let mut source = schema(source);
+            let options = "COMMENT 'c' CHECK (`a` > 0)";
+            record_column_type(&mut source, "T", "a", read, Some(options));
+            let diff = SchemaDiffer::new(schema(target))
+                .with_backend(SqlBackend::MySql)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            crate::MySqlGenerator.generate(&diff).up
+        };
+        for (source, read, target, column) in [
+            ("a Int", "int(11)", "a Int?", "int(11) COMMENT 'c' NULL"),
+            (
+                "a Int",
+                "int(11)",
+                "a BigInt",
+                "BIGINT COMMENT 'c' NOT NULL",
+            ),
+            (
+                "a DateTime",
+                "datetime",
+                "a DateTime @default(now())",
+                "datetime COMMENT 'c' NOT NULL DEFAULT CURRENT_TIMESTAMP",
+            ),
+            (
+                "a DateTime @default(now())",
+                "datetime",
+                "a DateTime",
+                "datetime COMMENT 'c' NOT NULL",
+            ),
+        ] {
+            assert_eq!(
+                up(source, read, target),
+                format!("ALTER TABLE `T` MODIFY COLUMN `a` {column} CHECK (`a` > 0);")
+            );
+        }
+    }
+
+    #[test]
+    fn an_enum_type_gets_the_values_it_lacks() {
+        for (sql_type, values, widened, other_case) in [
+            ("enum('a','b')", &["b"][..], None, &[][..]),
+            (
+                "enum('a')",
+                &["a", "it's", r"x\y"],
+                Some(r"enum('a','it''s','x\\y')"),
+                &[],
+            ),
+            ("enum('it''s',',)')", &["it's", ",)"], None, &[]),
+            (
+                "ENUM('a') COLLATE x",
+                &["A", "c"],
+                Some("ENUM('a','c') COLLATE x"),
+                &["A"],
+            ),
+        ] {
+            let (got, case) = enum_with(sql_type, values).unwrap();
+            assert_eq!(got.as_deref(), widened, "{sql_type}");
+            assert_eq!(case, other_case, "{sql_type}");
+        }
+        assert_eq!(enum_with("varchar(9)", &["a"]), None);
+    }
+
+    /// A MariaDB statement asks for no default of the server's own, where it
+    /// can; MySQL and an older MariaDB get the plain one.
+    #[test]
+    fn a_required_timestamp_gets_no_default_on_mariadb() {
+        for (version, is_set) in [
+            ("10.6.28-MariaDB", true),
+            ("5.5.5-11.4.2-MariaDB", true),
+            ("10.6.5-MariaDB", false),
+            ("10.2.44-MariaDB", false),
+            ("5.7.44", false),
+            ("8.4.3", false),
+        ] {
+            let mut source = schema("a DateTime @default(now()) @db.Timestamp");
+            record_column_type(&mut source, "T", "a", "timestamp", Some(""));
+            record_server_version(&mut source, version);
+            let diff = SchemaDiffer::new(schema("a DateTime @db.Timestamp"))
+                .with_backend(SqlBackend::MySql)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            let up = crate::MySqlGenerator.generate(&diff).up;
+            let expected = if is_set {
+                "SET STATEMENT explicit_defaults_for_timestamp = 1 FOR \
+                 ALTER TABLE `T` MODIFY COLUMN `a` timestamp NOT NULL;"
+            } else {
+                "ALTER TABLE `T` ALTER COLUMN `a` DROP DEFAULT;"
+            };
+            assert_eq!(up, expected, "{version}");
+        }
+    }
+
+    /// Every statement on a table with a required `TIMESTAMP` that has no
+    /// default is run so, on MariaDB; those on another table are not.
+    #[test]
+    fn every_statement_on_a_table_with_a_bare_timestamp_is_explicit() {
+        let schema = |a: &str, rest: &str| {
+            let text = format!(
+                "model U {{\n  id Int @id\n  t T[]\n  {rest}\n}}\n\
+                 model T {{\n  id Int @id\n  {a}\n  {rest}\n}}\n"
+            );
+            prax_schema::parse_schema(&text).unwrap()
+        };
+        let up = |a: &str| {
+            let old = "b Int\n  @@index([b], map: \"x\")";
+            let new = "z Int?\n  b BigInt\n  @@index([z], map: \"y\")";
+            let mut source = schema(a, old);
+            record_column_type(&mut source, "T", "a", "timestamp", Some(""));
+            record_server_version(&mut source, "10.6.28-MariaDB");
+            let new = schema(a, new);
+            let diff = SchemaDiffer::new(new)
+                .with_backend(SqlBackend::MySql)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            crate::MySqlGenerator.generate(&diff).up
+        };
+        let explicit = "SET STATEMENT explicit_defaults_for_timestamp = 1 FOR ";
+        let sql = up("a DateTime @db.Timestamp");
+        for statement in sql.split("\n\n") {
+            assert_eq!(
+                statement.starts_with(explicit),
+                statement.contains("`T`"),
+                "{statement}"
+            );
+        }
+        assert!(sql.contains(explicit) && sql.contains("`U`"), "{sql}");
+        for a in [
+            "a DateTime? @db.Timestamp",
+            "a DateTime @default(now()) @db.Timestamp",
+        ] {
+            assert!(!up(a).contains(explicit), "{a}");
+        }
+    }
+
+    /// MySQL before 8.0.13 takes no expression as a default.
+    #[test]
+    fn an_expression_default_is_refused_on_old_mysql() {
+        for (version, field, refused) in [
+            ("5.7.44", "a String @db.Text @default(\"x\")", true),
+            ("5.7.44", "a String @default(uuid())", true),
+            ("5.7.44", "a String @default(\"x\")", false),
+            ("8.0.12", "a String @db.Text @default(\"x\")", true),
+            ("8.0.13", "a String @db.Text @default(\"x\")", false),
+            ("10.6.1-MariaDB", "a String @db.Text @default(\"x\")", false),
+        ] {
+            let mut source = prax_schema::parse_schema("model U {\n  id Int @id\n}\n").unwrap();
+            record_server_version(&mut source, version);
+            let diff = SchemaDiffer::new(schema(field))
+                .with_backend(SqlBackend::MySql)
+                .with_source(source)
+                .diff();
+            let error = diff.err().map(|e| e.to_string()).unwrap_or_default();
+            assert_eq!(
+                error.contains("@db.VarChar(n)"),
+                refused,
+                "{version}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_time_literal_is_compared_as_mysql_completes_it() {
+        for (default, sql_type, completed) in [
+            (
+                "'2020-1-1'",
+                "TIMESTAMP WITH TIME ZONE",
+                "'2020-01-01 00:00:00'",
+            ),
+            ("'2020-01-01T10:00'", "DATETIME", "'2020-01-01 10:00:00'"),
+            (
+                "'2020-01-01 10:00:00.500'",
+                "TIMESTAMP(3)",
+                "'2020-01-01 10:00:00.5'",
+            ),
+            ("'10:00'", "TIME", "'10:00:00'"),
+            ("'10'", "TIME", "'10'"),
+            ("'2020-01-01'", "DATE", "'2020-01-01'"),
+            ("'2020-01-01'", "TEXT", "'2020-01-01'"),
+            (
+                "'2020-01-01 10:00:00Z'",
+                "DATETIME",
+                "'2020-01-01 10:00:00'",
+            ),
+            (
+                "'2020-01-01T10:00:00.50+02:00'",
+                "TIMESTAMP(3)",
+                "'2020-01-01 08:00:00.5'",
+            ),
+            ("b'0101'", "bit(8)", "5"),
+            ("b'2'", "bit(8)", "b'2'"),
+            ("CURRENT_TIMESTAMP", "DATETIME", "CURRENT_TIMESTAMP"),
+        ] {
+            let got = canonical_default(SqlBackend::MySql, default.to_string(), sql_type);
+            assert_eq!(got, completed, "{sql_type}");
+        }
+    }
+
+    #[test]
+    fn a_time_with_a_zone_is_moved_to_utc() {
+        for (default, utc) in [
+            ("'2020-01-01T10:00:00Z'", Some("'2020-01-01 10:00:00'")),
+            ("'2020-01-01 10:00z'", Some("'2020-01-01 10:00:00'")),
+            (
+                "'2020-03-01T01:30:00.25+02:00'",
+                Some("'2020-02-29 23:30:00.25'"),
+            ),
+            ("'2021-03-01T01:30:00+0200'", Some("'2021-02-28 23:30:00'")),
+            ("'2020-01-01T00:00:00+05'", Some("'2019-12-31 19:00:00'")),
+            ("'2019-12-31T23:30:00-01:00'", Some("'2020-01-01 00:30:00'")),
+            ("'2020-04-30T23:59:59-00:01'", Some("'2020-05-01 00:00:59'")),
+            ("'2020-01-01T10:00:00'", None),
+            ("'2020-01-01'", None),
+            ("'2020-01-01T10:00:00+é2'", None),
+            ("'2020-01-01T10:00:00+2'", None),
+            ("CURRENT_TIMESTAMP", None),
+        ] {
+            let got = mysql_utc_literal(default, "TIMESTAMP WITH TIME ZONE");
+            assert_eq!(got.as_deref(), utc, "{default}");
+        }
+        assert_eq!(mysql_utc_literal("'2020-01-01T10:00:00Z'", "TEXT"), None);
+        assert_eq!(
+            mysql_utc_literal("'2020-01-01T01:00:00+02:00'", "DATE").as_deref(),
+            Some("'2019-12-31'")
+        );
+    }
+
+    /// A column made `JSON` asks for JSON in its own `CHECK`.
+    #[test]
+    fn a_json_column_with_a_check_asks_for_json() {
+        let mut source = schema("a String");
+        let options = "CHECK (`a` <> 'x' or `a` = 'y')";
+        record_column_type(&mut source, "T", "a", "longtext", Some(options));
+        let diff = SchemaDiffer::new(schema("a Json"))
+            .with_backend(SqlBackend::MySql)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert_eq!(
+            crate::MySqlGenerator.generate(&diff).up,
+            "ALTER TABLE `T` MODIFY COLUMN `a` JSON NOT NULL \
+             CHECK (json_valid(`a`) and (`a` <> 'x' or `a` = 'y'));"
+        );
+    }
+
+    /// The changes SQL Server refuses, by what depends on the column.
+    #[test]
+    fn mssql_changes_are_told_apart() {
+        const KINDS: [&str; 7] = [
+            "index",
+            "statistics",
+            "primary key",
+            "foreign key",
+            "referencing foreign key",
+            "check",
+            "expression",
+        ];
+        for (old, new, nullable, refused) in [
+            ("varchar(20)", None, None, [false; 7]),
+            ("varchar(20)", Some("VARCHAR(20)"), None, [false; 7]),
+            (
+                "varchar(20)",
+                None,
+                Some(true),
+                [false, false, true, false, false, false, true],
+            ),
+            (
+                "varchar(20)",
+                None,
+                Some(false),
+                [true, true, false, false, true, false, true],
+            ),
+            (
+                "varchar(20)",
+                Some("VARCHAR(40) COLLATE x"),
+                None,
+                [false, false, false, true, true, false, true],
+            ),
+            (
+                "varchar(20)",
+                Some("VARCHAR(10)"),
+                None,
+                [true, true, true, true, true, false, true],
+            ),
+            ("varchar(20)", Some("NVARCHAR(20)"), None, [true; 7]),
+            ("datetime2(7)", Some("DATETIME2(3)"), None, [true; 7]),
+            ("char(10)", Some("CHAR(20)"), None, [true; 7]),
+            ("varchar(20)", Some("VARCHAR(MAX)"), None, [true; 7]),
+        ] {
+            let change = MssqlChange::new(old, new, nullable);
+            let got = KINDS.map(|kind| change.is_refused_under(kind));
+            assert_eq!(got, refused, "{old} to {new:?}, {nullable:?}");
+        }
+    }
+
+    /// An index in the way of a change is recreated around it, unless a
+    /// foreign key needs it, which is reported.
+    #[test]
+    fn mssql_recreates_an_index_around_a_change() {
+        let index = "\n  @@unique([a], map: \"x\")";
+        let field = |n: u32| schema(&format!("a String @db.VarChar({n}){index}"));
+        let diff = |referenced: bool| {
+            let mut source = schema(&format!("a String{index}"));
+            record_column_type(&mut source, "T", "a", "varchar(20)", Some(""));
+            if referenced {
+                let kind = "referencing foreign key";
+                record_column_dependent(&mut source, "T", "a", kind, "f");
+            }
+            SchemaDiffer::new(field(10))
+                .with_backend(SqlBackend::Mssql)
+                .with_source(source)
+                .diff()
+                .unwrap()
+        };
+        let recreated = diff(false);
+        assert!(recreated.warnings.is_empty(), "{:?}", recreated.warnings);
+        assert_eq!(recreated.alter_models[0].change_indexes.len(), 1);
+        let kept = diff(true);
+        assert!(kept.alter_models[0].change_indexes.is_empty());
+        assert_eq!(kept.warnings.len(), 1, "{:?}", kept.warnings);
+        assert!(kept.warnings[0].contains("referencing foreign key \"f\""));
     }
 
     /// A `@db.*` type is compared with the column's: the same one is no
@@ -216,7 +1275,7 @@ mod tests {
     }
 
     /// Without a `@db.*` type any column its scalar can be read from is
-    /// accepted, and so is one with an unsized type.
+    /// accepted. `@db.Text` is a type of its own on MySQL alone.
     #[test]
     fn a_plain_scalar_accepts_any_length() {
         for (backend, read) in [
@@ -225,7 +1284,9 @@ mod tests {
             (SqlBackend::Mssql, "nvarchar(255)"),
         ] {
             for target in ["a String", "a String @db.Text"] {
-                assert!(diff(backend, "a String", read, target).is_empty(), "{read}");
+                let same = diff(backend, "a String", read, target).is_empty();
+                let grown = target.contains("db.Text") && read == "varchar(64)";
+                assert_eq!(same, !grown, "{read} / {target}");
             }
         }
     }
@@ -237,20 +1298,164 @@ mod tests {
     fn a_nullability_change_keeps_the_type_and_the_default() {
         let source = "a String @default(\"x\")";
         let target = "a String? @default(\"x\") @db.VarChar(64)";
-        let diff = diff(SqlBackend::MySql, source, "varchar(64)", target);
-        let sql = crate::MySqlGenerator.generate(&diff);
+        let up = |backend| diff(backend, source, "varchar(64)", target);
+        let sql = crate::MySqlGenerator.generate(&up(SqlBackend::MySql));
         assert_eq!(
             sql.up,
             "ALTER TABLE `T` MODIFY COLUMN `a` varchar(64) NULL DEFAULT 'x';"
         );
         assert!(sql.warnings.is_empty(), "{:?}", sql.warnings);
         assert_eq!(
-            crate::MssqlGenerator
-                .generate(&diff)
-                .up
-                .split("\n\nGO\n\n")
-                .next(),
-            Some("ALTER TABLE [T] ALTER COLUMN [a] varchar(64) NULL;")
+            crate::MssqlGenerator.generate(&up(SqlBackend::Mssql)).up,
+            "ALTER TABLE [T] ALTER COLUMN [a] varchar(64) NULL;"
         );
+    }
+
+    /// A column given another type keeps the options that type can have.
+    #[test]
+    fn a_new_type_keeps_the_options_it_can_have() {
+        let options = "COLLATE utf8mb4_bin AUTO_INCREMENT ON UPDATE CURRENT_TIMESTAMP \
+                       INVISIBLE COMMENT 'it''s AUTO_INCREMENT'";
+        let kept = "INVISIBLE COMMENT 'it''s AUTO_INCREMENT'";
+        for (created, first) in [
+            ("VARCHAR(80)", "COLLATE utf8mb4_bin "),
+            ("text", "COLLATE utf8mb4_bin "),
+            ("BIGINT", "AUTO_INCREMENT "),
+            ("TIMESTAMP(3)", "ON UPDATE CURRENT_TIMESTAMP(3) "),
+            ("DATETIME", "ON UPDATE CURRENT_TIMESTAMP "),
+            ("JSON", ""),
+            ("BLOB", ""),
+        ] {
+            let sql = retyped(created, options, true);
+            assert_eq!(sql, format!("{created} {first}{kept}"));
+        }
+        assert_eq!(
+            retyped("DATETIME", "ON UPDATE CURRENT_TIMESTAMP", false),
+            "DATETIME"
+        );
+    }
+
+    /// Where the server ignores it, an index column's order is no change; a
+    /// table that is not there yet is still created with it.
+    #[test]
+    fn an_order_the_server_ignores_is_no_change() {
+        let schema = |table: &str, index: &str| {
+            let text = format!("model {table} {{\n  id Int @id\n  a Int\n  {index}\n}}\n");
+            prax_schema::parse_schema(&text).unwrap()
+        };
+        let (ascending, descending) = ("@@index([a, id])", "@@index([a(sort: Desc), id])");
+        let mut source = schema("T", ascending);
+        let up = |source: &Schema, target: Schema| {
+            let diff = SchemaDiffer::new(target)
+                .with_backend(SqlBackend::MySql)
+                .with_source(source.clone())
+                .diff()
+                .unwrap();
+            crate::MySqlGenerator.generate(&diff).up
+        };
+        assert!(up(&source, schema("T", descending)).contains("DESC"));
+        record_unordered_indexes(&mut source, "T");
+        assert_eq!(up(&source, schema("T", descending)), "");
+        assert_eq!(up(&source, schema("T", ascending)), "");
+        assert!(up(&source, schema("New", descending)).contains("DESC"));
+    }
+
+    /// An implicit default is no change to a field without one, but is one
+    /// to a field with another; its `ON UPDATE` goes with it.
+    #[test]
+    fn an_implicit_default_matches_none() {
+        let mut source = schema("a DateTime @db.Timestamp @default(now())");
+        let options = "ON UPDATE CURRENT_TIMESTAMP COMMENT 'x ON UPDATE y'";
+        record_column_type(&mut source, "T", "a", "timestamp", Some(options));
+        let up = |source: &Schema, target: &str| {
+            let diff = SchemaDiffer::new(schema(target))
+                .with_backend(SqlBackend::MySql)
+                .with_source(source.clone())
+                .diff()
+                .unwrap();
+            crate::MySqlGenerator.generate(&diff).up
+        };
+        let none = "a DateTime @db.Timestamp";
+        assert!(up(&source, none).contains("DROP DEFAULT"));
+        record_implicit_default(&mut source, "T", "a");
+        assert_eq!(up(&source, none), "");
+        assert_eq!(up(&source, "a DateTime @db.Timestamp @default(now())"), "");
+        assert_eq!(
+            up(&source, "a DateTime? @db.Timestamp"),
+            "ALTER TABLE `T` MODIFY COLUMN `a` timestamp COMMENT 'x ON UPDATE y' NULL;"
+        );
+        assert!(
+            up(&source, "a DateTime? @db.Timestamp @default(now())")
+                .contains("timestamp ON UPDATE CURRENT_TIMESTAMP COMMENT")
+        );
+    }
+
+    /// Without options to state it again, a column's nullability is not
+    /// changed, which the SQL says.
+    #[test]
+    fn a_column_that_cannot_be_restated_is_left_alone() {
+        let mut source = schema("a Int");
+        record_column_type(&mut source, "T", "a", "int", None);
+        let diff = SchemaDiffer::new(schema("a Int?"))
+            .with_backend(SqlBackend::MySql)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        let sql = crate::MySqlGenerator.generate(&diff).up;
+        assert!(sql.starts_with("-- Column `a`"), "{sql}");
+    }
+
+    /// `@db.Text` in a key or an index is refused, with what to use instead:
+    /// MySQL indexes a `TEXT` only by a prefix. A full-text index takes it.
+    #[test]
+    fn a_text_key_is_refused_on_mysql() {
+        let diff = |backend, text: &str| {
+            SchemaDiffer::new(prax_schema::parse_schema(text).unwrap())
+                .with_backend(backend)
+                .diff()
+        };
+        for model in [
+            "model T {\n  id String @id @db.Text\n}\n",
+            "model T {\n  id Int @id\n  a String @unique @db.Text\n}\n",
+            "model T {\n  id Int @id\n  a String @db.Text\n  @@index([id, a])\n}\n",
+            "model T {\n  id Int @id\n  a String @db.Text\n  @@unique([a])\n}\n",
+            "model T {\n  id Int @id\n  a String @db.Text\n  u U @relation(fields: [a], \
+             references: [k])\n}\nmodel U {\n  k String @id\n}\n",
+        ] {
+            let error = diff(SqlBackend::MySql, model).unwrap_err().to_string();
+            // Not `@db.VarChar(255)`, which fails on a longer value.
+            assert!(error.contains("Remove `@db.Text`"), "{error}");
+            assert!(!error.contains("@db.VarChar(255)"), "{error}");
+            assert!(diff(SqlBackend::Postgres, model).is_ok(), "{model}");
+        }
+        let full_text =
+            "model T {\n  id Int @id\n  a String @db.Text\n  @@index([a], type: FullText)\n}\n";
+        assert!(diff(SqlBackend::MySql, full_text).is_ok());
+    }
+
+    /// An enum is text on MySQL and SQL Server: a column becoming one gets
+    /// that type, and one that is one does not change.
+    #[test]
+    fn an_enum_is_text() {
+        let schema = |field: &str| {
+            let text = format!("enum E {{\n  A\n}}\nmodel T {{\n  id Int @id\n  {field}\n}}\n");
+            prax_schema::validate_schema(&text).unwrap()
+        };
+        let up = |backend, source: &str| {
+            let diff = SchemaDiffer::new(schema("a E"))
+                .with_backend(backend)
+                .with_source(schema(source))
+                .diff()
+                .unwrap();
+            crate::SqlDialect::for_backend(backend)
+                .generate_migration(&diff)
+                .up
+        };
+        for backend in [SqlBackend::MySql, SqlBackend::Mssql, SqlBackend::Sqlite] {
+            assert_eq!(up(backend, "a String"), "", "{backend:?}");
+        }
+        assert!(up(SqlBackend::MySql, "a Int").contains("`a` VARCHAR(255) NOT NULL"));
+        assert!(up(SqlBackend::Mssql, "a Int").contains("[a] NVARCHAR(MAX) NOT NULL"));
+        assert!(up(SqlBackend::Postgres, "a String").contains("\"E\""));
     }
 }

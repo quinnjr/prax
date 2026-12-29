@@ -109,21 +109,24 @@ mod tests {
     use super::*;
 
     /// `Member.org` references `references` of `Org`, which has `attrs`.
+    fn schema(provider: &str, attrs: &str, references: &str) -> Schema {
+        let fields = references.replace("slug", "orgSlug").replace("id", "orgId");
+        prax_schema::parse_schema(&format!(
+            "datasource db {{\n  provider = \"{provider}\"\n  url = \"x://y\"\n}}\n\
+             model Org {{\n  id Int @id\n  slug String\n  members Member[]\n{attrs}}}\n\
+             model Member {{\n  id Int @id\n  orgId Int\n  orgSlug String\n  \
+             org Org @relation(fields: [{fields}], references: [{references}])\n}}\n"
+        ))
+        .unwrap()
+    }
+
     fn warnings(
         provider: &str,
         attrs: &str,
         references: &str,
         project: Option<&str>,
     ) -> Vec<String> {
-        let fields = references.replace("slug", "orgSlug").replace("id", "orgId");
-        let schema = prax_schema::parse_schema(&format!(
-            "datasource db {{\n  provider = \"{provider}\"\n  url = \"x://y\"\n}}\n\
-             model Org {{\n  id Int @id\n  slug String\n  members Member[]\n{attrs}}}\n\
-             model Member {{\n  id Int @id\n  orgId Int\n  orgSlug String\n  \
-             org Org @relation(fields: [{fields}], references: [{references}])\n}}\n"
-        ))
-        .unwrap();
-        non_unique_reference_warnings(&schema, project)
+        non_unique_reference_warnings(&schema(provider, attrs, references), project)
     }
 
     #[test]
@@ -163,5 +166,10 @@ mod tests {
         for project in [None, Some("mysql"), Some("mariadb")] {
             assert!(warnings("mariadb", index, "slug", project).is_empty());
         }
+        // Nor is it the error it is on PostgreSQL.
+        let problems =
+            |provider| prax_migrate::relation_reference_problems(&schema(provider, index, "slug"));
+        assert!(problems("mariadb").is_empty(), "{:?}", problems("mariadb"));
+        assert_eq!(problems("postgresql").len(), 1);
     }
 }

@@ -42,6 +42,10 @@ pub struct DatabaseSchema {
     pub enums: Vec<EnumInfo>,
     /// Sequences discovered.
     pub sequences: Vec<SequenceInfo>,
+    /// The version of a MySQL or MariaDB server, as `SELECT VERSION()` gives
+    /// it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
 }
 
 /// Information about a table.
@@ -65,6 +69,10 @@ pub struct TableInfo {
     pub unique_constraints: Vec<UniqueConstraint>,
     /// Check constraints.
     pub check_constraints: Vec<CheckConstraint>,
+    /// Whether the server takes a `DESC` index column but indexes it
+    /// ascending, and reports it so.
+    #[serde(default)]
+    pub ignores_index_order: bool,
 }
 
 /// Information about a column.
@@ -106,9 +114,24 @@ pub struct ColumnInfo {
     #[serde(default)]
     pub udt_name: Option<String>,
     /// The column's type in full as MySQL, MariaDB or SQL Server spells it
-    /// (`varchar(64)`, `decimal(10,2)`), when the introspector read one.
+    /// (`varchar(64)`, `decimal(10,2)`; `JSON` for MariaDB's), or as SQLite
+    /// declares it, when the introspector read one.
     #[serde(default)]
     pub column_type: Option<String>,
+    /// What else MySQL, MariaDB or SQL Server needs to be told to define the
+    /// column again as it is (`COLLATE ...`, `COMMENT '...'`; empty for
+    /// nothing). `None` when it cannot be, as for a generated column.
+    #[serde(default)]
+    pub column_options: Option<String>,
+    /// What SQL Server refuses to change the column under, and prax cannot
+    /// create again from a schema (see [`queries::dependents_query`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dependents: Vec<ColumnDependent>,
+    /// Whether [`default`](Self::default) is one MySQL or MariaDB gives a
+    /// required `TIMESTAMP` declared with none, while
+    /// `explicit_defaults_for_timestamp` is off.
+    #[serde(default)]
+    pub implicit_default: bool,
     /// Enum type name (if applicable).
     pub enum_name: Option<String>,
     /// What generates the column, when the introspector read it.
@@ -123,6 +146,18 @@ pub struct GeneratedColumn {
     pub expression: String,
     /// Whether its values are stored, not computed when read.
     pub stored: bool,
+}
+
+/// Something of a SQL Server database that depends on a column.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnDependent {
+    /// What it is: `index` (one a schema cannot say all of), `statistics`,
+    /// `primary key`, `foreign key` (of the column), `referencing foreign
+    /// key` (to the column), `check`, or `expression` (a computed column, or
+    /// a view or function bound to the table).
+    pub kind: String,
+    /// Its name.
+    pub name: String,
 }
 
 /// Normalized type for cross-database compatibility.
@@ -627,7 +662,15 @@ pub mod queries {
                         numeric_precision, \
                         numeric_scale, \
                         column_comment as comment, \
-                        extra LIKE '%auto_increment%' as auto_increment \
+                        extra LIKE '%auto_increment%' as auto_increment, \
+                        extra as extra_info, \
+                        collation_name as column_collation, \
+                        (SELECT t.table_collation FROM information_schema.tables t \
+                         WHERE t.table_schema = columns.table_schema \
+                         AND t.table_name = columns.table_name) as table_collation, \
+                        (SELECT t.engine FROM information_schema.tables t \
+                         WHERE t.table_schema = columns.table_schema \
+                         AND t.table_name = columns.table_name) as table_engine \
                      FROM information_schema.columns \
                      WHERE table_name = '{}' {} \
                      ORDER BY ordinal_position",
@@ -653,7 +696,11 @@ pub mod queries {
                         c.precision as numeric_precision, \
                         c.scale as numeric_scale, \
                         CAST(ep.value AS NVARCHAR(MAX)) as comment, \
-                        c.is_identity as auto_increment \
+                        c.is_identity as auto_increment, \
+                        c.is_computed as is_computed, \
+                        c.collation_name as column_collation, \
+                        CAST(DATABASEPROPERTYEX(DB_NAME(), 'Collation') AS NVARCHAR(128)) \
+                            as database_collation \
                      FROM sys.columns c \
                      JOIN sys.types t ON c.user_type_id = t.user_type_id \
                      JOIN sys.tables tb ON c.object_id = tb.object_id \
@@ -743,20 +790,25 @@ pub mod queries {
             }
             DatabaseType::MySQL => {
                 format!(
+                    // `RESTRICT` is `NO ACTION` to InnoDB, and what MariaDB
+                    // reports of a foreign key that says neither.
                     "SELECT \
-                        constraint_name, \
-                        column_name, \
-                        referenced_table_name as referenced_table, \
-                        referenced_table_schema as referenced_schema, \
-                        referenced_column_name as referenced_column, \
-                        'NO ACTION' as delete_rule, \
-                        'NO ACTION' as update_rule \
-                     FROM information_schema.key_column_usage \
-                     WHERE referenced_table_name IS NOT NULL AND table_name = '{}' {} \
-                     ORDER BY constraint_name, ordinal_position",
+                        k.constraint_name as constraint_name, \
+                        k.column_name as column_name, \
+                        k.referenced_table_name as referenced_table, \
+                        k.referenced_table_schema as referenced_schema, \
+                        k.referenced_column_name as referenced_column, \
+                        REPLACE(r.delete_rule, 'RESTRICT', 'NO ACTION') as delete_rule, \
+                        REPLACE(r.update_rule, 'RESTRICT', 'NO ACTION') as update_rule \
+                     FROM information_schema.key_column_usage k \
+                     LEFT JOIN information_schema.referential_constraints r \
+                       ON r.constraint_schema = k.constraint_schema \
+                      AND r.constraint_name = k.constraint_name AND r.table_name = k.table_name \
+                     WHERE k.referenced_table_name IS NOT NULL AND k.table_name = '{}' {} \
+                     ORDER BY k.constraint_name, k.ordinal_position",
                     table,
                     schema
-                        .map(|s| format!("AND table_schema = '{}'", escape_literal(s)))
+                        .map(|s| format!("AND k.table_schema = '{}'", escape_literal(s)))
                         .unwrap_or_default()
                 )
             }
@@ -855,11 +907,80 @@ pub mod queries {
                      JOIN sys.tables t ON i.object_id = t.object_id \
                      JOIN sys.schemas s ON t.schema_id = s.schema_id \
                      WHERE t.name = '{}' AND s.name = '{}' AND i.name IS NOT NULL \
+                       AND ic.is_included_column = 0 \
                      ORDER BY i.name, ic.key_ordinal",
                     table, schema_filter
                 )
             }
         }
+    }
+
+    /// What depends on the columns of a SQL Server table and stands in the
+    /// way of changing them (see [`ColumnDependent`]): a row of
+    /// `column_name`, `kind` and `name` for each. An index is listed when a
+    /// schema cannot say all of it: clustered, filtered, with `INCLUDE`
+    /// columns, or with options other than the default.
+    pub fn dependents_query(table: &str, schema: Option<&str>) -> String {
+        format!(
+            "SELECT DISTINCT c.name AS column_name, d.kind AS kind, d.name AS name \
+             FROM sys.columns c \
+             JOIN sys.tables t ON t.object_id = c.object_id \
+             JOIN sys.schemas s ON s.schema_id = t.schema_id \
+             JOIN ( \
+                SELECT ic.object_id, ic.column_id, N'index' AS kind, i.name AS name \
+                FROM sys.indexes i \
+                JOIN sys.index_columns ic \
+                  ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                WHERE i.is_primary_key = 0 AND (i.type <> 2 OR i.has_filter = 1 \
+                   OR i.is_disabled = 1 OR i.ignore_dup_key = 1 OR i.is_padded = 1 \
+                   OR i.fill_factor <> 0 OR i.allow_row_locks = 0 OR i.allow_page_locks = 0 \
+                   OR EXISTS (SELECT 1 FROM sys.index_columns x \
+                        WHERE x.object_id = i.object_id AND x.index_id = i.index_id \
+                          AND x.is_included_column = 1) \
+                   OR EXISTS (SELECT 1 FROM sys.partitions p \
+                        WHERE p.object_id = i.object_id AND p.index_id = i.index_id \
+                          AND (p.data_compression <> 0 OR p.partition_number > 1)) \
+                   OR NOT EXISTS (SELECT 1 FROM sys.filegroups f \
+                        WHERE f.data_space_id = i.data_space_id AND f.is_default = 1)) \
+                UNION ALL \
+                SELECT ic.object_id, ic.column_id, N'primary key', i.name \
+                FROM sys.indexes i \
+                JOIN sys.index_columns ic \
+                  ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                WHERE i.is_primary_key = 1 \
+                UNION ALL \
+                SELECT st.object_id, sc.column_id, N'statistics', st.name \
+                FROM sys.stats st \
+                JOIN sys.stats_columns sc \
+                  ON sc.object_id = st.object_id AND sc.stats_id = st.stats_id \
+                WHERE st.user_created = 1 \
+                UNION ALL \
+                SELECT k.parent_object_id, k.parent_column_id, N'foreign key', f.name \
+                FROM sys.foreign_key_columns k \
+                JOIN sys.foreign_keys f ON f.object_id = k.constraint_object_id \
+                UNION ALL \
+                SELECT k.referenced_object_id, k.referenced_column_id, \
+                       N'referencing foreign key', f.name \
+                FROM sys.foreign_key_columns k \
+                JOIN sys.foreign_keys f ON f.object_id = k.constraint_object_id \
+                UNION ALL \
+                SELECT e.referenced_id, e.referenced_minor_id, \
+                       CASE WHEN i.name IS NOT NULL THEN N'index' \
+                            WHEN o.type = 'C' THEN N'check' ELSE N'expression' END, \
+                       COALESCE(i.name, cc.name, o.name) \
+                FROM sys.sql_expression_dependencies e \
+                JOIN sys.objects o ON o.object_id = e.referencing_id \
+                LEFT JOIN sys.indexes i ON e.referencing_class = 7 \
+                  AND i.object_id = e.referencing_id AND i.index_id = e.referencing_minor_id \
+                LEFT JOIN sys.columns cc ON e.referencing_class = 1 \
+                  AND cc.object_id = e.referencing_id AND cc.column_id = e.referencing_minor_id \
+                WHERE e.is_schema_bound_reference = 1 AND e.referenced_minor_id > 0 \
+             ) d ON d.object_id = c.object_id AND d.column_id = c.column_id \
+             WHERE t.name = '{}' AND s.name = '{}' \
+             ORDER BY c.name, d.kind, d.name",
+            escape_literal(table),
+            escape_literal(schema.unwrap_or("dbo"))
+        )
     }
 
     /// Get enums query (PostgreSQL only).
@@ -1103,6 +1224,10 @@ pub fn parse_mysql_enum_values(column_type: &str) -> Vec<String> {
                 }
                 break;
             }
+            // MySQL doubles a backslash here too.
+            if next == '\\' && chars.peek() == Some(&'\\') {
+                chars.next();
+            }
             value.push(next);
         }
         values.push(value);
@@ -1148,6 +1273,281 @@ fn normalize_mssql_type(
         "uniqueidentifier" => NormalizedType::Uuid,
         t => NormalizedType::Unknown(t.to_string()),
     }
+}
+
+/// The [`column_options`](ColumnInfo::column_options) of a MySQL or MariaDB
+/// column, from its `information_schema.columns` row: its `extra`, its
+/// `collation` when it is not the table's, and its `comment`; and the
+/// condition of the `CHECK` it was defined with (`check`), which MariaDB
+/// keeps as part of the column, and comes last, as MariaDB wants it.
+#[must_use]
+pub fn mysql_column_options(
+    extra: &str,
+    collation: Option<&str>,
+    comment: Option<&str>,
+    check: Option<&str>,
+) -> Option<String> {
+    let extra = extra.to_lowercase();
+    // `DEFAULT_GENERATED` only says that the default is an expression.
+    if extra.contains("virtual") || extra.contains("stored") || extra.contains("persistent") {
+        return None;
+    }
+    let mut options = Vec::new();
+    if let Some(collation) = collation {
+        options.push(format!("COLLATE {collation}"));
+    }
+    if extra.contains("auto_increment") {
+        options.push("AUTO_INCREMENT".to_string());
+    }
+    if let Some((_, tail)) = extra.split_once("on update ") {
+        let function = tail.split_whitespace().next().unwrap_or_default();
+        options.push(format!("ON UPDATE {}", function.to_uppercase()));
+    }
+    if extra.split([' ', ',']).any(|word| word == "invisible") {
+        options.push("INVISIBLE".to_string());
+    }
+    if let Some(comment) = comment.filter(|c| !c.is_empty()) {
+        let text = comment.replace('\\', "\\\\").replace('\'', "''");
+        options.push(format!("COMMENT '{text}'"));
+    }
+    if let Some(check) = check {
+        options.push(format!("CHECK ({check})"));
+    }
+    Some(options.join(" "))
+}
+
+/// The default of a MySQL or MariaDB column as SQL writes it, from its
+/// `information_schema.columns` row: its `column_default`, `column_type` and
+/// `extra`. `None` when it is `NULL`.
+///
+/// MariaDB reports SQL, with the quotes in a string escaped (`'it\'s'`).
+/// MySQL reports a string bare (`x`), and one given as an expression, the
+/// only default a text column has, with its character set and escaped quotes
+/// (`_utf8mb4\'x\'`). The time a row is written is `CURRENT_TIMESTAMP`,
+/// however the server spells it, when it has the column's precision.
+#[must_use]
+pub fn mysql_column_default(
+    default: &str,
+    column_type: &str,
+    extra: &str,
+    is_mariadb: bool,
+) -> Option<String> {
+    let column_type = column_type.to_lowercase();
+    let (type_name, rest) = column_type.split_at(
+        column_type
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(column_type.len()),
+    );
+    let precision = rest
+        .strip_prefix('(')
+        .and_then(|r| r.split_once(')'))
+        .map_or("0", |(digits, _)| digits);
+    if matches!(type_name, "timestamp" | "datetime") {
+        let lower = default.to_lowercase();
+        let now = ["current_timestamp", "now"]
+            .iter()
+            .find_map(|name| lower.strip_prefix(name))
+            .map(|args| args.trim_start_matches('(').trim_end_matches(')'));
+        if now.is_some_and(|p| p == precision || (p.is_empty() && precision == "0")) {
+            return Some("CURRENT_TIMESTAMP".to_string());
+        }
+    }
+    // A bit is a boolean, `1` or `0`.
+    if type_name == "bit"
+        && let Some(bit) = default
+            .strip_prefix("b'")
+            .and_then(|d| d.strip_suffix('\''))
+            .filter(|bits| matches!(*bits, "0" | "1"))
+    {
+        return Some(bit.to_string());
+    }
+    let quoted = |text: &str| Some(format!("'{}'", text.replace('\'', "''")));
+    if is_mariadb {
+        if default.eq_ignore_ascii_case("null") {
+            return None;
+        }
+        return match default
+            .strip_prefix('\'')
+            .and_then(|d| d.strip_suffix('\''))
+        {
+            Some(text) => quoted(&unescape_mysql(&text.replace("''", "\\'"))),
+            None => Some(default.to_string()),
+        };
+    }
+    if extra.to_lowercase().contains("default_generated") {
+        let literal = default
+            .strip_prefix('_')
+            .and_then(|d| d.split_once("\\'"))
+            .filter(|(charset, _)| charset.chars().all(|c| c.is_ascii_alphanumeric()))
+            .and_then(|(_, tail)| tail.strip_suffix("\\'"));
+        return match literal {
+            // Escaped once as a literal and once more in the report.
+            Some(text) => quoted(&unescape_mysql(&unescape_mysql(text))),
+            None => Some(default.to_string()),
+        };
+    }
+    let is_number = matches!(
+        type_name,
+        "tinyint"
+            | "smallint"
+            | "mediumint"
+            | "int"
+            | "bigint"
+            | "decimal"
+            | "float"
+            | "double"
+            | "bit"
+            | "year"
+    );
+    // 5.7 does not mark a `CURRENT_TIMESTAMP` as an expression.
+    let is_function = matches!(type_name, "timestamp" | "datetime")
+        && default.starts_with(|c: char| c.is_ascii_alphabetic());
+    if is_number || is_function {
+        Some(default.to_string())
+    } else {
+        quoted(default)
+    }
+}
+
+/// Whether `check`, the condition of the `CHECK` of MariaDB column `column`,
+/// lets nothing but JSON in: it is `json_valid(...)` of the column, as
+/// MariaDB's `JSON` has it, or that and more.
+#[must_use]
+pub fn mariadb_check_is_json(check: &str, column: &str) -> bool {
+    let is_json = format!("json_valid(`{}`)", column.replace('`', "``"));
+    let mut terms = Vec::new();
+    let (mut start, mut depth) = (0, 0);
+    let mut quote = None;
+    let mut chars = check.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match (quote, c) {
+            (Some('\''), '\\') => {
+                chars.next();
+            }
+            (Some(q), _) if q == c => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '`') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            (None, ' ') if depth == 0 => {
+                let rest = check[at..].to_ascii_lowercase();
+                if rest.starts_with(" or ") || rest.starts_with(" xor ") {
+                    return false;
+                }
+                if rest.starts_with(" and ") {
+                    terms.push(&check[start..at]);
+                    start = at + " and ".len();
+                }
+            }
+            _ => {}
+        }
+    }
+    terms.push(&check[start..]);
+    terms.iter().any(|term| term.trim() == is_json)
+}
+
+/// Whether a MySQL or MariaDB server of `version` (`SELECT VERSION()`) takes
+/// a `DESC` index column but indexes it ascending: MySQL before 8.0 and
+/// MariaDB before 10.8 do.
+#[must_use]
+pub fn mysql_ignores_index_order(version: &str) -> bool {
+    // An old replication prefix: `5.5.5-10.6.12-MariaDB`.
+    let is_mariadb = version.contains("MariaDB");
+    let version = match version.strip_prefix("5.5.5-") {
+        Some(rest) if is_mariadb => rest,
+        _ => version,
+    };
+    let mut parts = version
+        .split(|c: char| !c.is_ascii_digit())
+        .map(|part| part.parse::<u32>().unwrap_or(0));
+    let release = (parts.next().unwrap_or(0), parts.next().unwrap_or(0));
+    release < if is_mariadb { (10, 8) } else { (8, 0) }
+}
+
+/// Whether `default`, as [`mysql_column_default`] reads it, is what MySQL
+/// gives a required column of `column_type` declared without one while
+/// `explicit_defaults_for_timestamp` is off: a table's first `TIMESTAMP`
+/// gets `CURRENT_TIMESTAMP`, `ON UPDATE` (in `extra`) too, and the others a
+/// zero time.
+#[must_use]
+pub fn is_implicit_mysql_default(default: &str, column_type: &str, extra: &str) -> bool {
+    column_type.to_lowercase().starts_with("timestamp")
+        && ((default == "CURRENT_TIMESTAMP" && extra.to_lowercase().contains("on update"))
+            || default.starts_with("'0000-00-00 00:00:00"))
+}
+
+/// The default of a SQL Server column as SQL writes it, from the
+/// `definition` of its constraint: without the parentheses the server puts
+/// around it (`('x')`, `((0))`), a string's `N` and the point it puts after
+/// a number too large for an `INT` (`((9007199254740993.))`). `None` when it
+/// is `NULL`.
+#[must_use]
+pub fn mssql_column_default(definition: &str) -> Option<String> {
+    let mut default = definition.trim();
+    while let Some(inner) = strip_parentheses(default) {
+        default = inner.trim();
+    }
+    if default.eq_ignore_ascii_case("null") {
+        return None;
+    }
+    if default.eq_ignore_ascii_case("getdate()") {
+        return Some("CURRENT_TIMESTAMP".to_string());
+    }
+    if let Some(number) = default.strip_suffix('.').filter(|n| is_integer(n)) {
+        return Some(number.to_string());
+    }
+    Some(match default.strip_prefix(['N', 'n']) {
+        Some(literal) if literal.starts_with('\'') => literal.to_string(),
+        _ => default.to_string(),
+    })
+}
+
+/// Whether `text` is digits alone, but for a sign.
+fn is_integer(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `sql` without the parentheses around it, if one pair encloses all of it.
+fn strip_parentheses(sql: &str) -> Option<&str> {
+    let inner = sql.strip_prefix('(')?.strip_suffix(')')?;
+    let mut depth = 0;
+    let mut in_quotes = false;
+    for c in inner.chars() {
+        match c {
+            '\'' => in_quotes = !in_quotes,
+            '(' if !in_quotes => depth += 1,
+            ')' if !in_quotes => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(inner)
+}
+
+/// `text` with its backslash escapes read: `\'`, `\\`, `\n`, ...
+fn unescape_mysql(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some('Z') => out.push('\u{1a}'),
+            Some(next) => out.push(next),
+            None => out.push(c),
+        }
+    }
+    out
 }
 
 /// The type in full of a SQL Server column of type `type_name`, from the
@@ -1228,7 +1628,7 @@ pub fn generate_prax_schema_with(db: &DatabaseSchema, extras: &RenderExtras) -> 
             .model_attributes
             .get(&table.name)
             .map_or(&[][..], Vec::as_slice);
-        output.push_str(&generate_model_with(table, &db.tables, extra));
+        output.push_str(&generate_model_with(table, db, extra));
         output.push('\n');
     }
 
@@ -1364,11 +1764,8 @@ pub fn escape_map_value(raw: &str) -> String {
     raw.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn generate_model_with(
-    table: &TableInfo,
-    all_tables: &[TableInfo],
-    extra_lines: &[String],
-) -> String {
+fn generate_model_with(table: &TableInfo, db: &DatabaseSchema, extra_lines: &[String]) -> String {
+    let all_tables = &db.tables;
     let mut output = String::new();
 
     // Comment
@@ -1380,12 +1777,18 @@ fn generate_model_with(
 
     // Fields
     for col in &table.columns {
-        output.push_str(&generate_field(col, &table.primary_key));
+        output.push_str(&generate_field(col, &table.primary_key, &db.enums));
     }
 
     // Relations
+    let mut used_names = table.columns.iter().map(|c| camel_case(&c.name)).collect();
     for fk in &table.foreign_keys {
-        output.push_str(&generate_relation(fk, all_tables));
+        output.push_str(&generate_relation(
+            &table.name,
+            fk,
+            all_tables,
+            &mut used_names,
+        ));
     }
 
     // Model attributes
@@ -1409,7 +1812,7 @@ fn generate_model_with(
     output
 }
 
-fn generate_field(col: &ColumnInfo, primary_key: &[String]) -> String {
+fn generate_field(col: &ColumnInfo, primary_key: &[String], enums: &[EnumInfo]) -> String {
     let mut attrs = Vec::new();
 
     // Single-column primary key only; a composite key is declared once with
@@ -1433,7 +1836,15 @@ fn generate_field(col: &ColumnInfo, primary_key: &[String]) -> String {
     if let Some(ref default) = col.default
         && !col.auto_increment
     {
-        let default_val = simplify_default(default);
+        let default_val = match (&col.normalized_type, default.as_str()) {
+            // MySQL, SQL Server and SQLite keep a boolean as a number.
+            (NormalizedType::Boolean, "1") => "true".to_string(),
+            (NormalizedType::Boolean, "0") => "false".to_string(),
+            (NormalizedType::Enum(name), default) => {
+                enum_default(name, default, enums).unwrap_or_else(|| simplify_default(default))
+            }
+            _ => simplify_default(default),
+        };
         attrs.push(format!("@default({})", default_val));
     }
 
@@ -1456,12 +1867,29 @@ fn generate_field(col: &ColumnInfo, primary_key: &[String]) -> String {
     format!("    {} {}{}{}\n", field_name, type_str, optional, attrs_str)
 }
 
-fn generate_relation(fk: &ForeignKeyInfo, all_tables: &[TableInfo]) -> String {
+/// The variant of enum `name` that `default`, a string literal, is, as
+/// [`generate_enum`] names it.
+fn enum_default(name: &str, default: &str, enums: &[EnumInfo]) -> Option<String> {
+    let value = default.trim().strip_prefix('\'')?.strip_suffix('\'')?;
+    let value = value.replace("''", "'");
+    let values = &enums.iter().find(|e| e.name == name)?.values;
+    let i = values.iter().position(|v| *v == value)?;
+    sanitize_variants(values).into_iter().nth(i)
+}
+
+/// The relation of foreign key `fk` of `table`, named unlike the fields
+/// `used_names` of its model, where its name is added.
+fn generate_relation(
+    table: &str,
+    fk: &ForeignKeyInfo,
+    all_tables: &[TableInfo],
+    used_names: &mut std::collections::HashSet<String>,
+) -> String {
     // Find the referenced table
     let _ref_table = all_tables.iter().find(|t| t.name == fk.referenced_table);
     let ref_name = pascal_case(&fk.referenced_table);
 
-    let field_name = if fk.columns.len() == 1 {
+    let base = if fk.columns.len() == 1 {
         // Derive relation name from FK column (e.g., user_id -> user)
         let col = &fk.columns[0];
         if col.ends_with("_id") {
@@ -1472,6 +1900,8 @@ fn generate_relation(fk: &ForeignKeyInfo, all_tables: &[TableInfo]) -> String {
     } else {
         camel_case(&fk.referenced_table)
     };
+    // Not a column's, nor another foreign key's to the same table.
+    let field_name = disambiguate(&base, str::to_string, used_names);
 
     let mut attrs = [format!(
         "@relation(fields: [{}], references: [{}]",
@@ -1493,6 +1923,12 @@ fn generate_relation(fk: &ForeignKeyInfo, all_tables: &[TableInfo]) -> String {
     }
     if fk.on_update != ReferentialAction::NoAction {
         attrs[0].push_str(&format!(", onUpdate: {}", fk.on_update.to_prax()));
+    }
+
+    // The name, unless it is the one a relation without gets: the next diff
+    // would give the foreign key that one.
+    if !fk.name.is_empty() && fk.name != format!("fk_{table}_{}", fk.columns.join("_")) {
+        attrs[0].push_str(&format!(", map: \"{}\"", escape_map_value(&fk.name)));
     }
 
     attrs[0].push(')');
@@ -1884,7 +2320,8 @@ fn simplify_default(default: &str) -> String {
     }
 
     if d.starts_with("'") && d.ends_with("'") {
-        return format!("\"{}\"", escape_map_value(&d[1..d.len() - 1]));
+        let text = d[1..d.len() - 1].replace("''", "'");
+        return format!("\"{}\"", escape_map_value(&text));
     }
 
     if d.eq_ignore_ascii_case("true") || d.eq_ignore_ascii_case("false") {
@@ -2195,6 +2632,263 @@ mod tests {
         );
     }
 
+    /// A default as each server reports it is read as the SQL that wrote it.
+    #[test]
+    fn a_mariadb_check_is_json_if_nothing_else_passes() {
+        for (check, is_json) in [
+            ("json_valid(`j`)", true),
+            ("json_valid(`j`) and `j` <> '1'", true),
+            ("`j` <> 'a or b' and json_valid(`j`) and `j` > 1", true),
+            (r"`j` <> 'it\'s or' and json_valid(`j`)", true),
+            ("json_valid(`j`) and (`j` = 1 or `j` = 2)", true),
+            ("json_valid(`j`) or `j` = ''", false),
+            ("json_valid(`j`) and `j` = 1 or `j` = 2", false),
+            ("(json_valid(`j`) or `j` = 1) and `j` <> 2", false),
+            ("json_valid(`k`) and `j` <> 1", false),
+            ("`j` = ' and json_valid(`j`)'", false),
+        ] {
+            assert_eq!(mariadb_check_is_json(check, "j"), is_json, "{check}");
+        }
+        assert!(mariadb_check_is_json("json_valid(`a``b`)", "a`b"));
+    }
+
+    /// Two foreign keys to a table, and one whose name a column has, are
+    /// relations of different names.
+    #[test]
+    fn relations_have_names_of_their_own() {
+        let foreign_key = |column: &str| ForeignKeyInfo {
+            name: match column {
+                "a" => "fk_post_a".into(),
+                _ => format!("f_{column}"),
+            },
+            columns: vec![column.into()],
+            referenced_table: "user".into(),
+            referenced_columns: vec!["id".into()],
+            ..Default::default()
+        };
+        let column = |name: &str| ColumnInfo {
+            name: name.into(),
+            ..Default::default()
+        };
+        let table = TableInfo {
+            name: "post".into(),
+            columns: ["user", "a", "b", "c_id", "c"].map(column).to_vec(),
+            foreign_keys: ["a", "b", "c_id"].map(foreign_key).to_vec(),
+            ..Default::default()
+        };
+        let model = generate_model_with(&table, &DatabaseSchema::default(), &[]);
+        for name in ["user_2 User ", "user_3 User ", "c_2 User "] {
+            assert!(model.contains(&format!("    {name}")), "{model}");
+        }
+        assert!(!model.contains("fk_post_a"), "{model}");
+        assert!(
+            model.contains("references: [id], map: \"f_c_id\")"),
+            "{model}"
+        );
+    }
+
+    #[test]
+    fn mysql_defaults_are_read_as_sql() {
+        for (maria, extra, column_type, reported, sql) in [
+            (false, "", "varchar(9)", "x", Some("'x'")),
+            (false, "", "varchar(9)", "5", Some("'5'")),
+            (false, "", "varchar(9)", "", Some("''")),
+            (false, "", "varchar(9)", "'x'", Some("'''x'''")),
+            (false, "", "varchar(9)", r"a\b", Some(r"'a\b'")),
+            (
+                false,
+                "",
+                "varchar(40)",
+                "CURRENT_TIMESTAMP",
+                Some("'CURRENT_TIMESTAMP'"),
+            ),
+            (false, "", "enum('a','b')", "a", Some("'a'")),
+            (false, "", "int(11)", "-5", Some("-5")),
+            (false, "", "bit(1)", "b'0'", Some("0")),
+            (true, "", "bit(1)", "b'1'", Some("1")),
+            (false, "", "bit(8)", "b'101'", Some("b'101'")),
+            (false, "", "date", "2020-01-02", Some("'2020-01-02'")),
+            (
+                false,
+                "",
+                "timestamp",
+                "2020-01-02 03:04:05",
+                Some("'2020-01-02 03:04:05'"),
+            ),
+            (
+                false,
+                "",
+                "timestamp",
+                "CURRENT_TIMESTAMP",
+                Some("CURRENT_TIMESTAMP"),
+            ),
+            (
+                false,
+                "DEFAULT_GENERATED",
+                "datetime(3)",
+                "CURRENT_TIMESTAMP(3)",
+                Some("CURRENT_TIMESTAMP"),
+            ),
+            (
+                false,
+                "DEFAULT_GENERATED",
+                "datetime",
+                "now()",
+                Some("CURRENT_TIMESTAMP"),
+            ),
+            (
+                false,
+                "DEFAULT_GENERATED",
+                "text",
+                r"_utf8mb4\'x\'",
+                Some("'x'"),
+            ),
+            (
+                false,
+                "DEFAULT_GENERATED",
+                "text",
+                r"_utf8mb4\'it\\\'s\'",
+                Some("'it''s'"),
+            ),
+            (
+                false,
+                "DEFAULT_GENERATED",
+                "varchar(36)",
+                "uuid()",
+                Some("uuid()"),
+            ),
+            (true, "", "varchar(9)", "'x'", Some("'x'")),
+            (true, "", "varchar(9)", r"'it\'s'", Some("'it''s'")),
+            (
+                true,
+                "",
+                "varchar(9)",
+                r"'it''s \\ b\n'",
+                Some("'it''s \\ b\n'"),
+            ),
+            (true, "", "varchar(9)", "NULL", None),
+            (
+                true,
+                "",
+                "timestamp",
+                "current_timestamp()",
+                Some("CURRENT_TIMESTAMP"),
+            ),
+            (
+                true,
+                "",
+                "timestamp(3)",
+                "current_timestamp(3)",
+                Some("CURRENT_TIMESTAMP"),
+            ),
+            (
+                true,
+                "",
+                "timestamp(6)",
+                "current_timestamp(3)",
+                Some("current_timestamp(3)"),
+            ),
+        ] {
+            assert_eq!(
+                mysql_column_default(reported, column_type, extra, maria).as_deref(),
+                sql,
+                "{reported}"
+            );
+        }
+    }
+
+    #[test]
+    fn old_mysql_servers_ignore_an_index_order() {
+        for (version, ignores) in [
+            ("5.7.44", true),
+            ("5.7.44-log", true),
+            ("8.0.36", false),
+            ("8.4.3", false),
+            ("10.6.18-MariaDB-ubu2004", true),
+            ("5.5.5-10.6.12-MariaDB-log", true),
+            ("5.5.5-10.11.6-MariaDB", false),
+            ("11.4.14-MariaDB-ubu2404", false),
+        ] {
+            assert_eq!(mysql_ignores_index_order(version), ignores, "{version}");
+        }
+    }
+
+    /// The default and `ON UPDATE` of a first `TIMESTAMP`, or a zero time.
+    #[test]
+    fn mysql_implicit_defaults_are_told_apart() {
+        let on_update = "on update CURRENT_TIMESTAMP";
+        for (default, column_type, extra, implicit) in [
+            ("CURRENT_TIMESTAMP", "timestamp", on_update, true),
+            ("CURRENT_TIMESTAMP", "timestamp(3)", on_update, true),
+            ("CURRENT_TIMESTAMP", "timestamp", "", false),
+            ("CURRENT_TIMESTAMP", "datetime", on_update, false),
+            ("'0000-00-00 00:00:00'", "timestamp", "", true),
+            ("'2020-01-01 00:00:00'", "timestamp", "", false),
+        ] {
+            assert_eq!(
+                is_implicit_mysql_default(default, column_type, extra),
+                implicit,
+                "{default} {column_type} {extra}"
+            );
+        }
+    }
+
+    /// SQL Server puts parentheses around a default, two around a number.
+    #[test]
+    fn mssql_defaults_are_read_as_sql() {
+        for (definition, sql) in [
+            ("('x')", Some("'x'")),
+            ("((9007199254740993.))", Some("9007199254740993")),
+            ("((-9007199254740993.))", Some("-9007199254740993")),
+            ("('5.')", Some("'5.'")),
+            ("((1.5))", Some("1.5")),
+            ("(N'x')", Some("'x'")),
+            ("('it''s (b)')", Some("'it''s (b)'")),
+            ("(')')", Some("')'")),
+            ("((-5))", Some("-5")),
+            ("(getdate())", Some("CURRENT_TIMESTAMP")),
+            ("(newid())", Some("newid()")),
+            ("((1)+(2))", Some("(1)+(2)")),
+            ("(NULL)", None),
+        ] {
+            assert_eq!(
+                mssql_column_default(definition).as_deref(),
+                sql,
+                "{definition}"
+            );
+        }
+    }
+
+    /// What a column's definition says besides its type, nullability and
+    /// default; nothing can be said again of a generated one.
+    #[test]
+    fn mysql_options_restate_a_column() {
+        for (extra, collation, comment, options) in [
+            ("", None, Some(""), Some("")),
+            ("DEFAULT_GENERATED", None, None, Some("")),
+            ("auto_increment", None, None, Some("AUTO_INCREMENT")),
+            (
+                "DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3)",
+                None,
+                None,
+                Some("ON UPDATE CURRENT_TIMESTAMP(3)"),
+            ),
+            (
+                "",
+                Some("utf8mb4_bin"),
+                Some("it's"),
+                Some("COLLATE utf8mb4_bin COMMENT 'it''s'"),
+            ),
+            ("STORED GENERATED", None, None, None),
+        ] {
+            assert_eq!(
+                mysql_column_options(extra, collation, comment, None).as_deref(),
+                options,
+                "{extra}"
+            );
+        }
+    }
+
     /// `sys.columns` counts bytes, two a character for the `n` types, and
     /// says `max` as -1.
     #[test]
@@ -2463,7 +3157,7 @@ mod tests {
             ..Default::default()
         };
 
-        let schema = generate_model_with(&table, &[], &[]);
+        let schema = generate_model_with(&table, &DatabaseSchema::default(), &[]);
         assert!(schema.contains("model Users"));
         // `Users` != `users`, so the real table name must be pinned.
         assert!(schema.contains("@@map(\"users\")"));
@@ -2483,7 +3177,7 @@ mod tests {
             primary_key: vec!["id".to_string()],
             ..Default::default()
         };
-        let schema = generate_model_with(&table, &[], &[]);
+        let schema = generate_model_with(&table, &DatabaseSchema::default(), &[]);
         assert!(schema.contains("model Metrics"));
         assert!(schema.contains("@@map(\"metrics\")"));
     }

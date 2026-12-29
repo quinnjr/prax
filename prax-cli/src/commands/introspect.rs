@@ -21,6 +21,8 @@ use prax_query::introspection::{
 // are also needed by MySQL, which synthesizes one enum per `enum(...)`
 // column. Import each only when the relevant feature is compiled to keep
 // single-feature builds clean.
+#[cfg(feature = "mssql")]
+use prax_query::introspection::ColumnDependent;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use prax_query::introspection::EnumInfo;
 #[cfg(feature = "mysql")]
@@ -2190,15 +2192,102 @@ pub mod mysql {
             // nothing), and this needs to catch that just as much as a
             // cross-table collision.
             let mut used_enum_names: HashSet<String> = HashSet::new();
+            let server = Server::read(&engine, schema_ref).await?;
+            db_schema.server_version = Some(server.version.clone());
             for table in &mut db_schema.tables {
-                let table_enums =
-                    populate_table(&engine, table, schema_ref, options, &mut used_enum_names)
-                        .await?;
+                table.ignores_index_order = server.ignores_index_order;
+                let table_enums = populate_table(
+                    &engine,
+                    table,
+                    schema_ref,
+                    options,
+                    &server,
+                    &mut used_enum_names,
+                )
+                .await?;
                 db_schema.enums.extend(table_enums);
             }
 
             Ok(db_schema)
         }
+    }
+
+    /// What reading a table depends on besides the table.
+    struct Server {
+        is_mariadb: bool,
+        ignores_index_order: bool,
+        /// Whether a required `TIMESTAMP` gets a default it is not declared
+        /// with.
+        implicit_defaults: bool,
+        /// The conditions of the `CHECK`s MariaDB keeps as part of a column,
+        /// by table and column.
+        column_checks: std::collections::HashMap<(String, String), String>,
+        version: String,
+    }
+
+    impl Server {
+        async fn read(engine: &MysqlRawEngine, schema: Option<&str>) -> CliResult<Self> {
+            let rows = MysqlIntrospector::rows(engine, "SELECT VERSION() AS version").await?;
+            let version = rows
+                .first()
+                .and_then(|row| json_str(row, "version"))
+                .unwrap_or_default();
+            let is_mariadb = version.contains("MariaDB");
+            let column_checks = if is_mariadb {
+                mariadb_column_checks(engine, schema).await?
+            } else {
+                Default::default()
+            };
+            let explicit = MysqlIntrospector::rows(
+                engine,
+                "SHOW VARIABLES LIKE 'explicit_defaults_for_timestamp'",
+            )
+            .await?;
+            let implicit_defaults = !explicit
+                .first()
+                .and_then(|row| json_str(row, "Value"))
+                .is_some_and(|v| v.eq_ignore_ascii_case("on"));
+            Ok(Self {
+                is_mariadb,
+                ignores_index_order: prax_query::introspection::mysql_ignores_index_order(&version),
+                implicit_defaults,
+                column_checks,
+                version,
+            })
+        }
+    }
+
+    /// The `CHECK`s of a MariaDB database that are part of a column's
+    /// definition. Such a one has the column's name; since 10.5.10 `level`
+    /// tells it from a table's of that name.
+    async fn mariadb_column_checks(
+        engine: &MysqlRawEngine,
+        schema: Option<&str>,
+    ) -> CliResult<std::collections::HashMap<(String, String), String>> {
+        let schema = match schema {
+            Some(schema) => format!("'{}'", schema.replace('\\', "\\\\").replace('\'', "''")),
+            None => "DATABASE()".to_string(),
+        };
+        let rows = MysqlIntrospector::rows(
+            engine,
+            &format!(
+                "SELECT * FROM information_schema.check_constraints \
+                 WHERE constraint_schema = {schema}"
+            ),
+        )
+        .await?;
+        Ok(rows
+            .iter()
+            .filter(|r| {
+                json_str(r, "level").is_none_or(|level| level.eq_ignore_ascii_case("column"))
+            })
+            .filter_map(|r| {
+                Some((
+                    (json_str(r, "table_name")?, json_str(r, "constraint_name")?),
+                    json_str(r, "check_clause")?,
+                ))
+            })
+            .collect())
     }
 
     /// Reserve a synthesized enum name, disambiguating with a numeric suffix
@@ -2251,8 +2340,14 @@ pub mod mysql {
         table: &mut TableInfo,
         schema: Option<&str>,
         options: &IntrospectionOptions,
+        server: &Server,
         used_enum_names: &mut HashSet<String>,
     ) -> CliResult<Vec<EnumInfo>> {
+        use prax_query::introspection::{
+            is_implicit_mysql_default, mariadb_check_is_json, mysql_column_default,
+            mysql_column_options,
+        };
+
         // Columns
         let col_rows = MysqlIntrospector::rows(
             engine,
@@ -2264,7 +2359,50 @@ pub mod mysql {
             let Some(name) = json_str(row, "column_name") else {
                 continue;
             };
-            let data_type = json_str(row, "data_type").unwrap_or_default();
+            // MariaDB's JSON is a `longtext` with a check.
+            let check = server
+                .column_checks
+                .get(&(table.name.clone(), name.clone()));
+            let is_json = check.is_some_and(|check| {
+                json_str(row, "data_type").as_deref() == Some("longtext")
+                    && mariadb_check_is_json(check, &name)
+            });
+            // What `JSON` alone makes; else it is told as the `longtext` it is.
+            let is_plain_json = is_json
+                && check
+                    .is_some_and(|c| *c == format!("json_valid(`{}`)", name.replace('`', "``")))
+                && json_str(row, "column_collation").as_deref() == Some("utf8mb4_bin");
+            let data_type = if is_json {
+                "json".to_string()
+            } else {
+                json_str(row, "data_type").unwrap_or_default()
+            };
+            let column_type = if is_plain_json {
+                Some(prax_migrate::MARIADB_JSON.to_string())
+            } else {
+                json_str(row, "udt_name")
+            };
+            let collation = json_str(row, "column_collation");
+            let extra = json_str(row, "extra_info").unwrap_or_default();
+            let default = json_str(row, "column_default").and_then(|default| {
+                let column_type = json_str(row, "udt_name").unwrap_or_default();
+                mysql_column_default(&default, &column_type, &extra, server.is_mariadb)
+            });
+            let nullable = json_bool(row, "nullable");
+            let implicit_default = server.implicit_defaults
+                && !nullable
+                && default.as_deref().is_some_and(|d| {
+                    is_implicit_mysql_default(d, column_type.as_deref().unwrap_or_default(), &extra)
+                });
+            let column_options = mysql_column_options(
+                &extra,
+                collation.as_deref().filter(|c| {
+                    !is_plain_json && json_str(row, "table_collation").as_deref() != Some(*c)
+                }),
+                json_str(row, "comment").as_deref(),
+                // `JSON` brings its own.
+                check.filter(|_| !is_plain_json).map(String::as_str),
+            );
             let max_length = json_i32(row, "character_maximum_length");
             let precision = json_i32(row, "numeric_precision");
             let scale = json_i32(row, "numeric_scale");
@@ -2305,10 +2443,12 @@ pub mod mysql {
             table.columns.push(ColumnInfo {
                 name,
                 db_type: data_type,
-                column_type: json_str(row, "udt_name"),
+                column_type,
+                column_options,
                 normalized_type: normalized,
-                nullable: json_bool(row, "nullable"),
-                default: json_str(row, "column_default"),
+                nullable,
+                implicit_default,
+                default,
                 auto_increment: json_bool(row, "auto_increment"),
                 max_length,
                 precision,
@@ -2381,6 +2521,9 @@ pub mod mysql {
             .collect();
 
         // Indexes (grouped by name, columns in order)
+        let is_memory = col_rows.first().is_some_and(|row| {
+            json_str(row, "table_engine").is_some_and(|e| e.eq_ignore_ascii_case("memory"))
+        });
         let idx_rows = MysqlIntrospector::rows(
             engine,
             &queries::indexes_query(DatabaseType::MySQL, &table.name, schema),
@@ -2400,7 +2543,14 @@ pub mod mysql {
                     columns: Vec::new(),
                     is_unique: json_bool(row, "is_unique"),
                     is_primary: json_bool(row, "is_primary"),
-                    index_type: json_str(row, "index_type"),
+                    index_type: json_str(row, "index_type").filter(|method| {
+                        // MariaDB's own way to make a unique key of a `TEXT`
+                        // or a long column, not one it was asked for.
+                        !(server.is_mariadb
+                            && json_bool(row, "is_unique")
+                            && method.eq_ignore_ascii_case("hash")
+                            && !is_memory)
+                    }),
                     filter: json_str(row, "filter"),
                     ..Default::default()
                 }
@@ -2746,6 +2896,7 @@ pub mod sqlite {
 
             table.columns.push(ColumnInfo {
                 name,
+                column_type: Some(decl_type.clone()),
                 db_type: decl_type,
                 normalized_type: normalized,
                 // Nullability comes from the column's NOT NULL flag (plus the
@@ -3184,13 +3335,22 @@ pub mod mssql {
                     let column_type = prax_query::introspection::mssql_column_type(
                         &data_type, max_length, precision, scale,
                     );
+                    let collation = row_str(row, "column_collation");
+                    let column_options = (!row_bool(row, "is_computed")).then(|| match collation {
+                        Some(c) if row_str(row, "database_collation").as_ref() != Some(&c) => {
+                            format!("COLLATE {c}")
+                        }
+                        _ => String::new(),
+                    });
                     db_schema.tables[i].columns.push(ColumnInfo {
                         name,
                         db_type: data_type,
                         column_type: Some(column_type),
+                        column_options,
                         normalized_type: normalized,
                         nullable: row_bool(row, "nullable"),
-                        default: row_str(row, "column_default"),
+                        default: row_str(row, "column_default")
+                            .and_then(|d| prax_query::introspection::mssql_column_default(&d)),
                         auto_increment: row_bool(row, "auto_increment"),
                         max_length,
                         precision,
@@ -3202,6 +3362,27 @@ pub mod mssql {
                         },
                         ..Default::default()
                     });
+                }
+
+                let dependents = conn
+                    .query(&queries::dependents_query(&table_name, schema_ref), &[])
+                    .await
+                    .map_err(|e| {
+                        CliError::Database(format!("Failed to query column dependents: {}", e))
+                    })?;
+                for row in &dependents {
+                    let (Some(name), Some(kind)) = (row_str(row, "name"), row_str(row, "kind"))
+                    else {
+                        continue;
+                    };
+                    let column = row_str(row, "column_name");
+                    let columns = &mut db_schema.tables[i].columns;
+                    if let Some(c) = columns
+                        .iter_mut()
+                        .find(|c| Some(&c.name) == column.as_ref())
+                    {
+                        c.dependents.push(ColumnDependent { kind, name });
+                    }
                 }
 
                 // Primary key
