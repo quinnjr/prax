@@ -2936,6 +2936,14 @@ impl MySqlGenerator {
         let mut up = Vec::new();
         let mut down = DownPlan::default();
         let mut warnings = Vec::new();
+        let explicit = |table: &str| diff.explicit_timestamps.iter().any(|t| t == table);
+        let guarded = |table: &str, step: Paired| match explicit(table) {
+            true => Paired {
+                up: Self::with_explicit_timestamps(&step.up),
+                down: step.down.as_deref().map(Self::with_explicit_timestamps),
+            },
+            false => step,
+        };
 
         // Create enums (MySQL uses ENUM type in column definitions)
         // Enums in MySQL are defined per-column, not as separate types
@@ -2944,6 +2952,7 @@ impl MySqlGenerator {
         // references may be dropped below.
         for alter in &diff.alter_models {
             for step in self.drop_foreign_key_steps(alter) {
+                let step = guarded(&alter.table_name, step);
                 down.record(&step);
                 up.push(step.up);
             }
@@ -3002,7 +3011,8 @@ impl MySqlGenerator {
                 ));
             }
 
-            for step in self.alter_table_steps(alter, diff.explicit_timestamps) {
+            for step in self.alter_table_steps(alter, explicit(&alter.table_name)) {
+                let step = guarded(&alter.table_name, step);
                 down.record(&step);
                 up.push(step.up);
             }
@@ -3024,6 +3034,7 @@ impl MySqlGenerator {
         // exists: the altered tables', then the new tables'.
         for alter in &diff.alter_models {
             for step in self.add_foreign_key_steps(alter) {
+                let step = guarded(&alter.table_name, step);
                 down.record(&step);
                 up.push(step.up);
             }
@@ -3166,7 +3177,8 @@ impl MySqlGenerator {
     /// alters have none: `MODIFY COLUMN` reissues the full definition, and
     /// the old one (default included) is not fully known.
     ///
-    /// `explicit_timestamps`: see [`SchemaDiff::explicit_timestamps`].
+    /// `explicit_timestamps`: whether the table is one of
+    /// [`SchemaDiff::explicit_timestamps`].
     fn alter_table_steps(&self, alter: &ModelAlterDiff, explicit_timestamps: bool) -> Vec<Paired> {
         let table = &alter.table_name;
         let mut stmts = Vec::new();
@@ -3301,11 +3313,20 @@ impl MySqlGenerator {
         stmts
     }
 
+    /// `stmt`, an `ALTER TABLE` (or `CREATE INDEX`, which is one), run with
+    /// `explicit_defaults_for_timestamp` on: MariaDB defines the whole table
+    /// again for many of them, and gives a `TIMESTAMP NOT NULL` without a
+    /// default `CURRENT_TIMESTAMP`, and `ON UPDATE`, unless that is on.
+    fn with_explicit_timestamps(stmt: &str) -> String {
+        if stmt.is_empty() || stmt.starts_with("--") {
+            return stmt.to_string();
+        }
+        format!("SET STATEMENT explicit_defaults_for_timestamp = 1 FOR {stmt}")
+    }
+
     /// The statement that makes a column a `TIMESTAMP NOT NULL` without a
-    /// default on MariaDB, which gives such a one `CURRENT_TIMESTAMP`, and
-    /// `ON UPDATE`, unless `explicit_defaults_for_timestamp` is on: it is
-    /// for the statement alone. `None` if `field` does not become or stay
-    /// one.
+    /// default on MariaDB, to be run [`Self::with_explicit_timestamps`].
+    /// `None` if `field` does not become or stay one.
     fn alter_required_timestamp(&self, table: &str, field: &FieldAlterDiff) -> Option<String> {
         let sql_type = field.new_type.as_ref().or(field.old_type.as_ref())?;
         let is_required = field.new_nullable.or(field.old_nullable) == Some(false);
@@ -3316,8 +3337,7 @@ impl MySqlGenerator {
             return None;
         }
         Some(format!(
-            "SET STATEMENT explicit_defaults_for_timestamp = 1 FOR \
-             ALTER TABLE `{table}` {};",
+            "ALTER TABLE `{table}` {};",
             self.modify_column(field, sql_type)
         ))
     }

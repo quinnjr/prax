@@ -917,6 +917,49 @@ mod tests {
         }
     }
 
+    /// Every statement on a table with a required `TIMESTAMP` that has no
+    /// default is run so, on MariaDB; those on another table are not.
+    #[test]
+    fn every_statement_on_a_table_with_a_bare_timestamp_is_explicit() {
+        let schema = |a: &str, rest: &str| {
+            let text = format!(
+                "model U {{\n  id Int @id\n  t T[]\n  {rest}\n}}\n\
+                 model T {{\n  id Int @id\n  {a}\n  {rest}\n}}\n"
+            );
+            prax_schema::parse_schema(&text).unwrap()
+        };
+        let up = |a: &str| {
+            let old = "b Int\n  @@index([b], map: \"x\")";
+            let new = "z Int?\n  b BigInt\n  @@index([z], map: \"y\")";
+            let mut source = schema(a, old);
+            record_column_type(&mut source, "T", "a", "timestamp", Some(""));
+            record_server_version(&mut source, "10.6.28-MariaDB");
+            let new = schema(a, new);
+            let diff = SchemaDiffer::new(new)
+                .with_backend(SqlBackend::MySql)
+                .with_source(source)
+                .diff()
+                .unwrap();
+            crate::MySqlGenerator.generate(&diff).up
+        };
+        let explicit = "SET STATEMENT explicit_defaults_for_timestamp = 1 FOR ";
+        let sql = up("a DateTime @db.Timestamp");
+        for statement in sql.split("\n\n") {
+            assert_eq!(
+                statement.starts_with(explicit),
+                statement.contains("`T`"),
+                "{statement}"
+            );
+        }
+        assert!(sql.contains(explicit) && sql.contains("`U`"), "{sql}");
+        for a in [
+            "a DateTime? @db.Timestamp",
+            "a DateTime @default(now()) @db.Timestamp",
+        ] {
+            assert!(!up(a).contains(explicit), "{a}");
+        }
+    }
+
     /// MySQL before 8.0.13 takes no expression as a default.
     #[test]
     fn an_expression_default_is_refused_on_old_mysql() {

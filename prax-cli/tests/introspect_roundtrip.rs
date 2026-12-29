@@ -567,7 +567,9 @@ mod mysql {
         ] {
             fields[i] = field;
             let (up, _) = migrate(&schema(&fields)).await;
-            assert_eq!(up, change, "{field}");
+            // The table has a `TIMESTAMP` without a default: MariaDB's.
+            let explicit = "SET STATEMENT explicit_defaults_for_timestamp = 1 FOR ";
+            assert_eq!(up.trim_start_matches(explicit), change, "{field}");
             run(&up).await;
             assert_eq!(migrate(&schema(&fields)).await.0, "", "{field}");
         }
@@ -1462,6 +1464,65 @@ mod mysql {
             assert_eq!(again, "", "{d} {index}: {up}");
         }
         table.run("DROP TABLE my_fkix;\nDROP TABLE my_fkix_u").await;
+    }
+
+    /// A required `TIMESTAMP` without a default does not get one from
+    /// MariaDB when prax changes something else of its table.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_timestamp_without_a_default_stays_so() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let mut table = Table::new("my_ts").await;
+        if table.is_5_7().await {
+            return;
+        }
+        table
+            .run("CREATE TABLE IF NOT EXISTS my_ts_u (id INT PRIMARY KEY)")
+            .await;
+        let base = ["c DateTime @db.Timestamp", "b Int"];
+        table
+            .migrate(&["c DateTime @db.Timestamp @default(now())", "b Int"])
+            .await;
+        table.migrate(&base).await;
+        assert_eq!(table.column("c", "column_default").await, "NULL");
+        for fields in [
+            &["c DateTime @db.Timestamp", "b Int", "z Int?"][..],
+            &["c DateTime @db.Timestamp", "b BigInt", "z Int?"],
+            &[
+                "c DateTime @db.Timestamp",
+                "b BigInt",
+                "z Int?",
+                "@@index([b], map: \"i\")",
+            ],
+            &[
+                "c DateTime @db.Timestamp",
+                "b BigInt",
+                "z Int?",
+                "@@index([z], map: \"i\")",
+            ],
+            &["c DateTime @db.Timestamp", "b BigInt @default(3)", "z Int?"],
+            &["c DateTime @db.Timestamp", "z Int?"],
+            &["c DateTime @db.Timestamp(3)", "z Int?"],
+        ] {
+            let up = table.migrate(fields).await;
+            assert_eq!(table.column("c", "column_default").await, "NULL", "{up}");
+            let extra = table.column("c", "extra").await.to_lowercase();
+            assert!(!extra.contains("on update"), "{up}");
+        }
+        // Nor when a foreign key is added.
+        table.filter = "my_ts*".to_string();
+        let schema = "model U {\n  id Int @id\n  t T[]\n  @@map(\"my_ts_u\")\n}\nmodel T {\n  \
+                      id Int @id\n  c DateTime @db.Timestamp(3)\n  z Int?\n  u U? \
+                      @relation(fields: [z], references: [id], map: \"my_ts_f\")\n  \
+                      @@map(\"my_ts\")\n}\n";
+        let up = table.up_to(schema).await;
+        assert!(up.contains("FOREIGN KEY"), "{up}");
+        table.run(&up).await;
+        assert_eq!(table.column("c", "column_default").await, "NULL", "{up}");
+        table.run("DROP TABLE my_ts;\nDROP TABLE my_ts_u").await;
     }
 
     /// A text column's default, which MySQL 5.7 does not take, is refused

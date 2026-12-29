@@ -176,8 +176,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TIMESTAMP` removes it (`SET STATEMENT explicit_defaults_for_timestamp = 1
   FOR ALTER TABLE ...`); it was reported as no change. This needs MariaDB
   10.3.36, 10.4.26, 10.5.17, 10.6.9 or later. Where the setting is off, as it
-  is by default before 10.10, a later `MODIFY COLUMN` of another column of the
-  table makes the server give the default back; prax does not report that.
+  is by default before 10.10, almost any later change of the table, such as
+  `ADD COLUMN` or `CREATE INDEX`, makes the server give the default back.
+  Every statement prax writes for such a table therefore has the prefix; a
+  change made without prax needs it too, for prax does not report that the
+  default is back.
 - **migrate**: on MySQL and MariaDB, replacing an index that a foreign key
   needs works together with a new type of one of its columns: `DROP INDEX`,
   `MODIFY COLUMN` and `ADD INDEX` are one `ALTER TABLE`.

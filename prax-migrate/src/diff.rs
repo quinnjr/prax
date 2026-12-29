@@ -67,10 +67,11 @@ pub struct SchemaDiff {
     /// [`SqlDialect::generate_migration`](crate::SqlDialect::generate_migration)
     /// carries them into [`MigrationSql::warnings`](crate::MigrationSql::warnings).
     pub warnings: Vec<String>,
-    /// Whether the database is MariaDB, of a release where a statement can
-    /// be run with `explicit_defaults_for_timestamp` on: without, a required
-    /// `TIMESTAMP` stated without a default gets one.
-    pub explicit_timestamps: bool,
+    /// The tables of a MariaDB database that have a required `TIMESTAMP`
+    /// without a default, when it is of a release where a statement can be
+    /// run with `explicit_defaults_for_timestamp` on: without, a change of
+    /// the table, whatever it is, may give that column a default.
+    pub explicit_timestamps: Vec<String>,
     /// What the database's existing views read, when known
     /// ([`SchemaDiffer::with_view_dependencies`]): the views dropped (and
     /// the old form of those recreated) are dropped in an order where a
@@ -3270,7 +3271,11 @@ impl SchemaDiffer {
             .filter(|_| rules == NameRules::MySql)
             .and_then(crate::column_types::MySqlServer::of);
         if let Some(server) = server {
-            result.explicit_timestamps = server.sets_explicit_timestamps();
+            if server.sets_explicit_timestamps()
+                && let Some(source) = &self.source
+            {
+                result.explicit_timestamps = tables_with_bare_timestamps(&result, source, target);
+            }
             let problems = refused_default_problems(&result, &server);
             if !problems.is_empty() {
                 return Err(MigrationError::InvalidMigration(problems.join("; ")));
@@ -6256,6 +6261,45 @@ fn refused_default_problems(
                     )
                 })
         })
+        .collect()
+}
+
+/// The tables `diff` alters that have a required `TIMESTAMP` column both in
+/// `source` (a MySQL database) and in `target`, which gives it no default.
+fn tables_with_bare_timestamps(diff: &SchemaDiff, source: &Schema, target: &Schema) -> Vec<String> {
+    let model_of = |schema: &'_ Schema, table: &str| {
+        let mut models = schema.models.values();
+        models.find(|m| m.table_name() == table).cloned()
+    };
+    let is_timestamp = |sql_type: &str| {
+        let created = crate::sql::mysql_column_type(sql_type);
+        created.to_ascii_lowercase().starts_with("timestamp")
+    };
+    let is_bare = |(source, target): (&Model, &Model)| {
+        let columns = |model: &Model| -> Vec<Field> {
+            let fields = model.fields.values().filter(|f| !f.is_relation());
+            fields.cloned().collect()
+        };
+        let existing = columns(source);
+        columns(target).iter().any(|field| {
+            let column = field_column_name(field);
+            let read = existing.iter().find(|f| field_column_name(f) == column);
+            let recorded = read.and_then(crate::column_types::recorded);
+            let declared = matches!(column_type(field), ColumnType::Sql(t) if is_timestamp(&t));
+            read.is_some()
+                && !field.is_optional()
+                && !field.has_attribute("default")
+                && (declared || recorded.is_some_and(|r| is_timestamp(r.sql_type)))
+        })
+    };
+    diff.alter_models
+        .iter()
+        .map(|alter| &alter.table_name)
+        .filter(|table| {
+            let models = model_of(source, table).zip(model_of(target, table));
+            models.is_some_and(|(source, target)| is_bare((&source, &target)))
+        })
+        .cloned()
         .collect()
 }
 
