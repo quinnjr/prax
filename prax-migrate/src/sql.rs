@@ -10289,6 +10289,22 @@ mod down_inverse_tests {
                 "DROP TABLE IF EXISTS \"tags\";",
             ]
         );
+        // A unique column is one: SQLite adds and drops it with an index.
+        let mut diff = SchemaDiff::default();
+        let mut users = alter("users");
+        let mut email = field("email", "TEXT");
+        email.is_unique = true;
+        users.add_fields.push(email);
+        diff.alter_models.push(users);
+        let sql = SqliteGenerator.generate(&diff);
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        assert_eq!(
+            statements(&sql.down, "\n\n"),
+            vec![
+                "DROP INDEX IF EXISTS \"users_email_key\";",
+                "ALTER TABLE \"users\" DROP COLUMN \"email\";",
+            ]
+        );
         // SQLite cannot drop a PRIMARY KEY column.
         let mut diff = SchemaDiff::default();
         let mut users = alter("users");

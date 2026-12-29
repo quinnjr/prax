@@ -776,6 +776,26 @@ mod tests {
             );
         }
         assert_eq!(is_type(SqlBackend::Postgres, "TEXT", "text"), None);
+
+        // The type the differ names a field's is the one with its arguments.
+        for (field, read, same) in [
+            ("a DateTime @db.DateTime2(3)", "datetime2(3)", true),
+            ("a DateTime @db.DateTime2(3)", "datetime2(7)", false),
+            ("a DateTime @db.DateTime2", "datetime2(7)", true),
+            ("a String @db.NVarChar(20)", "nvarchar(20)", true),
+            ("a Bytes @db.VarBinary(32)", "varbinary(32)", true),
+        ] {
+            let schema = schema(field);
+            let declared = crate::diff::column_type(&schema.models["T"].fields["a"]);
+            let crate::diff::ColumnType::Sql(declared) = declared else {
+                panic!("{field}");
+            };
+            assert_eq!(
+                is_type(SqlBackend::Mssql, &declared, read),
+                Some(same),
+                "{field}: {declared} / {read}"
+            );
+        }
     }
 
     /// A `CHECK` is split off whole, and only where it is one.
