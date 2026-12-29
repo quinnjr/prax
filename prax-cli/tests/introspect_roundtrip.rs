@@ -1133,6 +1133,45 @@ mod mysql {
             assert!(result.is_err(), "{ddl}");
         }
     }
+
+    /// A column is dropped with an index that keeps its name but loses it,
+    /// and with one that only it was in.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_column_of_a_changed_index_is_dropped() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_dropix").await;
+        table
+            .migrate(&[
+                "a Int",
+                "b Int",
+                "c Int",
+                "@@index([a, b], map: \"my_dropix_1\")",
+                "@@index([b], map: \"my_dropix_2\")",
+                "@@index([c], map: \"my_dropix_3\")",
+                "@@unique([a, c], map: \"my_dropix_4\")",
+            ])
+            .await;
+        table
+            .run("INSERT INTO my_dropix VALUES (1, 1, 1, 1), (2, 1, 2, 2)")
+            .await;
+        table
+            .migrate(&[
+                "a Int",
+                "@@index([a], map: \"my_dropix_1\")",
+                "@@index([a, id], map: \"my_dropix_2\")",
+            ])
+            .await;
+        // An index is dropped with its column made one MySQL does not index.
+        table
+            .migrate(&["a Int", "d String", "@@index([d], map: \"my_dropix_5\")"])
+            .await;
+        table.migrate(&["a Int", "d String @db.Text"]).await;
+        table.run("DROP TABLE my_dropix").await;
+    }
 }
 
 // ============================================================================
@@ -1565,6 +1604,32 @@ mod sqlite {
         ] {
             let same = migration(&url, "sq_enum", &fields).await;
             assert_eq!((same.up.as_str(), same.warnings), ("", Vec::new()));
+        }
+    }
+
+    /// A column is dropped with an index that keeps its name but loses it.
+    #[tokio::test]
+    #[ignore = "requires PRAX_E2E (uses a temp file DB, no external service)"]
+    async fn a_column_of_a_changed_index_is_dropped() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("file:{}", dir.path().join("dropix.db").display());
+        let pool = SqlitePool::builder().url(&url).build().await.expect("open");
+        let eng = SqliteRawEngine::new(pool);
+        for fields in [
+            vec!["a Int", "b Int", "@@index([a, b], map: \"dropix_1\")"],
+            vec!["a Int", "@@index([a], map: \"dropix_1\")"],
+        ] {
+            let up = migration(&url, "dropix", &fields).await.up;
+            for stmt in up.split(";\n").filter(|s| !s.trim().is_empty()) {
+                eng.raw_sql_execute(stmt, &[])
+                    .await
+                    .unwrap_or_else(|e| panic!("{e}: {stmt}"));
+            }
+            assert_eq!(migration(&url, "dropix", &fields).await.up, "");
         }
     }
 }
@@ -2299,5 +2364,33 @@ mod mssql {
             .run("INSERT INTO ms_enum VALUES (1, 'Open', 'Open', 'Closed')")
             .await;
         table.run("DROP TABLE ms_enum").await;
+    }
+
+    /// A column is dropped with an index that keeps its name but loses it.
+    #[tokio::test]
+    #[ignore = "requires running MSSQL via docker-compose"]
+    async fn a_column_of_a_changed_index_is_dropped() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("ms_dropix").await;
+        table
+            .migrate(&[
+                "a Int",
+                "b Int",
+                "@@index([a, b], map: \"ms_dropix_1\")",
+                "@@index([b], map: \"ms_dropix_2\")",
+            ])
+            .await;
+        table
+            .migrate(&[
+                "a Int",
+                "c Int?",
+                "@@index([a], map: \"ms_dropix_1\")",
+                "@@index([c], map: \"ms_dropix_2\")",
+            ])
+            .await;
+        table.run("DROP TABLE ms_dropix").await;
     }
 }

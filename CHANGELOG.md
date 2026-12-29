@@ -132,6 +132,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate**: dropping a column works when an index that covers it keeps its
+  name but loses the column. On SQLite and SQL Server the old index is dropped
+  first; on MySQL and MariaDB the column is dropped last, and an index removed
+  with a change of its column to `TEXT` is dropped before that change.
 - **migrate**: on MySQL and MariaDB, a column given another type keeps its
   collation, comment, `ON UPDATE`, `AUTO_INCREMENT` and `INVISIBLE`, as far as
   the new type can have them; the migration dropped them. On SQL Server it

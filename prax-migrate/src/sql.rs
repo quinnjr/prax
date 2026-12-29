@@ -3206,13 +3206,21 @@ impl MySqlGenerator {
             ));
         }
 
-        // Drop columns
-        for name in &alter.drop_fields {
-            stmts.push(Paired::irreversible(format!(
-                "ALTER TABLE `{}` DROP COLUMN `{}`;",
-                table, name
-            )));
-        }
+        // An index a column that gets another type leaves goes before: the
+        // new type may be one MySQL does not index (`TEXT`).
+        let retyped = |index: &IndexDiff| {
+            let mut fields = alter.alter_fields.iter().filter(|f| f.new_type.is_some());
+            fields.any(|f| index.columns.contains(&f.column_name))
+        };
+        let drop_index = |index: &IndexDiff| {
+            Paired::reversible(
+                self.drop_index(&index.name, table),
+                self.create_index(index),
+            )
+        };
+        let (dropped_before, dropped_after): (Vec<_>, Vec<_>) =
+            alter.drop_indexes.iter().partition(|i| retyped(i));
+        stmts.extend(dropped_before.into_iter().map(drop_index));
 
         // Alter columns
         for field in &alter.alter_fields {
@@ -3237,12 +3245,7 @@ impl MySqlGenerator {
                 self.drop_index(&index.name, &index.table_name),
             ));
         }
-        for index in &alter.drop_indexes {
-            stmts.push(Paired::reversible(
-                self.drop_index(&index.name, table),
-                self.create_index(index),
-            ));
-        }
+        stmts.extend(dropped_after.into_iter().map(drop_index));
         // In one statement: MySQL refuses to drop an index a foreign key of
         // the table needs, unless the statement adds another it can use.
         for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
@@ -3250,6 +3253,16 @@ impl MySqlGenerator {
                 self.replace_index(&change.old, &change.new),
                 self.replace_index(&change.new, &change.old),
             ));
+        }
+
+        // Drop columns, after the indexes: MySQL takes a dropped column out
+        // of an index still there, which leaves nothing of one on it alone,
+        // and may leave duplicates in a unique one.
+        for name in &alter.drop_fields {
+            stmts.push(Paired::irreversible(format!(
+                "ALTER TABLE `{}` DROP COLUMN `{}`;",
+                table, name
+            )));
         }
 
         stmts
@@ -3868,9 +3881,10 @@ impl SqliteGenerator {
             }
         }
 
-        // Drop indexes, before the columns: SQLite refuses to drop a column
-        // one still covers.
-        for index in &alter.drop_indexes {
+        // Drop indexes, and the old form of those that change, before the
+        // columns: SQLite refuses to drop a column one still covers.
+        let replaced = || alter.change_indexes.iter().chain(&alter.rename_indexes);
+        for index in alter.drop_indexes.iter().chain(replaced().map(|c| &c.old)) {
             stmts.push(Paired::reversible(
                 self.drop_index(&index.name),
                 self.create_index(index),
@@ -3894,11 +3908,7 @@ impl SqliteGenerator {
                 self.drop_index(&index.name),
             ));
         }
-        for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
-            stmts.push(Paired::reversible(
-                self.drop_index(&change.old.name),
-                self.create_index(&change.old),
-            ));
+        for change in replaced() {
             stmts.push(Paired::reversible(
                 self.create_index(&change.new),
                 self.drop_index(&change.new.name),
@@ -4326,9 +4336,11 @@ impl MssqlGenerator {
             stmts.push(Paired::reversible(add, drops.join("\n")));
         }
 
-        // Drop indexes, before the columns: T-SQL refuses to drop a column
-        // one still covers.
-        for index in &alter.drop_indexes {
+        // Drop indexes, and the old form of those that change, before the
+        // columns: T-SQL refuses to drop a column one still covers, and most
+        // changes of it.
+        let changed = alter.change_indexes.iter().map(|c| &c.old);
+        for index in alter.drop_indexes.iter().chain(changed) {
             stmts.push(Paired::reversible(
                 self.drop_index_of(index),
                 self.create_index_of(index),
@@ -4375,10 +4387,6 @@ impl MssqlGenerator {
             ));
         }
         for change in &alter.change_indexes {
-            stmts.push(Paired::reversible(
-                self.drop_index_of(&change.old),
-                self.create_index_of(&change.old),
-            ));
             stmts.push(Paired::reversible(
                 self.create_index_of(&change.new),
                 self.drop_index_of(&change.new),
@@ -10523,6 +10531,37 @@ mod key_order_tests {
                 Some(at) => from += at + needle.len(),
                 None => panic!("`{needle}` missing or out of order in:\n{sql}"),
             }
+        }
+    }
+
+    /// An index that keeps its name but loses a column that is dropped goes
+    /// before the column, and comes back after: SQLite and SQL Server refuse
+    /// to drop a column an index covers. MySQL drops the column last.
+    #[test]
+    fn a_changed_index_makes_way_for_a_dropped_column() {
+        let model = |fields: &str, index: &str| {
+            format!("model T {{\n  id Int @id\n  {fields}\n  @@index([{index}], map: \"x\")\n}}\n")
+        };
+        let from = model("a Int\n  b Int", "a, b");
+        for (backend, needles) in [
+            (
+                SqlBackend::Sqlite,
+                ["DROP INDEX", "DROP COLUMN", "CREATE INDEX"],
+            ),
+            (
+                SqlBackend::Mssql,
+                ["DROP INDEX", "DROP COLUMN", "CREATE INDEX"],
+            ),
+            (
+                SqlBackend::MySql,
+                ["DROP INDEX", "ADD INDEX", "DROP COLUMN"],
+            ),
+        ] {
+            let sql = migration(backend, Some(&from), &model("a Int", "a"));
+            assert_in_order(&sql.up, &needles);
+            let sql = migration(backend, Some(&model("a Int", "a")), &from);
+            assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+            assert_in_order(&sql.down, &["DROP INDEX", "DROP COLUMN"]);
         }
     }
 
