@@ -346,6 +346,9 @@ prax migrate reset
 
 # Introspect existing database into prax/schema.prax (--force to replace it)
 prax db pull
+
+# Lay the schema out within 100 columns (--check fails if it would change)
+prax format
 ```
 
 ## Comparison

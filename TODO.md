@@ -119,6 +119,14 @@ prax/
 | Hypertables, columnstore, retention, continuous aggregates (`@@timescale.*`) | `prax-migrate/src/timescale/` |
 | Schema attributes and validation | `prax-schema/` |
 
+### Schema Language (`prax-schema/`)
+
+| Feature | Module |
+|---------|--------|
+| Field and variant blocks, named-argument blocks, wrapped lists, triple-quoted values | `parser/prax.pest`, `parser/mod.rs` |
+| `///` documentation on every item | `parser/mod.rs` |
+| 100-column layout in `prax format` | `prax-cli/src/commands/format.rs` |
+
 ### DuckDB Analytics (`prax-duckdb/`)
 
 In-process OLAP database with Parquet/CSV/JSON support, window functions, and async connection pooling.
