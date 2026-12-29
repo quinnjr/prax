@@ -148,12 +148,15 @@ impl Env {
     }
 
     fn adoption(&self) -> AdoptionConfig {
-        AdoptionConfig::new(
+        let mut config = AdoptionConfig::new(
             "_prax_migrations",
             "filename",
             LEGACY_FILES.iter().map(|s| s.to_string()).collect(),
             BASELINE_ID,
-        )
+        );
+        // Compared in `postgres_catalog.rs`.
+        config.verify_catalog = false;
+        config
     }
 
     /// Give both migrations a `down.sql`; the baseline's would drop

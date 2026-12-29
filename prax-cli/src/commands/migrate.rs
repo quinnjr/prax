@@ -29,6 +29,7 @@ pub async fn run(args: MigrateArgs) -> CliResult<()> {
         crate::cli::MigrateSubcommand::Diff(diff_args) => run_diff(diff_args).await,
         crate::cli::MigrateSubcommand::Rollback(rollback_args) => run_rollback(rollback_args).await,
         crate::cli::MigrateSubcommand::History(history_args) => run_history(history_args).await,
+        crate::cli::MigrateSubcommand::Snapshot => run_snapshot().await,
     }
 }
 
@@ -1305,6 +1306,39 @@ fn rollback_failure(error: prax_migrate::MigrationError, dir: &Path) -> CliError
     cli_migrate_error(error)
 }
 
+/// Run `prax migrate snapshot` - write what the baseline builds
+async fn run_snapshot() -> CliResult<()> {
+    output::header("Migrate Snapshot");
+
+    let cwd = std::env::current_dir()?;
+    let config = load_config(&cwd)?;
+    require_postgres("snapshot", &config)?;
+    let url = match &config.database.shadow_url {
+        Some(url) => url.clone(),
+        None => get_database_url(&config)?,
+    };
+    let files = prax_migrate::MigrationFileManager::new(migrations_dir(&cwd, &config));
+    let files = files.list_migrations().await.map_err(cli_migrate_error)?;
+    let named = config.migrate.adopt.as_ref().map(|a| &a.baseline);
+    let named = named.map(|name| prax_migrate::normalize_migration_id(name));
+    let baseline = files.iter().find(|f| match &named {
+        Some(id) => f.id == *id,
+        None => f.baseline,
+    });
+    let Some(baseline) = baseline else {
+        return Err(CliError::Command(match named {
+            Some(id) => format!("baseline migration '{id}' not found in the migrations directory"),
+            None => "no migration is a baseline: name it in `[migrate.adopt]`, or write \
+                     `baseline = true` in its migration.toml"
+                .to_string(),
+        }));
+    };
+    let path = pg::snapshot(baseline, &url, &migrate_schema(&config)).await?;
+    let shown = path.strip_prefix(&cwd).unwrap_or(&path);
+    success(&format!("Wrote {}", shown.display()));
+    Ok(())
+}
+
 /// Run `prax migrate history` - view migration history
 async fn run_history(args: crate::cli::MigrateHistoryArgs) -> CliResult<()> {
     output::header("Migration History");
@@ -1602,6 +1636,21 @@ mod pg {
         }
     }
 
+    /// Write the snapshot of what `baseline` builds beside it; its path.
+    pub async fn snapshot(
+        baseline: &prax_migrate::MigrationFile,
+        url: &str,
+        schema: &str,
+    ) -> CliResult<PathBuf> {
+        use prax_migrate::postgres::{CATALOG_FILE, Catalog};
+        let shadow = prax_migrate::ShadowConfig::new(url);
+        let catalog = Catalog::of_baseline(baseline, shadow, Some(schema)).await;
+        let catalog = catalog.map_err(cli_migrate_error)?;
+        let path = baseline.path.join(CATALOG_FILE);
+        std::fs::write(&path, catalog.to_string())?;
+        Ok(path)
+    }
+
     pub(super) fn adoption(cwd: &Path, config: &Config) -> CliResult<Option<AdoptionConfig>> {
         let Some(adopt) = &config.migrate.adopt else {
             return Ok(None);
@@ -1618,6 +1667,7 @@ mod pg {
         if let Some(rename_to) = &adopt.rename_to {
             cfg.rename_to = rename_to.clone();
         }
+        cfg.verify_catalog = adopt.verify_catalog;
         cfg.legacy_objects = adopt
             .legacy_objects
             .iter()
@@ -1654,6 +1704,10 @@ mod pg {
     use super::*;
 
     pub struct Unsupported;
+
+    pub async fn snapshot(_: &prax_migrate::MigrationFile, _: &str, _: &str) -> CliResult<PathBuf> {
+        unreachable!("require_postgres refuses a build without the `postgres` feature")
+    }
 
     pub type PgMigrator = Unsupported;
 

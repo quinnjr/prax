@@ -86,7 +86,8 @@ pub struct DatabaseConfig {
     /// Database connection URL
     pub url: Option<String>,
 
-    /// Shadow database URL (for safe migrations)
+    /// Where `prax migrate snapshot` makes its temporary database: a URL of
+    /// a server and a database to connect to (default: `url`)
     pub shadow_url: Option<String>,
 
     /// Direct database URL (bypasses connection pooling)
@@ -296,6 +297,15 @@ impl MigrateConfig {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_yes(value: &bool) -> bool {
+    *value
+}
+
 /// `[migrate.adopt]`: take over a legacy tracking table.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -321,6 +331,11 @@ pub struct MigrateAdoptConfig {
     /// Legacy objects tolerated until a `drop_legacy` step removes them
     #[serde(default)]
     pub legacy_objects: Vec<LegacyObjectConfig>,
+
+    /// Whether the database must match the baseline's `catalog.txt`
+    /// (default `true`)
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub verify_catalog: bool,
 }
 
 /// A legacy object in `[migrate.adopt]`: either

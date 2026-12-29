@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **migrate/cli**: adopting a legacy tracking table compares the database with
+  what the baseline builds, and refuses with every difference listed.
+  `prax migrate snapshot` writes that to `catalog.txt` in the baseline's
+  directory. New in `prax_migrate::postgres`: `Catalog`, `CatalogVerifier`
+  and `CATALOG_FILE`; new `[migrate.adopt]` key and public field of
+  `AdoptionConfig`: `verify_catalog`.
 - **schema/migrate/cli**: `@comment("...")` and `@@comment("...")` are the
   comments of a column and a table on PostgreSQL. Migrations set, change and
   (with an empty text) remove them; one the schema does not declare is left,
@@ -121,6 +127,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **migrate** (breaking): adoption without a `catalog.txt` in the baseline's
+  directory is refused. Write it with `prax migrate snapshot`, or set
+  `verify_catalog = false`.
 - **migrate**: on MySQL, MariaDB, SQL Server and SQLite, the default of a list
   is the JSON array it is stored as (`'["a"]'`), not PostgreSQL's `'{a}'`. The
   next migration changes the default of existing columns (on SQLite, which
@@ -223,6 +232,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **postgres/mysql/sqlite**: `QueryEngine::in_transaction` is true for the
+  engine a transaction's closure gets. It was always false.
 - **query/cli**: `prax db pull --comments` writes each line of a table's
   comment as documentation. A comment of several lines made a schema that
   does not parse.

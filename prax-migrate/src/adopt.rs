@@ -39,6 +39,9 @@ pub struct AdoptionConfig {
     /// Legacy objects (triggers, functions) that verifiers tolerate: a later
     /// `drop_legacy` step removes them.
     pub legacy_objects: Vec<LegacyObject>,
+    /// Whether the database must match the baseline's snapshot, the
+    /// `catalog.txt` in its directory (default `true`).
+    pub verify_catalog: bool,
 }
 
 impl AdoptionConfig {
@@ -56,6 +59,7 @@ impl AdoptionConfig {
             expected_entries,
             baseline_id: crate::file::normalize_migration_id(&baseline_id.into()),
             legacy_objects: Vec::new(),
+            verify_catalog: true,
         }
     }
 

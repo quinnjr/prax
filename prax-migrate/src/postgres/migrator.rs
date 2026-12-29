@@ -27,6 +27,7 @@ use super::adopt::{
     AdoptionPlan, AdoptionVerifier, EntrySetVerifier, adopt, adoption_reason, legacy_applied_at,
     plan_adoption,
 };
+use super::catalog::CatalogVerifier;
 use super::executor::{DataStepFn, PgExecutor};
 use super::lock::PgLockSession;
 use super::store::PgMigrationStore;
@@ -236,7 +237,8 @@ impl PgMigratorBuilder {
     }
 
     /// Add a verifier that must report no problems before adoption.
-    /// [`EntrySetVerifier`] always runs first; this adds to it. Requires
+    /// [`EntrySetVerifier`] always runs first, then [`CatalogVerifier`]
+    /// unless the configuration turns it off; this adds to them. Requires
     /// [`adoption`](Self::adoption).
     pub fn adoption_verifier(mut self, verifier: Arc<dyn AdoptionVerifier>) -> Self {
         self.adoption_verifiers.push(verifier);
@@ -267,6 +269,9 @@ impl PgMigratorBuilder {
         check_migrations_dir(&self.migrations_dir)?;
         let mut adoption_verifiers: Vec<Arc<dyn AdoptionVerifier>> =
             vec![Arc::new(EntrySetVerifier)];
+        if self.adoption.as_ref().is_some_and(|c| c.verify_catalog) {
+            adoption_verifiers.push(Arc::new(CatalogVerifier));
+        }
         adoption_verifiers.extend(self.adoption_verifiers);
         let config = PgConfig::from_url(url).map_err(|e| match e {
             prax_postgres::PgError::Config(message) => MigrationError::InvalidDatabaseUrl(message),

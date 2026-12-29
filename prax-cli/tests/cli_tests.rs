@@ -4087,6 +4087,70 @@ model Doc {{
         p.teardown().await;
     }
 
+    /// `migrate snapshot` writes what the baseline builds, and deploy adopts
+    /// only a database that is the same.
+    #[tokio::test]
+    async fn adoption_needs_the_snapshot_to_match() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let schema = p.schema.clone();
+        let users =
+            format!("CREATE TABLE \"{schema}\".users (id INT PRIMARY KEY, name TEXT NOT NULL);");
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "CREATE SCHEMA \"{schema}\"; {users} \
+             CREATE TABLE \"{schema}\".done (filename TEXT PRIMARY KEY); \
+             INSERT INTO \"{schema}\".done VALUES ('001.sql'); \
+             ALTER TABLE \"{schema}\".users ALTER name DROP NOT NULL;"
+        ))
+        .await
+        .unwrap();
+        fs::create_dir_all(p.dir.path().join("prax")).unwrap();
+        fs::write(p.dir.path().join("prax/legacy.txt"), "001.sql\n").unwrap();
+        let toml = p.dir.path().join("prax.toml");
+        let mut text = fs::read_to_string(&toml).unwrap();
+        text.push_str(
+            "\n[migrate.adopt]\nlegacy_table = \"done\"\nkey_column = \"filename\"\n\
+             expected_entries_file = \"prax/legacy.txt\"\n\
+             baseline = \"20260101000000_baseline\"\n",
+        );
+        fs::write(&toml, text).unwrap();
+        let manifest = "baseline = true\n\n[[steps]]\nsql = \"up.sql\"\n\n\
+                        [[steps]]\nrust = \"seed\"\n";
+        p.migration(
+            "20260101000000_baseline",
+            &[("migration.toml", manifest), ("up.sql", &users)],
+        );
+
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("prax migrate snapshot"));
+        let file = "prax/migrations/20260101000000_baseline/catalog.txt";
+        p.prax(&["migrate", "snapshot"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(file));
+        let written = fs::read_to_string(p.dir.path().join(file)).unwrap();
+        assert!(written.contains("users.name\ttext not null\n"), "{written}");
+        p.prax(&["migrate", "deploy", "--dry-run"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "column {schema}.users.name is `text`, not `text not null`"
+            )));
+        c.batch_execute(&format!(
+            "ALTER TABLE \"{schema}\".users ALTER name SET NOT NULL"
+        ))
+        .await
+        .unwrap();
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Adopted 20260101000000"));
+        p.teardown().await;
+    }
+
     /// A legacy tracking table without `[migrate.adopt]` is refused with
     /// the CLI's remedy, not the library's builder method.
     #[tokio::test]
@@ -4141,7 +4205,7 @@ model Doc {{
         text.push_str(
             "\n[migrate.adopt]\nlegacy_table = \"_prax_migrations\"\nkey_column = \"filename\"\n\
              expected_entries_file = \"prax/legacy_migrations.txt\"\n\
-             baseline = \"20260101000000_baseline\"\n",
+             baseline = \"20260101000000_baseline\"\nverify_catalog = false\n",
         );
         fs::write(&toml, text).unwrap();
 

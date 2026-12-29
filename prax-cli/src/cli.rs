@@ -195,6 +195,13 @@ pub enum MigrateSubcommand {
 
     /// View migration history
     History(MigrateHistoryArgs),
+
+    /// Write the baseline's catalog.txt: what it builds, which a database
+    /// must match before `[migrate.adopt]` takes it over
+    ///
+    /// The baseline runs in a temporary database, created on the server of
+    /// `[database].shadow_url` (default: `url`) and dropped after.
+    Snapshot,
 }
 
 /// Arguments for `migrate dev`

@@ -155,6 +155,8 @@ legacy_table = "schema_migrations"
 key_column = "version"
 expected_entries_file = "prax/legacy_migrations.txt"
 baseline = "20260101000000_baseline"
+# triggers and functions the baseline does not have, until a drop_legacy step
+legacy_objects = [{ trigger = "users_audit", table = "users" }]
 
 # prax/legacy_migrations.txt: the legacy table's keys, one per line
 001_init.sql
@@ -506,6 +508,19 @@ sql = "up.sql"
           does not, deploy refuses and prints the exact manifest to write.
         </p>
         <CodeBlock code={adoptExample} lang="toml" />
+        <p class="text-muted my-4">
+          The database must also be what the baseline builds. <code>prax migrate snapshot</code> runs
+          the baseline in a temporary database (on the server of <code>[database].shadow_url</code>,
+          by default <code>url</code>) and writes what it finds to <code>catalog.txt</code> beside
+          the baseline: commit it. Deploy compares the database with it and, on any difference,
+          lists them all and changes nothing. <code>prax migrate deploy --dry-run</code> does the
+          same check. Take the snapshot on the PostgreSQL version you deploy to.
+        </p>
+        <ul class="list-disc pl-6 text-muted space-y-2">
+          <li>Compared: tables, columns, constraints, indexes, sequences, types, views, functions, triggers, rules, policies, statistics, extensions and comments, in each schema the baseline uses.</li>
+          <li>Not compared: data, the order of columns, owners, grants, extension versions, and extensions only the database has.</li>
+          <li><code>legacy_objects</code> may be there or not. <code>verify_catalog = false</code> turns the comparison off.</li>
+        </ul>
       </section>
 
       <section>
@@ -538,6 +553,10 @@ sql = "up.sql"
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate history</code></td>
                 <td class="py-3 px-4">Print the migration event log, optionally for one migration (<code>--migration</code>)</td>
+              </tr>
+              <tr class="border-b border-border">
+                <td class="py-3 px-4"><code class="text-primary-400">prax migrate snapshot</code></td>
+                <td class="py-3 px-4">Write the baseline's <code>catalog.txt</code>, which a database must match to be adopted (see Adopting a legacy tracking table)</td>
               </tr>
               <tr class="border-b border-border">
                 <td class="py-3 px-4"><code class="text-primary-400">prax migrate rollback</code></td>
