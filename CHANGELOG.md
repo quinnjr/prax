@@ -359,6 +359,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Dropping or renaming the foreign key drops the index the server made for it
   in the same migration, not in the next one, and the down migration of an
   index that takes its place works.
+- **migrate**: on MySQL and MariaDB, an index the schema declares stays when a
+  foreign key is added, renamed or replaced, or the primary key changes. The
+  server drops one it made for a foreign key by itself when the index of
+  another foreign key, or the primary key, begins with the same columns, so the
+  next diff was not empty. The migration now drops and adds such an index
+  first, which builds it again; so does one that drops the foreign key and
+  keeps its index. The down of a primary key that takes the place of such an
+  index works (errors 1553 and 1025).
+- **migrate**: on MySQL and MariaDB, a new foreign key whose name an index on
+  other columns has is an error of the diff that says which `@@index` to add;
+  the migration failed halfway (error 1061).
+- **migrate**: on MySQL and MariaDB, an index can take the name of a full-text
+  index that is renamed in the same migration (error 1061), and a migration
+  that turns several full-text indexes into others has a down.
 - **migrate**: on SQL Server, MySQL and MariaDB, computed columns are dropped
   before the columns they read; the server refused it (errors 5074, 3108 and
   1054).
