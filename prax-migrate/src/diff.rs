@@ -6273,8 +6273,10 @@ fn diff_fields(
 
     // A sequence default on the database side is the target's
     // auto-increment (a serial column), not a default to drop.
-    let source_default = comparable_source_default(source, target);
     let target_default = field_default_sql(target);
+    // Nor is one MySQL gave the column on its own.
+    let is_implicit = target_default.is_none() && crate::column_types::has_implicit_default(source);
+    let source_default = comparable_source_default(source, target).filter(|_| !is_implicit);
     // The target's default in PostgreSQL's form, read back as introspection
     // reads the database's, when it was rendered (see `crate::canonical`).
     let target_compared = target_default
@@ -6308,7 +6310,7 @@ fn diff_fields(
     // type, and MySQL its default, whose form depends on the type.
     let restated = recorded
         .filter(|_| !type_changed)
-        .and_then(|r| r.restated());
+        .and_then(|r| r.restated(!is_implicit));
     let default_restated = rules == NameRules::MySql && restated.is_some() && nullable_changed;
 
     // Get column name from @map attribute or use field name

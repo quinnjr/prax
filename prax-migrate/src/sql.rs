@@ -3131,10 +3131,15 @@ impl MySqlGenerator {
 
         let mut parts = vec![format!("`{}`", field.column_name)];
         let default = field.default.as_ref().map(|d| mysql_default(d, &sql_type));
+        let is_timestamp = sql_type.starts_with("TIMESTAMP");
         parts.push(sql_type);
 
         if !field.nullable && !field.is_primary_key {
             parts.push("NOT NULL".to_string());
+        } else if field.nullable && is_timestamp {
+            // Without `explicit_defaults_for_timestamp` it is required
+            // unless it says so.
+            parts.push("NULL".to_string());
         }
 
         if field.is_unique && !field.is_primary_key {

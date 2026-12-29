@@ -115,6 +115,11 @@ pub struct ColumnInfo {
     /// nothing). `None` when it cannot be, as for a generated column.
     #[serde(default)]
     pub column_options: Option<String>,
+    /// Whether [`default`](Self::default) is one MySQL or MariaDB gives a
+    /// required `TIMESTAMP` declared with none, while
+    /// `explicit_defaults_for_timestamp` is off.
+    #[serde(default)]
+    pub implicit_default: bool,
     /// Enum type name (if applicable).
     pub enum_name: Option<String>,
 }
@@ -1247,6 +1252,18 @@ pub fn mysql_column_default(
     } else {
         quoted(default)
     }
+}
+
+/// Whether `default`, as [`mysql_column_default`] reads it, is what MySQL
+/// gives a required column of `column_type` declared without one while
+/// `explicit_defaults_for_timestamp` is off: a table's first `TIMESTAMP`
+/// gets `CURRENT_TIMESTAMP`, `ON UPDATE` (in `extra`) too, and the others a
+/// zero time.
+#[must_use]
+pub fn is_implicit_mysql_default(default: &str, column_type: &str, extra: &str) -> bool {
+    column_type.to_lowercase().starts_with("timestamp")
+        && ((default == "CURRENT_TIMESTAMP" && extra.to_lowercase().contains("on update"))
+            || default.starts_with("'0000-00-00 00:00:00"))
 }
 
 /// The default of a SQL Server column as SQL writes it, from the
@@ -2466,6 +2483,26 @@ mod tests {
                 mysql_column_default(reported, column_type, extra, maria).as_deref(),
                 sql,
                 "{reported}"
+            );
+        }
+    }
+
+    /// The default and `ON UPDATE` of a first `TIMESTAMP`, or a zero time.
+    #[test]
+    fn mysql_implicit_defaults_are_told_apart() {
+        let on_update = "on update CURRENT_TIMESTAMP";
+        for (default, column_type, extra, implicit) in [
+            ("CURRENT_TIMESTAMP", "timestamp", on_update, true),
+            ("CURRENT_TIMESTAMP", "timestamp(3)", on_update, true),
+            ("CURRENT_TIMESTAMP", "timestamp", "", false),
+            ("CURRENT_TIMESTAMP", "datetime", on_update, false),
+            ("'0000-00-00 00:00:00'", "timestamp", "", true),
+            ("'2020-01-01 00:00:00'", "timestamp", "", false),
+        ] {
+            assert_eq!(
+                is_implicit_mysql_default(default, column_type, extra),
+                implicit,
+                "{default} {column_type} {extra}"
             );
         }
     }

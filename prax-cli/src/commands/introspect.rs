@@ -2036,6 +2036,9 @@ pub mod mysql {
     /// What reading a table depends on besides the table.
     struct Server {
         is_mariadb: bool,
+        /// Whether a required `TIMESTAMP` gets a default it is not declared
+        /// with.
+        implicit_defaults: bool,
         json_columns: HashSet<(String, String)>,
     }
 
@@ -2052,8 +2055,18 @@ pub mod mysql {
             } else {
                 HashSet::new()
             };
+            let explicit = MysqlIntrospector::rows(
+                engine,
+                "SHOW VARIABLES LIKE 'explicit_defaults_for_timestamp'",
+            )
+            .await?;
+            let implicit_defaults = !explicit
+                .first()
+                .and_then(|row| json_str(row, "Value"))
+                .is_some_and(|v| v.eq_ignore_ascii_case("on"));
             Ok(Self {
                 is_mariadb,
+                implicit_defaults,
                 json_columns,
             })
         }
@@ -2141,7 +2154,9 @@ pub mod mysql {
         server: &Server,
         used_enum_names: &mut HashSet<String>,
     ) -> CliResult<Vec<EnumInfo>> {
-        use prax_query::introspection::{mysql_column_default, mysql_column_options};
+        use prax_query::introspection::{
+            is_implicit_mysql_default, mysql_column_default, mysql_column_options,
+        };
 
         // Columns
         let col_rows = MysqlIntrospector::rows(
@@ -2174,6 +2189,12 @@ pub mod mysql {
                 let column_type = json_str(row, "udt_name").unwrap_or_default();
                 mysql_column_default(&default, &column_type, &extra, server.is_mariadb)
             });
+            let nullable = json_bool(row, "nullable");
+            let implicit_default = server.implicit_defaults
+                && !nullable
+                && default.as_deref().is_some_and(|d| {
+                    is_implicit_mysql_default(d, column_type.as_deref().unwrap_or_default(), &extra)
+                });
             let column_options = mysql_column_options(
                 &extra,
                 collation.as_deref().filter(|c| {
@@ -2224,7 +2245,8 @@ pub mod mysql {
                 column_type,
                 column_options,
                 normalized_type: normalized,
-                nullable: json_bool(row, "nullable"),
+                nullable,
+                implicit_default,
                 default,
                 auto_increment: json_bool(row, "auto_increment"),
                 max_length,

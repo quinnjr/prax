@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **migrate/query**: `prax_migrate::record_implicit_default`, the new public
+  field `ColumnInfo::implicit_default`, and `prax_query::introspection`'s
+  `is_implicit_mysql_default` and `mssql_column_default`.
 - **migrate/query**: `prax_migrate::MARIADB_JSON`, the new public field
   `ColumnInfo::column_options`, and `prax_query::introspection`'s
   `mysql_column_options` and `mysql_column_default`.
@@ -126,6 +129,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **migrate/cli**: on MySQL 5.7 and MariaDB without
+  `explicit_defaults_for_timestamp`, the default and `ON UPDATE` the server
+  gives a required `TIMESTAMP` on its own are no longer a change to undo on
+  every diff. An optional one is now created as `TIMESTAMP NULL`; it came out
+  required there.
 - **migrate/cli**: on SQL Server and MariaDB, defaults no longer repeat on
   every diff: they are read without the server's own spelling of them
   (`('x')`, `((0))`, `(getdate())`, `current_timestamp()`). On MySQL and

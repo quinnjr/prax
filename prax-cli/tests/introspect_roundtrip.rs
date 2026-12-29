@@ -896,6 +896,46 @@ mod mysql {
         }
         table.run("DROP TABLE my_dflt").await;
     }
+
+    /// Without `explicit_defaults_for_timestamp` (off on MySQL 5.7) the
+    /// server gives the first required `TIMESTAMP` a default and an `ON
+    /// UPDATE` of its own: no change. One the schema gives is still set and
+    /// removed.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn an_implicit_timestamp_default_is_no_change() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_impl").await;
+        for field in [
+            "a DateTime @db.Timestamp",
+            "a DateTime? @db.Timestamp",
+            "a DateTime @db.Timestamp",
+            "a DateTime @db.Timestamp(3)",
+            "a DateTime? @default(now()) @db.Timestamp(3)",
+            "a DateTime @default(now()) @db.Timestamp(3)",
+        ] {
+            table.migrate(&[field]).await;
+        }
+        table.run("DROP TABLE my_impl").await;
+        // A second one gets a zero time, where the server allows it.
+        let mode = "SELECT @@sql_mode AS mode";
+        let mode = table.eng.raw_sql_query(mode, &[]).await.expect("mode");
+        let mode = mode[0].json()["mode"].as_str().unwrap().to_string();
+        if !mode.contains("NO_ZERO_DATE") {
+            let two = ["a DateTime @db.Timestamp", "b DateTime @db.Timestamp(3)"];
+            table.migrate(&two).await;
+            table.run("DROP TABLE my_impl").await;
+        }
+        let default = "a DateTime @default(now()) @db.Timestamp";
+        table.migrate(&[default]).await;
+        let removed = table.migrate(&["a DateTime @db.Timestamp"]).await;
+        assert!(removed.contains("DROP DEFAULT"), "{removed}");
+        table.migrate(&[default]).await;
+        table.run("DROP TABLE my_impl").await;
+    }
 }
 
 // ============================================================================

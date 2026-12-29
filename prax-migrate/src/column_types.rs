@@ -40,16 +40,7 @@ pub fn record_column_type(
     options: Option<&str>,
 ) {
     let span = Span::new(0, 0);
-    let field = schema
-        .models
-        .values_mut()
-        .find(|m| m.table_name() == table)
-        .and_then(|m| {
-            m.fields
-                .values_mut()
-                .find(|f| !f.is_relation() && crate::diff::field_column_name(f) == column)
-        });
-    if let Some(field) = field {
+    if let Some(field) = field_mut(schema, table, column) {
         let args = std::iter::once(sql_type)
             .chain(options)
             .map(|text| AttributeArg::positional(AttributeValue::String(text.to_string()), span))
@@ -58,6 +49,68 @@ pub fn record_column_type(
             .attributes
             .push(Attribute::new(Ident::new(COLUMN_TYPE, span), args, span));
     }
+}
+
+/// The attribute of an introspected field whose default nobody declared.
+const IMPLICIT_DEFAULT: &str = "prax.implicitDefault";
+
+/// Record that the default of `column` of `table` in `schema`, and its `ON
+/// UPDATE`, are the ones MySQL gives a required `TIMESTAMP` declared without
+/// (`explicit_defaults_for_timestamp` is off): a target schema that gives
+/// the column no default matches it.
+pub fn record_implicit_default(schema: &mut Schema, table: &str, column: &str) {
+    if let Some(field) = field_mut(schema, table, column) {
+        let span = Span::new(0, 0);
+        let name = Ident::new(IMPLICIT_DEFAULT, span);
+        field
+            .attributes
+            .push(Attribute::new(name, Vec::new(), span));
+    }
+}
+
+/// Whether [`record_implicit_default`] recorded `field`.
+pub(crate) fn has_implicit_default(field: &Field) -> bool {
+    field.has_attribute(IMPLICIT_DEFAULT)
+}
+
+/// The field of `column` of `table`.
+fn field_mut<'a>(schema: &'a mut Schema, table: &str, column: &str) -> Option<&'a mut Field> {
+    let model = schema
+        .models
+        .values_mut()
+        .find(|m| m.table_name() == table)?;
+    model
+        .fields
+        .values_mut()
+        .find(|f| !f.is_relation() && crate::diff::field_column_name(f) == column)
+}
+
+/// The options of [`record_column_type`] one by one: `COMMENT`, whose text
+/// may hold any of the others, comes last.
+fn split_options(options: &str) -> Vec<&str> {
+    let (options, comment) = match options.find("COMMENT '") {
+        Some(at) => options.split_at(at),
+        None => (options, ""),
+    };
+    let mut split = Vec::new();
+    let mut rest = options.trim();
+    while !rest.is_empty() {
+        let words = match rest {
+            r if r.starts_with("ON UPDATE ") => 3,
+            r if r.starts_with("COLLATE ") => 2,
+            _ => 1,
+        };
+        let end = rest
+            .match_indices(' ')
+            .nth(words - 1)
+            .map_or(rest.len(), |(at, _)| at);
+        split.push(&rest[..end]);
+        rest = rest[end..].trim_start();
+    }
+    if !comment.is_empty() {
+        split.push(comment);
+    }
+    split
 }
 
 /// What [`record_column_type`] recorded of a column.
@@ -69,10 +122,16 @@ pub(crate) struct Recorded<'a> {
 }
 
 impl Recorded<'_> {
-    /// The type and options, to state the column again.
-    pub(crate) fn restated(&self) -> Option<String> {
-        let options = self.options?;
-        Some(format!("{} {options}", self.sql_type).trim().to_string())
+    /// The type and options, to state the column again; its `ON UPDATE` only
+    /// if `on_update`.
+    pub(crate) fn restated(&self, on_update: bool) -> Option<String> {
+        let mut parts = vec![self.sql_type];
+        parts.extend(
+            split_options(self.options?)
+                .into_iter()
+                .filter(|o| on_update || !o.starts_with("ON UPDATE ")),
+        );
+        Some(parts.join(" "))
     }
 }
 
@@ -382,6 +441,36 @@ mod tests {
                 .split("\n\nGO\n\n")
                 .next(),
             Some("ALTER TABLE [T] ALTER COLUMN [a] varchar(64) NULL;")
+        );
+    }
+
+    /// An implicit default is no change to a field without one, but is one
+    /// to a field with another; its `ON UPDATE` goes with it.
+    #[test]
+    fn an_implicit_default_matches_none() {
+        let mut source = schema("a DateTime @db.Timestamp @default(now())");
+        let options = "ON UPDATE CURRENT_TIMESTAMP COMMENT 'x ON UPDATE y'";
+        record_column_type(&mut source, "T", "a", "timestamp", Some(options));
+        let up = |source: &Schema, target: &str| {
+            let diff = SchemaDiffer::new(schema(target))
+                .with_backend(SqlBackend::MySql)
+                .with_source(source.clone())
+                .diff()
+                .unwrap();
+            crate::MySqlGenerator.generate(&diff).up
+        };
+        let none = "a DateTime @db.Timestamp";
+        assert!(up(&source, none).contains("DROP DEFAULT"));
+        record_implicit_default(&mut source, "T", "a");
+        assert_eq!(up(&source, none), "");
+        assert_eq!(up(&source, "a DateTime @db.Timestamp @default(now())"), "");
+        assert_eq!(
+            up(&source, "a DateTime? @db.Timestamp"),
+            "ALTER TABLE `T` MODIFY COLUMN `a` timestamp COMMENT 'x ON UPDATE y' NULL;"
+        );
+        assert!(
+            up(&source, "a DateTime? @db.Timestamp @default(now())")
+                .contains("timestamp ON UPDATE CURRENT_TIMESTAMP COMMENT")
         );
     }
 
