@@ -2760,151 +2760,6 @@ pub mod mssql {
         }
     }
 
-    #[cfg(test)]
-    mod tests {
-        use super::index_method;
-
-        #[test]
-        fn rowstore_indexes_are_btrees() {
-            for (desc, method) in [
-                ("CLUSTERED", "btree"),
-                ("NONCLUSTERED", "btree"),
-                ("nonclustered", "btree"),
-                ("CLUSTERED COLUMNSTORE", "CLUSTERED COLUMNSTORE"),
-                ("NONCLUSTERED COLUMNSTORE", "NONCLUSTERED COLUMNSTORE"),
-                ("NONCLUSTERED HASH", "NONCLUSTERED HASH"),
-                ("XML", "XML"),
-                ("SPATIAL", "SPATIAL"),
-            ] {
-                assert_eq!(index_method(desc), method, "{desc}");
-            }
-        }
-
-        /// The tables of `introspect_roundtrip`'s MSSQL test as SQL Server
-        /// reports them: generated `PK__`/`UQ__` names and `type_desc`s.
-        #[test]
-        fn a_matching_schema_diffs_empty_against_sql_servers_indexes() {
-            use crate::commands::schema_from_db::schema_from_database;
-            use prax_migrate::{IntrospectionConfig, SchemaDiffer};
-            use prax_query::introspection::{
-                ColumnInfo, DatabaseSchema, ForeignKeyInfo, IndexColumn, IndexInfo,
-                ReferentialAction, SortOrder, TableInfo, normalize_type,
-            };
-            use prax_query::sql::DatabaseType;
-
-            let column = |name: &str, ty: &str, len: i32, precision: i32, pk: bool| ColumnInfo {
-                name: name.to_string(),
-                db_type: ty.to_string(),
-                normalized_type: normalize_type(
-                    DatabaseType::MSSQL,
-                    ty,
-                    Some(len),
-                    Some(precision),
-                    Some(0),
-                ),
-                max_length: Some(len),
-                precision: Some(precision),
-                scale: Some(0),
-                is_primary_key: pk,
-                ..Default::default()
-            };
-            let index = |name: &str, col: &str, primary: bool, desc: &str| IndexInfo {
-                name: name.to_string(),
-                columns: vec![IndexColumn {
-                    name: col.to_string(),
-                    order: SortOrder::Asc,
-                    ..Default::default()
-                }],
-                is_unique: true,
-                is_primary: primary,
-                index_type: Some(index_method(desc)),
-                ..Default::default()
-            };
-            let users = TableInfo {
-                name: "ms_rt_users".to_string(),
-                schema: Some("dbo".to_string()),
-                columns: vec![
-                    column("id", "bigint", 8, 19, true),
-                    column("email", "nvarchar", 510, 0, false),
-                ],
-                primary_key: vec!["id".to_string()],
-                indexes: vec![
-                    index("PK__ms_rt_us__3213E83F1A2B3C4D", "id", true, "CLUSTERED"),
-                    index(
-                        "UQ__ms_rt_us__AB6E6164A1B2C3D4",
-                        "email",
-                        false,
-                        "NONCLUSTERED",
-                    ),
-                ],
-                ..Default::default()
-            };
-            let posts = TableInfo {
-                name: "ms_rt_posts".to_string(),
-                schema: Some("dbo".to_string()),
-                columns: vec![
-                    column("id", "bigint", 8, 19, true),
-                    column("title", "nvarchar", -1, 0, false),
-                    column("author_id", "bigint", 8, 19, false),
-                ],
-                primary_key: vec!["id".to_string()],
-                foreign_keys: vec![ForeignKeyInfo {
-                    name: "ms_rt_posts_author_fk".to_string(),
-                    columns: vec!["author_id".to_string()],
-                    referenced_table: "ms_rt_users".to_string(),
-                    referenced_schema: Some("dbo".to_string()),
-                    referenced_columns: vec!["id".to_string()],
-                    on_delete: ReferentialAction::from_str("NO_ACTION"),
-                    on_update: ReferentialAction::from_str("NO_ACTION"),
-                    deferrable: false,
-                    initially_deferred: false,
-                }],
-                indexes: vec![index(
-                    "PK__ms_rt_po__3213E83F5E6F7A8B",
-                    "id",
-                    true,
-                    "CLUSTERED",
-                )],
-                ..Default::default()
-            };
-            let db = DatabaseSchema {
-                name: "master".to_string(),
-                schema: Some("dbo".to_string()),
-                tables: vec![users, posts],
-                ..Default::default()
-            };
-            let source = schema_from_database(&db, IntrospectionConfig::default())
-                .expect("map")
-                .schema;
-            let target = prax_schema::parse_schema(
-                r#"
-                model User {
-                    id    BigInt @id
-                    email String @unique
-                    @@map("ms_rt_users")
-                }
-                model Post {
-                    id        BigInt @id
-                    title     String
-                    author_id BigInt
-                    author    User   @relation(fields: [author_id], references: [id], map: "ms_rt_posts_author_fk")
-                    @@map("ms_rt_posts")
-                }
-                "#,
-            )
-            .expect("parse");
-            let diff = SchemaDiffer::new(target)
-                .with_source(source)
-                .diff()
-                .expect("diff");
-            assert!(
-                diff.is_empty(),
-                "expected empty diff, got: {}",
-                diff.summary()
-            );
-        }
-    }
-
     impl Introspector for MssqlIntrospector {
         async fn introspect(&self, options: &IntrospectionOptions) -> CliResult<DatabaseSchema> {
             let pool = MssqlPool::builder()
@@ -3127,6 +2982,151 @@ pub mod mssql {
             }
 
             Ok(db_schema)
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::index_method;
+
+        #[test]
+        fn rowstore_indexes_are_btrees() {
+            for (desc, method) in [
+                ("CLUSTERED", "btree"),
+                ("NONCLUSTERED", "btree"),
+                ("nonclustered", "btree"),
+                ("CLUSTERED COLUMNSTORE", "CLUSTERED COLUMNSTORE"),
+                ("NONCLUSTERED COLUMNSTORE", "NONCLUSTERED COLUMNSTORE"),
+                ("NONCLUSTERED HASH", "NONCLUSTERED HASH"),
+                ("XML", "XML"),
+                ("SPATIAL", "SPATIAL"),
+            ] {
+                assert_eq!(index_method(desc), method, "{desc}");
+            }
+        }
+
+        /// The tables of `introspect_roundtrip`'s MSSQL test as SQL Server
+        /// reports them: generated `PK__`/`UQ__` names and `type_desc`s.
+        #[test]
+        fn a_matching_schema_diffs_empty_against_sql_servers_indexes() {
+            use crate::commands::schema_from_db::schema_from_database;
+            use prax_migrate::{IntrospectionConfig, SchemaDiffer};
+            use prax_query::introspection::{
+                ColumnInfo, DatabaseSchema, ForeignKeyInfo, IndexColumn, IndexInfo,
+                ReferentialAction, SortOrder, TableInfo, normalize_type,
+            };
+            use prax_query::sql::DatabaseType;
+
+            let column = |name: &str, ty: &str, len: i32, precision: i32, pk: bool| ColumnInfo {
+                name: name.to_string(),
+                db_type: ty.to_string(),
+                normalized_type: normalize_type(
+                    DatabaseType::MSSQL,
+                    ty,
+                    Some(len),
+                    Some(precision),
+                    Some(0),
+                ),
+                max_length: Some(len),
+                precision: Some(precision),
+                scale: Some(0),
+                is_primary_key: pk,
+                ..Default::default()
+            };
+            let index = |name: &str, col: &str, primary: bool, desc: &str| IndexInfo {
+                name: name.to_string(),
+                columns: vec![IndexColumn {
+                    name: col.to_string(),
+                    order: SortOrder::Asc,
+                    ..Default::default()
+                }],
+                is_unique: true,
+                is_primary: primary,
+                index_type: Some(index_method(desc)),
+                ..Default::default()
+            };
+            let users = TableInfo {
+                name: "ms_rt_users".to_string(),
+                schema: Some("dbo".to_string()),
+                columns: vec![
+                    column("id", "bigint", 8, 19, true),
+                    column("email", "nvarchar", 510, 0, false),
+                ],
+                primary_key: vec!["id".to_string()],
+                indexes: vec![
+                    index("PK__ms_rt_us__3213E83F1A2B3C4D", "id", true, "CLUSTERED"),
+                    index(
+                        "UQ__ms_rt_us__AB6E6164A1B2C3D4",
+                        "email",
+                        false,
+                        "NONCLUSTERED",
+                    ),
+                ],
+                ..Default::default()
+            };
+            let posts = TableInfo {
+                name: "ms_rt_posts".to_string(),
+                schema: Some("dbo".to_string()),
+                columns: vec![
+                    column("id", "bigint", 8, 19, true),
+                    column("title", "nvarchar", -1, 0, false),
+                    column("author_id", "bigint", 8, 19, false),
+                ],
+                primary_key: vec!["id".to_string()],
+                foreign_keys: vec![ForeignKeyInfo {
+                    name: "ms_rt_posts_author_fk".to_string(),
+                    columns: vec!["author_id".to_string()],
+                    referenced_table: "ms_rt_users".to_string(),
+                    referenced_schema: Some("dbo".to_string()),
+                    referenced_columns: vec!["id".to_string()],
+                    on_delete: ReferentialAction::from_str("NO_ACTION"),
+                    on_update: ReferentialAction::from_str("NO_ACTION"),
+                    deferrable: false,
+                    initially_deferred: false,
+                }],
+                indexes: vec![index(
+                    "PK__ms_rt_po__3213E83F5E6F7A8B",
+                    "id",
+                    true,
+                    "CLUSTERED",
+                )],
+                ..Default::default()
+            };
+            let db = DatabaseSchema {
+                name: "master".to_string(),
+                schema: Some("dbo".to_string()),
+                tables: vec![users, posts],
+                ..Default::default()
+            };
+            let source = schema_from_database(&db, IntrospectionConfig::default())
+                .expect("map")
+                .schema;
+            let target = prax_schema::parse_schema(
+                r#"
+                model User {
+                    id    BigInt @id
+                    email String @unique
+                    @@map("ms_rt_users")
+                }
+                model Post {
+                    id        BigInt @id
+                    title     String
+                    author_id BigInt
+                    author    User   @relation(fields: [author_id], references: [id], map: "ms_rt_posts_author_fk")
+                    @@map("ms_rt_posts")
+                }
+                "#,
+            )
+            .expect("parse");
+            let diff = SchemaDiffer::new(target)
+                .with_source(source)
+                .diff()
+                .expect("diff");
+            assert!(
+                diff.is_empty(),
+                "expected empty diff, got: {}",
+                diff.summary()
+            );
         }
     }
 }
