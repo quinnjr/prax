@@ -85,29 +85,33 @@ pub fn parse_schema(input: &str) -> SchemaResult<Schema> {
                 ));
             }
             Rule::model_def => {
+                let above = leading_documentation(input, pair.as_span().start());
                 let mut model = parse_model(pair)?;
-                if let Some(doc) = current_doc.take() {
+                if let Some(doc) = above.or(current_doc.take()) {
                     model = model.with_documentation(doc);
                 }
                 schema.add_model(model);
             }
             Rule::enum_def => {
+                let above = leading_documentation(input, pair.as_span().start());
                 let mut e = parse_enum(pair)?;
-                if let Some(doc) = current_doc.take() {
+                if let Some(doc) = above.or(current_doc.take()) {
                     e = e.with_documentation(doc);
                 }
                 schema.add_enum(e);
             }
             Rule::type_def => {
+                let above = leading_documentation(input, pair.as_span().start());
                 let mut t = parse_composite_type(pair)?;
-                if let Some(doc) = current_doc.take() {
+                if let Some(doc) = above.or(current_doc.take()) {
                     t = t.with_documentation(doc);
                 }
                 schema.add_type(t);
             }
             Rule::view_def => {
+                let above = leading_documentation(input, pair.as_span().start());
                 let mut v = parse_view(pair)?;
-                if let Some(doc) = current_doc.take() {
+                if let Some(doc) = above.or(current_doc.take()) {
                     v = v.with_documentation(doc);
                 }
                 schema.add_view(v);
@@ -117,15 +121,17 @@ pub fn parse_schema(input: &str) -> SchemaResult<Schema> {
                 schema.add_raw_sql(sql);
             }
             Rule::server_group_def => {
+                let above = leading_documentation(input, pair.as_span().start());
                 let mut sg = parse_server_group(pair)?;
-                if let Some(doc) = current_doc.take() {
+                if let Some(doc) = above.or(current_doc.take()) {
                     sg.set_documentation(doc);
                 }
                 schema.add_server_group(sg);
             }
             Rule::policy_def => {
+                let above = leading_documentation(input, pair.as_span().start());
                 let mut policy = parse_policy(pair)?;
-                if let Some(doc) = current_doc.take() {
+                if let Some(doc) = above.or(current_doc.take()) {
                     policy = policy.with_documentation(doc);
                 }
                 schema.add_policy(policy);
@@ -155,6 +161,50 @@ pub fn parse_schema(input: &str) -> SchemaResult<Schema> {
         "Schema parsed successfully"
     );
     Ok(schema)
+}
+
+/// The `///` lines above the item that starts at `start`, as its
+/// documentation: the nearest run of them, with only blank lines between
+/// it and the item.
+///
+/// Read from the source rather than the grammar, where `//` comments are
+/// skipped before any rule is tried, a `///` line among them.
+fn leading_documentation(input: &str, start: usize) -> Option<Documentation> {
+    let before = &input[..start];
+    let mut line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    if !before[line_start..].trim().is_empty() {
+        // Something else is on the item's line, so no line above is its.
+        return None;
+    }
+
+    let mut texts = vec![];
+    let mut span_start = 0;
+    let mut span_end = 0;
+    while line_start > 0 {
+        let line_end = line_start - 1;
+        let previous_start = before[..line_end].rfind('\n').map_or(0, |i| i + 1);
+        let line = &before[previous_start..line_end];
+        let trimmed = line.trim();
+        if trimmed.starts_with("///") {
+            span_start = previous_start + (line.len() - line.trim_start().len());
+            if texts.is_empty() {
+                span_end = previous_start + line.trim_end().len();
+            }
+            texts.push(trimmed.trim_start_matches("///").trim());
+        } else if !(trimmed.is_empty() && texts.is_empty()) {
+            break;
+        }
+        line_start = previous_start;
+    }
+
+    if texts.is_empty() {
+        return None;
+    }
+    texts.reverse();
+    Some(Documentation::new(
+        texts.join("\n"),
+        Span::new(span_start, span_end),
+    ))
 }
 
 /// Parse a schema from a file.
@@ -271,13 +321,8 @@ fn parse_enum_variant(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Enu
     );
 
     let mut variant = EnumVariant::new(name, Span::new(span.start(), span.end()));
-
-    for item in inner {
-        if item.as_rule() == Rule::field_attribute {
-            let attr = parse_attribute(item)?;
-            variant.attributes.push(attr);
-        }
-    }
+    variant.documentation = leading_documentation(span.get_input(), span.start());
+    variant.attributes = parse_member_attributes(inner)?;
 
     Ok(variant)
 }
@@ -364,21 +409,17 @@ fn parse_field(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Field> {
     let type_pair = inner.next().unwrap();
     let (field_type, modifier) = parse_field_type(type_pair)?;
 
-    let mut attributes = vec![];
-    for item in inner {
-        if item.as_rule() == Rule::field_attribute {
-            let attr = parse_attribute(item)?;
-            attributes.push(attr);
-        }
-    }
+    let attributes = parse_member_attributes(inner)?;
 
-    Ok(Field::new(
+    let mut field = Field::new(
         name,
         field_type,
         modifier,
         attributes,
         Span::new(span.start(), span.end()),
-    ))
+    );
+    field.documentation = leading_documentation(span.get_input(), span.start());
+    Ok(field)
 }
 
 /// Parse a field type with optional modifier.
@@ -433,9 +474,58 @@ fn parse_field_type(
     Ok((field_type, modifier))
 }
 
-/// Parse an attribute.
+/// A syntax error at `span` for a construct the grammar accepts only so
+/// that it can be rejected here with a message that says what to write.
+fn block_error(span: pest::Span<'_>, message: &str) -> SchemaError {
+    let (line, column) = span.start_pos().line_col();
+    SchemaError::syntax(
+        span.get_input().to_string(),
+        span.start(),
+        span.end() - span.start(),
+        format!("line {line}, column {column}: {message}"),
+    )
+}
+
+/// Parse the attributes of a field or enum variant: either inline
+/// `@attr`s or a `{ ... }` block of clauses, never both.
+fn parse_member_attributes(
+    items: pest::iterators::Pairs<'_, Rule>,
+) -> SchemaResult<Vec<Attribute>> {
+    let mut attributes = vec![];
+    for item in items {
+        match item.as_rule() {
+            Rule::field_attribute => attributes.push(parse_attribute(item)?),
+            Rule::clause_block => {
+                if !attributes.is_empty() {
+                    return Err(block_error(
+                        item.as_span(),
+                        "attributes are written either inline (`@unique`) or in a `{ ... }` \
+                         block, not both: move the inline attributes into the block",
+                    ));
+                }
+                for clause in item.into_inner() {
+                    if clause.as_rule() == Rule::clause {
+                        let span = clause.as_span();
+                        attributes.push(parse_clause(clause, span, true)?);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(attributes)
+}
+
+/// Parse an attribute: an inline `@name(args)` or a model-level `@@` clause.
 fn parse_attribute(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Attribute> {
     let span = pair.as_span();
+
+    if pair.as_rule() == Rule::model_attribute {
+        // `"@@" ~ clause`; the attribute's span includes the sigil.
+        let clause = pair.into_inner().next().unwrap();
+        return parse_clause(clause, span, false);
+    }
+
     let mut inner = pair.into_inner();
 
     let name_pair = inner.next().unwrap();
@@ -453,6 +543,85 @@ fn parse_attribute(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Attrib
 
     Ok(Attribute::new(
         name,
+        args,
+        Span::new(span.start(), span.end()),
+    ))
+}
+
+/// Parse a clause into the attribute it spells. Arguments come from the
+/// clause line first, then from its named-argument block, in order.
+///
+/// `span` is the attribute's span (a model-level one includes its `@@`).
+/// `in_block` is whether the clause sits in a field or variant block, which
+/// only changes the wording of the stray-`@` error.
+fn parse_clause(
+    pair: pest::iterators::Pair<'_, Rule>,
+    span: pest::Span<'_>,
+    in_block: bool,
+) -> SchemaResult<Attribute> {
+    let mut name = None;
+    let mut args: Vec<AttributeArg> = vec![];
+
+    for item in pair.into_inner() {
+        match item.as_rule() {
+            Rule::at_sigil => {
+                return Err(block_error(
+                    item.as_span(),
+                    if in_block {
+                        "an attribute inside a `{ ... }` block is written without `@`: \
+                         drop the `@`"
+                    } else {
+                        "a model-level attribute starts with `@@`, not `@@@`: drop one `@`"
+                    },
+                ));
+            }
+            Rule::attribute_name => {
+                name = Some(Ident::new(
+                    item.as_str(),
+                    Span::new(item.as_span().start(), item.as_span().end()),
+                ));
+            }
+            Rule::attribute_args | Rule::bare_args => {
+                args = parse_attribute_args(item)?;
+            }
+            Rule::named_block => {
+                for entry in item.into_inner() {
+                    if entry.as_rule() != Rule::attribute_arg {
+                        continue;
+                    }
+                    let entry_span = entry.as_span();
+                    let arg = parse_attribute_arg(entry)?;
+                    let Some(arg_name) = &arg.name else {
+                        return Err(block_error(
+                            entry_span,
+                            "only `key: value` entries are allowed in a named-argument \
+                             block: put a positional value on the attribute's own line, \
+                             before the `{`",
+                        ));
+                    };
+                    let duplicate = args.iter().any(|a| {
+                        a.name
+                            .as_ref()
+                            .is_some_and(|n| n.as_str() == arg_name.as_str())
+                    });
+                    if duplicate {
+                        return Err(block_error(
+                            entry_span,
+                            &format!(
+                                "argument `{}` is given twice: keep one of them",
+                                arg_name.as_str()
+                            ),
+                        ));
+                    }
+                    args.push(arg);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(Attribute::new(
+        name.unwrap(),
         args,
         Span::new(span.start(), span.end()),
     ))
@@ -509,6 +678,12 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
             let s = pair.as_str();
             // Remove quotes and interpret `\"`/`\\` escapes.
             Ok(AttributeValue::String(unquote_string_literal(s)))
+        }
+        Rule::multiline_string => {
+            // Kept byte for byte between the triple quotes: the text may be
+            // an SQL expression that the migration diff compares.
+            let s = pair.as_str();
+            Ok(AttributeValue::String(s[3..s.len() - 3].to_string()))
         }
         Rule::number_literal => {
             let s = pair.as_str();
@@ -1861,11 +2036,121 @@ model User {
         .unwrap();
 
         let user = schema.get_model("User").unwrap();
-        // Documentation parsing is optional - the model should still parse
-        // If documentation is present, it should contain "user"
-        if let Some(doc) = &user.documentation {
-            assert!(doc.text.contains("user"));
-        }
+        let doc = user
+            .documentation
+            .as_ref()
+            .expect("the model's documentation");
+        assert_eq!(doc.text, "Represents a user in the system");
+    }
+
+    #[test]
+    fn test_parse_documentation_on_every_kind_of_item() {
+        let src = r#"
+/// A header, two lines
+/// long.
+
+model A {
+    /// The key.
+    id Int @id   /// not a doc: it trails the field
+    name String
+    // a plain comment
+    /// The slug,
+    ///   indented.
+    slug String {
+        unique
+    }
+}
+
+/// Second model.
+model B {
+    id Int @id
+}
+
+/// An enum.
+enum E {
+    /// First.
+    X
+    Y
+}
+
+/// A type.
+type T {
+    /// Street.
+    street String
+}
+
+/// A view.
+view V {
+    /// Total.
+    total Int
+}
+
+/// A group.
+serverGroup G {
+    server s {
+        url = "postgres://x"
+    }
+}
+
+/// A policy.
+policy P on A {
+    using "true"
+}
+"#;
+        let schema = parse_schema(src).unwrap();
+        let text = |doc: &Option<Documentation>| doc.as_ref().map(|d| d.text.clone());
+
+        let a = schema.get_model("A").unwrap();
+        assert_eq!(
+            text(&a.documentation).as_deref(),
+            Some("A header, two lines\nlong.")
+        );
+        assert_eq!(
+            text(&a.get_field("id").unwrap().documentation).as_deref(),
+            Some("The key.")
+        );
+        assert_eq!(text(&a.get_field("name").unwrap().documentation), None);
+        assert_eq!(
+            text(&a.get_field("slug").unwrap().documentation).as_deref(),
+            Some("The slug,\nindented.")
+        );
+        let slug_doc = a.get_field("slug").unwrap().documentation.as_ref().unwrap();
+        assert_eq!(
+            &src[slug_doc.span.start..slug_doc.span.end],
+            "/// The slug,\n    ///   indented."
+        );
+
+        let b = schema.get_model("B").unwrap();
+        assert_eq!(text(&b.documentation).as_deref(), Some("Second model."));
+
+        let e = schema.get_enum("E").unwrap();
+        assert_eq!(text(&e.documentation).as_deref(), Some("An enum."));
+        assert_eq!(
+            text(&e.variants[0].documentation).as_deref(),
+            Some("First.")
+        );
+        assert_eq!(text(&e.variants[1].documentation), None);
+
+        let t = schema.get_type("T").unwrap();
+        assert_eq!(text(&t.documentation).as_deref(), Some("A type."));
+        assert_eq!(
+            text(&t.fields["street"].documentation).as_deref(),
+            Some("Street.")
+        );
+
+        let v = schema.get_view("V").unwrap();
+        assert_eq!(text(&v.documentation).as_deref(), Some("A view."));
+        assert_eq!(
+            text(&v.fields["total"].documentation).as_deref(),
+            Some("Total.")
+        );
+
+        let g = schema.get_server_group("G").unwrap();
+        assert_eq!(text(&g.documentation).as_deref(), Some("A group."));
+        assert_eq!(
+            text(&schema.policies[0].documentation).as_deref(),
+            Some("A policy.")
+        );
     }
 
     // ==================== Complete Schema Parsing ====================
@@ -3203,5 +3488,466 @@ model User {
             err.to_string().contains("version"),
             "error should mention `version`: {err}"
         );
+    }
+
+    // ==================== Field Blocks And Clauses ====================
+
+    /// An attribute's name and arguments without their spans.
+    type Shape = (String, Vec<(Option<String>, AttributeValue)>);
+
+    fn shapes(attrs: &[Attribute]) -> Vec<Shape> {
+        attrs
+            .iter()
+            .map(|a| {
+                (
+                    a.name().to_string(),
+                    a.args
+                        .iter()
+                        .map(|arg| {
+                            (
+                                arg.name.as_ref().map(|n| n.as_str().to_string()),
+                                arg.value.clone(),
+                            )
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn field_shapes(schema: &str, field: &str) -> Vec<Shape> {
+        let schema = parse_schema(schema).unwrap_or_else(|e| panic!("{e}\n{schema}"));
+        let model = schema.get_model("M").expect("model M");
+        shapes(&model.get_field(field).expect("field").attributes)
+    }
+
+    fn syntax_message(schema: &str) -> String {
+        match parse_schema(schema).expect_err("must not parse") {
+            SchemaError::SyntaxError { message, .. } => message,
+            other => panic!("expected a syntax error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_clause_forms_equal_their_inline_attributes() {
+        let cases = [
+            ("@unique", "unique"),
+            (r#"@map("email_address")"#, r#"map "email_address""#),
+            (r#"@map("email_address")"#, r#"map("email_address")"#),
+            ("@default(now())", "default now()"),
+            ("@default(-1.5)", "default -1.5"),
+            ("@default(true)", "default true"),
+            ("@db.VarChar(255)", "db.VarChar(255)"),
+            ("@validate.email", "validate.email"),
+            ("@count(posts.views)", "count posts.views"),
+            (
+                r#"@relation("Manager", fields: [mgrId], references: [id])"#,
+                r#"relation "Manager", fields: [mgrId], references: [id]"#,
+            ),
+            (
+                r#"@relation("Manager", fields: [mgrId], references: [id])"#,
+                "relation \"Manager\" {\n fields: [mgrId]\n references: [id]\n }",
+            ),
+            (
+                "@relation(fields: [a], references: [id], onDelete: Cascade)",
+                "relation fields: [a] {\n references: [id],\n onDelete: Cascade,\n }",
+            ),
+            (
+                "@relation(fields: [a], references: [id])",
+                "relation { fields: [a], references: [id] }",
+            ),
+        ];
+        for (inline, clause) in cases {
+            let inline_schema = format!("model M {{\n f Int {inline}\n}}");
+            let block_schema = format!("model M {{\n f Int {{\n {clause}\n }}\n}}");
+            assert_eq!(
+                field_shapes(&inline_schema, "f"),
+                field_shapes(&block_schema, "f"),
+                "`{inline}` and `{clause}`"
+            );
+        }
+    }
+
+    #[test]
+    fn test_field_block_keeps_clause_order() {
+        let attrs = field_shapes(
+            r#"
+            model M {
+                id Int @id
+                slug String {
+                    unique              // a comment
+                    map "url_slug"
+                    /// not kept, but allowed
+
+                    db.VarChar(255)
+                    validate.slug
+                }
+                title String
+            }
+        "#,
+            "slug",
+        );
+        let names: Vec<_> = attrs.iter().map(|a| a.0.as_str()).collect();
+        assert_eq!(names, ["unique", "map", "db.VarChar", "validate.slug"]);
+    }
+
+    #[test]
+    fn test_field_block_on_one_line_and_empty() {
+        let schema = "model M {\n a Int { unique }\n b Int { }\n c Int {}\n d Int\n}";
+        assert_eq!(
+            field_shapes(schema, "a"),
+            vec![("unique".to_string(), vec![])]
+        );
+        assert!(field_shapes(schema, "b").is_empty());
+        assert!(field_shapes(schema, "c").is_empty());
+        assert!(field_shapes(schema, "d").is_empty());
+    }
+
+    #[test]
+    fn test_one_line_is_one_clause() {
+        // Two names on a line are an attribute and its argument, not two
+        // attributes: a clause ends at the end of its line.
+        let attrs = field_shapes("model M {\n a Int {\n generated \"x\"\n stored\n }\n}", "a");
+        assert_eq!(attrs.len(), 2);
+        let attrs = field_shapes("model M {\n a Int { default stored }\n}", "a");
+        assert_eq!(
+            attrs,
+            vec![(
+                "default".to_string(),
+                vec![(None, AttributeValue::Ident("stored".into()))]
+            )]
+        );
+    }
+
+    #[test]
+    fn test_field_block_span_covers_the_named_block() {
+        let src = "model M {\n a Int {\n relation {\n fields: [b]\n }\n }\n}";
+        let schema = parse_schema(src).unwrap();
+        let attr = &schema
+            .get_model("M")
+            .unwrap()
+            .get_field("a")
+            .unwrap()
+            .attributes[0];
+        let text = &src[attr.span.start..attr.span.end];
+        assert!(
+            text.starts_with("relation {") && text.ends_with('}'),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn test_field_blocks_in_views_and_types() {
+        let schema = parse_schema(
+            r#"
+            view V {
+                total Int {
+                    map "total_amount"
+                }
+            }
+
+            type Address {
+                street String {
+                    map "street_line"
+                    db.VarChar(120)
+                }
+            }
+        "#,
+        )
+        .unwrap();
+        let view = schema.get_view("V").unwrap();
+        assert_eq!(view.fields["total"].attributes[0].name(), "map");
+        let ty = schema.get_type("Address").unwrap();
+        assert_eq!(ty.fields["street"].attributes.len(), 2);
+    }
+
+    #[test]
+    fn test_enum_variant_block() {
+        let schema = parse_schema(
+            r#"
+            enum Status {
+                Active
+                Suspended {
+                    map "suspended_by_admin"
+                }
+                Closed @map("closed")
+
+                @@map("account_status")
+            }
+        "#,
+        )
+        .unwrap();
+        let e = schema.get_enum("Status").unwrap();
+        assert_eq!(e.variants.len(), 3);
+        assert!(e.variants[0].attributes.is_empty());
+        assert_eq!(
+            e.variants[1].attributes[0].first_string_arg(),
+            Some("suspended_by_admin")
+        );
+        assert_eq!(
+            e.variants[2].attributes[0].first_string_arg(),
+            Some("closed")
+        );
+        assert_eq!(e.attributes[0].first_string_arg(), Some("account_status"));
+    }
+
+    #[test]
+    fn test_model_attribute_clause_forms_are_equal() {
+        let forms = [
+            r#"@@index([a, b], type: Hnsw, m: 32, name: "idx")"#,
+            r#"@@index [a, b], type: Hnsw, m: 32, name: "idx""#,
+            "@@index [a, b] {\n type: Hnsw\n m: 32\n name: \"idx\"\n }",
+            "@@index([a, b]) {\n type: Hnsw,\n m: 32,\n name: \"idx\",\n }",
+            "@@index(\n [\n a,\n b,\n ],\n type: Hnsw,\n m: 32,\n name: \"idx\",\n )",
+        ];
+        let parsed: Vec<_> = forms
+            .iter()
+            .map(|form| {
+                let src = format!("model M {{\n a Int\n b Int\n\n {form}\n}}");
+                let schema = parse_schema(&src).unwrap_or_else(|e| panic!("{e}\n{src}"));
+                shapes(&schema.get_model("M").unwrap().attributes)
+            })
+            .collect();
+        assert_eq!(parsed[0].len(), 1);
+        assert_eq!(parsed[0][0].1.len(), 4);
+        for (form, shape) in forms.iter().zip(&parsed) {
+            assert_eq!(shape, &parsed[0], "{form}");
+        }
+    }
+
+    #[test]
+    fn test_model_attribute_span_includes_the_sigil() {
+        let src = "model M {\n a Int\n @@index [a] {\n type: Hash\n }\n}";
+        let schema = parse_schema(src).unwrap();
+        let attr = &schema.get_model("M").unwrap().attributes[0];
+        let text = &src[attr.span.start..attr.span.end];
+        assert!(text.starts_with("@@index") && text.ends_with('}'), "{text}");
+    }
+
+    #[test]
+    fn test_model_attribute_clause_in_view_enum_and_server_group() {
+        let schema = parse_schema(
+            r#"
+            view V {
+                a Int
+
+                @@map "v_table"
+            }
+
+            enum E {
+                A
+
+                @@map "e_type"
+            }
+
+            serverGroup G {
+                @@strategy ReadReplica
+
+                server primary {
+                    url = "postgres://localhost/db"
+                }
+            }
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            schema.get_view("V").unwrap().attributes[0].first_string_arg(),
+            Some("v_table")
+        );
+        assert_eq!(
+            schema.get_enum("E").unwrap().attributes[0].first_string_arg(),
+            Some("e_type")
+        );
+        let group = schema.get_server_group("G").unwrap();
+        assert_eq!(group.attributes[0].first_ident_arg(), Some("ReadReplica"));
+    }
+
+    #[test]
+    fn test_lists_and_arguments_wrap() {
+        let wrapped = r#"
+            model M {
+                a Int @default(
+                    dbgenerated(
+                        "nextval('s')",
+                    ),
+                )
+                b Int[] @default([
+                    1,
+                    2,   // two
+                    3
+                ])
+
+                @@unique([
+                    a,
+                    b,
+                ])
+            }
+        "#;
+        let flat = r#"
+            model M {
+                a Int @default(dbgenerated("nextval('s')"))
+                b Int[] @default([1, 2, 3])
+
+                @@unique([a, b])
+            }
+        "#;
+        for field in ["a", "b"] {
+            assert_eq!(field_shapes(wrapped, field), field_shapes(flat, field));
+        }
+        let model_attrs = |src: &str| {
+            shapes(
+                &parse_schema(src)
+                    .unwrap()
+                    .get_model("M")
+                    .unwrap()
+                    .attributes,
+            )
+        };
+        assert_eq!(model_attrs(wrapped), model_attrs(flat));
+    }
+
+    #[test]
+    fn test_triple_quoted_value_is_kept_byte_for_byte() {
+        let text =
+            "\n    (unit_price * quantity)\n      - coalesce(discount, 0) -- \"net\" \\ \n  ";
+        let src =
+            format!("model M {{\n total Int {{\n generated \"\"\"{text}\"\"\"\n stored\n }}\n}}");
+        let attrs = field_shapes(&src, "total");
+        assert_eq!(
+            attrs[0].1,
+            vec![(None, AttributeValue::String(text.to_string()))]
+        );
+        assert_eq!(attrs[1].0, "stored");
+
+        // Inline too, and an empty one.
+        let attrs = field_shapes(
+            "model M {\n a Int @generated(\"\"\"a\nb\"\"\") @map(\"\"\"\"\"\")\n}",
+            "a",
+        );
+        assert_eq!(
+            attrs[0].1,
+            vec![(None, AttributeValue::String("a\nb".to_string()))]
+        );
+        assert_eq!(
+            attrs[1].1,
+            vec![(None, AttributeValue::String(String::new()))]
+        );
+    }
+
+    #[test]
+    fn test_at_sign_inside_block_says_to_drop_it() {
+        let message = syntax_message("model M {\n a Int {\n unique\n @map(\"x\")\n }\n}");
+        assert!(message.starts_with("line 4, column 2:"), "{message}");
+        assert!(message.contains("drop the `@`"), "{message}");
+    }
+
+    #[test]
+    fn test_inline_attributes_with_block_is_rejected() {
+        let message = syntax_message("model M {\n a Int @unique {\n map \"x\"\n }\n}");
+        assert!(message.starts_with("line 2, column 16:"), "{message}");
+        assert!(message.contains("not both"), "{message}");
+
+        let message = syntax_message("enum E {\n A @map(\"a\") { map \"b\" }\n}");
+        assert!(message.contains("not both"), "{message}");
+    }
+
+    #[test]
+    fn test_named_argument_given_twice_is_rejected() {
+        let message =
+            syntax_message("model M {\n a Int {\n relation fields: [b] {\n fields: [c]\n }\n }\n}");
+        assert!(message.starts_with("line 4, column 2:"), "{message}");
+        assert!(
+            message.contains("argument `fields` is given twice"),
+            "{message}"
+        );
+
+        let message = syntax_message("model M {\n a Int\n @@index [a] {\n m: 1\n m: 2\n }\n}");
+        assert!(message.contains("argument `m` is given twice"), "{message}");
+    }
+
+    #[test]
+    fn test_positional_value_in_named_block_is_rejected() {
+        let message = syntax_message("model M {\n a Int {\n relation {\n \"Manager\"\n }\n }\n}");
+        assert!(message.starts_with("line 4, column 2:"), "{message}");
+        assert!(message.contains("only `key: value` entries"), "{message}");
+    }
+
+    #[test]
+    fn test_three_at_signs_on_model_attribute_is_rejected() {
+        let message = syntax_message("model M {\n a Int\n @@@index([a])\n}");
+        assert!(message.contains("drop one `@`"), "{message}");
+    }
+
+    #[test]
+    fn test_bare_clause_in_model_body_is_not_an_attribute() {
+        // Without `@@` a line in a model body is a field, which is why
+        // model-level attributes keep their sigil.
+        let schema = parse_schema("model M {\n search english\n}").unwrap();
+        let model = schema.get_model("M").unwrap();
+        assert!(model.attributes.is_empty());
+        assert!(model.get_field("search").is_some());
+    }
+
+    mod block_properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn value() -> impl Strategy<Value = String> {
+            prop_oneof![
+                "[a-z][a-zA-Z0-9_]{0,8}".prop_map(|s| s),
+                (-1000i64..1000).prop_map(|n| n.to_string()),
+                "[ a-zA-Z0-9_=<>()']{0,12}".prop_map(|s| format!("\"{s}\"")),
+                prop::collection::vec("[a-z][a-zA-Z0-9]{0,5}", 1..4)
+                    .prop_map(|items| format!("[{}]", items.join(", "))),
+                "[a-z][a-zA-Z]{0,5}".prop_map(|s| format!("{s}()")),
+            ]
+        }
+
+        /// Positional values and `key: value` pairs, already rendered.
+        fn attribute() -> impl Strategy<Value = (String, Vec<String>, Vec<String>)> {
+            (
+                "[a-z][a-zA-Z]{0,8}(\\.[A-Z][a-zA-Z]{0,6})?",
+                prop::collection::vec(value(), 0..3),
+                prop::collection::btree_map("[a-z][a-zA-Z]{0,6}", value(), 0..4),
+            )
+                .prop_map(|(name, positional, named)| {
+                    let named = named
+                        .into_iter()
+                        .map(|(k, v)| format!("{k}: {v}"))
+                        .collect();
+                    (name, positional, named)
+                })
+        }
+
+        proptest! {
+            /// Any attributes written inline read the same written as a
+            /// block, with the named arguments in a block of their own.
+            #[test]
+            fn inline_and_block_forms_parse_equal(
+                attrs in prop::collection::vec(attribute(), 0..5)
+            ) {
+                let mut inline = String::from("model M {\n f Int");
+                let mut block = String::from("model M {\n f Int {\n");
+                for (name, positional, named) in &attrs {
+                    let all: Vec<_> = positional.iter().chain(named).cloned().collect();
+                    if all.is_empty() {
+                        inline.push_str(&format!(" @{name}"));
+                    } else {
+                        inline.push_str(&format!(" @{name}({})", all.join(", ")));
+                    }
+                    block.push_str(&format!("  {name}"));
+                    if !positional.is_empty() {
+                        block.push_str(&format!(" {}", positional.join(", ")));
+                    }
+                    if !named.is_empty() {
+                        block.push_str(&format!(" {{\n   {}\n  }}", named.join("\n   ")));
+                    }
+                    block.push('\n');
+                }
+                inline.push_str("\n}");
+                block.push_str(" }\n}");
+                prop_assert_eq!(field_shapes(&inline, "f"), field_shapes(&block, "f"));
+            }
+        }
     }
 }

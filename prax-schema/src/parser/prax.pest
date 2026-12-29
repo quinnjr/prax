@@ -137,9 +137,47 @@ field_attribute = {
     "@" ~ attribute_name ~ attribute_args?
 }
 
-// Model-level attribute: @@name or @@name(args)
+// Model-level attribute: `@@` and a clause, so `@@name`, `@@name(args)`,
+// `@@name args` and any of them with a named-argument block.
 model_attribute = {
-    "@@" ~ attribute_name ~ attribute_args?
+    "@@" ~ clause
+}
+
+// Line breaks, allowed inside brackets, parens and blocks.
+NL = _{ NEWLINE* }
+
+// A clause is an attribute without its sigil, one to a line:
+//   unique
+//   map "email_address"
+//   db.VarChar(255)
+//   relation "Manager", fields: [managerId]
+//   relation {
+//       fields:     [authorId]
+//       references: [id]
+//   }
+// A paren directly after the name opens an argument list; anything else on
+// the line is arguments without parens. A `@` is matched only so the parser
+// can say to drop it.
+clause = {
+    at_sigil? ~ attribute_name ~ (attribute_args | bare_args)? ~ named_block?
+}
+
+at_sigil = { "@" }
+
+// Arguments without parens: positional values, then `key: value` pairs.
+bare_args = {
+    attribute_arg ~ ("," ~ attribute_arg)*
+}
+
+// Named arguments, one to a line. Entries are parsed as any argument so
+// the parser can reject a positional one with a message of its own.
+named_block = {
+    "{" ~ NL ~ (attribute_arg ~ ","? ~ NL)* ~ "}"
+}
+
+// The attributes of a field or enum variant, one clause to a line.
+clause_block = {
+    "{" ~ NL ~ (clause ~ NL)* ~ "}"
 }
 
 // Attribute name (can include dots for namespacing like @db.VarChar)
@@ -147,7 +185,9 @@ attribute_name = @{ identifier ~ ("." ~ identifier)? }
 
 // Attribute arguments
 attribute_args = {
-    "(" ~ (attribute_arg ~ ("," ~ attribute_arg)*)? ~ ")"
+    "(" ~ NL ~
+    (attribute_arg ~ NL ~ ("," ~ NL ~ attribute_arg ~ NL)* ~ ("," ~ NL)?)? ~
+    ")"
 }
 
 // Single attribute argument (named or positional)
@@ -161,6 +201,7 @@ dotted_identifier = @{ identifier ~ "." ~ identifier }
 
 // Attribute value types
 attribute_value = {
+    multiline_string |
     function_call |
     field_ref_list |
     array_literal |
@@ -173,17 +214,21 @@ attribute_value = {
 
 // Function call: now(), uuid(), etc.
 function_call = {
-    identifier ~ "(" ~ (attribute_value ~ ("," ~ attribute_value)*)? ~ ")"
+    identifier ~ "(" ~ NL ~
+    (attribute_value ~ NL ~ ("," ~ NL ~ attribute_value ~ NL)* ~ ("," ~ NL)?)? ~
+    ")"
 }
 
 // Field reference list: [field1, field2]
 field_ref_list = {
-    "[" ~ identifier ~ ("," ~ identifier)* ~ "]"
+    "[" ~ NL ~ identifier ~ NL ~ ("," ~ NL ~ identifier ~ NL)* ~ ("," ~ NL)? ~ "]"
 }
 
 // Array literal: [value1, value2]
 array_literal = {
-    "[" ~ (attribute_value ~ ("," ~ attribute_value)*)? ~ "]"
+    "[" ~ NL ~
+    (attribute_value ~ NL ~ ("," ~ NL ~ attribute_value ~ NL)* ~ ("," ~ NL)?)? ~
+    "]"
 }
 
 // ============================================================================
@@ -201,9 +246,10 @@ model_body_item = {
     model_attribute
 }
 
-// Field definition: name Type @attr1 @attr2
+// Field definition: `name Type @attr1 @attr2`, or `name Type { ... }` with
+// one clause to a line. Both at once parses, and the parser rejects it.
 field_def = {
-    identifier ~ field_type ~ field_attribute*
+    identifier ~ field_type ~ field_attribute* ~ clause_block?
 }
 
 // ============================================================================
@@ -221,9 +267,9 @@ enum_body_item = {
     model_attribute
 }
 
-// Enum variant: Name or Name @map("value")
+// Enum variant: `Name`, `Name @map("value")` or `Name { map "value" }`
 enum_variant = {
-    identifier ~ field_attribute*
+    identifier ~ field_attribute* ~ clause_block?
 }
 
 // ============================================================================

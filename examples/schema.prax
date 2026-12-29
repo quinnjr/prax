@@ -21,7 +21,7 @@ enum PostStatus {
     Published
     Archived
 
-    @map("post_status")  // Custom database enum name
+    @@map("post_status")  // Custom database enum name
 }
 
 // =============================================================================
