@@ -1639,6 +1639,35 @@ mod mysql {
         table.run("DROP TABLE my_zone").await;
     }
 
+    /// The default of a `BIT` column is read as a boolean.
+    #[tokio::test]
+    #[ignore = "requires running MySQL via docker-compose"]
+    async fn a_bit_default_round_trips() {
+        if !e2e() {
+            eprintln!("skipping: PRAX_E2E not set");
+            return;
+        }
+        let table = Table::new("my_bit").await;
+        table
+            .run(
+                "CREATE TABLE my_bit (id INT PRIMARY KEY, a BIT(1) NOT NULL DEFAULT b'1', \
+                 b BIT(1) NULL DEFAULT b'0', c BIT(8) NOT NULL DEFAULT b'101')",
+            )
+            .await;
+        let pulled = prax_query::introspection::generate_prax_schema(&table.read().await);
+        assert!(pulled.contains("a Boolean @default(true)"), "{pulled}");
+        assert!(pulled.contains("b Boolean? @default(false)"), "{pulled}");
+        assert_eq!(table.up_to(&pulled).await, "", "{pulled}");
+        // As pulled before.
+        let fields = [
+            "a Boolean @default(dbgenerated(\"b'1'\"))",
+            "b Boolean? @default(false)",
+            "c Boolean @default(dbgenerated(\"b'101'\"))",
+        ];
+        assert_eq!(table.up(&fields).await, "");
+        table.run("DROP TABLE my_bit").await;
+    }
+
     /// A text column's default, which MySQL 5.7 does not take, is refused
     /// there with a word on what to do.
     #[tokio::test]

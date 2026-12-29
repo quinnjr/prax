@@ -1317,6 +1317,15 @@ pub fn mysql_column_default(
             return Some("CURRENT_TIMESTAMP".to_string());
         }
     }
+    // A bit is a boolean, `1` or `0`.
+    if type_name == "bit"
+        && let Some(bit) = default
+            .strip_prefix("b'")
+            .and_then(|d| d.strip_suffix('\''))
+            .filter(|bits| matches!(*bits, "0" | "1"))
+    {
+        return Some(bit.to_string());
+    }
     let quoted = |text: &str| Some(format!("'{}'", text.replace('\'', "''")));
     if is_mariadb {
         if default.eq_ignore_ascii_case("null") {
@@ -2602,7 +2611,9 @@ mod tests {
             ),
             (false, "", "enum('a','b')", "a", Some("'a'")),
             (false, "", "int(11)", "-5", Some("-5")),
-            (false, "", "bit(1)", "b'0'", Some("b'0'")),
+            (false, "", "bit(1)", "b'0'", Some("0")),
+            (true, "", "bit(1)", "b'1'", Some("1")),
+            (false, "", "bit(8)", "b'101'", Some("b'101'")),
             (false, "", "date", "2020-01-02", Some("'2020-01-02'")),
             (
                 false,

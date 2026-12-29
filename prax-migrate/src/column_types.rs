@@ -586,6 +586,9 @@ pub(crate) fn canonical_default(backend: SqlBackend, default: String, sql_type: 
         "false" => "0",
         "uuid()" | "newid()" | "gen_random_uuid()" => "gen_random_uuid()",
         _ if backend == SqlBackend::MySql => {
+            if let Some(number) = mysql_bit_literal(text) {
+                return number;
+            }
             let utc = mysql_utc_literal(text, sql_type);
             let text = utc.as_deref().unwrap_or(text);
             return mysql_time_literal(text, sql_type).unwrap_or_else(|| text.to_string());
@@ -593,6 +596,14 @@ pub(crate) fn canonical_default(backend: SqlBackend, default: String, sql_type: 
         _ => text,
     }
     .to_string()
+}
+
+/// The number `default` is, if it is a bit literal (`b'101'`), as MySQL
+/// reports the default of a `BIT` column.
+fn mysql_bit_literal(default: &str) -> Option<String> {
+    let bits = default.strip_prefix(['b', 'B'])?;
+    let bits = bits.strip_prefix('\'')?.strip_suffix('\'')?;
+    u64::from_str_radix(bits, 2).ok().map(|n| n.to_string())
 }
 
 /// `default`, a string literal of a time with a zone (`Z`, `+02:00`), as the
@@ -1111,6 +1122,8 @@ mod tests {
                 "TIMESTAMP(3)",
                 "'2020-01-01 08:00:00.5'",
             ),
+            ("b'0101'", "bit(8)", "5"),
+            ("b'2'", "bit(8)", "b'2'"),
             ("CURRENT_TIMESTAMP", "DATETIME", "CURRENT_TIMESTAMP"),
         ] {
             let got = canonical_default(SqlBackend::MySql, default.to_string(), sql_type);

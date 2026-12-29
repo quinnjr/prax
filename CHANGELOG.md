@@ -188,6 +188,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `@default("2020-01-01T10:00:00Z")`, is written in UTC without it; the server
   refused it. A `TIMESTAMP` default is read in the time zone of the session
   that runs the migration, so run it in UTC.
+- **migrate/cli**: on MySQL and MariaDB, the default of a `BIT` column no
+  longer repeats on every diff, and `db pull` writes `@default(true)` or
+  `@default(false)` for a `BIT(1)`.
 - **migrate/cli**: on MariaDB, a `Json` field on a `LONGTEXT` whose `CHECK`
   asks for more than `json_valid`, and a `@unique` on a `TEXT` column, no
   longer repeat on every diff. A column changed to `Json` that keeps a `CHECK`

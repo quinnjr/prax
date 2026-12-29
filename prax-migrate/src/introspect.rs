@@ -1391,8 +1391,12 @@ fn parse_default_value(default: &str) -> Option<AttributeValue> {
     if let Some(name) = bare_call(trimmed) {
         return Some(AttributeValue::Function(name.into(), vec![]));
     }
-    // An expression, kept whole.
-    if trimmed.contains('(') {
+    // An expression, kept whole, and so a bit literal of MySQL.
+    let is_bits = trimmed
+        .strip_prefix("b'")
+        .and_then(|t| t.strip_suffix('\''))
+        .is_some_and(|bits| bits.bytes().all(|b| matches!(b, b'0' | b'1')));
+    if trimmed.contains('(') || is_bits {
         return Some(db_generated(trimmed));
     }
 
