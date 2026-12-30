@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 use smol_str::SmolStr;
 
-use super::{Ident, Span};
+use super::{Ident, IndexField, IndexKey, Span};
+use crate::expr::SchemaExpr;
 
 /// An attribute argument value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -26,6 +27,31 @@ pub enum AttributeValue {
     FieldRef(SmolStr),
     /// A list of field references (e.g., `[field1, field2]`).
     FieldRefList(Vec<SmolStr>),
+    /// The columns of an `@@index`/`@@unique`, at least one with options
+    /// (e.g., `[userId, createdAt(sort: Desc)]`).
+    IndexFieldList(Vec<IndexField>),
+    /// The keys of an `@@index`/`@@unique`, at least one an expression
+    /// (e.g., `[tenantId, lower(email)]`).
+    IndexKeyList(Vec<IndexKey>),
+    /// A search column's vector: `tsvector(language: "english", weights:
+    /// { title: A })`.
+    SearchVector(super::SearchVector),
+    /// A condition: an `@@check`'s, or an index's `where:`. One that is
+    /// only a name or a literal is that value instead.
+    Expr(SchemaExpr),
+}
+
+/// One that is only a name or a literal is that value.
+impl From<SchemaExpr> for AttributeValue {
+    fn from(expr: SchemaExpr) -> Self {
+        match expr {
+            SchemaExpr::Name(name) => Self::Ident(name),
+            SchemaExpr::Text(text) => Self::String(text),
+            SchemaExpr::Int(value) => Self::Int(value),
+            SchemaExpr::Bool(value) => Self::Boolean(value),
+            expr => Self::Expr(expr),
+        }
+    }
 }
 
 impl AttributeValue {
@@ -92,15 +118,72 @@ impl AttributeValue {
         }
     }
 
+    /// The columns an `@@index`/`@@unique` lists, each with its order:
+    /// those of a `FieldRef`, `FieldRefList` or `IndexFieldList`, or `None`
+    /// for another shape. An index with a key that is an expression has
+    /// none: see [`Self::index_keys`].
+    #[must_use]
+    pub fn index_fields(&self) -> Option<Vec<IndexField>> {
+        match self {
+            Self::FieldRef(name) => Some(vec![IndexField::asc(name.clone())]),
+            Self::FieldRefList(names) => {
+                Some(names.iter().map(|n| IndexField::asc(n.clone())).collect())
+            }
+            Self::IndexFieldList(fields) => Some(fields.clone()),
+            _ => None,
+        }
+    }
+
+    /// `fields` as an `@@index`/`@@unique` lists them: a `FieldRefList`
+    /// when every one is in the default order, else an `IndexFieldList`.
+    #[must_use]
+    pub fn from_index_fields(fields: Vec<IndexField>) -> Self {
+        if fields.iter().all(|f| f.order().is_default()) {
+            Self::FieldRefList(fields.into_iter().map(|f| f.name).collect())
+        } else {
+            Self::IndexFieldList(fields)
+        }
+    }
+
+    /// The keys an `@@index`/`@@unique` lists, or `None` for another shape.
+    #[must_use]
+    pub fn index_keys(&self) -> Option<Vec<IndexKey>> {
+        match self {
+            Self::IndexKeyList(keys) => Some(keys.clone()),
+            _ => Some(
+                self.index_fields()?
+                    .into_iter()
+                    .map(IndexKey::Field)
+                    .collect(),
+            ),
+        }
+    }
+
+    /// `keys` as an `@@index`/`@@unique` lists them: an `IndexKeyList` when
+    /// one is an expression, else as [`Self::from_index_fields`] has them.
+    #[must_use]
+    pub fn from_index_keys(keys: Vec<IndexKey>) -> Self {
+        let fields: Option<Vec<_>> = keys
+            .iter()
+            .map(|key| match key {
+                IndexKey::Field(field) => Some(field.clone()),
+                IndexKey::Expr(_) => None,
+            })
+            .collect();
+        fields.map_or(Self::IndexKeyList(keys), Self::from_index_fields)
+    }
+
     /// Try to get the value as a plain list of field names.
     ///
-    /// - `FieldRefList` yields all of its names.
+    /// - `FieldRefList` yields all of its names, and `IndexFieldList` its
+    ///   fields' without their options.
     /// - `Array` yields the names of its `Ident` / `FieldRef` items, or `None`
     ///   if any item has another shape.
     /// - Every other shape yields `None`.
     pub fn as_field_names(&self) -> Option<Vec<&str>> {
         match self {
             Self::FieldRefList(v) => Some(v.iter().map(SmolStr::as_str).collect()),
+            Self::IndexFieldList(v) => Some(v.iter().map(|f| f.name.as_str()).collect()),
             Self::Array(items) => items
                 .iter()
                 .map(|i| match i {
@@ -197,6 +280,38 @@ impl Attribute {
         self.args.first().map(|a| &a.value)
     }
 
+    /// What an `@@index`, `@@unique` or `@@id` gives as its keys: the list without
+    /// a name, or `fields:`.
+    #[must_use]
+    pub fn index_key_list(&self) -> Option<&AttributeValue> {
+        let own = |a: &&AttributeArg| {
+            a.name.as_ref().is_none_or(|n| n.as_str() == "fields") && a.value.index_keys().is_some()
+        };
+        let list = self.args.iter().find(own).map(|a| &a.value);
+        list.or_else(|| self.first_arg())
+    }
+
+    /// The condition this attribute declares, an `@@check`'s only
+    /// positional argument or an index's `where:`, unless it is SQL in a
+    /// string.
+    pub fn condition(&self) -> Option<SchemaExpr> {
+        let value = if self.is("check") {
+            self.args
+                .iter()
+                .find(|a| a.name.is_none())
+                .map(|a| &a.value)
+        } else {
+            self.get_arg("where")
+        };
+        match value? {
+            AttributeValue::Expr(expr) => Some(expr.clone()),
+            AttributeValue::Ident(name) => Some(SchemaExpr::Name(name.clone())),
+            AttributeValue::Int(value) => Some(SchemaExpr::Int(*value)),
+            AttributeValue::Boolean(value) => Some(SchemaExpr::Bool(*value)),
+            _ => None,
+        }
+    }
+
     /// Get a named argument by name.
     pub fn get_arg(&self, name: &str) -> Option<&AttributeValue> {
         self.args
@@ -247,6 +362,8 @@ impl Attribute {
                 | "generated"
                 | "stored"
                 | "virtual"
+                | "increment_on_change"
+                | "comment"
                 | "count"
                 | "sum"
                 | "avg"
@@ -259,7 +376,7 @@ impl Attribute {
     pub fn is_model_attribute(&self) -> bool {
         matches!(
             self.name(),
-            "map" | "index" | "unique" | "id" | "search" | "sql"
+            "map" | "index" | "unique" | "id" | "search" | "sql" | "check" | "comment"
         )
     }
 }

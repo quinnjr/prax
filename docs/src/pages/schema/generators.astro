@@ -6,7 +6,7 @@ const datasourceBasic = `// Datasource declares the database provider and extens
 // Actual connection URL is configured in prax.toml
 datasource db {
     // Database provider
-    provider = "postgresql"  // postgresql | postgres | mysql | sqlite | mongodb
+    provider = "postgresql"  // postgresql | mysql | mariadb | sqlite | mssql | duckdb | mongodb
 
     // PostgreSQL extensions (optional, PostgreSQL only)
     // extensions = [vector, pg_trgm, uuid_ossp]
@@ -210,7 +210,7 @@ view UserStats {
                 <tr class="border-b border-border">
                   <td class="py-3 px-4"><code class="text-primary-400">provider</code></td>
                   <td class="py-3 px-4">Yes</td>
-                  <td class="py-3 px-4">Database provider: <code>postgresql</code> (alias <code>postgres</code>), <code>mysql</code>, <code>sqlite</code>, or <code>mongodb</code></td>
+                  <td class="py-3 px-4">Database provider: <code>postgresql</code> (or <code>postgres</code>, <code>pg</code>), <code>mysql</code>, <code>mariadb</code>, <code>sqlite</code> (or <code>sqlite3</code>), <code>mssql</code> (or <code>sqlserver</code>, <code>sql_server</code>), <code>duckdb</code>, or <code>mongodb</code> (or <code>mongo</code>). Any other name is an error.</td>
                 </tr>
                 <tr class="border-b border-border">
                   <td class="py-3 px-4"><code class="text-primary-400">url</code></td>

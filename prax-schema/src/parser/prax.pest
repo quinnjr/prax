@@ -5,7 +5,7 @@
 // Main entry point
 schema = {
     SOI ~
-    (documentation | datasource_def | generator_def | model_def | enum_def | type_def | view_def | server_group_def | policy_def | raw_sql_def | NEWLINE)* ~
+    (datasource_def | generator_def | model_def | enum_def | type_def | view_def | sequence_def | server_group_def | policy_def | raw_sql_def | NEWLINE)* ~
     EOI
 }
 
@@ -80,9 +80,8 @@ WHITESPACE = _{ " " | "\t" }
 NEWLINE = _{ "\r\n" | "\n" | "\r" }
 COMMENT = _{ "//" ~ (!NEWLINE ~ ANY)* }
 
-// Documentation comments (triple slash)
-documentation = { (doc_line ~ NEWLINE?)+ }
-doc_line = @{ "///" ~ (!NEWLINE ~ ANY)* }
+// Documentation comments (`///`) are comments here: the parser gives them to
+// the item below them (see `comments`).
 
 // ============================================================================
 // LITERALS
@@ -140,7 +139,7 @@ field_attribute = {
 // Model-level attribute: `@@` and a clause, so `@@name`, `@@name(args)`,
 // `@@name args` and any of them with a named-argument block.
 model_attribute = {
-    "@@" ~ clause
+    "@@" ~ (check_name ~ check_args ~ named_block? | index_name ~ index_args ~ named_block? | clause)
 }
 
 // Line breaks, allowed inside brackets, parens and blocks.
@@ -173,19 +172,84 @@ at_sigil = { "@" }
 
 // Arguments without parens: positional values, then `key: value` pairs.
 bare_args = {
-    attribute_arg ~ ("," ~ attribute_arg)*
+    line_arg ~ ("," ~ line_arg)*
+}
+
+// An argument outside parentheses. It ends with its line, so a `where:`
+// condition written as an expression stops there too.
+line_arg = {
+    where_name ~ ":" ~ (
+        (multiline_string | string_literal) ~ &("," | NEWLINE | "{" | "}" | EOI) |
+        line_expression
+    ) |
+    identifier ~ ":" ~ attribute_value |
+    attribute_value
+}
+
+// An expression that stays on its line and out of braces.
+line_expression = @{ line_expression_part+ }
+line_expression_part = _{
+    string_literal |
+    "(" ~ expression_inner* ~ ")" |
+    "[" ~ expression_inner* ~ "]" |
+    !("(" | ")" | "[" | "]" | "," | "\"" | "{" | "}" | "//" | NEWLINE) ~ ANY
 }
 
 // Named arguments, one to a line. Entries are parsed as any argument so
 // the parser can reject a positional one with a message of its own.
 named_block = {
-    "{" ~ NL ~ (attribute_arg ~ ","? ~ NL)* ~ "}"
+    "{" ~ NL ~ (line_arg ~ ","? ~ NL)* ~ "}"
 }
 
 // The attributes of a field or enum variant, one clause to a line.
 clause_block = {
     "{" ~ NL ~ (clause ~ (NEWLINE+ | &"}"))* ~ "}"
 }
+
+// An index: its keys are columns, with their order, or expressions:
+// @@index([tenantId, lower(email), createdAt(sort: Desc)])
+index_name = @{ ("index" | "unique") ~ !(ASCII_ALPHANUMERIC | "_" | ".") }
+index_args = {
+    "(" ~ NL ~
+    (index_arg ~ NL ~ ("," ~ NL ~ index_arg ~ NL)* ~ ("," ~ NL)?)? ~
+    ")"
+}
+index_arg = _{ index_keys | index_fields_arg | attribute_arg }
+index_fields_arg = { index_fields_name ~ ":" ~ index_keys }
+index_fields_name = @{ "fields" ~ !(ASCII_ALPHANUMERIC | "_") }
+index_keys = { field_ref_list | index_field_list | index_key_list }
+index_key_list = {
+    "[" ~ NL ~ index_key ~ NL ~ ("," ~ NL ~ index_key ~ NL)* ~ ("," ~ NL)? ~ "]"
+}
+index_key = {
+    index_field ~ &(NL ~ ("," | "]")) |
+    expression
+}
+
+// A CHECK constraint: @@check(number >= 1, map: "issues_number_positive"),
+// on one line or several
+check_name = @{ "check" ~ !(ASCII_ALPHANUMERIC | "_" | ".") }
+check_args = {
+    "(" ~ NEWLINE* ~
+    (check_arg ~ NEWLINE* ~ ("," ~ NEWLINE* ~ check_arg ~ NEWLINE*)* ~ ("," ~ NEWLINE*)?)? ~
+    ")"
+}
+check_arg = {
+    identifier ~ ":" ~ attribute_value |
+    expression
+}
+
+// A condition, read by the expression parser (see the `expr` module): the
+// text up to the argument's end, a `,` or `)` outside strings and brackets
+expression = @{ expression_part+ }
+expression_part = _{
+    "//" ~ (!NEWLINE ~ ANY)* |
+    string_literal |
+    "(" ~ expression_inner* ~ ")" |
+    "[" ~ expression_inner* ~ "]" |
+    !("(" | ")" | "[" | "]" | "," | "\"") ~ ANY
+}
+expression_inner = _{ "," | expression_part }
 
 // Attribute name (can include dots for namespacing like @db.VarChar)
 attribute_name = @{ identifier ~ ("." ~ identifier)? }
@@ -199,18 +263,24 @@ attribute_args = {
 
 // Single attribute argument (named or positional)
 attribute_arg = {
+    where_name ~ ":" ~ ((multiline_string | string_literal) ~ &("," | ")" | NEWLINE) | expression) |
     identifier ~ ":" ~ attribute_value |
     attribute_value
 }
+
+// An index's condition, `where:`, is SQL in a string or an expression
+where_name = { "where" }
 
 // Dotted identifier: a.b (used in aggregate args like @sum(posts.views))
 dotted_identifier = @{ identifier ~ "." ~ identifier }
 
 // Attribute value types
 attribute_value = {
+    search_vector |
     multiline_string |
     function_call |
     field_ref_list |
+    index_field_list |
     array_literal |
     string_literal |
     number_literal |
@@ -218,6 +288,17 @@ attribute_value = {
     dotted_identifier |
     identifier
 }
+
+// A search column's vector, the value of `@generated`:
+// tsvector(language: "english", weights: { title: A, content: B })
+search_vector = {
+    "tsvector" ~ "(" ~ NEWLINE* ~
+    "language" ~ ":" ~ string_literal ~ NEWLINE* ~ "," ~ NEWLINE* ~
+    "weights" ~ ":" ~ "{" ~ NEWLINE* ~
+    search_weight ~ NEWLINE* ~ ("," ~ NEWLINE* ~ search_weight ~ NEWLINE*)* ~
+    "}" ~ NEWLINE* ~ ")"
+}
+search_weight = { identifier ~ ":" ~ identifier }
 
 // Function call: now(), uuid(), etc.
 function_call = {
@@ -229,6 +310,21 @@ function_call = {
 // Field reference list: [field1, field2]
 field_ref_list = {
     "[" ~ NL ~ identifier ~ NL ~ ("," ~ NL ~ identifier ~ NL)* ~ ("," ~ NL)? ~ "]"
+}
+
+// Index column list with options on at least one column:
+// [userId, createdAt(sort: Desc, nulls: Last)]
+// (a list of plain names is a field_ref_list, tried first)
+index_field_list = {
+    "[" ~ NL ~ index_field ~ NL ~ ("," ~ NL ~ index_field ~ NL)* ~ ("," ~ NL)? ~ "]"
+}
+
+index_field = {
+    identifier ~ ("(" ~ index_field_option ~ ("," ~ index_field_option)* ~ ")")?
+}
+
+index_field_option = {
+    identifier ~ ":" ~ attribute_value
 }
 
 // Array literal: [value1, value2]
@@ -313,6 +409,22 @@ view_def = {
     "view" ~ identifier ~ "{" ~ NEWLINE* ~
     (model_body_item ~ NEWLINE*)* ~
     "}"
+}
+
+// ============================================================================
+// SEQUENCE DEFINITION
+// ============================================================================
+
+// Sequence block: sequence TicketNumber { start = 100 @@map("ticket_seq") }
+sequence_def = {
+    "sequence" ~ identifier ~ "{" ~ NEWLINE* ~
+    (sequence_item ~ NEWLINE*)* ~
+    "}"
+}
+
+sequence_item = {
+    server_property |
+    model_attribute
 }
 
 // ============================================================================

@@ -55,6 +55,8 @@ fn make_model(name: &str, table_name: &str, fields: Vec<FieldDiff>) -> ModelDiff
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
+        checks: Vec::new(),
+        comments: Vec::new(),
     }
 }
 
@@ -118,6 +120,8 @@ fn test_duckdb_generate_drop_operations_with_warnings() {
             old_default: None,
             new_default: None,
         }],
+        recreate_fields: Vec::new(),
+        drop_expressions: Vec::new(),
         add_indexes: vec![],
         drop_indexes: vec![],
         change_indexes: vec![],
@@ -127,6 +131,10 @@ fn test_duckdb_generate_drop_operations_with_warnings() {
         rename_foreign_keys: Vec::new(),
         alter_foreign_keys: Vec::new(),
         primary_key: None,
+        add_checks: Vec::new(),
+        drop_checks: Vec::new(),
+        rename_checks: Vec::new(),
+        comments: Vec::new(),
     });
 
     let migration = generator.generate(&diff);
@@ -199,6 +207,8 @@ fn test_duckdb_generate_list_type() {
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
+        checks: Vec::new(),
+        comments: Vec::new(),
     });
 
     let migration = generator.generate(&diff);
@@ -257,6 +267,8 @@ fn test_duckdb_generate_enum_with_table() {
         indexes: Vec::new(),
         unique_constraints: Vec::new(),
         foreign_keys: Vec::new(),
+        checks: Vec::new(),
+        comments: Vec::new(),
     });
 
     let migration = generator.generate(&diff);
@@ -395,6 +407,8 @@ fn test_duckdb_foreign_key_unenforced_warning() {
         add_fields: vec![],
         drop_fields: vec![],
         alter_fields: vec![],
+        recreate_fields: Vec::new(),
+        drop_expressions: Vec::new(),
         add_indexes: vec![],
         drop_indexes: vec![],
         change_indexes: vec![],
@@ -412,6 +426,10 @@ fn test_duckdb_foreign_key_unenforced_warning() {
         rename_foreign_keys: Vec::new(),
         alter_foreign_keys: Vec::new(),
         primary_key: None,
+        add_checks: Vec::new(),
+        drop_checks: Vec::new(),
+        rename_checks: Vec::new(),
+        comments: Vec::new(),
     });
 
     let migration = generator.generate(&diff);

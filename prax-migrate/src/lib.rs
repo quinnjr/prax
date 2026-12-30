@@ -154,6 +154,9 @@
 pub mod adopt;
 pub mod bootstrap;
 pub mod canonical;
+pub mod checks;
+mod column_types;
+pub mod comments;
 pub mod cql;
 pub mod dialect;
 pub mod diff;
@@ -162,6 +165,7 @@ pub mod error;
 pub mod event;
 pub mod event_store;
 pub mod executor;
+pub mod expr;
 pub mod file;
 pub mod history;
 pub mod introspect;
@@ -184,6 +188,10 @@ pub use canonical::{
     CanonicalForms, CanonicalKind, CanonicalRequest, TableChange, canonical_comparison_needed,
     canonical_requests, table_changes,
 };
+pub use column_types::{
+    MARIADB_JSON, record_column_dependent, record_column_type, record_foreign_key_index,
+    record_implicit_default, record_server_version, record_unordered_indexes,
+};
 pub use cql::{
     ClusteringKey, ClusteringOrder, CompactionStrategy, CqlDialect, CqlFieldAlterDiff,
     CqlFieldDiff, CqlIndexDiff, CqlIndexType, CqlMigrationGenerator, CqlSchemaDiff,
@@ -195,9 +203,10 @@ pub use diff::{
     Deferrability, EnumAlterDiff, EnumDiff, ExtensionDiff, FieldAlterDiff, FieldDiff,
     ForeignKeyDiff, ForeignKeyRename, IndexChange, IndexDiff, ModelAlterDiff, ModelDiff,
     PrimaryKeyChange, PrimaryKeyDiff, SchemaDiff, SchemaDiffer, UniqueConstraint, ViewDefinition,
-    ViewDependency, ViewDiff, ViewReach, extensions_created_by, foreign_keys_of,
-    identifier_length_problems, index_name_conflicts, name_conflicts, namespace_conflicts,
-    relation_reference_problems, sequence_name_warnings,
+    ViewDependency, ViewDiff, ViewReach, check_sqlite_column_drops, extensions_created_by,
+    foreign_keys_of, identifier_length_problems, index_name_conflicts, lost_index_order_warnings,
+    name_conflicts, namespace_conflicts, relation_reference_problems, sequence_name_warnings,
+    view_index_declaration,
 };
 pub use engine::{
     DevResult, MigrationConfig, MigrationEngine, MigrationPlan, MigrationResult, MigrationStatus,
@@ -207,6 +216,7 @@ pub use error::{MigrateResult, MigrationError, is_session_ended_sqlstate, is_tra
 pub use event::{EventData, EventType, MigrationEvent};
 pub use event_store::{InMemoryEventStore, MigrationEventStore};
 pub use executor::MigrationExecutor;
+pub use expr::mentions;
 pub use file::{MigrationFile, MigrationFileManager, normalize_migration_id};
 pub use history::{MigrationHistoryRepository, MigrationLock, MigrationRecord};
 pub use introspect::{
@@ -268,12 +278,12 @@ pub use retry::{
     is_retryable_sql_state, is_valid_lock_timeout_ms,
 };
 pub use shadow::{
-    FieldDrift, IndexDrift, SchemaDrift, ShadowConfig, ShadowDatabase, ShadowDatabaseManager,
-    ShadowDiffResult, ShadowState, detect_drift,
+    CheckDrift, FieldDrift, IndexDrift, SchemaDrift, ShadowConfig, ShadowDatabase,
+    ShadowDatabaseManager, ShadowDiffResult, ShadowState, detect_drift,
 };
 pub use sql::{
     DuckDbSqlGenerator, MigrationSql, MssqlGenerator, MySqlGenerator, PostgresSqlGenerator,
-    SqliteGenerator,
+    SqliteGenerator, mssql_key_column_warnings,
 };
 pub use state::MigrationState;
 pub use step::{LegacyObject, MigrationStep};

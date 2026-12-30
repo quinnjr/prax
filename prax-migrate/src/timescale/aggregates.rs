@@ -213,12 +213,9 @@ fn coupled_aggregates(
         // Postgres refuses only `ALTER COLUMN … TYPE` and `DROP COLUMN` on a
         // column a view depends on; `new_type` is set only for type changes.
         // `drop_fields` holds column names.
-        let columns: Vec<&String> = alter
-            .alter_fields
-            .iter()
-            .filter(|f| f.new_type.is_some())
-            .map(|f| &f.column_name)
-            .chain(&alter.drop_fields)
+        let columns: Vec<&str> = alter
+            .replaced_columns()
+            .chain(alter.drop_fields.iter().map(String::as_str))
             .collect();
         if readers.is_empty() || columns.is_empty() {
             continue;
@@ -227,7 +224,7 @@ fn coupled_aggregates(
         columns_out.extend(
             columns
                 .into_iter()
-                .map(|c| (alter.table_name.clone(), c.clone())),
+                .map(|c| (alter.table_name.clone(), c.to_string())),
         );
     }
     (roots, columns_out)

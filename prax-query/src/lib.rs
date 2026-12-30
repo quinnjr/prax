@@ -166,6 +166,7 @@ pub mod batch;
 pub mod builder;
 pub mod cache;
 pub mod capabilities;
+pub mod change_counter;
 pub mod connection;
 pub mod cte;
 pub mod data;

@@ -48,7 +48,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use prax_schema::Schema;
+use prax_schema::ast::IndexKey;
+
+use crate::checks::{Unread, declared_checks};
 use crate::error::{MigrateResult, MigrationError};
+use crate::expr::normalized;
 use crate::file::MigrationFile;
 
 /// Hex digits of the millisecond timestamp in a generated shadow name
@@ -921,6 +926,8 @@ pub struct SchemaDrift {
     pub field_differences: Vec<FieldDrift>,
     /// Index differences.
     pub index_differences: Vec<IndexDrift>,
+    /// CHECK constraint differences.
+    pub check_differences: Vec<CheckDrift>,
 }
 
 impl SchemaDrift {
@@ -930,6 +937,7 @@ impl SchemaDrift {
             || !self.extra_models.is_empty()
             || !self.field_differences.is_empty()
             || !self.index_differences.is_empty()
+            || !self.check_differences.is_empty()
     }
 
     /// Get a summary of the drift.
@@ -952,6 +960,12 @@ impl SchemaDrift {
             parts.push(format!(
                 "{} index differences",
                 self.index_differences.len()
+            ));
+        }
+        if !self.check_differences.is_empty() {
+            parts.push(format!(
+                "{} check constraint differences",
+                self.check_differences.len()
             ));
         }
 
@@ -985,6 +999,17 @@ pub struct IndexDrift {
     pub description: String,
 }
 
+/// A detected difference in a CHECK constraint.
+#[derive(Debug)]
+pub struct CheckDrift {
+    /// Model name.
+    pub model: String,
+    /// Constraint name.
+    pub check: String,
+    /// Description of the difference.
+    pub description: String,
+}
+
 /// A normalized signature for a model-level `@@index` or `@@unique` attribute,
 /// used to compare indexes across schemas.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -995,6 +1020,21 @@ struct IndexSignature {
     unique: bool,
     /// Indexed column names in order (`@map`-resolved, matching the differ).
     fields: Vec<String>,
+    /// How each column sorts.
+    orders: Vec<prax_schema::ast::IndexOrder>,
+}
+
+/// A key of an index as drift compares it.
+fn signature_key(key: &IndexKey, model: &prax_schema::Model, schema: &Schema) -> String {
+    match key {
+        IndexKey::Field(field) => crate::diff::index_column_name(model, &field.name),
+        IndexKey::Expr(expr) => {
+            match crate::diff::index_expression(expr, model, schema, &Default::default()) {
+                Ok((sql, _)) => format!("({sql})"),
+                Err(_) => format!("({expr})"),
+            }
+        }
+    }
 }
 
 /// Extract normalized index signatures from a model's `@@index`/`@@unique`
@@ -1004,7 +1044,7 @@ struct IndexSignature {
 /// attribute via [`crate::diff::index_column_name`] — the same mapping the
 /// differ's `extract_index_diffs` uses — so a `@map`-renamed indexed field
 /// yields the same fallback index name on both paths.
-fn model_index_signatures(model: &prax_schema::Model) -> Vec<IndexSignature> {
+fn model_index_signatures(model: &prax_schema::Model, schema: &Schema) -> Vec<IndexSignature> {
     model
         .attributes
         .iter()
@@ -1018,17 +1058,11 @@ fn model_index_signatures(model: &prax_schema::Model) -> Vec<IndexSignature> {
             )
         })
         .filter_map(|attr| {
-            let fields: Vec<String> = match attr.first_arg()? {
-                prax_schema::ast::AttributeValue::FieldRef(col) => vec![col.to_string()],
-                prax_schema::ast::AttributeValue::FieldRefList(cols) => {
-                    cols.iter().map(|c| c.to_string()).collect()
-                }
-                _ => return None,
-            };
+            let keys = attr.index_key_list()?.index_keys()?;
 
-            let columns: Vec<String> = fields
+            let columns: Vec<String> = keys
                 .iter()
-                .map(|f| crate::diff::index_column_name(model, f))
+                .map(|key| signature_key(key, model, schema))
                 .collect();
 
             let custom_name = attr
@@ -1039,13 +1073,21 @@ fn model_index_signatures(model: &prax_schema::Model) -> Vec<IndexSignature> {
             let unique = attr.is("unique");
             let name = custom_name.map(|s| s.to_string()).unwrap_or_else(|| {
                 let prefix = if unique { "uq" } else { "idx" };
-                format!("{}_{}_{}", prefix, model.table_name(), columns.join("_"))
+                let keys = crate::diff::index_key_names(model, &keys);
+                format!("{}_{}_{}", prefix, model.table_name(), keys)
             });
 
             Some(IndexSignature {
                 name,
                 unique,
                 fields: columns,
+                orders: keys
+                    .iter()
+                    .map(|key| match key {
+                        IndexKey::Field(field) => field.order().normalized(),
+                        IndexKey::Expr(_) => prax_schema::ast::IndexOrder::default(),
+                    })
+                    .collect(),
             })
         })
         // Declaration order, each signature once.
@@ -1057,10 +1099,74 @@ fn model_index_signatures(model: &prax_schema::Model) -> Vec<IndexSignature> {
         })
 }
 
+/// The differences between two models' CHECK constraints, each model given
+/// with its schema: conditions compare by meaning, and one the database has
+/// that no schema can declare is not compared.
+fn check_drift(
+    desired: (&prax_schema::Model, &prax_schema::Schema),
+    actual: (&prax_schema::Model, &prax_schema::Schema),
+) -> Vec<CheckDrift> {
+    let drift = |check: &str, description: String| CheckDrift {
+        model: desired.0.name().to_string(),
+        check: check.to_string(),
+        description,
+    };
+    let compared = declared_checks(actual.0, actual.1, &Unread::default()).and_then(|found| {
+        let unread = Unread {
+            checks: found.unmanaged.clone(),
+            canonical: None,
+        };
+        let wanted = declared_checks(desired.0, desired.1, &unread)?;
+        Ok((wanted, found))
+    });
+    let (wanted, found) = match compared {
+        Ok(both) => both,
+        Err(e) => return vec![drift("", e.to_string())],
+    };
+    let mut differences = Vec::new();
+    for check in &wanted.checks {
+        if found.unmanaged.contains_key(&check.name) {
+            continue;
+        }
+        match found.checks.iter().find(|c| c.name == check.name) {
+            None => {
+                let mut description = "Check constraint missing in actual schema".to_string();
+                if !found.unmanaged.is_empty() {
+                    let mut unread: Vec<&str> =
+                        found.unmanaged.keys().map(String::as_str).collect();
+                    unread.sort_unstable();
+                    description.push_str(&format!(
+                        ", unless it is one that cannot be read: {}",
+                        unread.join(", ")
+                    ));
+                }
+                differences.push(drift(&check.name, description));
+            }
+            Some(other) if normalized(&other.condition) != normalized(&check.condition) => {
+                differences.push(drift(
+                    &check.name,
+                    "Condition differs in actual schema".to_string(),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for check in &found.checks {
+        if !wanted.checks.iter().any(|c| c.name == check.name) {
+            differences.push(drift(
+                &check.name,
+                "Extra check constraint in actual schema".to_string(),
+            ));
+        }
+    }
+    differences
+}
+
 /// Compare two schemas and detect drift.
 ///
 /// Compares model presence, field presence/types/modifiers, field defaults
-/// and unique constraints, and model-level `@@index`/`@@unique` attributes.
+/// and unique constraints, model-level `@@index`/`@@unique` attributes (not
+/// their `where:`), and `@@check` constraints.
 pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema) -> SchemaDrift {
     // Missing and extra models, in each schema's order (the report is the
     // same on every run).
@@ -1169,8 +1275,8 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
             }
 
             // Compare model-level @@index / @@unique attributes
-            let desired_indexes = model_index_signatures(desired_model);
-            let actual_indexes = model_index_signatures(actual_model);
+            let desired_indexes = model_index_signatures(desired_model, desired);
+            let actual_indexes = model_index_signatures(actual_model, actual);
 
             for sig in desired_indexes
                 .iter()
@@ -1193,6 +1299,11 @@ pub fn detect_drift(desired: &prax_schema::Schema, actual: &prax_schema::Schema)
                     description: "Extra index in actual schema".to_string(),
                 });
             }
+
+            drift.check_differences.extend(check_drift(
+                (desired_model, desired),
+                (actual_model, actual),
+            ));
         }
     }
 
@@ -1594,6 +1705,7 @@ mod tests {
                 description: "Type mismatch".to_string(),
             }],
             index_differences: Vec::new(),
+            check_differences: Vec::new(),
         };
 
         assert!(drift.has_drift());
@@ -1601,6 +1713,54 @@ mod tests {
         assert!(summary.contains("1 missing models"));
         assert!(summary.contains("1 extra models"));
         assert!(summary.contains("1 field differences"));
+    }
+
+    /// CHECK constraints compare by name and meaning; one the database has
+    /// that no schema can declare is not compared.
+    #[test]
+    fn detect_drift_compares_check_constraints() {
+        let schema = |checks: &str| {
+            prax_schema::parse_schema(&format!("model T {{\n  id Int @id\n  a Int\n{checks}}}\n"))
+                .unwrap()
+        };
+        let desired = schema(
+            "  @@check(a in [1], map: \"same\")\n  @@check(a > 0)\n  \
+             @@check(a > 1, map: \"changed\")\n  @@check(a > 2, map: \"missing\")\n  \
+             @@check(a > 3, map: \"unreadable\")\n",
+        );
+        let actual = schema(
+            "  @@check(a = 1, map: \"same\")\n  @@check(a > 0, map: \"T_a_check\")\n  \
+             @@check(a > 9, map: \"changed\")\n  @@check(a > 4, map: \"extra\")\n",
+        );
+        let mut actual = actual;
+        let info = crate::checks::CheckInfo {
+            name: "unreadable".to_string(),
+            expression: "((a % 2) = 0)".to_string(),
+        };
+        let attribute = crate::checks::unmanaged_check_attribute(&info);
+        actual.models[0].attributes.push(attribute);
+
+        let drift = detect_drift(&desired, &actual);
+        let found: Vec<(&str, &str)> = drift
+            .check_differences
+            .iter()
+            .map(|c| (c.check.as_str(), c.description.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("changed", "Condition differs in actual schema"),
+                (
+                    "missing",
+                    "Check constraint missing in actual schema, unless it is one that cannot be \
+                     read: unreadable"
+                ),
+                ("extra", "Extra check constraint in actual schema"),
+            ]
+        );
+        assert!(drift.has_drift());
+        assert_eq!(drift.summary(), "3 check constraint differences");
+        assert!(!detect_drift(&desired, &desired).has_drift());
     }
 
     #[test]
@@ -1671,7 +1831,7 @@ mod tests {
         .expect("schema should parse");
 
         let model = schema.models.get("User").expect("User model");
-        let sigs = model_index_signatures(model);
+        let sigs = model_index_signatures(model, &schema);
 
         assert_eq!(sigs.len(), 1);
         let sig = sigs.first().unwrap();

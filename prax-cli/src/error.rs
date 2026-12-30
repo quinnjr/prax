@@ -168,6 +168,9 @@ fn render_schema_error(err: &prax_schema::SchemaError, sources: &prax_schema::So
 
     let mut out = err.to_string();
     match err {
+        SchemaError::IoError { source, .. } => {
+            let _ = write!(out, " ({source})");
+        }
         SchemaError::ParseInFile { source, inner } => {
             if let Some(p) = sources.path_of(*source) {
                 let _ = write!(out, "\n  in: {}\n  detail: {}", p.display(), inner);

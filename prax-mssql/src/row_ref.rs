@@ -44,6 +44,33 @@ pub(crate) enum ColumnValue {
     DateTimeUtc(time::OffsetDateTime),
 }
 
+/// Whether the value at `idx` is NULL. Only the types a column can be read as
+/// answer that; the others are errors, whatever its value.
+fn is_null(row: &Row, idx: usize) -> bool {
+    macro_rules! any_reads_none {
+        ($($t:ty),* $(,)?) => {
+            $(matches!(row.try_get::<$t, _>(idx), Ok(None)))||*
+        };
+    }
+    any_reads_none!(
+        &str,
+        bool,
+        u8,
+        i16,
+        i32,
+        i64,
+        f32,
+        f64,
+        tiberius::numeric::Numeric,
+        uuid::Uuid,
+        &[u8],
+        time::Date,
+        time::Time,
+        time::PrimitiveDateTime,
+        time::OffsetDateTime,
+    )
+}
+
 /// Bridge between tiberius Row and prax_query::row::RowRef.
 pub struct MssqlRowRef {
     values: HashMap<String, ColumnValue>,
@@ -60,8 +87,7 @@ impl MssqlRowRef {
     ///
     /// The branches are ordered by specificity: exact types first, lossy
     /// coercions last. NUMERIC is probed before `f64`/`f32` so decimal
-    /// columns don't silently lose precision. NULL is detected via a final
-    /// `try_get::<i32, _>` returning `Ok(None)`.
+    /// columns don't silently lose precision. NULL comes last: see [`is_null`].
     ///
     /// Unsupported tiberius types (TIME OFFSET, XML, geography, etc.) fall
     /// through to the final `else` arm and produce a `RowError::TypeConversion`
@@ -102,7 +128,7 @@ impl MssqlRowRef {
                 ColumnValue::NaiveTime(v)
             } else if let Ok(Some(v)) = row.try_get::<time::OffsetDateTime, _>(idx) {
                 ColumnValue::DateTimeUtc(v.to_offset(time::UtcOffset::UTC))
-            } else if let Ok(None) = row.try_get::<i32, _>(idx) {
+            } else if is_null(row, idx) {
                 ColumnValue::Null
             } else {
                 return Err(Self::tc(

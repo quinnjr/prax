@@ -153,7 +153,7 @@ model Post {
   In an enum, where the next member is a bare name, bare arguments after
   `@@` cannot start with one (`@@x(Name)`), and `@@deprecated User` on
   one line is refused as ambiguous rather than read either way. That
-  line parsed in 0.18 as an attribute and a variant: the one existing
+  line parsed up to 0.19 as an attribute and a variant: the one existing
   form that no longer parses.
 - A block holding a single clause may be written on one line
   (`slug String { unique }`, `{ map("x") }`); the formatter never emits
@@ -367,28 +367,26 @@ same limit:
 
 ### 7.1 Defects fixed alongside
 
-Enforcing a width means running `prax format` over every schema, which
-made three existing defects matter. They are fixed on this branch:
+Enforcing a width means running `prax format` over every schema. While
+this branch was in review, 0.19.0 fixed what that had exposed: the
+formatter keeps `policy`, `serverGroup` and `@@sql` blocks and every
+comment (`with_comments_of`), and `///` lines right above an item are its
+documentation (`comments::document`). This branch builds on those and
+adds:
 
-- `format_schema` wrote only the datasource, generators, enums, models,
-  views and types, so `policy`, `serverGroup` and top-level `@@sql` blocks
-  were deleted from a formatted file. It now writes them: server groups
-  after the generators, policies after the types, raw SQL last.
-- The grammar's `documentation` rule never matched: `//` comments are
-  skipped before any rule is tried, and `///` is one. No item ever had
-  documentation, so `prax format` deleted doc comments and generated code
-  carried none. Documentation is now read from the source: the nearest run
-  of `///` lines above an item, with only blank lines between
-  (`leading_documentation` in `parser/mod.rs`; a `//` line between, such
-  as a commented-out item, detaches it), for models, enums, types,
-  views, server groups, policies, fields and variants. A line keeps its
-  indentation past `/// ` through the formatter and into generated
-  rustdoc, which is emitted as `cfg_attr(not(doctest), doc = ...)` so a
-  schema comment never becomes a doctest in the user's crate. Tag lines are directives, so rustdoc and GraphQL
-  descriptions leave them out; JSDoc keeps them, tags being its own
-  syntax. Now that documentation reaches them, the TypeScript generator
-  escapes `*/` and the GraphQL plugin writes a `@deprecated` reason as an
-  escaped string.
+- A line of four or more slashes is a plain comment, and a documentation
+  line keeps its indentation past `/// ` into generated rustdoc, which is
+  emitted as `cfg_attr(not(doctest), doc = ...)` so a schema comment never
+  becomes a doctest in the user's crate. Tag lines are directives, so
+  rustdoc and GraphQL descriptions leave them out; JSDoc keeps them, tags
+  being its own syntax. The GraphQL plugin writes a `@deprecated` reason
+  as an escaped string.
+- `@@check` and the keys of `@@index`/`@@unique` (0.19.0) keep their
+  parentheses, where they are read as expressions; their named arguments
+  can still go in a block (`@@check(expr) { map: "x" }`), and a `where:`
+  expression there ends with its line. `fields:` of an index and a
+  `tsvector(...)` stay in parentheses. SQL of several lines in `@sql`
+  stays on its field's line, as 0.19.0 writes it.
 - A model field with no attributes was written with trailing padding.
 
 ## 8. Compatibility and release
@@ -397,8 +395,8 @@ made three existing defects matter. They are fixed on this branch:
   deprecation, no migration step.
 - Running `prax format` on an existing schema changes only fields and
   model-level attributes that exceed 100 columns.
-- A schema that uses blocks does not parse with prax 0.18 or earlier.
-- Running `prax format` on a schema formatted by 0.18 also removes the
+- A schema that uses blocks does not parse with prax 0.19 or earlier.
+- Running `prax format` on a schema formatted by 0.19 or earlier also removes the
   trailing padding after fields without attributes.
 - Ships in the next minor release. CHANGELOG, README and `TODO.md` are
   updated. The docs gain the block form on `schema/fields` (the main

@@ -13,20 +13,22 @@ use prax_query::introspection::{DatabaseSchema, RenderExtras, generate_prax_sche
     feature = "mssql"
 ))]
 use prax_query::introspection::{
-    ColumnInfo, ForeignKeyInfo, IndexColumn, IndexInfo, ReferentialAction, SortOrder, TableInfo,
-    normalize_type, postgres_column_type, queries,
+    ColumnInfo, ForeignKeyInfo, IndexColumn, IndexInfo, NullsOrder, ReferentialAction, SortOrder,
+    TableInfo, normalize_type, postgres_column_type, queries,
 };
 // `ViewInfo` is only constructed by the PostgreSQL introspector (the other
 // backends build views differently or not at all); `EnumInfo`/`NormalizedType`
 // are also needed by MySQL, which synthesizes one enum per `enum(...)`
 // column. Import each only when the relevant feature is compiled to keep
 // single-feature builds clean.
+#[cfg(feature = "mssql")]
+use prax_query::introspection::ColumnDependent;
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use prax_query::introspection::EnumInfo;
 #[cfg(feature = "mysql")]
 use prax_query::introspection::NormalizedType;
 #[cfg(feature = "postgres")]
-use prax_query::introspection::{NullsOrder, ViewDependencyInfo, ViewInfo};
+use prax_query::introspection::{CheckConstraint, SequenceInfo, ViewDependencyInfo, ViewInfo};
 use prax_query::sql::DatabaseType;
 
 use crate::config::Config;
@@ -379,8 +381,12 @@ pub mod postgres {
     use std::collections::HashMap;
 
     use super::*;
+    use prax_migrate::expr::{expression_columns, without_schema};
     use tokio_postgres::types::{FromSql, ToSql};
     use tokio_postgres::{Client, IsolationLevel, NoTls, Row, Transaction};
+
+    /// The oid of PostgreSQL's collation `default`.
+    const DEFAULT_COLLATION: i64 = 100;
 
     /// Upper bound on reading the extension list and the TimescaleDB
     /// catalog (after connecting), so a stuck catalog query cannot hang the CLI.
@@ -780,6 +786,8 @@ pub mod postgres {
             let client = self.connect().await?;
             prax_migrate::canonical::canonicalize_with(&client, schema, requests, changes)
                 .await
+                // As the database's own are read.
+                .map(|forms| forms.map_predicates(|sql| without_schema(sql, schema)))
                 .map_err(|e| match e {
                     prax_migrate::MigrationError::Database(message) => CliError::Database(message),
                     other => CliError::Database(other.to_string()),
@@ -989,7 +997,7 @@ pub mod postgres {
 
         /// The indexes of one relation from its rows of the index query
         /// (one per key or `INCLUDE` column, in key order), sorted by name.
-        fn index_infos(rows: Vec<Row>) -> Vec<IndexInfo> {
+        fn index_infos(rows: Vec<Row>, schema: &str) -> Vec<IndexInfo> {
             let mut idx_map: HashMap<String, IndexInfo> = HashMap::new();
             for idx_row in rows {
                 let idx_name: String = idx_row.get(0);
@@ -998,6 +1006,7 @@ pub mod postgres {
                 let is_primary: bool = idx_row.get(3);
                 let idx_type: Option<String> = idx_row.try_get(4).ok();
                 let filter: Option<String> = idx_row.try_get(5).ok().flatten();
+                let filter = filter.map(|sql| without_schema(&sql, schema));
                 let opclass: Option<String> = idx_row.try_get(7).ok().flatten();
                 let opclass_is_default: bool = idx_row.try_get(8).unwrap_or(true);
                 let options: String = idx_row.try_get(9).unwrap_or_default();
@@ -1007,6 +1016,35 @@ pub mod postgres {
                 let is_key: bool = idx_row.try_get(13).unwrap_or(true);
                 let sort_option: i32 = idx_row.try_get(14).unwrap_or(0);
                 let collation: Option<String> = idx_row.try_get(15).ok().flatten();
+                let expression: Option<String> = idx_row.try_get(16).ok().flatten();
+                let expression = expression.map(|sql| without_schema(&sql, schema));
+                let is_exclusion: bool = idx_row.try_get(17).unwrap_or(false);
+                // PostgreSQL gives an expression the one collation of its
+                // columns that is not the default.
+                let read = expression.as_deref().and_then(expression_columns);
+                let collation = match (&expression, read) {
+                    // Not read, it is left alone for that.
+                    (Some(_), None) => None,
+                    (Some(_), Some(columns)) => {
+                        let names: Vec<String> = idx_row.try_get(19).unwrap_or_default();
+                        let collations: Vec<i64> = idx_row.try_get(20).unwrap_or_default();
+                        let mut own: Vec<i64> = names
+                            .iter()
+                            .zip(collations)
+                            .filter(|(name, _)| columns.contains(name))
+                            .map(|(_, collation)| collation)
+                            .collect();
+                        own.sort_unstable();
+                        own.dedup();
+                        let expected = match own.as_slice() {
+                            [one] => *one,
+                            _ => DEFAULT_COLLATION,
+                        };
+                        let used: i64 = idx_row.try_get(18).unwrap_or(0);
+                        collation.filter(|_| used != expected)
+                    }
+                    (None, _) => collation,
+                };
 
                 let idx = idx_map
                     .entry(idx_name.clone())
@@ -1024,19 +1062,23 @@ pub mod postgres {
                             .filter(|o| !o.is_empty())
                             .map(str::to_string)
                             .collect(),
+                        is_exclusion,
                         has_expressions,
                         include: Vec::new(),
                     });
 
-                let Some(col_name) = col_name else {
+                // A system column's key is neither.
+                if col_name.is_none() && expression.is_none() {
                     continue;
-                };
+                }
+                let col_name = col_name.unwrap_or_default();
                 if !is_key {
                     idx.include.push(col_name);
                     continue;
                 }
                 idx.columns.push(IndexColumn {
                     name: col_name,
+                    expression,
                     order: if sort_option & 1 != 0 {
                         SortOrder::Desc
                     } else {
@@ -1154,11 +1196,16 @@ pub mod postgres {
             // memory: 4 round-trips total instead of 4 per table. The table
             // name is appended as the last selected column and used as the
             // first ORDER BY key so grouped rows keep the exact per-table
-            // ordering of the original per-table queries.
+            // ordering of the original per-table queries. An enum of another
+            // schema is named with it: it is not the one of its name here.
             let cols_sql = "SELECT \
                     c.column_name, \
                     c.data_type, \
-                    c.udt_name, \
+                    CASE WHEN COALESCE(e.typtype, ty.typtype) = 'e' \
+                            AND c.udt_schema <> c.table_schema \
+                        THEN CASE WHEN e.oid IS NULL THEN '' ELSE '_' END || c.udt_schema \
+                            || '.' || COALESCE(e.typname, ty.typname) \
+                        ELSE c.udt_name::text END, \
                     c.is_nullable = 'YES' as nullable, \
                     c.column_default, \
                     c.character_maximum_length, \
@@ -1170,8 +1217,17 @@ pub mod postgres {
                     c.table_name, \
                     (SELECT format_type(a.atttypid, a.atttypmod) FROM pg_catalog.pg_attribute a \
                       WHERE a.attrelid = (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass \
-                        AND a.attname = c.column_name) as full_type \
+                        AND a.attname = c.column_name) as full_type, \
+                    (SELECT a.attgenerated::text || pg_get_expr(d.adbin, d.adrelid) \
+                      FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_attrdef d \
+                        ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                      WHERE a.attrelid = (quote_ident(c.table_schema) || '.' || quote_ident(c.table_name))::regclass \
+                        AND a.attname = c.column_name AND a.attgenerated <> '') as generated \
                  FROM information_schema.columns c \
+                 LEFT JOIN pg_catalog.pg_type ty ON ty.typname = c.udt_name \
+                    AND ty.typnamespace = (SELECT oid FROM pg_catalog.pg_namespace \
+                        WHERE nspname = c.udt_schema) \
+                 LEFT JOIN pg_catalog.pg_type e ON e.oid = ty.typelem AND ty.typlen = -1 \
                  WHERE c.table_schema = $1 \
                  ORDER BY c.table_name, c.ordinal_position";
             let col_rows = client
@@ -1250,15 +1306,49 @@ pub mod postgres {
                 fks_by_table.entry(table_name).or_default().push(fk_row);
             }
 
+            // CHECK constraints of the table's own (a partition's or child
+            // table's, only inherited, are the parent's; one that is both
+            // cannot be dropped). What a schema's
+            // `@@check` does not say is added to the condition, which makes
+            // it one a schema cannot declare.
+            let check_sql = "SELECT t.relname::text, c.conname::text, \
+                    pg_get_expr(c.conbin, c.conrelid) \
+                        || CASE WHEN c.connoinherit THEN ' NO INHERIT' ELSE '' END \
+                        || CASE WHEN c.coninhcount > 0 THEN ' INHERITED' ELSE '' END \
+                        || CASE WHEN c.convalidated THEN '' ELSE ' NOT VALID' END \
+                        || CASE WHEN to_jsonb(c) ->> 'conenforced' = 'false' \
+                            THEN ' NOT ENFORCED' ELSE '' END \
+                 FROM pg_constraint c \
+                 JOIN pg_class t ON t.oid = c.conrelid \
+                 JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 WHERE c.contype = 'c' AND n.nspname = $1 AND c.conislocal \
+                 ORDER BY t.relname, c.conname";
+            let check_rows = client
+                .query(check_sql, &[&schema_name])
+                .await
+                .map_err(|e| db_err("check constraints", e))?;
+            let mut checks_by_table: HashMap<String, Vec<CheckConstraint>> = HashMap::new();
+            for row in check_rows {
+                checks_by_table
+                    .entry(row.get(0))
+                    .or_default()
+                    .push(CheckConstraint {
+                        name: row.get(1),
+                        expression: without_schema(row.get(2), schema_name),
+                    });
+            }
+
             // Each key column's operator class (`indclass` is indexed like
             // `indkey`) and whether it is its type's default; the storage
             // parameters; whether a UNIQUE constraint owns the index;
             // `NULLS NOT DISTINCT` (PostgreSQL 15+: read through `to_jsonb`
             // so older servers report false); whether a key is an
-            // expression (an index of expressions only has one row, with no
-            // column); whether each column is a key or an INCLUDE one;
+            // expression, and each that is (no column then); whether each
+            // column is a key or an INCLUDE one;
             // its sort options (`indoption`: 1 DESC, 2 NULLS FIRST); and
-            // the collation it uses when that is not the column's own. A
+            // the collation it uses when that is not the column's own (for an
+            // expression, any: `index_infos` compares it with that of the
+            // columns in it, of which the collated ones are read). A
             // partition's index attached to its table's (`relispartition`)
             // is part of that one.
             let idx_sql = "SELECT \
@@ -1278,24 +1368,36 @@ pub mod postgres {
                         WHERE co.conindid = ix.indexrelid AND co.conrelid = ix.indrelid \
                           AND co.contype = 'u') as is_constraint, \
                     ix.indexprs IS NOT NULL as has_expressions, \
-                    COALESCE(array_position(ix.indkey, a.attnum) < ix.indnkeyatts, true) \
-                        as is_key, \
-                    COALESCE(ix.indoption[array_position(ix.indkey, a.attnum)], 0)::int4 \
-                        as sort_option, \
+                    k.pos < ix.indnkeyatts as is_key, \
+                    COALESCE(ix.indoption[k.pos], 0)::int4 as sort_option, \
                     (SELECT coll.collname::text FROM pg_collation coll \
-                        WHERE coll.oid = ix.indcollation[array_position(ix.indkey, a.attnum)] \
-                          AND coll.oid <> a.attcollation) as collation \
+                        WHERE coll.oid = ix.indcollation[k.pos] \
+                          AND coll.oid IS DISTINCT FROM a.attcollation) as collation, \
+                    CASE WHEN ix.indkey[k.pos] = 0 \
+                        THEN pg_get_indexdef(ix.indexrelid, k.pos + 1, false) END as expression, \
+                    EXISTS (SELECT 1 FROM pg_constraint co \
+                        WHERE co.conindid = ix.indexrelid AND co.conrelid = ix.indrelid \
+                          AND co.contype = 'x') as is_exclusion, \
+                    ix.indcollation[k.pos]::int8 as collation_oid, \
+                    CASE WHEN ix.indkey[k.pos] = 0 THEN ARRAY(SELECT c.attname::text \
+                        FROM pg_attribute c WHERE c.attrelid = t.oid AND c.attnum > 0 \
+                          AND c.attcollation NOT IN (0, 100) ORDER BY c.attnum) END \
+                        as collated_columns, \
+                    CASE WHEN ix.indkey[k.pos] = 0 THEN ARRAY(SELECT c.attcollation::int8 \
+                        FROM pg_attribute c WHERE c.attrelid = t.oid AND c.attnum > 0 \
+                          AND c.attcollation NOT IN (0, 100) ORDER BY c.attnum) END \
+                        as column_collations \
                  FROM pg_index ix \
                  JOIN pg_class t ON t.oid = ix.indrelid \
                  JOIN pg_class i ON i.oid = ix.indexrelid \
                  JOIN pg_namespace n ON n.oid = t.relnamespace \
                  JOIN pg_am am ON i.relam = am.oid \
+                 CROSS JOIN LATERAL generate_series(0, ix.indnatts - 1) AS k(pos) \
                  LEFT JOIN pg_attribute a \
-                    ON a.attrelid = t.oid AND a.attnum > 0 AND a.attnum = ANY(ix.indkey) \
-                 LEFT JOIN pg_opclass oc \
-                    ON oc.oid = ix.indclass[array_position(ix.indkey, a.attnum)] \
+                    ON a.attrelid = t.oid AND a.attnum > 0 AND a.attnum = ix.indkey[k.pos] \
+                 LEFT JOIN pg_opclass oc ON oc.oid = ix.indclass[k.pos] \
                  WHERE n.nspname = $1 AND NOT i.relispartition \
-                 ORDER BY t.relname, i.relname, array_position(ix.indkey, a.attnum)";
+                 ORDER BY t.relname, i.relname, k.pos";
             let idx_rows = client
                 .query(idx_sql, &[&schema_name])
                 .await
@@ -1357,6 +1459,14 @@ pub mod postgres {
                         precision,
                         scale,
                         datetime_precision,
+                        generated: col_row.get::<_, Option<String>>(13).and_then(|g| {
+                            // `s` or `v`, then the expression.
+                            let (kind, expression) = g.split_at_checked(1)?;
+                            Some(prax_query::introspection::GeneratedColumn {
+                                expression: expression.to_string(),
+                                stored: kind == "s",
+                            })
+                        }),
                         comment: if options.include_comments {
                             comment
                         } else {
@@ -1365,6 +1475,8 @@ pub mod postgres {
                         ..Default::default()
                     });
                 }
+
+                table.check_constraints = checks_by_table.remove(&table.name).unwrap_or_default();
 
                 for pk_row in pks_by_table.remove(&table.name).unwrap_or_default() {
                     let col_name: String = pk_row.get(0);
@@ -1432,8 +1544,10 @@ pub mod postgres {
                 table.foreign_keys = fk_map.into_values().collect();
                 table.foreign_keys.sort_by(|a, b| a.name.cmp(&b.name));
 
-                table.indexes =
-                    Self::index_infos(indexes_by_table.remove(&table.name).unwrap_or_default());
+                table.indexes = Self::index_infos(
+                    indexes_by_table.remove(&table.name).unwrap_or_default(),
+                    schema_name,
+                );
             }
 
             // Get enums
@@ -1461,6 +1575,62 @@ pub mod postgres {
 
             db_schema.enums = enum_map.into_values().collect();
             db_schema.enums.sort_by(|a, b| a.name.cmp(&b.name));
+
+            // The sequences of the schema, but an identity column's and an
+            // extension's.
+            let sequence_rows = client
+                .query(
+                    "SELECT c.relname::text, format_type(s.seqtypid, NULL), s.seqstart, \
+                        s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle, \
+                        ARRAY(SELECT t.relname::text FROM pg_depend d \
+                            JOIN pg_attrdef ad ON ad.oid = d.objid \
+                            JOIN pg_class t ON t.oid = ad.adrelid \
+                            WHERE d.classid = 'pg_attrdef'::regclass \
+                              AND d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid \
+                            ORDER BY ad.adrelid, ad.adnum), \
+                        ARRAY(SELECT a.attname::text FROM pg_depend d \
+                            JOIN pg_attrdef ad ON ad.oid = d.objid \
+                            JOIN pg_attribute a ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum \
+                            WHERE d.classid = 'pg_attrdef'::regclass \
+                              AND d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid \
+                            ORDER BY ad.adrelid, ad.adnum), \
+                        t.relname::text, a.attname::text \
+                     FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     LEFT JOIN pg_depend o ON o.classid = 'pg_class'::regclass \
+                         AND o.objid = c.oid AND o.refclassid = 'pg_class'::regclass \
+                         AND o.deptype = 'a' \
+                     LEFT JOIN pg_class t ON t.oid = o.refobjid \
+                     LEFT JOIN pg_attribute a ON a.attrelid = o.refobjid \
+                         AND a.attnum = o.refobjsubid \
+                     WHERE n.nspname = $1 AND NOT EXISTS (SELECT 1 FROM pg_depend d \
+                         WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid \
+                           AND d.deptype IN ('i', 'e')) \
+                     ORDER BY 1",
+                    &[&schema_name],
+                )
+                .await
+                .map_err(|e| db_err("sequences", e))?;
+            db_schema.sequences = sequence_rows
+                .iter()
+                .map(|row| {
+                    let tables: Vec<String> = row.get(8);
+                    let columns: Vec<String> = row.get(9);
+                    SequenceInfo {
+                        name: row.get(0),
+                        schema: Some(schema_name.to_string()),
+                        data_type: row.get(1),
+                        start: row.get(2),
+                        increment: row.get(3),
+                        min_value: Some(row.get(4)),
+                        max_value: Some(row.get(5)),
+                        cache: Some(row.get(6)),
+                        cycle: row.get(7),
+                        used_by: tables.into_iter().zip(columns).collect(),
+                        owned_by: row.get::<_, Option<String>>(10).zip(row.get(11)),
+                    }
+                })
+                .collect();
 
             // Get views: every view and materialized view of the schema
             // but an extension's, with PostgreSQL's definition and comment.
@@ -1533,7 +1703,11 @@ pub mod postgres {
                                 WHEN tn.nspname = 'pg_catalog' \
                                     THEN format_type(a.atttypid, NULL) \
                                 ELSE 'USER-DEFINED' END, \
-                            t.typname::text, NOT a.attnotnull, \
+                            CASE WHEN COALESCE(e.typtype, t.typtype) = 'e' \
+                                    AND tn.oid <> n.oid \
+                                THEN CASE WHEN e.oid IS NULL THEN '' ELSE '_' END || tn.nspname \
+                                    || '.' || COALESCE(e.typname, t.typname) \
+                                ELSE t.typname::text END, NOT a.attnotnull, \
                             information_schema._pg_char_max_length(a.atttypid, a.atttypmod), \
                             information_schema._pg_numeric_precision(a.atttypid, a.atttypmod), \
                             information_schema._pg_numeric_scale(a.atttypid, a.atttypmod), \
@@ -1544,6 +1718,7 @@ pub mod postgres {
                          JOIN pg_namespace n ON n.oid = c.relnamespace \
                          JOIN pg_type t ON t.oid = a.atttypid \
                          JOIN pg_namespace tn ON tn.oid = t.typnamespace \
+                         LEFT JOIN pg_type e ON e.oid = t.typelem AND t.typlen = -1 \
                          WHERE n.nspname = $1 AND c.relkind IN ('v', 'm') \
                             AND a.attnum > 0 AND NOT a.attisdropped \
                          ORDER BY c.relname, a.attnum",
@@ -1589,8 +1764,10 @@ pub mod postgres {
 
                 // A materialized view's indexes, read with the tables'.
                 for view in &mut db_schema.views {
-                    view.indexes =
-                        Self::index_infos(indexes_by_table.remove(&view.name).unwrap_or_default());
+                    view.indexes = Self::index_infos(
+                        indexes_by_table.remove(&view.name).unwrap_or_default(),
+                        schema_name,
+                    );
                 }
 
                 // What each view reads of the schema, exactly, as its
@@ -1898,6 +2075,23 @@ fn json_i32(row: &serde_json::Value, key: &str) -> Option<i32> {
     }
 }
 
+/// An index column of a database whose indexes have no NULLs option (MySQL,
+/// SQLite, SQL Server): `desc` is its order.
+#[cfg(any(feature = "mysql", feature = "sqlite", feature = "mssql"))]
+fn index_column(name: String, desc: bool) -> IndexColumn {
+    let order = if desc {
+        SortOrder::Desc
+    } else {
+        SortOrder::Asc
+    };
+    IndexColumn {
+        name,
+        order,
+        nulls: NullsOrder::default_for(order),
+        ..Default::default()
+    }
+}
+
 // ============================================================================
 // MySQL Introspector
 // ============================================================================
@@ -1998,15 +2192,102 @@ pub mod mysql {
             // nothing), and this needs to catch that just as much as a
             // cross-table collision.
             let mut used_enum_names: HashSet<String> = HashSet::new();
+            let server = Server::read(&engine, schema_ref).await?;
+            db_schema.server_version = Some(server.version.clone());
             for table in &mut db_schema.tables {
-                let table_enums =
-                    populate_table(&engine, table, schema_ref, options, &mut used_enum_names)
-                        .await?;
+                table.ignores_index_order = server.ignores_index_order;
+                let table_enums = populate_table(
+                    &engine,
+                    table,
+                    schema_ref,
+                    options,
+                    &server,
+                    &mut used_enum_names,
+                )
+                .await?;
                 db_schema.enums.extend(table_enums);
             }
 
             Ok(db_schema)
         }
+    }
+
+    /// What reading a table depends on besides the table.
+    struct Server {
+        is_mariadb: bool,
+        ignores_index_order: bool,
+        /// Whether a required `TIMESTAMP` gets a default it is not declared
+        /// with.
+        implicit_defaults: bool,
+        /// The conditions of the `CHECK`s MariaDB keeps as part of a column,
+        /// by table and column.
+        column_checks: std::collections::HashMap<(String, String), String>,
+        version: String,
+    }
+
+    impl Server {
+        async fn read(engine: &MysqlRawEngine, schema: Option<&str>) -> CliResult<Self> {
+            let rows = MysqlIntrospector::rows(engine, "SELECT VERSION() AS version").await?;
+            let version = rows
+                .first()
+                .and_then(|row| json_str(row, "version"))
+                .unwrap_or_default();
+            let is_mariadb = version.contains("MariaDB");
+            let column_checks = if is_mariadb {
+                mariadb_column_checks(engine, schema).await?
+            } else {
+                Default::default()
+            };
+            let explicit = MysqlIntrospector::rows(
+                engine,
+                "SHOW VARIABLES LIKE 'explicit_defaults_for_timestamp'",
+            )
+            .await?;
+            let implicit_defaults = !explicit
+                .first()
+                .and_then(|row| json_str(row, "Value"))
+                .is_some_and(|v| v.eq_ignore_ascii_case("on"));
+            Ok(Self {
+                is_mariadb,
+                ignores_index_order: prax_query::introspection::mysql_ignores_index_order(&version),
+                implicit_defaults,
+                column_checks,
+                version,
+            })
+        }
+    }
+
+    /// The `CHECK`s of a MariaDB database that are part of a column's
+    /// definition. Such a one has the column's name; since 10.5.10 `level`
+    /// tells it from a table's of that name.
+    async fn mariadb_column_checks(
+        engine: &MysqlRawEngine,
+        schema: Option<&str>,
+    ) -> CliResult<std::collections::HashMap<(String, String), String>> {
+        let schema = match schema {
+            Some(schema) => format!("'{}'", schema.replace('\\', "\\\\").replace('\'', "''")),
+            None => "DATABASE()".to_string(),
+        };
+        let rows = MysqlIntrospector::rows(
+            engine,
+            &format!(
+                "SELECT * FROM information_schema.check_constraints \
+                 WHERE constraint_schema = {schema}"
+            ),
+        )
+        .await?;
+        Ok(rows
+            .iter()
+            .filter(|r| {
+                json_str(r, "level").is_none_or(|level| level.eq_ignore_ascii_case("column"))
+            })
+            .filter_map(|r| {
+                Some((
+                    (json_str(r, "table_name")?, json_str(r, "constraint_name")?),
+                    json_str(r, "check_clause")?,
+                ))
+            })
+            .collect())
     }
 
     /// Reserve a synthesized enum name, disambiguating with a numeric suffix
@@ -2059,8 +2340,14 @@ pub mod mysql {
         table: &mut TableInfo,
         schema: Option<&str>,
         options: &IntrospectionOptions,
+        server: &Server,
         used_enum_names: &mut HashSet<String>,
     ) -> CliResult<Vec<EnumInfo>> {
+        use prax_query::introspection::{
+            is_implicit_mysql_default, mariadb_check_is_json, mysql_column_default,
+            mysql_column_options,
+        };
+
         // Columns
         let col_rows = MysqlIntrospector::rows(
             engine,
@@ -2072,7 +2359,50 @@ pub mod mysql {
             let Some(name) = json_str(row, "column_name") else {
                 continue;
             };
-            let data_type = json_str(row, "data_type").unwrap_or_default();
+            // MariaDB's JSON is a `longtext` with a check.
+            let check = server
+                .column_checks
+                .get(&(table.name.clone(), name.clone()));
+            let is_json = check.is_some_and(|check| {
+                json_str(row, "data_type").as_deref() == Some("longtext")
+                    && mariadb_check_is_json(check, &name)
+            });
+            // What `JSON` alone makes; else it is told as the `longtext` it is.
+            let is_plain_json = is_json
+                && check
+                    .is_some_and(|c| *c == format!("json_valid(`{}`)", name.replace('`', "``")))
+                && json_str(row, "column_collation").as_deref() == Some("utf8mb4_bin");
+            let data_type = if is_json {
+                "json".to_string()
+            } else {
+                json_str(row, "data_type").unwrap_or_default()
+            };
+            let column_type = if is_plain_json {
+                Some(prax_migrate::MARIADB_JSON.to_string())
+            } else {
+                json_str(row, "udt_name")
+            };
+            let collation = json_str(row, "column_collation");
+            let extra = json_str(row, "extra_info").unwrap_or_default();
+            let default = json_str(row, "column_default").and_then(|default| {
+                let column_type = json_str(row, "udt_name").unwrap_or_default();
+                mysql_column_default(&default, &column_type, &extra, server.is_mariadb)
+            });
+            let nullable = json_bool(row, "nullable");
+            let implicit_default = server.implicit_defaults
+                && !nullable
+                && default.as_deref().is_some_and(|d| {
+                    is_implicit_mysql_default(d, column_type.as_deref().unwrap_or_default(), &extra)
+                });
+            let column_options = mysql_column_options(
+                &extra,
+                collation.as_deref().filter(|c| {
+                    !is_plain_json && json_str(row, "table_collation").as_deref() != Some(*c)
+                }),
+                json_str(row, "comment").as_deref(),
+                // `JSON` brings its own.
+                check.filter(|_| !is_plain_json).map(String::as_str),
+            );
             let max_length = json_i32(row, "character_maximum_length");
             let precision = json_i32(row, "numeric_precision");
             let scale = json_i32(row, "numeric_scale");
@@ -2113,9 +2443,12 @@ pub mod mysql {
             table.columns.push(ColumnInfo {
                 name,
                 db_type: data_type,
+                column_type,
+                column_options,
                 normalized_type: normalized,
-                nullable: json_bool(row, "nullable"),
-                default: json_str(row, "column_default"),
+                nullable,
+                implicit_default,
+                default,
                 auto_increment: json_bool(row, "auto_increment"),
                 max_length,
                 precision,
@@ -2188,6 +2521,9 @@ pub mod mysql {
             .collect();
 
         // Indexes (grouped by name, columns in order)
+        let is_memory = col_rows.first().is_some_and(|row| {
+            json_str(row, "table_engine").is_some_and(|e| e.eq_ignore_ascii_case("memory"))
+        });
         let idx_rows = MysqlIntrospector::rows(
             engine,
             &queries::indexes_query(DatabaseType::MySQL, &table.name, schema),
@@ -2207,17 +2543,21 @@ pub mod mysql {
                     columns: Vec::new(),
                     is_unique: json_bool(row, "is_unique"),
                     is_primary: json_bool(row, "is_primary"),
-                    index_type: json_str(row, "index_type"),
+                    index_type: json_str(row, "index_type").filter(|method| {
+                        // MariaDB's own way to make a unique key of a `TEXT`
+                        // or a long column, not one it was asked for.
+                        !(server.is_mariadb
+                            && json_bool(row, "is_unique")
+                            && method.eq_ignore_ascii_case("hash")
+                            && !is_memory)
+                    }),
                     filter: json_str(row, "filter"),
                     ..Default::default()
                 }
             });
             if let Some(col) = json_str(row, "column_name") {
-                idx.columns.push(IndexColumn {
-                    name: col,
-                    order: SortOrder::Asc,
-                    ..Default::default()
-                });
+                idx.columns
+                    .push(index_column(col, json_bool(row, "is_descending")));
             }
         }
         // MySQL auto-creates a non-unique index for every FK column set;
@@ -2234,22 +2574,21 @@ pub mod mysql {
         // Known limitation: `information_schema.statistics` doesn't record
         // whether an index was auto-created. An implicit index on an
         // *unnamed* constraint is column-named rather than
-        // constraint-named, so it survives this filter and still churns —
-        // the same class of inherent reverse-engineering limitation
-        // documented in `schema_from_db.rs`'s module doc for field names
-        // and FK constraint names. Name the constraint (or the index) to
-        // silence it.
-        table.indexes = idx_order
+        // constraint-named, so it survives this filter: a schema that does
+        // not declare it has it replaced, once, by one named as the
+        // constraint.
+        let (own, declared): (Vec<_>, Vec<_>) = idx_order
             .into_iter()
             .filter_map(|n| idx_map.remove(&n))
-            .filter(|idx| !is_fk_backing_index(idx, &table.foreign_keys))
-            .collect();
+            .partition(|idx| is_fk_backing_index(idx, &table.foreign_keys));
+        table.indexes = declared;
+        table.foreign_key_indexes = own.into_iter().map(|idx| idx.name).collect();
 
         Ok(enums)
     }
 
     /// Whether `idx` is MySQL's implicit FK-backing index for one of
-    /// `foreign_keys`: non-unique, non-primary, covering exactly that FK's
+    /// `foreign_keys`: a plain ascending one, covering exactly that FK's
     /// columns *and named after the FK constraint*.
     ///
     /// MySQL auto-creates such an index when no usable one exists, naming it
@@ -2262,13 +2601,22 @@ pub mod mysql {
     ///
     /// Residual gaps, inherent to reverse-engineering: an implicit index on
     /// an *unnamed* constraint is column-named (`tbl_ibfk_N` constraint vs
-    /// `<column>` index), so it is kept and still churns; a user index
-    /// explicitly named exactly like its FK constraint is dropped and shows
-    /// up as a one-time spurious "add index". The former only affects
-    /// databases created outside Prax — Prax DDL always names its
-    /// `CONSTRAINT`s, so its implicit indexes match by name.
+    /// `<column>` index), so it is kept, and a schema that does not declare
+    /// it has it replaced, once, by one named after the constraint. That only
+    /// affects databases created outside Prax — Prax DDL always names its
+    /// `CONSTRAINT`s, so its implicit indexes match by name. A user index
+    /// named exactly like its FK constraint is left out of a pull; the differ
+    /// knows of it (`TableInfo::foreign_key_indexes`) when a schema declares
+    /// it.
     fn is_fk_backing_index(idx: &IndexInfo, foreign_keys: &[ForeignKeyInfo]) -> bool {
-        if idx.is_unique || idx.is_primary {
+        let is_plain = !idx.is_unique
+            && !idx.is_primary
+            && idx.columns.iter().all(|c| c.order == SortOrder::Asc)
+            && idx
+                .index_type
+                .as_deref()
+                .is_none_or(|method| method.eq_ignore_ascii_case("btree"));
+        if !is_plain {
             return false;
         }
         foreign_keys.iter().any(|fk| {
@@ -2327,6 +2675,22 @@ pub mod mysql {
                 &index("fk_posts_author_id", &["author_id"], true, false),
                 &fks
             ));
+        }
+
+        #[test]
+        fn keeps_descending_index_named_as_the_fk() {
+            let fks = vec![fk("f", &["author_id"])];
+            let mut descending = index("f", &["author_id"], false, false);
+            descending.columns[0].order = SortOrder::Desc;
+            assert!(!is_fk_backing_index(&descending, &fks));
+        }
+
+        #[test]
+        fn keeps_full_text_index_named_as_the_fk() {
+            let fks = vec![fk("f", &["author_id"])];
+            let mut full_text = index("f", &["author_id"], false, false);
+            full_text.index_type = Some("FULLTEXT".to_string());
+            assert!(!is_fk_backing_index(&full_text, &fks));
         }
 
         #[test]
@@ -2457,7 +2821,7 @@ pub mod sqlite {
     ///
     /// SQLite exposes structure through PRAGMAs rather than an
     /// `information_schema`, so this introspector parses PRAGMA output shapes
-    /// (`table_info`, `foreign_key_list`, `index_list`/`index_info`) directly.
+    /// (`table_info`, `foreign_key_list`, `index_list`/`index_xinfo`) directly.
     pub struct SqliteIntrospector {
         connection_string: String,
     }
@@ -2556,6 +2920,7 @@ pub mod sqlite {
 
             table.columns.push(ColumnInfo {
                 name,
+                column_type: Some(decl_type.clone()),
                 db_type: decl_type,
                 normalized_type: normalized,
                 // Nullability comes from the column's NOT NULL flag (plus the
@@ -2652,20 +3017,19 @@ pub mod sqlite {
             let is_primary = origin == "pk";
             let is_unique = json_i32(row, "unique").unwrap_or(0) != 0;
 
-            // PRAGMA index_info(name): seqno, cid, name — the indexed columns.
+            // PRAGMA index_xinfo(name): seqno, cid, name, desc, coll, key —
+            // the indexed columns (key = 1), then the rowid or primary key
+            // SQLite appends to them.
             let info_rows = SqliteIntrospector::rows(
                 engine,
-                &format!("PRAGMA index_info('{}')", idx_name.replace('\'', "''")),
+                &format!("PRAGMA index_xinfo('{}')", idx_name.replace('\'', "''")),
             )
             .await?;
+            let flag = |row, key| json_i32(row, key).unwrap_or(0) != 0;
             let columns: Vec<IndexColumn> = info_rows
                 .iter()
-                .filter_map(|r| json_str(r, "name"))
-                .map(|name| IndexColumn {
-                    name,
-                    order: SortOrder::Asc,
-                    ..Default::default()
-                })
+                .filter(|r| flag(r, "key"))
+                .filter_map(|r| Some(index_column(json_str(r, "name")?, flag(r, "desc"))))
                 .collect();
 
             table.indexes.push(IndexInfo {
@@ -2835,12 +3199,8 @@ pub mod mssql {
                         continue;
                     };
                     let data_type = row_str(row, "data_type").unwrap_or_default();
-                    // NOTE: sys.columns.max_length is a BYTE length, not a
-                    // character count — nvarchar(255) reports 510 and MAX
-                    // reports -1. Harmless today because VarChar/Char normalize
-                    // to TEXT (length discarded) in the diff-source mapping; if
-                    // length-sensitive types are added, halve for n-types and
-                    // special-case -1 → MAX before comparing.
+                    // A length in bytes, -1 for MAX: `mssql_column_type`
+                    // reads it.
                     let max_length = row_i32(row, "character_maximum_length");
                     let precision = row_i32(row, "numeric_precision");
                     let scale = row_i32(row, "numeric_scale");
@@ -2851,12 +3211,25 @@ pub mod mssql {
                         precision,
                         scale,
                     );
+                    let column_type = prax_query::introspection::mssql_column_type(
+                        &data_type, max_length, precision, scale,
+                    );
+                    let collation = row_str(row, "column_collation");
+                    let column_options = (!row_bool(row, "is_computed")).then(|| match collation {
+                        Some(c) if row_str(row, "database_collation").as_ref() != Some(&c) => {
+                            format!("COLLATE {c}")
+                        }
+                        _ => String::new(),
+                    });
                     db_schema.tables[i].columns.push(ColumnInfo {
                         name,
                         db_type: data_type,
+                        column_type: Some(column_type),
+                        column_options,
                         normalized_type: normalized,
                         nullable: row_bool(row, "nullable"),
-                        default: row_str(row, "column_default"),
+                        default: row_str(row, "column_default")
+                            .and_then(|d| prax_query::introspection::mssql_column_default(&d)),
                         auto_increment: row_bool(row, "auto_increment"),
                         max_length,
                         precision,
@@ -2868,6 +3241,27 @@ pub mod mssql {
                         },
                         ..Default::default()
                     });
+                }
+
+                let dependents = conn
+                    .query(&queries::dependents_query(&table_name, schema_ref), &[])
+                    .await
+                    .map_err(|e| {
+                        CliError::Database(format!("Failed to query column dependents: {}", e))
+                    })?;
+                for row in &dependents {
+                    let (Some(name), Some(kind)) = (row_str(row, "name"), row_str(row, "kind"))
+                    else {
+                        continue;
+                    };
+                    let column = row_str(row, "column_name");
+                    let columns = &mut db_schema.tables[i].columns;
+                    if let Some(c) = columns
+                        .iter_mut()
+                        .find(|c| Some(&c.name) == column.as_ref())
+                    {
+                        c.dependents.push(ColumnDependent { kind, name });
+                    }
                 }
 
                 // Primary key
@@ -2962,17 +3356,15 @@ pub mod mssql {
                             columns: Vec::new(),
                             is_unique: row_bool(row, "is_unique"),
                             is_primary: row_bool(row, "is_primary"),
+                            is_constraint: row_bool(row, "is_constraint"),
                             index_type: row_str(row, "index_type").map(|desc| index_method(&desc)),
                             filter: row_str(row, "filter"),
                             ..Default::default()
                         }
                     });
                     if let Some(col) = row_str(row, "column_name") {
-                        idx.columns.push(IndexColumn {
-                            name: col,
-                            order: SortOrder::Asc,
-                            ..Default::default()
-                        });
+                        idx.columns
+                            .push(index_column(col, row_bool(row, "is_descending")));
                     }
                 }
                 db_schema.tables[i].indexes = idx_order

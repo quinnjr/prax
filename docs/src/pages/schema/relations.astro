@@ -315,51 +315,51 @@ let authors = client
     .exec()
     .await?;`;
 
-const nestedWrites = `use prax_query::data;
-
-// Create with nested relation
+const nestedWrites = `// Create a user and their posts in one transaction: the foreign key of
+// each post is filled in
 let user = client
     .user()
-    .create(data! {
-        email: "alice@example.com",
-        name: "Alice",
-        // Create related profile
-        profile: {
-            create: {
-                bio: "Software engineer",
-                avatar: "https://example.com/alice.jpg"
-            }
-        },
-        // Create multiple posts
-        posts: {
-            create: [
-                { title: "Hello World", content: "My first post" },
-                { title: "Second Post", published: true }
-            ]
-        }
-    })
+    .create()
+    .set("email", "alice@example.com")
+    .set("name", "Alice")
+    .with(user::posts::create(vec![
+        vec![
+            ("title".to_string(), "Hello World".into()),
+            ("content".to_string(), "My first post".into()),
+        ],
+        vec![
+            ("title".to_string(), "Second Post".into()),
+            ("published".to_string(), true.into()),
+        ],
+    ]))
     .exec()
     .await?;
 
-// Connect to existing records
+// Connect from the side without the foreign key, along with an update...
+client
+    .user()
+    .update()
+    .where(user::id::equals(1))
+    .set("name", "Alice")
+    .with(user::posts::connect(7))
+    .exec()
+    .await?;
+
+// ...and from the side with it, by setting it
 let post = client
     .post()
-    .create(data! {
-        title: "New Post",
-        author: {
-            connect: { id: 1 }
-        }
-    })
+    .create()
+    .set("title", "New Post")
+    .set("author_id", 1)
     .exec()
     .await?;
 
 // Many-to-many links are rows of the join model: tag the post...
 client
     .post_tag()
-    .create(data! {
-        post: { connect: { id: post.id } },
-        tag: { connect: { id: 1 } }
-    })
+    .create()
+    .set("post_id", post.id)
+    .set("tag_id", 1)
     .exec()
     .await?;
 
@@ -438,7 +438,9 @@ model Order {
           That holds on PostgreSQL, SQLite and SQL Server. On MySQL (InnoDB), which accepts a
           non-unique key, the referenced columns need only be indexed: by an index (the primary
           key, a unique or an <code>@@index</code>) whose first columns are the referenced ones,
-          in order.
+          in order. MySQL 8.4 refuses a non-unique one by default (error 6125) while MariaDB and
+          older MySQL accept it, so prax only warns: add <code>@@unique</code> on the referenced
+          fields. With <code>provider = "mariadb"</code> it does not warn.
         </p>
         <CodeBlock code={relationBasics} lang="prax" filename="prax/schema.prax" />
         <div class="mt-6 grid md:grid-cols-3 gap-4">

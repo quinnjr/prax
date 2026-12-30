@@ -8,7 +8,7 @@ use crate::cli::MigrateArgs;
 use crate::commands::seed::{
     SeedRunner, configured_database_url, find_seed_file, get_database_url,
 };
-use crate::config::{CONFIG_FILE_NAME, Config, SCHEMA_FILE_PATH};
+use crate::config::{CONFIG_FILE_NAME, Config};
 use crate::error::{CliError, CliResult};
 use crate::output::{self, success, warn};
 
@@ -29,6 +29,7 @@ pub async fn run(args: MigrateArgs) -> CliResult<()> {
         crate::cli::MigrateSubcommand::Diff(diff_args) => run_diff(diff_args).await,
         crate::cli::MigrateSubcommand::Rollback(rollback_args) => run_rollback(rollback_args).await,
         crate::cli::MigrateSubcommand::History(history_args) => run_history(history_args).await,
+        crate::cli::MigrateSubcommand::Snapshot => run_snapshot().await,
     }
 }
 
@@ -41,12 +42,8 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 
     let migrations_dir = migrations_dir(&cwd, &config);
 
-    let display_path = args
-        .schema
-        .as_deref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| SCHEMA_FILE_PATH.to_string());
-    output::kv("Schema", &display_path);
+    let schema_path = crate::schema_loader::resolve_schema_path(args.schema.as_deref())?;
+    output::kv("Schema", &schema_path.display().to_string());
     output::kv("Migrations", &migrations_dir.display().to_string());
     output::newline();
 
@@ -55,7 +52,7 @@ async fn run_dev(args: crate::cli::MigrateDevArgs) -> CliResult<()> {
 
     // 1. Parse and validate schema
     output::step(1, total_steps, "Parsing schema...");
-    let loaded = crate::schema_loader::load_schema(args.schema.as_deref())?;
+    let loaded = crate::schema_loader::load_schema(Some(&schema_path))?;
     let schema = loaded.schema;
     for relation in unbacked_list_relations(&schema) {
         warn(&unbacked_relation_warning(&relation));
@@ -1309,6 +1306,39 @@ fn rollback_failure(error: prax_migrate::MigrationError, dir: &Path) -> CliError
     cli_migrate_error(error)
 }
 
+/// Run `prax migrate snapshot` - write what the baseline builds
+async fn run_snapshot() -> CliResult<()> {
+    output::header("Migrate Snapshot");
+
+    let cwd = std::env::current_dir()?;
+    let config = load_config(&cwd)?;
+    require_postgres("snapshot", &config)?;
+    let url = match &config.database.shadow_url {
+        Some(url) => url.clone(),
+        None => get_database_url(&config)?,
+    };
+    let files = prax_migrate::MigrationFileManager::new(migrations_dir(&cwd, &config));
+    let files = files.list_migrations().await.map_err(cli_migrate_error)?;
+    let named = config.migrate.adopt.as_ref().map(|a| &a.baseline);
+    let named = named.map(|name| prax_migrate::normalize_migration_id(name));
+    let baseline = files.iter().find(|f| match &named {
+        Some(id) => f.id == *id,
+        None => f.baseline,
+    });
+    let Some(baseline) = baseline else {
+        return Err(CliError::Command(match named {
+            Some(id) => format!("baseline migration '{id}' not found in the migrations directory"),
+            None => "no migration is a baseline: name it in `[migrate.adopt]`, or write \
+                     `baseline = true` in its migration.toml"
+                .to_string(),
+        }));
+    };
+    let path = pg::snapshot(baseline, &url, &migrate_schema(&config)).await?;
+    let shown = path.strip_prefix(&cwd).unwrap_or(&path);
+    success(&format!("Wrote {}", shown.display()));
+    Ok(())
+}
+
 /// Run `prax migrate history` - view migration history
 async fn run_history(args: crate::cli::MigrateHistoryArgs) -> CliResult<()> {
     output::header("Migration History");
@@ -1606,6 +1636,21 @@ mod pg {
         }
     }
 
+    /// Write the snapshot of what `baseline` builds beside it; its path.
+    pub async fn snapshot(
+        baseline: &prax_migrate::MigrationFile,
+        url: &str,
+        schema: &str,
+    ) -> CliResult<PathBuf> {
+        use prax_migrate::postgres::{CATALOG_FILE, Catalog};
+        let shadow = prax_migrate::ShadowConfig::new(url);
+        let catalog = Catalog::of_baseline(baseline, shadow, Some(schema)).await;
+        let catalog = catalog.map_err(cli_migrate_error)?;
+        let path = baseline.path.join(CATALOG_FILE);
+        std::fs::write(&path, catalog.to_string())?;
+        Ok(path)
+    }
+
     pub(super) fn adoption(cwd: &Path, config: &Config) -> CliResult<Option<AdoptionConfig>> {
         let Some(adopt) = &config.migrate.adopt else {
             return Ok(None);
@@ -1622,6 +1667,7 @@ mod pg {
         if let Some(rename_to) = &adopt.rename_to {
             cfg.rename_to = rename_to.clone();
         }
+        cfg.verify_catalog = adopt.verify_catalog;
         cfg.legacy_objects = adopt
             .legacy_objects
             .iter()
@@ -1658,6 +1704,10 @@ mod pg {
     use super::*;
 
     pub struct Unsupported;
+
+    pub async fn snapshot(_: &prax_migrate::MigrationFile, _: &str, _: &str) -> CliResult<PathBuf> {
+        unreachable!("require_postgres refuses a build without the `postgres` feature")
+    }
 
     pub type PgMigrator = Unsupported;
 
@@ -2599,8 +2649,17 @@ pub fn generate_migration_sql(
     let skipped = if allow_destructive {
         Vec::new()
     } else {
-        one_line_safe(strip_destructive(&mut diff, source_schema.as_ref()))
+        one_line_safe(strip_destructive(
+            &mut diff,
+            source_schema.as_ref(),
+            Some(schema),
+        ))
     };
+
+    if backend == prax_migrate::SqlBackend::Sqlite {
+        prax_migrate::check_sqlite_column_drops(&diff)
+            .map_err(|e| CliError::Migration(e.to_string()))?;
+    }
 
     let migration = SqlDialect::for_backend(backend).generate_migration(&diff);
 
@@ -2616,6 +2675,15 @@ pub fn generate_migration_sql(
         ));
     }
     let mut warnings = prax_migrate::sequence_name_warnings(schema, Some(backend));
+    warnings.extend(super::mysql_references::non_unique_reference_warnings(
+        schema,
+        Some(&config.database.provider),
+    ));
+    warnings.extend(prax_migrate::lost_index_order_warnings(&diff, schema));
+    warnings.extend(prax_migrate::checks::dropped_check_warnings(&diff, schema));
+    if backend == prax_migrate::SqlBackend::Mssql {
+        warnings.extend(prax_migrate::mssql_key_column_warnings(&diff, schema));
+    }
     warnings.extend(migration.warnings.iter().cloned());
     let warnings = one_line_safe(warnings);
     let irreversible = one_line_safe(migration.irreversible.clone());
@@ -2725,9 +2793,12 @@ fn split_enum_values(
 /// `alter_views` is intentionally **kept**: a view alter recreates the view
 /// (drop + create), but views hold no data, so recreation is non-destructive
 /// and safe under the additive-only default.
+///
+/// A note on an index says how `target`, the schema, declares it.
 fn strip_destructive(
     diff: &mut prax_migrate::SchemaDiff,
     source: Option<&prax_schema::ast::Schema>,
+    target: Option<&prax_schema::ast::Schema>,
 ) -> Vec<String> {
     let mut notes = Vec::new();
 
@@ -2832,6 +2903,9 @@ fn strip_destructive(
             held_columns.push((table_name.clone(), field.column_name.clone()));
             false
         });
+        alter
+            .comments
+            .retain(|c| c.column.as_ref().is_none_or(|c| !new_columns.contains(c)));
     }
     let held = |table: &str, columns: &[String]| {
         columns
@@ -2881,6 +2955,9 @@ fn strip_destructive(
     for name in std::mem::take(&mut diff.drop_enums) {
         notes.push(format!("Drop enum \"{name}\""));
     }
+    for name in std::mem::take(&mut diff.drop_sequences) {
+        notes.push(format!("Drop sequence \"{name}\""));
+    }
     let mut kept_views = std::mem::take(&mut diff.drop_views);
     for name in &kept_views {
         notes.push(format!("Drop view \"{name}\""));
@@ -2919,8 +2996,12 @@ fn strip_destructive(
         {
             return true;
         }
+        let keep = target
+            .and_then(|target| prax_migrate::view_index_declaration(index, target))
+            .map(|keep| format!("; to keep it, {keep}"))
+            .unwrap_or_default();
         notes.push(format!(
-            "Drop index \"{}\" of materialized view \"{}\" (the schema does not declare it)",
+            "Drop index \"{}\" of materialized view \"{}\" (the schema does not declare it{keep})",
             index.name, index.table_name
         ));
         false
@@ -2930,12 +3011,70 @@ fn strip_destructive(
     }
 
     for alter in &mut diff.alter_models {
+        // A column kept keeps its own UNIQUE constraint.
+        let kept = &alter.drop_fields;
+        alter.drop_indexes.retain(|index| {
+            !(index.constraint
+                && matches!(index.columns.as_slice(), [column] if kept.contains(column)))
+        });
+        alter.recreate_fields.retain(|field| {
+            if field.old.generated.is_some() {
+                return true;
+            }
+            notes.push(format!(
+                "Replace column \"{}\" of table \"{}\" with a generated one (its values are lost)",
+                field.old.column_name, alter.table_name
+            ));
+            false
+        });
         for column in std::mem::take(&mut alter.drop_fields) {
             notes.push(format!(
                 "Drop column \"{column}\" from table \"{}\"",
                 alter.table_name
             ));
         }
+    }
+    // Nor can what a generated column reads change type while it is there:
+    // one dropped or rebuilt with it, and held back above.
+    for alter in &mut diff.alter_models {
+        let mut models = source.iter().flat_map(|s| s.models.values());
+        let Some(model) = models.find(|m| m.table_name() == alter.table_name) else {
+            continue;
+        };
+        let column_of = |field: &prax_schema::ast::Field| {
+            let map = field.get_attribute("map").and_then(|a| a.first_arg());
+            let map = map.and_then(|v| v.as_string());
+            map.unwrap_or_else(|| field.name()).to_string()
+        };
+        let kept: Vec<(String, String)> = (model.fields.values())
+            .filter_map(|f| Some((column_of(f), model.generated(f)?.expression)))
+            .filter(|(column, _)| {
+                !alter.drop_expressions.contains(column)
+                    && !(alter.recreate_fields.iter()).any(|f| f.old.column_name == *column)
+            })
+            .collect();
+        let table = alter.table_name.clone();
+        alter.alter_fields.retain(|field| {
+            let column = std::collections::HashSet::from([field.column_name.as_str()]);
+            let reader = kept
+                .iter()
+                .find(|(_, sql)| field.new_type.is_some() && prax_migrate::mentions(sql, &column));
+            let Some((reader, _)) = reader else {
+                return true;
+            };
+            notes.push(format!(
+                "Change the type of column \"{}\" of table \"{table}\" (generated column \
+                 \"{reader}\", which is kept, reads it)",
+                field.column_name
+            ));
+            false
+        });
+        // Nor is there a reason to rebuild what only that change would.
+        let retyped = alter.alter_fields.iter().filter(|f| f.new_type.is_some());
+        let retyped: Vec<String> = retyped.map(|f| f.column_name.clone()).collect();
+        alter
+            .recreate_fields
+            .retain(|f| f.only_for.is_empty() || f.only_for.iter().any(|c| retyped.contains(c)));
     }
     // An alter that now carries no changes would still be harmless (the
     // generator emits nothing for it), but drop the empties for a clean diff.
@@ -3027,19 +3166,31 @@ fn hold_back_under_kept_views(
     }
     for alter in &mut diff.alter_models {
         let table = alter.table_name.clone();
+        // A view reading the table's whole row (no column recorded) reads
+        // every column of it.
+        let reader_of = |column: &str| {
+            dependencies.iter().find(|d| {
+                kept.contains(&d.view)
+                    && d.relation == table
+                    && d.column.as_deref().is_none_or(|c| c == column)
+            })
+        };
+        alter.recreate_fields.retain(|field| {
+            let Some(reader) = reader_of(&field.new.column_name) else {
+                return true;
+            };
+            notes.push(format!(
+                "Rebuild generated column \"{}\" of table \"{table}\" (view \"{}\", which is \
+                 kept, reads it)",
+                field.new.column_name, reader.view
+            ));
+            false
+        });
         alter.alter_fields.retain(|field| {
             if field.new_type.is_none() {
                 return true;
             }
-            // A view reading the table's whole row (no column recorded)
-            // reads every column of it.
-            let Some(reader) = dependencies.iter().find(|d| {
-                kept.contains(&d.view)
-                    && d.relation == table
-                    && d.column
-                        .as_deref()
-                        .is_none_or(|c| c == field.column_name.as_str())
-            }) else {
+            let Some(reader) = reader_of(&field.column_name) else {
                 return true;
             };
             notes.push(format!(
@@ -3352,6 +3503,31 @@ mod tests {
         // DuckDB is intentionally not a supported migrate backend (no
         // introspector) and must be rejected here, matching get_database_type.
         assert!(sql_backend_for_provider("duckdb").is_err());
+    }
+
+    /// The names the CLI takes from `prax.toml` are those a schema's
+    /// datasource takes, but for the databases migrations do not support.
+    #[test]
+    fn the_cli_and_the_schema_take_the_same_provider_names() {
+        use prax_migrate::SqlBackend;
+        use prax_schema::ast::DatabaseProvider;
+        for provider in DatabaseProvider::ALL {
+            let backend = match provider {
+                DatabaseProvider::PostgreSQL => Some(SqlBackend::Postgres),
+                DatabaseProvider::MySQL | DatabaseProvider::MariaDB => Some(SqlBackend::MySql),
+                DatabaseProvider::SQLite => Some(SqlBackend::Sqlite),
+                DatabaseProvider::SqlServer => Some(SqlBackend::Mssql),
+                DatabaseProvider::DuckDB | DatabaseProvider::MongoDB => None,
+            };
+            for name in std::iter::once(&provider.as_str()).chain(provider.aliases()) {
+                assert_eq!(sql_backend_for_provider(name).ok(), backend, "{name}");
+                assert_eq!(
+                    crate::commands::introspect::get_database_type(name).is_ok(),
+                    backend.is_some(),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3677,7 +3853,7 @@ mod tests {
             relation: "people".to_string(),
             column: Some("age".to_string()),
         }];
-        let notes = strip_destructive(&mut diff, None);
+        let notes = strip_destructive(&mut diff, None, None);
         assert_eq!(
             notes,
             [
@@ -3733,7 +3909,7 @@ mod tests {
             dep("adults", "people", "age"),
             dep("other", "people", "size"),
         ];
-        let notes = strip_destructive(&mut diff, None);
+        let notes = strip_destructive(&mut diff, None, None);
         assert_eq!(
             notes,
             [
@@ -3787,7 +3963,7 @@ mod tests {
             relation: "people".to_string(),
             column: None,
         }];
-        let notes = strip_destructive(&mut diff, None);
+        let notes = strip_destructive(&mut diff, None, None);
         assert_eq!(notes.len(), 3, "{notes:?}");
         assert!(diff.alter_models.is_empty(), "{:?}", diff.alter_models);
     }
@@ -3848,7 +4024,7 @@ mod tests {
             dep("both", "things", "qty"),
             dep("both", "things", "size"),
         ];
-        let notes = strip_destructive(&mut diff, None);
+        let notes = strip_destructive(&mut diff, None, None);
         assert_eq!(
             notes,
             [
@@ -3885,7 +4061,7 @@ mod tests {
             |name: &str| prax_migrate::IndexDiff::new(name, "stats", vec!["id".to_string()]);
         diff.drop_view_indexes = vec![index("stats_hand"), index("stats_id")];
         diff.create_indexes = vec![index("stats_id")];
-        let notes = strip_destructive(&mut diff, None);
+        let notes = strip_destructive(&mut diff, None, None);
         assert_eq!(
             notes,
             [
@@ -3913,7 +4089,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        strip_destructive(&mut diff, None);
+        strip_destructive(&mut diff, None, None);
         // With only drops, the procedure diff is emptied and cleared entirely.
         assert!(
             diff.procedures.is_none(),
@@ -4218,7 +4394,7 @@ mod tests {
             .diff()
             .unwrap();
         assert_eq!(diff.alter_models[0].drop_indexes[0].name, "Org_code_key");
-        let notes = strip_destructive(&mut diff, Some(&source));
+        let notes = strip_destructive(&mut diff, Some(&source), None);
         assert!(
             diff.alter_models.iter().all(|a| a.drop_indexes.is_empty()),
             "{diff:?}"
@@ -4240,7 +4416,7 @@ mod tests {
             .with_source(source.clone())
             .diff()
             .unwrap();
-        strip_destructive(&mut diff, Some(&source));
+        strip_destructive(&mut diff, Some(&source), None);
         assert_eq!(diff.alter_models[0].drop_indexes[0].name, "Org_code_key");
     }
 
@@ -4264,6 +4440,8 @@ mod tests {
                 add_fields: Vec::new(),
                 drop_fields: vec!["obsolete".into()],
                 alter_fields: Vec::new(),
+                recreate_fields: Vec::new(),
+                drop_expressions: Vec::new(),
                 add_indexes: Vec::new(),
                 drop_indexes: vec![prax_migrate::IndexDiff::new(
                     "idx_old",
@@ -4277,11 +4455,15 @@ mod tests {
                 rename_foreign_keys: Vec::new(),
                 alter_foreign_keys: Vec::new(),
                 primary_key: None,
+                add_checks: Vec::new(),
+                drop_checks: Vec::new(),
+                rename_checks: Vec::new(),
+                comments: Vec::new(),
             }],
             ..Default::default()
         };
 
-        strip_destructive(&mut diff, None);
+        strip_destructive(&mut diff, None, None);
 
         assert!(diff.drop_models.is_empty());
         assert!(diff.drop_enums.is_empty());
@@ -4298,6 +4480,36 @@ mod tests {
         assert_eq!(diff.alter_models[0].drop_indexes[0].name, "idx_old");
         // The alter_enum had only removals -> pruned entirely.
         assert!(diff.alter_enums.is_empty());
+    }
+
+    /// On SQLite a column created UNIQUE with its table cannot be dropped:
+    /// an error with `--allow-destructive`; without, it is held back with its
+    /// constraint, as any other, and the rest goes ahead.
+    #[test]
+    fn dropping_a_unique_sqlite_column_is_refused_or_held_back() {
+        let mut config = pg_config();
+        config.database.provider = "sqlite".to_string();
+        let source = |name: &str| {
+            parse(&format!(
+                "model T {{\n id Int @id\n a Int @unique(map: \"{name}\")\n}}\n"
+            ))
+        };
+        let target = parse("model T {\n id Int @id\n b Int?\n}\n");
+        let generate = |name: &str, destructive: bool| {
+            generate_migration_sql(&target, Some(source(name).into()), &config, destructive)
+        };
+        let error = generate("sqlite_autoindex_T_1", true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("column \"a\" of \"T\""), "{error}");
+        for name in ["sqlite_autoindex_T_1", "T_a_key"] {
+            let held = generate(name, false).unwrap();
+            assert_eq!(held.skipped, ["Drop column \"a\" from table \"T\""]);
+            assert!(held.sql.contains("ADD COLUMN \"b\""), "{}", held.sql);
+            assert!(!held.sql.contains("DROP INDEX"), "{}", held.sql);
+        }
+        let dropped = generate("T_a_key", true).unwrap().sql;
+        assert!(dropped.contains("DROP INDEX"), "{dropped}");
     }
 
     const USERS_WITH_LEGACY: &str = r#"
@@ -4635,8 +4847,9 @@ mod tests {
              model Member {\n  id Int @id @auto\n  orgId Int\n  \
              org Org @relation(fields: [orgId], references: [id], map: \"m_org\")\n}\n",
         );
-        let target =
-            parse("model Org {\n  id Int @unique @auto\n  uid String @id @default(uuid())\n}\n");
+        let target = parse(
+            "model Org {\n  id Int @unique @auto\n  uid String @id @default(uuid()) @comment(\"Key\")\n}\n",
+        );
         let mut diff: SchemaDiff = SchemaDiffer::new(target)
             .with_source(source.clone())
             .diff()
@@ -4660,7 +4873,7 @@ mod tests {
                 }),
             })
         );
-        let notes = strip_destructive(&mut diff, Some(&source));
+        let notes = strip_destructive(&mut diff, Some(&source), None);
         assert!(
             org(&diff).is_none_or(|a| a.primary_key.is_none()),
             "{diff:#?}"
@@ -4674,6 +4887,10 @@ mod tests {
         // The new key's column is held back with it: no half-applied key.
         assert!(
             org(&diff).is_none_or(|a| a.add_fields.is_empty()),
+            "{diff:#?}"
+        );
+        assert!(
+            org(&diff).is_none_or(|a| a.comments.is_empty()),
             "{diff:#?}"
         );
         assert!(
@@ -4705,6 +4922,8 @@ mod tests {
                 add_fields: Vec::new(),
                 drop_fields: vec!["c".into()],
                 alter_fields: Vec::new(),
+                recreate_fields: Vec::new(),
+                drop_expressions: Vec::new(),
                 add_indexes: Vec::new(),
                 drop_indexes: vec![IndexDiff::new("i2", "t", vec!["c".into()])],
                 change_indexes: Vec::new(),
@@ -4714,6 +4933,10 @@ mod tests {
                 rename_foreign_keys: Vec::new(),
                 alter_foreign_keys: Vec::new(),
                 primary_key: None,
+                add_checks: Vec::new(),
+                drop_checks: Vec::new(),
+                rename_checks: Vec::new(),
+                comments: Vec::new(),
             }],
             procedures: Some(ProcedureDiff {
                 drop: vec!["p".into()],
@@ -4722,7 +4945,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let notes = strip_destructive(&mut diff, None);
+        let notes = strip_destructive(&mut diff, None, None);
         // Index and foreign key drops lose no data (and roll back): they
         // stay.
         assert_eq!(diff.drop_indexes.len(), 1);

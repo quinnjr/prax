@@ -84,7 +84,12 @@ pub enum PrismaFieldAttribute {
     /// @id attribute.
     Id,
     /// @unique attribute.
-    Unique,
+    Unique {
+        /// Custom constraint name.
+        map: Option<String>,
+        /// Whether `sort: Desc` is given.
+        descending: bool,
+    },
     /// @default attribute.
     Default(PrismaDefaultValue),
     /// @map attribute.
@@ -117,24 +122,44 @@ pub enum PrismaDefaultValue {
     Function(String),
 }
 
+/// A field of `@@id`, `@@unique` or `@@index`, with its sort order:
+/// `createdAt(sort: Desc)`. Its other options (`length:`, `ops:`) are not
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrismaIndexField {
+    /// Field name.
+    pub name: String,
+    /// Whether it sorts descending (`sort: Desc`).
+    pub descending: bool,
+}
+
 /// Prisma model-level attribute.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PrismaModelAttribute {
     /// @@id attribute (composite primary key).
-    Id(Vec<String>),
+    Id {
+        /// Fields in the primary key.
+        fields: Vec<String>,
+        /// Name of the constraint in the database (`map:`).
+        map: Option<String>,
+    },
     /// @@unique attribute.
     Unique {
         /// Fields in the unique constraint.
-        fields: Vec<String>,
+        fields: Vec<PrismaIndexField>,
         /// Name of the constraint.
         name: Option<String>,
+        /// Name of the constraint in the database (`map:`).
+        map: Option<String>,
     },
     /// @@index attribute.
     Index {
         /// Fields in the index.
-        fields: Vec<String>,
+        fields: Vec<PrismaIndexField>,
         /// Name of the index.
         name: Option<String>,
+        /// Name of the index in the database (`map:`).
+        map: Option<String>,
     },
     /// @@map attribute.
     Map(String),

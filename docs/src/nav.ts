@@ -102,6 +102,7 @@ export const navSections: NavSection[] = [
         ],
       },
       { href: '/schema/enums', label: 'Enums', icon: ['M4 6h16M4 10h16M4 14h16M4 18h16'] },
+      { href: '/schema/sequences', label: 'Sequences', icon: ['M7 20l4-16m2 16l4-16M6 9h14M4 15h14'] },
       {
         href: '/schema/views',
         label: 'Views',

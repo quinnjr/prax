@@ -4277,7 +4277,7 @@ dependencies = [
 
 [[package]]
 name = "prax-actix"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "actix-rt",
  "actix-web",
@@ -4292,7 +4292,7 @@ dependencies = [
 
 [[package]]
 name = "prax-armature"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "parking_lot 0.12.5",
@@ -4307,7 +4307,7 @@ dependencies = [
 
 [[package]]
 name = "prax-axum"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -4326,7 +4326,7 @@ dependencies = [
 
 [[package]]
 name = "prax-cassandra"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "cdrs-tokio",
@@ -4351,7 +4351,7 @@ dependencies = [
 
 [[package]]
 name = "prax-codegen"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "convert_case",
  "insta",
@@ -4369,7 +4369,7 @@ dependencies = [
 
 [[package]]
 name = "prax-duckdb"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "criterion",
@@ -4391,7 +4391,7 @@ dependencies = [
 
 [[package]]
 name = "prax-import"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "convert_case",
  "criterion",
@@ -4418,7 +4418,7 @@ dependencies = [
 
 [[package]]
 name = "prax-migrate"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "hex",
@@ -4441,7 +4441,7 @@ dependencies = [
 
 [[package]]
 name = "prax-mongodb"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "bson",
@@ -4463,7 +4463,7 @@ dependencies = [
 
 [[package]]
 name = "prax-mssql"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "bb8",
@@ -4489,7 +4489,7 @@ dependencies = [
 
 [[package]]
 name = "prax-mysql"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -4509,7 +4509,7 @@ dependencies = [
 
 [[package]]
 name = "prax-orm"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "bson",
  "cargo-husky",
@@ -4558,7 +4558,7 @@ dependencies = [
 
 [[package]]
 name = "prax-orm-cli"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -4593,7 +4593,7 @@ dependencies = [
 
 [[package]]
 name = "prax-pgvector"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "half",
  "pgvector",
@@ -4611,7 +4611,7 @@ dependencies = [
 
 [[package]]
 name = "prax-postgres"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "bytes",
  "deadpool-postgres",
@@ -4639,7 +4639,7 @@ dependencies = [
 
 [[package]]
 name = "prax-query"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4670,7 +4670,7 @@ dependencies = [
 
 [[package]]
 name = "prax-redb"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "prax-query",
  "redb",
@@ -4688,7 +4688,7 @@ dependencies = [
 
 [[package]]
 name = "prax-schema"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "criterion",
  "indexmap 2.15.0",
@@ -4712,7 +4712,7 @@ dependencies = [
 
 [[package]]
 name = "prax-scylladb"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "criterion",
@@ -4738,7 +4738,7 @@ dependencies = [
 
 [[package]]
 name = "prax-sqlite"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "criterion",
@@ -4760,7 +4760,7 @@ dependencies = [
 
 [[package]]
 name = "prax-sqlx"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -4780,7 +4780,7 @@ dependencies = [
 
 [[package]]
 name = "prax-typegen"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "clap",
  "convert_case",

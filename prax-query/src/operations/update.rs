@@ -2,10 +2,11 @@
 
 use std::marker::PhantomData;
 
+use crate::change_counter::{SetStyle, check_supported, set_clause};
 use crate::error::QueryResult;
 use crate::filter::{Filter, FilterValue};
 use crate::inputs::WriteOp;
-use crate::nested::NestedWriteOp;
+use crate::nested::{NestedWriteOp, execute_all};
 use crate::traits::{Model, QueryEngine};
 use crate::types::Select;
 
@@ -115,8 +116,6 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpdateOperation<E, M> {
         dialect: &dyn crate::dialect::SqlDialect,
     ) -> (String, Vec<FilterValue>) {
         let mut sql = String::new();
-        let mut params = Vec::new();
-        let mut param_idx = 1;
 
         // UPDATE clause
         sql.push_str("UPDATE ");
@@ -124,24 +123,17 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpdateOperation<E, M> {
 
         // SET clause
         sql.push_str(" SET ");
-        let set_parts: Vec<String> = self
-            .updates
-            .iter()
-            .map(|(col, op)| {
-                let placeholder = dialect.placeholder(param_idx);
-                let (fragment, value) = op.to_set_fragment(col, &placeholder);
-                if let Some(v) = value {
-                    params.push(v);
-                    param_idx += 1;
-                }
-                fragment
-            })
-            .collect();
-        sql.push_str(&set_parts.join(", "));
+        let style = SetStyle {
+            dialect,
+            quoted: false,
+            row: None,
+        };
+        let (set_sql, mut params) = set_clause(&self.updates, M::CHANGE_COUNTERS, &style, 1);
+        sql.push_str(&set_sql);
 
         // WHERE clause
         if !self.filter.is_none() {
-            let (where_sql, where_params) = self.filter.to_sql(param_idx - 1, dialect);
+            let (where_sql, where_params) = self.filter.to_sql(params.len(), dialect);
             sql.push_str(" WHERE ");
             sql.push_str(&where_sql);
             params.extend(where_params);
@@ -196,6 +188,7 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpdateOperation<E, M> {
         if self.updates.is_empty() {
             return Err(Self::empty_updates_error());
         }
+        check_supported(M::CHANGE_COUNTERS, &self.updates, self.engine.dialect())?;
 
         // Fast path: no nested writes — single UPDATE statement.
         if self.nested.is_empty() {
@@ -238,76 +231,7 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpdateOperation<E, M> {
                 let (sql, params) = Self::build_sql_parts(&filter, &updates, &select, dialect);
                 let parent: Vec<M> = tx.execute_update::<M>(&sql, params).await?;
 
-                // Batch consecutive Connect ops with the same target.
-                let mut idx = 0;
-                while idx < nested.len() {
-                    if let NestedWriteOp::Connect {
-                        target_table: run_table,
-                        foreign_key: run_fk,
-                        target_pk: run_target_pk,
-                        ..
-                    } = &nested[idx]
-                    {
-                        let run_table = *run_table;
-                        let run_fk = *run_fk;
-                        let run_target_pk = *run_target_pk;
-                        let mut end = idx + 1;
-                        while end < nested.len() {
-                            match &nested[end] {
-                                NestedWriteOp::Connect {
-                                    target_table,
-                                    foreign_key,
-                                    target_pk,
-                                    ..
-                                } if *target_table == run_table
-                                    && *foreign_key == run_fk
-                                    && *target_pk == run_target_pk =>
-                                {
-                                    end += 1;
-                                }
-                                _ => break,
-                            }
-                        }
-
-                        if end - idx == 1 {
-                            let op = nested[idx].clone();
-                            op.execute(&tx, &parent_pk).await?;
-                        } else {
-                            let expected = (end - idx) as u64;
-                            let mut pks: Vec<FilterValue> = Vec::with_capacity(end - idx + 1);
-                            pks.push(parent_pk.clone());
-                            for op in &nested[idx..end] {
-                                if let NestedWriteOp::Connect { pk, .. } = op {
-                                    pks.push(pk.clone());
-                                }
-                            }
-                            let placeholders: Vec<String> =
-                                (2..=pks.len()).map(|i| dialect.placeholder(i)).collect();
-                            let sql = format!(
-                                "UPDATE {} SET {} = {} WHERE {} IN ({})",
-                                dialect.quote_ident(run_table),
-                                dialect.quote_ident(run_fk),
-                                dialect.placeholder(1),
-                                dialect.quote_ident(run_target_pk),
-                                placeholders.join(", "),
-                            );
-                            let affected = tx.execute_raw(&sql, pks).await?;
-                            if affected != expected {
-                                return Err(crate::error::QueryError::not_found(run_table)
-                                    .with_context("Nested Connect batch")
-                                    .with_help(format!(
-                                        "Expected {} matching rows but UPDATE affected {}",
-                                        expected, affected
-                                    )));
-                            }
-                        }
-                        idx = end;
-                    } else {
-                        let op = nested[idx].clone();
-                        op.execute(&tx, &parent_pk).await?;
-                        idx += 1;
-                    }
-                }
+                execute_all(nested, &tx, &parent_pk).await?;
                 Ok(parent)
             })
             .await
@@ -323,29 +247,21 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpdateOperation<E, M> {
         dialect: &dyn crate::dialect::SqlDialect,
     ) -> (String, Vec<FilterValue>) {
         let mut sql = String::new();
-        let mut params = Vec::new();
-        let mut param_idx = 1;
 
         sql.push_str("UPDATE ");
         sql.push_str(M::TABLE_NAME);
 
         sql.push_str(" SET ");
-        let set_parts: Vec<String> = updates
-            .iter()
-            .map(|(col, op)| {
-                let placeholder = dialect.placeholder(param_idx);
-                let (fragment, value) = op.to_set_fragment(col, &placeholder);
-                if let Some(v) = value {
-                    params.push(v);
-                    param_idx += 1;
-                }
-                fragment
-            })
-            .collect();
-        sql.push_str(&set_parts.join(", "));
+        let style = SetStyle {
+            dialect,
+            quoted: false,
+            row: None,
+        };
+        let (set_sql, mut params) = set_clause(updates, M::CHANGE_COUNTERS, &style, 1);
+        sql.push_str(&set_sql);
 
         if !filter.is_none() {
-            let (where_sql, where_params) = filter.to_sql(param_idx - 1, dialect);
+            let (where_sql, where_params) = filter.to_sql(params.len(), dialect);
             sql.push_str(" WHERE ");
             sql.push_str(&where_sql);
             params.extend(where_params);
@@ -364,6 +280,7 @@ impl<E: QueryEngine, M: Model + crate::row::FromRow> UpdateOperation<E, M> {
         if self.updates.is_empty() {
             return Err(Self::empty_updates_error());
         }
+        check_supported(M::CHANGE_COUNTERS, &self.updates, self.engine.dialect())?;
 
         let dialect = self.engine.dialect();
         let (sql, params) = self.build_sql(dialect);
@@ -478,8 +395,6 @@ impl<E: QueryEngine, M: Model> UpdateManyOperation<E, M> {
         dialect: &dyn crate::dialect::SqlDialect,
     ) -> (String, Vec<FilterValue>) {
         let mut sql = String::new();
-        let mut params = Vec::new();
-        let mut param_idx = 1;
 
         // UPDATE clause
         sql.push_str("UPDATE ");
@@ -487,24 +402,17 @@ impl<E: QueryEngine, M: Model> UpdateManyOperation<E, M> {
 
         // SET clause
         sql.push_str(" SET ");
-        let set_parts: Vec<String> = self
-            .updates
-            .iter()
-            .map(|(col, op)| {
-                let placeholder = dialect.placeholder(param_idx);
-                let (fragment, value) = op.to_set_fragment(col, &placeholder);
-                if let Some(v) = value {
-                    params.push(v);
-                    param_idx += 1;
-                }
-                fragment
-            })
-            .collect();
-        sql.push_str(&set_parts.join(", "));
+        let style = SetStyle {
+            dialect,
+            quoted: false,
+            row: None,
+        };
+        let (set_sql, mut params) = set_clause(&self.updates, M::CHANGE_COUNTERS, &style, 1);
+        sql.push_str(&set_sql);
 
         // WHERE clause
         if !self.filter.is_none() {
-            let (where_sql, where_params) = self.filter.to_sql(param_idx - 1, dialect);
+            let (where_sql, where_params) = self.filter.to_sql(params.len(), dialect);
             sql.push_str(" WHERE ");
             sql.push_str(&where_sql);
             params.extend(where_params);
@@ -516,6 +424,7 @@ impl<E: QueryEngine, M: Model> UpdateManyOperation<E, M> {
     /// Execute the update and return the count of modified records.
     pub async fn exec(self) -> QueryResult<u64> {
         let dialect = self.engine.dialect();
+        check_supported(M::CHANGE_COUNTERS, &self.updates, dialect)?;
         let (sql, params) = self.build_sql(dialect);
         self.engine.execute_raw(&sql, params).await
     }
