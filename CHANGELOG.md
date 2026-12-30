@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **schema**: a field or enum variant whose attributes do not fit on one
+  line can list them in a `{ ... }` block, one per line and without the
+  `@` (`slug String { unique` / `map "url_slug" }`). Inside a block the
+  parentheses are optional (`map "x"` is `map("x")`), and an attribute's
+  named arguments can go in a nested block, one `key: value` per line
+  (`relation { fields: [authorId]` / `references: [id] }`). Model-level
+  attributes take the same forms after `@@` (`@@index [embedding] { type:
+  Hnsw ... }`). A block and the inline form parse to the same schema;
+  existing schemas parse unchanged, with one exception: in an enum, a
+  bare name on the same line after a `@@` attribute without arguments
+  (`@@deprecated User`) is now refused as ambiguous; put the variant on
+  its own line. A schema that uses a block does not parse with 0.19 or
+  earlier.
+- **schema**: `@@check` and `@@index`/`@@unique` with expression keys keep
+  their parentheses and can take their named arguments in a block
+  (`@@check(number >= 1) { map: "positive" }`); their argument lists and
+  key lists may break across lines.
+- **schema**: lists and argument lists in an attribute may break across
+  lines, with an optional trailing comma, and an attribute value may be a
+  triple-quoted string (`"""..."""`), which is kept exactly as written.
+- **cli**: `prax format` keeps every line within 100 columns. A field that
+  fits stays on one line; one that does not becomes a block, and an
+  attribute that still does not fit moves its named arguments into a block
+  of its own or breaks its list one item per line. Only a single-line
+  string longer than the limit is left over it. `prax format --check`
+  fails on a schema with a line it would re-lay.
+
+### Changed
+
+- **cli**: `prax format` no longer pads a field that has no attributes
+  with trailing spaces. The first run on a schema formatted by an earlier
+  version removes them.
+- **cli**: `prax import` writes its schema in the layout `prax format`
+  writes (four-space indent, aligned columns, lines within 100 columns)
+  instead of a layout of its own.
+- **cli**: `prax db pull` breaks a `@@timescale.*` attribute past 100
+  columns into one argument per line.
+
+### Fixed
+
+- **schema**: a comment line of four or more slashes (a `//////` banner)
+  is a plain comment, not the documentation of the item below it, and a
+  documentation line keeps its indentation past `/// `, which is how it
+  marks a code block or a nested list.
+- **codegen**: the GraphQL plugin writes a `@deprecated` reason as an
+  escaped string, and a bare `@deprecated` tag as the directive without a
+  reason instead of `reason: ""`. Generated Rust doc comments are hidden
+  from doctest collection (`cfg_attr(not(doctest), doc = ...)`), so an
+  example in a schema comment is not compiled as a doctest in the crate
+  that uses the generated code. Tag lines
+  (`@deprecated ...`, `@validate: ...`) are left out of generated Rust
+  doc comments and of GraphQL descriptions. With the async-graphql
+  derives enabled, a field's description is emitted as its doc comment,
+  which async-graphql reads, instead of a `desc` key it does not have.
+
 ## [0.19.0] - 2026-12-29
 
 ### Added

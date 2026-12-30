@@ -84,6 +84,7 @@ prax-sqlite = { workspace = true, optional = true }
 prax-mssql = { workspace = true, optional = true }
 
 [dev-dependencies]
+proptest = "1.12"
 assert_cmd = "2.0"
 predicates = "3.1"
 tempfile = { workspace = true }

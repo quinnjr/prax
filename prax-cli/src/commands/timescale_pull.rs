@@ -9,6 +9,8 @@ use prax_query::introspection::{
 };
 use prax_query::sql::{DatabaseType, is_valid_sql_identifier};
 
+use crate::commands::format::model_attribute_line;
+
 /// The first of `names` that cannot be rendered as `convert(name)`: it holds a
 /// control character (which could end the line it is rendered on), or its
 /// converted form is not a `.prax` identifier.
@@ -144,16 +146,14 @@ fn unrepresentable_hypertable_name<'a>(table: &'a str, h: &'a HypertableState) -
 /// The `@@timescale.*` model attribute lines for hypertable `h`.
 fn render_hypertable_attrs(h: &HypertableState) -> Vec<String> {
     let mut lines = Vec::new();
-    let mut hyper = format!(
-        "    @@timescale.hypertable({}, chunkInterval: \"{}\"",
+    let mut hyper = vec![
         camel_case(&h.time_column),
-        h.chunk_interval
-    );
+        format!("chunkInterval: \"{}\"", h.chunk_interval),
+    ];
     if let Some((col, n)) = &h.space {
-        hyper.push_str(&format!(", space: hash({}, {})", camel_case(col), n));
+        hyper.push(format!("space: hash({}, {})", camel_case(col), n));
     }
-    hyper.push(')');
-    lines.push(hyper);
+    lines.push(model_attribute_line("timescale.hypertable", &hyper));
 
     if let Some(cs) = &h.columnstore {
         let mut parts = Vec::new();
@@ -186,7 +186,7 @@ fn render_hypertable_attrs(h: &HypertableState) -> Vec<String> {
         if let Some(after) = &cs.after {
             parts.push(format!("after: \"{after}\""));
         }
-        lines.push(format!("    @@timescale.columnstore({})", parts.join(", ")));
+        lines.push(model_attribute_line("timescale.columnstore", &parts));
     }
     if let Some(r) = &h.retention {
         lines.push(format!("    @@timescale.retention(dropAfter: \"{r}\")"));
@@ -276,10 +276,8 @@ fn render_aggregate(catalog: &TimescaleCatalog, view: &str) -> Result<String, St
     if !agg.materialized_only {
         parts.push("materializedOnly: false".to_string());
     }
-    block.push_str(&format!(
-        "    @@timescale.continuous({})\n",
-        parts.join(", ")
-    ));
+    block.push_str(&model_attribute_line("timescale.continuous", &parts));
+    block.push('\n');
     if inline {
         block.push_str(&format!("    @@sql(\"{}\")\n", escape_map_value(sql)));
     }
@@ -414,8 +412,9 @@ mod tests {
         let b = &extras.extra_blocks[0];
         assert!(b.contains("view HourlyMetric {"));
         assert!(b.contains("    bucket DateTime"));
+        // Past 100 columns on one line, so one argument to a line.
         assert!(b.contains(
-            r#"@@timescale.continuous(source: Metric, scheduleInterval: "1 hour", startOffset: "3 days", endOffset: "1 hour")"#
+            "    @@timescale.continuous(\n        source: Metric,\n        scheduleInterval: \"1 hour\",\n        startOffset: \"3 days\",\n        endOffset: \"1 hour\",\n    )\n"
         ));
         assert!(b.contains(r#"@@sql("HourlyMetric", """"#));
         assert!(!b.contains("not created by Prax"));

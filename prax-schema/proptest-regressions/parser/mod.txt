@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 5b0ced1a50df24823a643e078f06102406f27ffbdc12de7c4fa6672e15847086 # shrinks to attrs = [("a", ["a"], [])]
