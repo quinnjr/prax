@@ -315,9 +315,10 @@ Width limit: 100 columns, counted in characters, indentation included.
    triple-quoted value is a block too, whatever its width.
 3. Name and type columns are padded across the inline fields of a body
    only. A block field is written `name Type {` with single spaces, and is
-   set off by a blank line before and after. Because a field can overflow
-   only through the padding another field sets, fields move to block form
-   one at a time, longest first, until the rest fit.
+   set off by a blank line before and after. A field can also overflow
+   only through the padding another field sets: fields leave the columns
+   one at a time, longest first, until the rest fit, and one that fits on
+   a line with single spaces is written that way rather than as a block.
 4. No trailing padding: a field with no attributes ends at its type.
 
 **Clauses** (inside a field block, and after `@@`):

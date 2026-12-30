@@ -375,43 +375,64 @@ impl<'a> Member<'a> {
     }
 }
 
+/// How a member of a body is written.
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    /// On one line, its name and type padded into the body's columns.
+    Aligned,
+    /// On one line with single spaces: the padding would push it past the
+    /// limit, and it fits without.
+    Loose,
+    /// As a `{ ... }` block of clauses.
+    Block,
+}
+
 /// Write the members of a body, one to a line where the line fits and as a
 /// `{ ... }` block of clauses where it does not.
 ///
 /// A member whose line would hold a line break (a triple-quoted value) is
-/// a block too. Names and types are padded across the one-line members
+/// a block too. Names and types are padded across the aligned members
 /// only. A block is set off by a blank line on each side.
 fn format_members(output: &mut String, members: &[Member<'_>]) {
-    let widths = |as_block: &[bool]| {
-        let inline = || members.iter().zip(as_block).filter(|(_, block)| !**block);
-        let name_width = inline().map(|(m, _)| m.name.len()).max().unwrap_or(0);
-        let type_width = inline()
+    let widths = |layout: &[Layout]| {
+        let aligned = || {
+            members
+                .iter()
+                .zip(layout)
+                .filter(|(_, layout)| **layout == Layout::Aligned)
+        };
+        let name_width = aligned().map(|(m, _)| m.name.len()).max().unwrap_or(0);
+        let type_width = aligned()
             .filter_map(|(m, _)| m.type_str.as_ref().map(String::len))
             .max()
             .unwrap_or(0);
         (name_width, type_width)
     };
+    let too_long = |line: &str| line.contains('\n') || overflows(INDENT, line.trim_end());
 
-    // Move the longest overflowing member to block form, one at a time:
-    // a member can overflow only because of the padding another one sets,
-    // and it fits again once that one is a block.
-    let mut as_block = vec![false; members.len()];
+    // Take the longest overflowing member out of the columns, one at a
+    // time: a member can overflow only because of the padding another one
+    // sets, and it may fit again once that one is out. It stays on one
+    // line if it fits there unpadded, and becomes a block if not.
+    let mut layout = vec![Layout::Aligned; members.len()];
     loop {
-        let (name_width, type_width) = widths(&as_block);
+        let (name_width, type_width) = widths(&layout);
         let longest = members
             .iter()
             .enumerate()
-            .filter(|(i, m)| !as_block[*i] && !m.attributes.is_empty())
+            .filter(|(i, m)| layout[*i] == Layout::Aligned && !m.attributes.is_empty())
             .map(|(i, m)| (i, m.inline(name_width, type_width)))
-            .filter(|(_, line)| line.contains('\n') || overflows(INDENT, line.trim_end()))
+            .filter(|(_, line)| too_long(line))
             .max_by_key(|(i, line)| (line.chars().count(), usize::MAX - i));
         match longest {
-            Some((i, _)) => as_block[i] = true,
+            Some((i, _)) if too_long(&members[i].inline(0, 0)) => layout[i] = Layout::Block,
+            Some((i, _)) => layout[i] = Layout::Loose,
             None => break,
         }
     }
 
-    let (name_width, type_width) = widths(&as_block);
+    let as_block: Vec<bool> = layout.iter().map(|l| *l == Layout::Block).collect();
+    let (name_width, type_width) = widths(&layout);
     let pad = " ".repeat(INDENT);
     let mut after_block = false;
 
@@ -438,7 +459,10 @@ fn format_members(output: &mut String, members: &[Member<'_>]) {
             }
             output.push_str(&format!("{pad}}}\n"));
         } else {
-            let line = member.inline(name_width, type_width);
+            let line = match layout[i] {
+                Layout::Loose => member.inline(0, 0),
+                _ => member.inline(name_width, type_width),
+            };
             output.push_str(&format!("{pad}{}\n", line.trim_end()));
         }
     }
@@ -1379,6 +1403,26 @@ model A {
         let src = "model A {\n    id Int @id\n}\n\npolicy P on A {\n    using \"  a = 1\n and b = 2\"\n}\n";
         let out = assert_stable(src);
         assert!(out.contains("using \"  a = 1\n and b = 2\""), "{out}");
+    }
+
+    #[test]
+    fn test_field_pushed_over_by_padding_stays_on_one_line() {
+        let src = r#"model Place {
+    id Int @id @default(autoincrement()) @map("place_identifier") @db.Integer
+    shortDescriptionForListingPages String?
+    boundary Unsupported("geometry(MultiPolygon, 4326)")
+    name String @unique
+}
+"#;
+        let expected = r#"model Place {
+    id Int @id @default(autoincrement()) @map("place_identifier") @db.Integer
+    shortDescriptionForListingPages String?
+    boundary                        Unsupported("geometry(MultiPolygon, 4326)")
+    name                            String                                      @unique
+}
+"#;
+        assert_eq!(assert_stable(src), expected);
+        assert_within_width(expected);
     }
 
     #[test]
