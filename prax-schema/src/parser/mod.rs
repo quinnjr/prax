@@ -169,10 +169,9 @@ pub fn parse_schema(input: &str) -> SchemaResult<Schema> {
 /// the alternative is a `///` comment that belongs to nothing, which
 /// `prax format` could only delete.
 ///
-/// Plain `//` comments between do not detach it either. They are trivia
-/// here as in Rust, where a doc comment above a commented-out item
-/// likewise documents the item after it; a rule that guessed which
-/// comments are "really" in the way would be one more thing to learn.
+/// A `//` comment between does detach it. The usual one is a commented-out
+/// item, and its documentation, tags like `@hidden` included, must not
+/// land on whatever follows. Such a `///` run is then a plain comment.
 ///
 /// Read from the source rather than the grammar, where `//` comments are
 /// skipped before any rule is tried, a `///` line among them.
@@ -201,9 +200,9 @@ fn leading_documentation(input: &str, start: usize) -> Option<Documentation> {
             // Past the `///` and one space, the line is kept as written:
             // indentation is how a doc marks a code block or a nested list.
             texts.push(text.strip_prefix(' ').unwrap_or(text));
-        } else if !texts.is_empty() || !(trimmed.is_empty() || trimmed.starts_with("//")) {
-            // Blank lines and plain comments may sit between the
-            // documentation and its item; anything else ends the search.
+        } else if !(trimmed.is_empty() && texts.is_empty()) {
+            // Only blank lines may sit between the documentation and its
+            // item: a `//` line ends the search.
             break;
         }
         line_start = previous_start;
@@ -614,7 +613,24 @@ fn parse_clause(
                          attribute of the block on its own line, or write the arguments in `( )`",
                     ));
                 }
+                let item_span = item.as_span();
                 args = parse_attribute_args(item)?;
+                // `id auto` on one line: `id(auto)`, or two attributes?
+                // A bare name is the one argument that reads either way.
+                if let Some(AttributeValue::Ident(value)) = args
+                    .iter()
+                    .find(|arg| arg.name.is_none() && matches!(arg.value, AttributeValue::Ident(_)))
+                    .map(|arg| &arg.value)
+                {
+                    return Err(block_error(
+                        item_span,
+                        &format!(
+                            "a bare name after an attribute is ambiguous: write `{value}` in \
+                             parentheses if it is an argument, or on its own line if it is \
+                             another attribute"
+                        ),
+                    ));
+                }
             }
             Rule::attribute_args => {
                 args = parse_attribute_args(item)?;
@@ -2127,20 +2143,18 @@ model User {
     }
 
     #[test]
-    fn test_documentation_reaches_past_a_plain_comment() {
+    fn test_documentation_stops_at_a_plain_comment() {
+        // The documentation of a commented-out item is not the next one's.
         let schema = parse_schema(
-            "model M {\n /// The login.\n // TODO: rename\n\n email String\n // note\n id Int @id\n}\n",
+            "/// Old.\n// model Old {}\n\nmodel M {\n /// @hidden\n // legacy Boolean\n\n \
+             name String\n /// The key.\n\n id Int @id\n}\n",
         )
         .unwrap();
         let m = schema.get_model("M").unwrap();
-        let doc = m
-            .get_field("email")
-            .unwrap()
-            .documentation
-            .as_ref()
-            .unwrap();
-        assert_eq!(doc.text, "The login.");
-        assert!(m.get_field("id").unwrap().documentation.is_none());
+        assert!(m.documentation.is_none());
+        assert!(m.get_field("name").unwrap().documentation.is_none());
+        let doc = m.get_field("id").unwrap().documentation.as_ref().unwrap();
+        assert_eq!(doc.text, "The key.");
     }
 
     #[test]
@@ -2150,6 +2164,25 @@ model User {
         let user = schema.get_model("User").unwrap();
         assert!(user.documentation.is_none());
         assert!(user.get_field("id").unwrap().documentation.is_none());
+    }
+
+    #[test]
+    fn test_bare_name_argument_is_refused() {
+        for src in [
+            "model M {\n f Int {\n id auto\n }\n}",
+            "model M {\n f Int {\n default ACTIVE\n }\n}",
+            "model M {\n f Int {\n relation \"R\", other\n }\n}",
+            "model M {\n f Int @id\n @@map legacy\n}",
+        ] {
+            let message = syntax_message(src);
+            assert!(message.contains("ambiguous"), "{src}: {message}");
+        }
+        let attrs = field_shapes(
+            "model M {\n f Int {\n default(ACTIVE)\n default now()\n default true\n ops key: Name\n }\n}",
+            "f",
+        );
+        assert_eq!(attrs.len(), 4);
+        assert!(attrs.iter().all(|(_, args)| args.len() == 1));
     }
 
     #[test]
@@ -3911,7 +3944,7 @@ policy P on A {
             }
 
             serverGroup G {
-                @@strategy ReadReplica
+                @@strategy(ReadReplica)
 
                 server primary {
                     url = "postgres://localhost/db"
@@ -4106,7 +4139,14 @@ policy P on A {
                         inline.push_str(&format!(" @{name}({})", all.join(", ")));
                     }
                     block.push_str(&format!("  {name}"));
-                    if !positional.is_empty() {
+                    // A bare name as an argument takes parentheses.
+                    let name_like = |v: &String| {
+                        v.starts_with(|c: char| c.is_ascii_alphabetic())
+                            && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    };
+                    if positional.iter().any(name_like) {
+                        block.push_str(&format!("({})", positional.join(", ")));
+                    } else if !positional.is_empty() {
                         block.push_str(&format!(" {}", positional.join(", ")));
                     }
                     if !named.is_empty() {

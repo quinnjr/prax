@@ -54,9 +54,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   view, type, server group or policy never had its documentation, the
   generated code carried no doc comments from the schema, and
   `prax format` deleted them. The `///` lines above an item (blank lines
-  and plain `//` comments between are allowed) are now its documentation,
-  and `prax format` keeps them, indentation included. Plain `//` comments
-  are still not kept by `prax format`.
+  between are allowed) are now its documentation, and `prax format` keeps
+  them, indentation included. Plain `//` comments are still not kept by
+  `prax format`, nor is a `///` comment with a `//` line between it and
+  the item, which documents nothing.
 - **typegen**: a documentation line containing `*/` no longer ends the
   generated JSDoc comment early.
 - **codegen**: the GraphQL plugin writes a `@deprecated` reason as an

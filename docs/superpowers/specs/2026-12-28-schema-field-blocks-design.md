@@ -145,7 +145,10 @@ model Post {
 - One clause per line, always: everything after the name on a line is that
   clause's arguments, separated by commas, and they must end the line (or
   be followed by a block): `generated "x" stored` on one line is a syntax
-  error, not two attributes. The same rule keeps `@@fulltext name String`
+  error, not two attributes. A bare argument cannot be a lone name
+  either: `id auto` could be `id(auto)` or two attributes, so it is
+  refused, and a name as an argument takes parentheses,
+  `default(ACTIVE)`. The same rule keeps `@@fulltext name String`
   on one line reading as an attribute and a field, as it did before.
   In an enum, where the next member is a bare name, bare arguments after
   `@@` cannot start with one (`@@x(Name)`), and `@@deprecated User` on
@@ -375,9 +378,9 @@ made three existing defects matter. They are fixed on this branch:
   skipped before any rule is tried, and `///` is one. No item ever had
   documentation, so `prax format` deleted doc comments and generated code
   carried none. Documentation is now read from the source: the nearest run
-  of `///` lines above an item, with only blank lines and plain `//`
-  comments between (`leading_documentation` in `parser/mod.rs`), for
-  models, enums, types,
+  of `///` lines above an item, with only blank lines between
+  (`leading_documentation` in `parser/mod.rs`; a `//` line between, such
+  as a commented-out item, detaches it), for models, enums, types,
   views, server groups, policies, fields and variants. A line keeps its
   indentation past `/// ` through the formatter and into generated
   rustdoc, which is emitted as `cfg_attr(not(doctest), doc = ...)` so a

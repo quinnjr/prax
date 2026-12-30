@@ -790,7 +790,13 @@ fn format_clause(attr: &prax_schema::ast::Attribute, sigil: &str, indent: usize)
     // A model-level attribute keeps its parens, as does a dotted name
     // (`db.VarChar(255)` reads as a type); the rest drop them.
     let flat: Vec<String> = attr.args.iter().map(format_arg).collect();
-    let one_line = if !sigil.is_empty() || name.contains('.') {
+    // So does a bare name (`default(ACTIVE)`): without them it could be
+    // read as a second attribute, and the parser refuses it.
+    let bare_name = attr
+        .args
+        .iter()
+        .any(|a| a.name.is_none() && matches!(a.value, AttributeValue::Ident(_)));
+    let one_line = if !sigil.is_empty() || name.contains('.') || bare_name {
         format!("{sigil}{name}({})", flat.join(", "))
     } else {
         format!("{sigil}{name} {}", flat.join(", "))
@@ -827,7 +833,7 @@ fn format_clause(attr: &prax_schema::ast::Attribute, sigil: &str, indent: usize)
     if !named.is_empty() && !repeated && named.iter().all(|a| a.name.is_some()) {
         let mut clause = if positional == 0 {
             format!("{sigil}{name} {{")
-        } else if flat[0].starts_with(|c: char| c.is_alphabetic() || c == '_') {
+        } else if bare_name || flat[0].starts_with(|c: char| c.is_alphabetic() || c == '_') {
             // In an enum a bare name after `@@` is the next variant, so
             // arguments that start with one keep their parentheses.
             format!("{sigil}{name}({}) {{", flat[..positional].join(", "))
