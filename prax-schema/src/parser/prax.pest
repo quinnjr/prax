@@ -274,9 +274,10 @@ enum_body_item = {
     enum_attribute
 }
 
-// A `@@` attribute in an enum. A bare name after it is the next variant
-// (`Admin @@deprecated User`), never an argument, so bare arguments here
-// cannot start with one: `@@map "x"` and `@@x key: v`, but `@@x(Name)`.
+// A `@@` attribute in an enum. A bare name after it could be an argument
+// or the next variant, so bare arguments here cannot start with one
+// (`@@map "x"` and `@@x key: v`, but `@@x(Name)`), and the parser refuses
+// a variant that follows a bare `@@name` on its line.
 enum_attribute = {
     "@@" ~ enum_clause
 }

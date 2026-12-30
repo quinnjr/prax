@@ -196,7 +196,9 @@ fn leading_documentation(input: &str, start: usize) -> Option<Documentation> {
             // Past the `///` and one space, the line is kept as written:
             // indentation is how a doc marks a code block or a nested list.
             texts.push(text.strip_prefix(' ').unwrap_or(text));
-        } else if !(trimmed.is_empty() && texts.is_empty()) {
+        } else if !texts.is_empty() || !(trimmed.is_empty() || trimmed.starts_with("//")) {
+            // Blank lines and plain comments may sit between the
+            // documentation and its item; anything else ends the search.
             break;
         }
         line_start = previous_start;
@@ -282,30 +284,40 @@ fn parse_enum(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Enum> {
 
     let mut e = Enum::new(name, Span::new(span.start(), span.end()));
 
+    // Where the last item ended, if it was a `@@name` with nothing after.
+    let mut bare_attribute_end = None;
     for item in inner {
+        let item = if item.as_rule() == Rule::enum_body_item {
+            item.into_inner().next().unwrap()
+        } else {
+            item
+        };
         match item.as_rule() {
             Rule::enum_variant => {
+                // `@@map legacy_role`: an argument written without its
+                // parentheses, or the next variant? A bare name after `@@`
+                // in an enum could be either, so it is neither.
+                let item_span = item.as_span();
+                if let Some(end) = bare_attribute_end.take()
+                    && !item_span.get_input()[end..item_span.start()].contains(['\n', '\r'])
+                {
+                    return Err(block_error(
+                        item_span,
+                        "a name after a `@@` attribute in an enum is ambiguous: write an \
+                         argument in parentheses, `@@name(value)`, or put the variant on its \
+                         own line",
+                    ));
+                }
                 let variant = parse_enum_variant(item)?;
                 e.add_variant(variant);
             }
             Rule::enum_attribute => {
+                // The span may run on over trailing spaces.
+                let text = item.as_str().trim_end();
+                let end = item.as_span().start() + text.len();
+                bare_attribute_end = (!text.contains(['(', '{', ' ', '\t'])).then_some(end);
                 let attr = parse_attribute(item)?;
                 e.attributes.push(attr);
-            }
-            Rule::enum_body_item => {
-                // Unwrap the enum_body_item to get the actual enum_variant or model_attribute
-                let inner_item = item.into_inner().next().unwrap();
-                match inner_item.as_rule() {
-                    Rule::enum_variant => {
-                        let variant = parse_enum_variant(inner_item)?;
-                        e.add_variant(variant);
-                    }
-                    Rule::enum_attribute => {
-                        let attr = parse_attribute(inner_item)?;
-                        e.attributes.push(attr);
-                    }
-                    _ => {}
-                }
             }
             _ => {}
         }
@@ -2082,21 +2094,40 @@ model User {
 
     #[test]
     fn test_enum_attribute_does_not_take_the_next_variant() {
+        // A bare name after `@@` in an enum is refused, whichever was meant.
         for src in [
             "enum Role { Admin @@deprecated User }",
             "enum Role {\n Admin\n @@deprecated User\n}",
+            "enum Role {\n Admin\n @@map legacy_role\n}",
+            "enum Role {\n Admin\n @@flag true\n}",
         ] {
-            let e = parse_schema(src).unwrap();
-            let e = e.get_enum("Role").unwrap();
-            assert_eq!(e.variants.len(), 2, "{src}");
-            assert_eq!(e.attributes.len(), 1);
-            assert!(e.attributes[0].args.is_empty());
+            let message = syntax_message(src);
+            assert!(message.contains("ambiguous"), "{src}: {message}");
         }
-        let e = parse_schema("enum E {\n A\n @@map \"e\"\n @@x key: 1\n @@y(B)\n}").unwrap();
+        let e = parse_schema(
+            "enum E {\n A\n @@map \"e\"\n @@x key: 1\n @@y(B)\n @@z // c\n C\n @@w() D\n}",
+        )
+        .unwrap();
         let e = e.get_enum("E").unwrap();
-        assert_eq!(e.variants.len(), 1);
-        assert_eq!(e.attributes.len(), 3);
-        assert!(e.attributes.iter().all(|a| a.args.len() == 1));
+        assert_eq!(e.variants.len(), 3);
+        assert_eq!(e.attributes.len(), 5);
+    }
+
+    #[test]
+    fn test_documentation_reaches_past_a_plain_comment() {
+        let schema = parse_schema(
+            "model M {\n /// The login.\n // TODO: rename\n\n email String\n // note\n id Int @id\n}\n",
+        )
+        .unwrap();
+        let m = schema.get_model("M").unwrap();
+        let doc = m
+            .get_field("email")
+            .unwrap()
+            .documentation
+            .as_ref()
+            .unwrap();
+        assert_eq!(doc.text, "The login.");
+        assert!(m.get_field("id").unwrap().documentation.is_none());
     }
 
     #[test]

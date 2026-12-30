@@ -17,8 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`relation { fields: [authorId]` / `references: [id] }`). Model-level
   attributes take the same forms after `@@` (`@@index [embedding] { type:
   Hnsw ... }`). A block and the inline form parse to the same schema;
-  every existing schema parses unchanged. A schema that uses a block does
-  not parse with 0.18 or earlier.
+  existing schemas parse unchanged, with one exception: in an enum, a
+  bare name on the same line after a `@@` attribute without arguments
+  (`@@deprecated User`) is now refused as ambiguous; put the variant on
+  its own line. A schema that uses a block does not parse with 0.18 or
+  earlier.
 - **schema**: lists and argument lists in an attribute may break across
   lines, with an optional trailing comma, and an attribute value may be a
   triple-quoted string (`"""..."""`), which is kept exactly as written.
@@ -50,10 +53,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them with ordinary `//` comments, so a model, field, enum, variant,
   view, type, server group or policy never had its documentation, the
   generated code carried no doc comments from the schema, and
-  `prax format` deleted them. The `///` lines directly above an item
-  (blank lines between are allowed) are now its documentation, and
-  `prax format` keeps them, indentation included. Plain `//` comments are
-  still not kept by `prax format`.
+  `prax format` deleted them. The `///` lines above an item (blank lines
+  and plain `//` comments between are allowed) are now its documentation,
+  and `prax format` keeps them, indentation included. Plain `//` comments
+  are still not kept by `prax format`.
 - **typegen**: a documentation line containing `*/` no longer ends the
   generated JSDoc comment early.
 - **codegen**: the GraphQL plugin writes a `@deprecated` reason as an

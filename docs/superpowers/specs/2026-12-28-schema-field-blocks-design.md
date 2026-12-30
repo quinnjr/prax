@@ -148,8 +148,10 @@ model Post {
   error, not two attributes. The same rule keeps `@@fulltext name String`
   on one line reading as an attribute and a field, as it did before.
   In an enum, where the next member is a bare name, bare arguments after
-  `@@` cannot start with one (`@@x(Name)`), so `Admin @@deprecated User`
-  still declares two variants.
+  `@@` cannot start with one (`@@x(Name)`), and `@@deprecated User` on
+  one line is refused as ambiguous rather than read either way. That
+  line parsed in 0.18 as an attribute and a variant: the one existing
+  form that no longer parses.
 - A block holding a single clause may be written on one line
   (`slug String { unique }`, `{ map("x") }`); the formatter never emits
   that. Bare arguments are refused on the closing brace's line, where
@@ -372,8 +374,9 @@ made three existing defects matter. They are fixed on this branch:
   skipped before any rule is tried, and `///` is one. No item ever had
   documentation, so `prax format` deleted doc comments and generated code
   carried none. Documentation is now read from the source: the nearest run
-  of `///` lines above an item, with only blank lines between
-  (`leading_documentation` in `parser/mod.rs`), for models, enums, types,
+  of `///` lines above an item, with only blank lines and plain `//`
+  comments between (`leading_documentation` in `parser/mod.rs`), for
+  models, enums, types,
   views, server groups, policies, fields and variants. A line keeps its
   indentation past `/// ` through the formatter and into generated
   rustdoc, which is emitted as `cfg_attr(not(doctest), doc = ...)` so a
