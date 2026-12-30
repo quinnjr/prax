@@ -208,6 +208,39 @@ model Example {
     )
 }`;
 
+const relationBlock = `model Member {
+    id    Int @id @auto
+    orgId Int
+
+    // The same relation as one long line of @relation(...) arguments
+    org Org {
+        relation {
+            fields:     [orgId]
+            references: [id]
+            onDelete:   Cascade
+            onUpdate:   Restrict
+            deferrable: Deferred
+        }
+    }
+}
+
+model Employee {
+    id        Int  @id @auto
+    managerId Int?
+
+    // The relation name stays on the attribute's line
+    manager Employee? {
+        relation "EmployeeManager" {
+            fields:     [managerId]
+            references: [id]
+            onDelete:   SetNull
+            onUpdate:   Cascade
+        }
+    }
+
+    reports Employee[] @relation("EmployeeManager")
+}`;
+
 const deferrableRelation = `model Member {
     id    Int @id @auto
     orgId Int
@@ -494,6 +527,17 @@ model Order {
           argument in <code class="px-2 py-1 bg-surface-elevated rounded">&#64;relation</code> to distinguish them.
         </p>
         <CodeBlock code={multipleRelations} lang="prax" filename="prax/schema.prax" />
+      </section>
+
+      <!-- Long Relations -->
+      <section id="relation-blocks">
+        <h2 class="text-2xl font-semibold mb-4">Long Relations</h2>
+        <p class="text-muted mb-4">
+          A relation with referential actions rarely fits on one line. Write the field as a
+          <a href="/schema/fields#field-blocks" class="text-accent hover:underline">block</a>
+          and give <code>relation</code> its options one per line.
+        </p>
+        <CodeBlock code={relationBlock} lang="prax" filename="prax/schema.prax" />
       </section>
 
       <!-- Referential Actions -->

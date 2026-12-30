@@ -46,16 +46,32 @@ use crate::types::{to_pascal_case, to_snake_case};
 
 /// Generate documentation comment tokens from an optional doc string.
 pub fn generate_doc_comment(doc: Option<&str>) -> TokenStream {
-    match doc {
-        Some(doc) => {
-            let lines: Vec<_> = doc.lines().map(|line| line.trim()).collect();
-            let doc_lines = lines.iter().map(|line| {
-                quote! { #[doc = #line] }
-            });
-            quote! { #(#doc_lines)* }
-        }
-        None => TokenStream::new(),
-    }
+    let lines = doc.map(rustdoc_lines).unwrap_or_default();
+    // Hidden from doctest collection: the text lands in the user's crate,
+    // where rustdoc would compile any code block in it that it takes for
+    // Rust, and an example in a schema comment was never written to be run
+    // there.
+    let doc_lines = lines.iter().map(|line| {
+        quote! { #[cfg_attr(not(doctest), doc = #line)] }
+    });
+    quote! { #(#doc_lines)* }
+}
+
+/// A schema documentation comment as the lines of a Rust doc comment, each
+/// as rustc reads `/// text`: with its leading space.
+///
+/// Tag lines (`@hidden`, `@validate: ...`) are directives to the
+/// generators, not prose, and are left out.
+fn rustdoc_lines(doc: &str) -> Vec<String> {
+    let span = prax_schema::ast::Span::new(0, 0);
+    let prose = prax_schema::ast::EnhancedDocumentation::parse(doc, span).text;
+    prose
+        .lines()
+        .map(|line| match line.trim_end() {
+            "" => String::new(),
+            line => format!(" {line}"),
+        })
+        .collect()
 }
 
 /// Generate a snake_case identifier from a name.
@@ -158,6 +174,30 @@ mod tests {
         let code = doc.to_string();
         assert!(code.contains("This is a test"));
         assert!(code.contains("Second line"));
+    }
+
+    #[test]
+    fn test_generate_doc_comment_makes_no_doctest() {
+        // Kept as written, and out of sight of doctest collection.
+        let doc = generate_doc_comment(Some("Example:\n\n    SELECT 1\n> ```\n> x\n> ```"));
+        let expected = quote! {
+            #[cfg_attr(not(doctest), doc = " Example:")]
+            #[cfg_attr(not(doctest), doc = "")]
+            #[cfg_attr(not(doctest), doc = "     SELECT 1")]
+            #[cfg_attr(not(doctest), doc = " > ```")]
+            #[cfg_attr(not(doctest), doc = " > x")]
+            #[cfg_attr(not(doctest), doc = " > ```")]
+        };
+        assert_eq!(doc.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn test_generate_doc_comment_leaves_out_tag_lines() {
+        assert_eq!(
+            rustdoc_lines("Login address.\n@deprecated Use contactEmail\n@validate: email"),
+            [" Login address."]
+        );
+        assert!(generate_doc_comment(Some("@hidden")).is_empty());
     }
 
     #[test]

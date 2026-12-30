@@ -136,26 +136,93 @@ field_attribute = {
     "@" ~ attribute_name ~ attribute_args?
 }
 
-// Model-level attribute: @@name or @@name(args)
+// Model-level attribute: `@@` and a clause, so `@@name`, `@@name(args)`,
+// `@@name args` and any of them with a named-argument block.
 model_attribute = {
-    "@@" ~ (check_name ~ check_args | index_name ~ index_args | attribute_name ~ attribute_args?)
+    "@@" ~ (check_name ~ check_args ~ named_block? | index_name ~ index_args ~ named_block? | clause)
+}
+
+// Line breaks, allowed inside brackets, parens and blocks.
+NL = _{ NEWLINE* }
+
+// A clause is an attribute without its sigil, one to a line:
+//   unique
+//   map "email_address"
+//   db.VarChar(255)
+//   relation "Manager", fields: [managerId]
+//   relation {
+//       fields:     [authorId]
+//       references: [id]
+//   }
+// A paren directly after the name opens an argument list; anything else on
+// the line is arguments without parens. A `@` is matched only so the parser
+// can say to drop it.
+clause = {
+    at_sigil? ~ attribute_name ~ (attribute_args | bare_line_args)? ~ named_block?
+}
+
+// Bare arguments run to the end of the line (or to a block). Without the
+// lookahead, `@@fulltext name String` on one line would take the field's
+// name for an argument.
+bare_line_args = _{
+    bare_args ~ &(NEWLINE | "{" | "}" | EOI)
+}
+
+at_sigil = { "@" }
+
+// Arguments without parens: positional values, then `key: value` pairs.
+bare_args = {
+    line_arg ~ ("," ~ line_arg)*
+}
+
+// An argument outside parentheses. It ends with its line, so a `where:`
+// condition written as an expression stops there too.
+line_arg = {
+    where_name ~ ":" ~ (
+        (multiline_string | string_literal) ~ &("," | NEWLINE | "{" | "}" | EOI) |
+        line_expression
+    ) |
+    identifier ~ ":" ~ attribute_value |
+    attribute_value
+}
+
+// An expression that stays on its line and out of braces.
+line_expression = @{ line_expression_part+ }
+line_expression_part = _{
+    string_literal |
+    "(" ~ expression_inner* ~ ")" |
+    "[" ~ expression_inner* ~ "]" |
+    !("(" | ")" | "[" | "]" | "," | "\"" | "{" | "}" | "//" | NEWLINE) ~ ANY
+}
+
+// Named arguments, one to a line. Entries are parsed as any argument so
+// the parser can reject a positional one with a message of its own.
+named_block = {
+    "{" ~ NL ~ (line_arg ~ ","? ~ NL)* ~ "}"
+}
+
+// The attributes of a field or enum variant, one clause to a line.
+clause_block = {
+    "{" ~ NL ~ (clause ~ (NEWLINE+ | &"}"))* ~ "}"
 }
 
 // An index: its keys are columns, with their order, or expressions:
 // @@index([tenantId, lower(email), createdAt(sort: Desc)])
 index_name = @{ ("index" | "unique") ~ !(ASCII_ALPHANUMERIC | "_" | ".") }
 index_args = {
-    "(" ~ (index_arg ~ ("," ~ index_arg)*)? ~ ")"
+    "(" ~ NL ~
+    (index_arg ~ NL ~ ("," ~ NL ~ index_arg ~ NL)* ~ ("," ~ NL)?)? ~
+    ")"
 }
 index_arg = _{ index_keys | index_fields_arg | attribute_arg }
 index_fields_arg = { index_fields_name ~ ":" ~ index_keys }
 index_fields_name = @{ "fields" ~ !(ASCII_ALPHANUMERIC | "_") }
 index_keys = { field_ref_list | index_field_list | index_key_list }
 index_key_list = {
-    "[" ~ index_key ~ ("," ~ index_key)* ~ "]"
+    "[" ~ NL ~ index_key ~ NL ~ ("," ~ NL ~ index_key ~ NL)* ~ ("," ~ NL)? ~ "]"
 }
 index_key = {
-    index_field ~ &("," | "]") |
+    index_field ~ &(NL ~ ("," | "]")) |
     expression
 }
 
@@ -164,7 +231,7 @@ index_key = {
 check_name = @{ "check" ~ !(ASCII_ALPHANUMERIC | "_" | ".") }
 check_args = {
     "(" ~ NEWLINE* ~
-    (check_arg ~ NEWLINE* ~ ("," ~ NEWLINE* ~ check_arg ~ NEWLINE*)*)? ~
+    (check_arg ~ NEWLINE* ~ ("," ~ NEWLINE* ~ check_arg ~ NEWLINE*)* ~ ("," ~ NEWLINE*)?)? ~
     ")"
 }
 check_arg = {
@@ -189,12 +256,14 @@ attribute_name = @{ identifier ~ ("." ~ identifier)? }
 
 // Attribute arguments
 attribute_args = {
-    "(" ~ (attribute_arg ~ ("," ~ attribute_arg)*)? ~ ")"
+    "(" ~ NL ~
+    (attribute_arg ~ NL ~ ("," ~ NL ~ attribute_arg ~ NL)* ~ ("," ~ NL)?)? ~
+    ")"
 }
 
 // Single attribute argument (named or positional)
 attribute_arg = {
-    where_name ~ ":" ~ ((multiline_string | string_literal) ~ &("," | ")") | expression) |
+    where_name ~ ":" ~ ((multiline_string | string_literal) ~ &("," | ")" | NEWLINE) | expression) |
     identifier ~ ":" ~ attribute_value |
     attribute_value
 }
@@ -208,11 +277,11 @@ dotted_identifier = @{ identifier ~ "." ~ identifier }
 // Attribute value types
 attribute_value = {
     search_vector |
+    multiline_string |
     function_call |
     field_ref_list |
     index_field_list |
     array_literal |
-    multiline_string |
     string_literal |
     number_literal |
     boolean_literal |
@@ -233,19 +302,21 @@ search_weight = { identifier ~ ":" ~ identifier }
 
 // Function call: now(), uuid(), etc.
 function_call = {
-    identifier ~ "(" ~ (attribute_value ~ ("," ~ attribute_value)*)? ~ ")"
+    identifier ~ "(" ~ NL ~
+    (attribute_value ~ NL ~ ("," ~ NL ~ attribute_value ~ NL)* ~ ("," ~ NL)?)? ~
+    ")"
 }
 
 // Field reference list: [field1, field2]
 field_ref_list = {
-    "[" ~ identifier ~ ("," ~ identifier)* ~ "]"
+    "[" ~ NL ~ identifier ~ NL ~ ("," ~ NL ~ identifier ~ NL)* ~ ("," ~ NL)? ~ "]"
 }
 
 // Index column list with options on at least one column:
 // [userId, createdAt(sort: Desc, nulls: Last)]
 // (a list of plain names is a field_ref_list, tried first)
 index_field_list = {
-    "[" ~ index_field ~ ("," ~ index_field)* ~ "]"
+    "[" ~ NL ~ index_field ~ NL ~ ("," ~ NL ~ index_field ~ NL)* ~ ("," ~ NL)? ~ "]"
 }
 
 index_field = {
@@ -258,7 +329,9 @@ index_field_option = {
 
 // Array literal: [value1, value2]
 array_literal = {
-    "[" ~ (attribute_value ~ ("," ~ attribute_value)*)? ~ "]"
+    "[" ~ NL ~
+    (attribute_value ~ NL ~ ("," ~ NL ~ attribute_value ~ NL)* ~ ("," ~ NL)?)? ~
+    "]"
 }
 
 // ============================================================================
@@ -276,9 +349,10 @@ model_body_item = {
     model_attribute
 }
 
-// Field definition: name Type @attr1 @attr2
+// Field definition: `name Type @attr1 @attr2`, or `name Type { ... }` with
+// one clause to a line. Both at once parses, and the parser rejects it.
 field_def = {
-    identifier ~ field_type ~ field_attribute*
+    identifier ~ field_type ~ field_attribute* ~ clause_block?
 }
 
 // ============================================================================
@@ -293,12 +367,28 @@ enum_def = {
 
 enum_body_item = {
     enum_variant |
-    model_attribute
+    enum_attribute
 }
 
-// Enum variant: Name or Name @map("value")
+// A `@@` attribute in an enum. A bare name after it could be an argument
+// or the next variant, so bare arguments here cannot start with one
+// (`@@map "x"` and `@@x key: v`, but `@@x(Name)`), and the parser refuses
+// a variant that follows a bare `@@name` on its line.
+enum_attribute = {
+    "@@" ~ enum_clause
+}
+
+enum_clause = {
+    at_sigil? ~ attribute_name ~ (attribute_args | enum_line_args)? ~ named_block?
+}
+
+enum_line_args = _{
+    !(identifier ~ !":") ~ bare_line_args
+}
+
+// Enum variant: `Name`, `Name @map("value")` or `Name { map "value" }`
 enum_variant = {
-    identifier ~ field_attribute*
+    identifier ~ field_attribute* ~ clause_block?
 }
 
 // ============================================================================

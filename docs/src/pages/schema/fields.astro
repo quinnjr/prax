@@ -105,6 +105,65 @@ const attributes = `model User {
     amount       Decimal   @db.Decimal(10, 2)
 }`;
 
+const fieldBlocks = `model Post {
+    // Short fields stay on one line
+    id        Int      @id @auto
+    title     String
+    createdAt DateTime @default(now())
+
+    // A field with more than fits on a line takes a block:
+    // one attribute per line, written without the @
+    slug String {
+        unique
+        map "url_slug"
+        db.VarChar(255)
+        validate.slug
+        default dbgenerated("gen_random_uuid()::text")
+    }
+
+    // An attribute with many options puts them in a block of its own
+    author User {
+        relation {
+            fields:     [authorId]
+            references: [id]
+            onDelete:   Cascade
+            onUpdate:   Restrict
+            deferrable: Deferred
+        }
+    }
+
+    authorId  Int
+}`;
+
+const fieldBlockEquivalents = `// These two fields declare the same column
+email String @unique @map("email_address") @db.VarChar(255)
+
+email String {
+    unique
+    map "email_address"
+    db.VarChar(255)
+}`;
+
+const longValues = `model Order {
+    id Int @id @auto
+
+    // A triple-quoted value can span lines and is kept exactly as written
+    total Decimal {
+        generated """
+            (unit_price * quantity)
+              - coalesce(discount, 0)
+        """
+        stored
+    }
+
+    // Lists and argument lists may break across lines
+    @@unique([
+        tenantId,
+        organizationId,
+        externalReference,
+    ])
+}`;
+
 const primaryKeys = `// Auto-increment integer (most common)
 model User {
     id Int @id @auto
@@ -500,6 +559,35 @@ const databaseTypes = `model DatabaseSpecific {
           Attributes modify field behavior and add constraints:
         </p>
         <CodeBlock code={attributes} lang="prax" filename="prax/schema.prax" />
+      </section>
+
+      <!-- Field Blocks -->
+      <section id="field-blocks">
+        <h2 class="text-2xl font-semibold mb-4">Field Blocks</h2>
+        <p class="text-muted mb-4">
+          A field whose attributes do not fit on one line can list them in a
+          <code>&#123; ... &#125;</code> block instead: one attribute per line, without the
+          <code>&#64;</code>. A block and the inline form mean exactly the same thing, so use
+          whichever keeps the line under 100 columns.
+        </p>
+        <CodeBlock code={fieldBlocks} lang="prax" filename="prax/schema.prax" />
+        <ul class="list-disc list-inside text-muted space-y-2 my-4">
+          <li>One attribute per line. Everything on a line after the attribute's name is its arguments, so parentheses are optional: <code>map "url_slug"</code> and <code>map("url_slug")</code> are the same.</li>
+          <li>Named arguments can go in a nested block, one <code>key: value</code> per line. Positional arguments stay on the attribute's line: <code>relation "Manager" &#123; ... &#125;</code>.</li>
+          <li>A field uses inline attributes or a block, not both.</li>
+          <li>Arguments without parentheses must end their line, so a block written on one line uses parentheses: <code>&#123; map("url_slug") &#125;</code>.</li>
+          <li>Enum variants take the same block: <code>Suspended &#123; map("suspended") &#125;</code>.</li>
+        </ul>
+        <CodeBlock code={fieldBlockEquivalents} lang="prax" filename="prax/schema.prax" />
+        <h3 class="text-xl font-semibold mt-8 mb-4">Long Values</h3>
+        <CodeBlock code={longValues} lang="prax" filename="prax/schema.prax" />
+        <div class="mt-4 p-4 rounded-xl bg-info-500/10 border border-info-500/30">
+          <p class="text-info-400 text-sm">
+            <strong>Note:</strong> <code>prax format</code> picks the layout for you. It keeps a
+            field on one line when it fits in 100 columns and moves it into a block when it does
+            not, and <code>prax format --check</code> fails on a schema it would change.
+          </p>
+        </div>
       </section>
 
       <!-- Primary Keys -->

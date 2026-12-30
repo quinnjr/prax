@@ -33,6 +33,30 @@ const fieldAttrsAdvanced = `model Post {
 }`;
 
 // Model Attributes
+const longModelAttrs = `model Document {
+    id        Int    @id @auto
+    embedding Vector @dim(1536)
+
+    // Fits on a line: unchanged
+    @@index([embedding], type: Hnsw)
+
+    // Does not fit: named arguments one per line
+    @@index [embedding] {
+        type:            Hnsw
+        ops:             Cosine
+        m:               32
+        ef_construction: 128
+        name:            "document_embedding_cosine_idx"
+    }
+
+    // A long list, one item per line
+    @@unique([
+        tenantId,
+        organizationId,
+        externalReference,
+    ])
+}`;
+
 const modelAttrs = `model User {
     id       Int    @id @auto
     email    String
@@ -731,6 +755,15 @@ const vectorOpsTable = [
         </div>
 
         <CodeBlock code={modelAttrs} lang="prax" filename="prax/schema.prax" />
+
+        <h3 class="text-xl font-semibold mt-8 mb-4">Long Model Attributes</h3>
+        <p class="text-muted mb-4">
+          A model-level attribute that does not fit on one line can put its named arguments in a
+          block, one per line, after its positional ones. The parentheses are optional in this
+          form, and lists may break across lines. Fields have an equivalent
+          <a href="/schema/fields#field-blocks" class="text-accent hover:underline">block form</a>.
+        </p>
+        <CodeBlock code={longModelAttrs} lang="prax" filename="prax/schema.prax" />
 
         <div class="mt-4 p-4 rounded-xl bg-info-500/10 border border-info-500/30">
           <p class="text-info-400 text-sm">

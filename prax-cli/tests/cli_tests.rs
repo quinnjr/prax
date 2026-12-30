@@ -889,6 +889,64 @@ email String @unique
 }
 
 #[test]
+fn test_format_moves_an_overlong_field_into_a_block() {
+    let temp_dir = TempDir::new().unwrap();
+    let schema_path = temp_dir.path().join("schema.prax");
+    let path = schema_path.to_str().unwrap();
+
+    let schema_content = r#"model Post {
+    id       Int  @id @auto
+    authorId Int
+    author   User @relation(fields: [authorId], references: [id], onDelete: Cascade, onUpdate: Restrict)
+
+    @@index([authorId], type: BTree, where: "author_id IS NOT NULL", name: "post_author_not_null_idx")
+}
+"#;
+    fs::write(&schema_path, schema_content).unwrap();
+
+    // A line past 100 columns is what `--check` fails on.
+    prax_cmd()
+        .args(["format", "--check", "--schema", path])
+        .assert()
+        .failure();
+    assert_eq!(fs::read_to_string(&schema_path).unwrap(), schema_content);
+
+    prax_cmd()
+        .args(["format", "--schema", path])
+        .assert()
+        .success();
+    let formatted = fs::read_to_string(&schema_path).unwrap();
+    assert_eq!(
+        formatted,
+        r#"model Post {
+    id       Int @id @auto
+    authorId Int
+
+    author User {
+        relation fields: [authorId], references: [id], onDelete: Cascade, onUpdate: Restrict
+    }
+
+    @@index [authorId] {
+        type:  BTree
+        where: "author_id IS NOT NULL"
+        name:  "post_author_not_null_idx"
+    }
+}
+"#
+    );
+    for line in formatted.lines() {
+        assert!(line.chars().count() <= 100, "over 100 columns: {line}");
+    }
+
+    // The block form is what the formatter keeps, and what `--check` and
+    // `validate` accept.
+    prax_cmd()
+        .args(["format", "--check", "--schema", path])
+        .assert()
+        .success();
+}
+
+#[test]
 fn test_format_directory_with_cross_file_relations() {
     // Multi-file schemas hold relations that only resolve after merging;
     // formatting is per-file and syntactic, so it must not fail on them.
@@ -1615,7 +1673,13 @@ fn an_unreachable_database_reads_the_same_for_every_command() {
             .stderr(predicate::str::contains("unreachable").not())
             .stderr(predicate::str::contains("advisory lock").not());
         let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
-        messages.push((args.join(" "), stderr.trim().to_string()));
+        // Without the system's reason: on a busy machine a refused
+        // connection can be reported as one that timed out.
+        let wording = stderr.trim();
+        let wording = wording
+            .split_once("error connecting to server")
+            .map_or(wording, |(wording, _)| wording);
+        messages.push((args.join(" "), wording.to_string()));
     }
     // The same failure reads the same on every command.
     for (args, message) in &messages[1..] {
@@ -12053,9 +12117,8 @@ view Found {
 
         let pulled = pull(&p);
         assert!(
-            pulled.contains(
-                r#"@generated(tsvector(language: "english", weights: { pageTitle: A }))"#
-            ),
+            pulled
+                .contains(r#"generated tsvector(language: "english", weights: { pageTitle: A })"#),
             "{pulled}"
         );
         // Views are pulled only when asked for.
@@ -12857,7 +12920,7 @@ SELECT 1 // not a comment
         p.prax(&all).assert().success();
         let pulled = fs::read_to_string(p.dir.path().join("prax/schema.prax")).unwrap();
         assert!(
-            pulled.contains(&format!("@comment(\"{nasty}\")")),
+            pulled.contains(&format!("comment \"\"\"{text}\"\"\"")),
             "{pulled}"
         );
         assert!(pulled.contains("@@comment(\"People\")"), "{pulled}");
@@ -14607,9 +14670,9 @@ SELECT 1 // not a comment
             "where: email <> \"\"",
             "@@index([role], map: \"users_by_role\"",
             "// index \"users_lower_email\"",
-            "@relation(\"transfers_from_user_fkey\", fields: [fromUser]",
-            "@relation(\"transfers_to_user_fkey\", fields: [toUser]",
-            "manager Users? @relation(\"users_manager_id_fkey\"",
+            "relation \"transfers_from_user_fkey\" { fields: [fromUser]",
+            "relation \"transfers_to_user_fkey\" { fields: [toUser]",
+            "manager Users? { relation \"users_manager_id_fkey\"",
             "userId String @unique @map(\"user_id\") @db.Uuid",
             "@@id([userId, board])",
             "id BigInt @id @auto fromUser String @map(\"from_user\") @db.Uuid",

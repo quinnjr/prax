@@ -109,23 +109,20 @@ impl Plugin for GraphQLPlugin {
             let rust_type = field_type_to_rust(&field.field_type, &field.modifier);
 
             // Extract metadata from field
-            let meta = if let Some(doc) = &field.documentation {
+            // The documentation's prose, without its tag lines, and the
+            // metadata those lines carry.
+            let (prose, meta) = if let Some(doc) = &field.documentation {
                 let enhanced = prax_schema::ast::EnhancedDocumentation::parse(&doc.text, doc.span);
-                enhanced.extract_metadata()
+                let meta = enhanced.extract_metadata();
+                (Some(enhanced.text).filter(|text| !text.is_empty()), meta)
             } else {
-                prax_schema::ast::FieldMetadata::new()
+                (None, prax_schema::ast::FieldMetadata::new())
             };
 
             // SDL field (skip hidden)
             if !meta.hidden {
                 let mut sdl_field = format!("  {}: {}", field_name, gql_type);
-                if meta.is_deprecated() {
-                    if let Some(msg) = meta.deprecation_message() {
-                        sdl_field.push_str(&format!(" @deprecated(reason: \"{}\")", msg));
-                    } else {
-                        sdl_field.push_str(" @deprecated");
-                    }
-                }
+                sdl_field.push_str(&deprecated_directive(&meta));
                 sdl_fields.push(sdl_field);
             }
 
@@ -153,18 +150,15 @@ impl Plugin for GraphQLPlugin {
             }
 
             // Description
-            let description = meta
-                .description
-                .as_ref()
-                .or(field.documentation.as_ref().map(|d| &d.text));
-            if let Some(desc) = description {
-                gql_attrs.push(quote! { desc = #desc });
-            }
+            // Description: async-graphql takes a field's from its doc
+            // comment; `#[graphql(...)]` has no key for one.
+            let description = meta.description.as_ref().or(prose.as_ref());
+            let doc_attr = crate::generators::generate_doc_comment(description.map(String::as_str));
 
             let gql_attr = if gql_attrs.is_empty() {
-                quote! {}
+                quote! { #doc_attr }
             } else {
-                quote! { #[graphql(#(#gql_attrs),*)] }
+                quote! { #doc_attr #[graphql(#(#gql_attrs),*)] }
             };
 
             // Output field (for queries)
@@ -466,13 +460,7 @@ impl Plugin for GraphQLPlugin {
                     let gql_type = field_type_to_graphql(&field.field_type, &field.modifier);
                     let mut sdl_field = format!("  {}: {}", field_name, gql_type);
 
-                    if meta.is_deprecated() {
-                        if let Some(msg) = meta.deprecation_message() {
-                            sdl_field.push_str(&format!(" @deprecated(reason: \"{}\")", msg));
-                        } else {
-                            sdl_field.push_str(" @deprecated");
-                        }
-                    }
+                    sdl_field.push_str(&deprecated_directive(&meta));
 
                     Some(sdl_field)
                 })
@@ -661,6 +649,34 @@ impl Plugin for GraphQLPlugin {
 }
 
 /// Convert a Prax field type to GraphQL type string.
+/// The ` @deprecated` directive for a field's SDL, or nothing.
+///
+/// A bare `@deprecated` tag has an empty message and takes GraphQL's
+/// default reason; a message is written as a GraphQL string.
+fn deprecated_directive(meta: &prax_schema::ast::FieldMetadata) -> String {
+    if !meta.is_deprecated() {
+        return String::new();
+    }
+    match meta.deprecation_message().map(str::trim) {
+        Some(message) if !message.is_empty() => {
+            let mut reason = String::with_capacity(message.len());
+            for c in message.chars() {
+                match c {
+                    '"' => reason.push_str("\\\""),
+                    '\\' => reason.push_str("\\\\"),
+                    '\n' => reason.push_str("\\n"),
+                    '\r' => reason.push_str("\\r"),
+                    '\t' => reason.push_str("\\t"),
+                    c if c.is_control() => reason.push_str(&format!("\\u{:04X}", c as u32)),
+                    c => reason.push(c),
+                }
+            }
+            format!(" @deprecated(reason: \"{reason}\")")
+        }
+        _ => " @deprecated".to_string(),
+    }
+}
+
 fn field_type_to_graphql(field_type: &FieldType, modifier: &TypeModifier) -> String {
     let base_type = match field_type {
         FieldType::Scalar(scalar) => match scalar {
@@ -798,6 +814,26 @@ mod tests {
     use prax_schema::Schema;
     use prax_schema::ast::{EnumVariant, Field, Ident, Span};
 
+    fn directive_for(doc: &str) -> String {
+        let span = prax_schema::ast::Span::new(0, 0);
+        let meta = prax_schema::ast::EnhancedDocumentation::parse(doc, span).extract_metadata();
+        deprecated_directive(&meta)
+    }
+
+    #[test]
+    fn test_deprecated_directive() {
+        assert_eq!(directive_for("Just a field."), "");
+        assert_eq!(directive_for("@deprecated"), " @deprecated");
+        assert_eq!(
+            directive_for("@deprecated Use newEmail instead"),
+            " @deprecated(reason: \"Use newEmail instead\")"
+        );
+        assert_eq!(
+            directive_for(r#"@deprecated Use "displayName" or a\b"#),
+            r#" @deprecated(reason: "Use \"displayName\" or a\\b")"#
+        );
+    }
+
     fn make_span() -> Span {
         Span::new(0, 0)
     }
@@ -836,6 +872,38 @@ mod tests {
         assert!(code.contains("SDL"));
         assert!(code.contains("User"));
         assert!(code.contains("INPUT_SDL"));
+    }
+
+    #[test]
+    fn test_graphql_plugin_field_documentation() {
+        let schema = Schema::new();
+        let mut config = crate::plugins::PluginConfig::new();
+        config.enable("graphql_async");
+        let ctx = PluginContext::new(&schema, &config);
+
+        let mut model = Model::new(make_ident("User"), make_span());
+        let mut email = Field::new(
+            make_ident("email"),
+            FieldType::Scalar(ScalarType::String),
+            TypeModifier::Required,
+            vec![],
+            make_span(),
+        );
+        email.documentation = Some(prax_schema::ast::Documentation::new(
+            "The login address.\n@deprecated Use \"contact\"",
+            make_span(),
+        ));
+        model.add_field(email);
+
+        let code = GraphQLPlugin.on_model(&ctx, &model).tokens.to_string();
+        // The description is the prose, as a doc comment; the tag line is
+        // a directive, in neither the description nor a `desc` key.
+        let doc = quote! { doc = " The login address." }.to_string();
+        assert!(code.contains(&doc), "{code}");
+        assert!(!code.contains("desc"), "{code}");
+        assert!(!code.contains("@deprecated Use"), "{code}");
+        let sdl = r#"@deprecated(reason: \"Use \\\"contact\\\"\")"#;
+        assert!(code.contains(sdl), "{code}");
     }
 
     #[test]

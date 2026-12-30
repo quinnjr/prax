@@ -63,7 +63,9 @@ pub(super) fn document(schema: &mut Schema, source: &str) {
     let mut documents: HashMap<usize, Range<usize>> = HashMap::new();
     for comment in comments(source) {
         let start = source[..comment.start].rfind('\n').map_or(0, |n| n + 1);
-        let is_document = source[comment.clone()].starts_with("///");
+        // Four slashes are a plain comment (a `/////` banner), as in Rust.
+        let text = &source[comment.clone()];
+        let is_document = text.starts_with("///") && !text.starts_with("////");
         if is_document && source[start..comment.start].trim().is_empty() {
             documents.insert(start, comment);
         }
@@ -85,7 +87,12 @@ pub(super) fn document(schema: &mut Schema, source: &str) {
         let span = Span::new(lines.first()?.start, lines.last()?.end);
         let text: Vec<&str> = lines
             .iter()
-            .map(|line| source[(*line).clone()].trim_start_matches('/').trim())
+            .map(|line| {
+                // Past the `///` and one space, the line is kept as written:
+                // indentation is how a doc marks a code block or a nested list.
+                let text = &source[(*line).clone()][3..];
+                text.strip_prefix(' ').unwrap_or(text).trim_end()
+            })
             .collect();
         Some(Documentation::new(text.join("\n"), span))
     };

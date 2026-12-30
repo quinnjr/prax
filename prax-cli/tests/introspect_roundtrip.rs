@@ -3191,6 +3191,11 @@ mod mssql {
         std::env::var("MSSQL_URL").ok()
     }
 
+    /// Held by each test for as long as it runs, so that they take turns.
+    /// Run at once they deadlock in SQL Server: one changes tables while
+    /// another reads the catalog, and the server ends one of the two.
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn prax_v1() -> &'static str {
         r#"
         model User {
@@ -3216,6 +3221,7 @@ mod mssql {
             return;
         }
         let url = url().expect("MSSQL_URL required");
+        let _serial = SERIAL.lock().await;
         let pool = MssqlPool::builder()
             .connection_string(url.clone())
             .build()
@@ -3284,6 +3290,7 @@ mod mssql {
             return;
         }
         let url = url().expect("MSSQL_URL required");
+        let _serial = SERIAL.lock().await;
         let pool = MssqlPool::builder()
             .connection_string(url.clone())
             .build()
@@ -3330,6 +3337,7 @@ mod mssql {
             return;
         }
         let url = url().expect("MSSQL_URL required");
+        let _serial = SERIAL.lock().await;
         let pool = MssqlPool::builder()
             .connection_string(url.clone())
             .build()
@@ -3425,6 +3433,7 @@ mod mssql {
             return;
         }
         let url = url().expect("MSSQL_URL required");
+        let _serial = SERIAL.lock().await;
         let pool = MssqlPool::builder()
             .connection_string(url.clone())
             .build()
@@ -3491,6 +3500,7 @@ mod mssql {
             return;
         }
         let url = url().expect("MSSQL_URL required");
+        let _serial = SERIAL.lock().await;
         let pool = MssqlPool::builder()
             .connection_string(url.clone())
             .build()
@@ -3604,6 +3614,7 @@ mod mssql {
             return;
         }
         let url = url().expect("MSSQL_URL required");
+        let _serial = SERIAL.lock().await;
         let pool = MssqlPool::builder()
             .connection_string(url.clone())
             .build()
@@ -3798,12 +3809,15 @@ mod mssql {
         name: &'static str,
         /// The tables read: this one, unless told otherwise.
         filter: String,
+        /// The test's turn, kept until the table is dropped.
+        _serial: tokio::sync::MutexGuard<'static, ()>,
     }
 
     impl Table {
         /// The table `name`, not there yet.
         async fn new(name: &'static str) -> Self {
             let url = url().expect("MSSQL_URL required");
+            let serial = SERIAL.lock().await;
             let pool = MssqlPool::builder()
                 .connection_string(url.clone())
                 .build()
@@ -3814,6 +3828,7 @@ mod mssql {
                 pool,
                 name,
                 filter: name.to_string(),
+                _serial: serial,
             };
             table.run(&format!("DROP TABLE IF EXISTS {name}")).await;
             table
