@@ -461,7 +461,7 @@ impl SeedRunner {
         // literal, so identifiers need backtick quoting there; other
         // providers take standard double-quoted identifiers.
         let quote: fn(&str) -> String = match self.provider.as_str() {
-            "mysql" => |t| Mysql.quote_ident(t),
+            "mysql" | "mariadb" => |t| Mysql.quote_ident(t),
             _ => escape_identifier,
         };
         match self.provider.as_str() {
@@ -473,7 +473,7 @@ impl SeedRunner {
                     .join(", ");
                 format!("TRUNCATE TABLE {} CASCADE;", names)
             }
-            "mysql" => tables
+            "mysql" | "mariadb" => tables
                 .iter()
                 .map(|t| format!("TRUNCATE TABLE {};", quote(t)))
                 .collect::<Vec<_>>()
@@ -504,13 +504,13 @@ impl SeedRunner {
                 match s.as_str() {
                     "now()" | "NOW()" => match self.provider.as_str() {
                         "postgresql" => "CURRENT_TIMESTAMP".to_string(),
-                        "mysql" => "NOW()".to_string(),
+                        "mysql" | "mariadb" => "NOW()".to_string(),
                         "sqlite" => "datetime('now')".to_string(),
                         _ => "CURRENT_TIMESTAMP".to_string(),
                     },
                     "uuid()" | "UUID()" => match self.provider.as_str() {
                         "postgresql" => "gen_random_uuid()".to_string(),
-                        "mysql" => "UUID()".to_string(),
+                        "mysql" | "mariadb" => "UUID()".to_string(),
                         "sqlite" => format!("'{}'", uuid::Uuid::new_v4()),
                         _ => "gen_random_uuid()".to_string(),
                     },
@@ -538,7 +538,7 @@ impl SeedRunner {
         // Use command-line tools based on provider
         match self.provider.as_str() {
             "postgresql" | "postgres" => self.execute_postgres_sql(sql).await,
-            "mysql" => self.execute_mysql_sql(sql).await,
+            "mysql" | "mariadb" => self.execute_mysql_sql(sql).await,
             "sqlite" => self.execute_sqlite_sql(sql).await,
             _ => Err(CliError::Database(format!(
                 "Unsupported database provider: {}",
@@ -1161,11 +1161,14 @@ mod tests {
             "TRUNCATE TABLE \"users\", \"posts\" CASCADE;"
         );
 
-        let mysql = make_runner("seed.json", "mysql");
-        assert_eq!(
-            mysql.generate_reset_sql(&tables),
-            "TRUNCATE TABLE `users`;\nTRUNCATE TABLE `posts`;"
-        );
+        for provider in ["mysql", "mariadb"] {
+            let mysql = make_runner("seed.json", provider);
+            assert_eq!(
+                mysql.generate_reset_sql(&tables),
+                "TRUNCATE TABLE `users`;\nTRUNCATE TABLE `posts`;"
+            );
+            assert_eq!(mysql.value_to_sql(&"uuid()".into()), "UUID()");
+        }
 
         let sqlite = make_runner("seed.json", "sqlite");
         assert_eq!(

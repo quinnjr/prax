@@ -74,7 +74,6 @@ prax migrate deploy
 prax generate`;
 
 const step6Code = `use prax_orm::prelude::*;
-use prax_query::data;
 mod generated;
 use generated::*;
 
@@ -83,13 +82,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Connect to the database
     let client = PraxClient::new().await?;
 
-    // Create a new user with the data! macro
+    // Create a new user
     let user = client
         .user()
-        .create(data! {
-            email: "alice@example.com",
-            name: "Alice",
-        })
+        .create()
+        .set("email", "alice@example.com")
+        .set("name", "Alice")
         .exec()
         .await?;
 

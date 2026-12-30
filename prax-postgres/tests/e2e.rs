@@ -849,3 +849,18 @@ async fn sql_state_exposed() {
     drop_table(&pool, &table).await;
     drop_table(&pool, &format!("{table}_d")).await;
 }
+
+/// The engine a transaction's closure gets says it is in one.
+#[tokio::test]
+#[ignore = "requires PRAX_E2E=1 and a live POSTGRES_URL"]
+async fn an_engine_knows_its_transaction() {
+    use prax_query::traits::QueryEngine;
+    if skip_unless_e2e().is_none() {
+        return;
+    }
+    let engine = prax_postgres::PgEngine::new(pool().await);
+    assert!(!engine.in_transaction());
+    let inside = engine.transaction(|tx| async move { Ok(tx.in_transaction()) });
+    assert!(inside.await.expect("transaction"));
+    assert!(!engine.in_transaction());
+}

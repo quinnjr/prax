@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 use crate::casing::{Case, Casing};
+use crate::error::{ImportError, ImportResult};
 use prax_schema::ast::*;
 use smol_str::SmolStr;
 
@@ -54,11 +55,15 @@ impl SchemaBuilder {
         }
     }
 
-    /// Set the datasource configuration.
-    pub fn with_datasource(mut self, provider_str: String, url: String) -> Self {
-        // Parse provider
-        let provider =
-            DatabaseProvider::from_str(&provider_str).unwrap_or(DatabaseProvider::PostgreSQL); // Default to PostgreSQL if unknown
+    /// Set the datasource configuration. Fails if `provider_str` names no
+    /// provider prax has.
+    pub fn with_datasource(mut self, provider_str: String, url: String) -> ImportResult<Self> {
+        let provider = DatabaseProvider::from_str(&provider_str).ok_or_else(|| {
+            ImportError::InvalidConfig(format!(
+                "unknown datasource provider \"{provider_str}\"; prax has {}",
+                DatabaseProvider::accepted_names()
+            ))
+        })?;
 
         // Prisma writes the URL either as a literal string or as
         // `env("VAR")`. The importer keeps the env wrapper intact so it can
@@ -90,7 +95,7 @@ impl SchemaBuilder {
             source_id: None,
         };
         self.schema.set_datasource(datasource);
-        self
+        Ok(self)
     }
 
     /// Add a model to the schema.
@@ -167,65 +172,64 @@ impl ModelBuilder {
     }
 
     /// Add a @@index attribute.
-    pub fn add_index(&mut self, fields: Vec<String>, name: Option<String>) {
-        let field_refs: Vec<SmolStr> = fields.into_iter().map(SmolStr::from).collect();
-        let mut args = vec![AttributeArg::positional(
-            AttributeValue::FieldRefList(field_refs),
-            dummy_span(),
-        )];
-
-        if let Some(name) = name {
-            args.push(AttributeArg::named(
-                Ident::new("name", dummy_span()),
-                AttributeValue::String(name),
-                dummy_span(),
-            ));
-        }
-
-        let attr = Attribute {
-            name: Ident::new("index", dummy_span()),
-            args,
-            span: dummy_span(),
-        };
-        self.attributes.push(attr);
+    pub fn add_index(
+        &mut self,
+        fields: Vec<IndexField>,
+        name: Option<String>,
+        map: Option<String>,
+    ) {
+        self.add_key(
+            "index",
+            AttributeValue::from_index_fields(fields),
+            name,
+            map,
+        );
     }
 
     /// Add a @@unique attribute.
-    pub fn add_unique(&mut self, fields: Vec<String>, name: Option<String>) {
-        let field_refs: Vec<SmolStr> = fields.into_iter().map(SmolStr::from).collect();
-        let mut args = vec![AttributeArg::positional(
-            AttributeValue::FieldRefList(field_refs),
-            dummy_span(),
-        )];
-
-        if let Some(name) = name {
-            args.push(AttributeArg::named(
-                Ident::new("name", dummy_span()),
-                AttributeValue::String(name),
-                dummy_span(),
-            ));
-        }
-
-        let attr = Attribute {
-            name: Ident::new("unique", dummy_span()),
-            args,
-            span: dummy_span(),
-        };
-        self.attributes.push(attr);
+    pub fn add_unique(
+        &mut self,
+        fields: Vec<IndexField>,
+        name: Option<String>,
+        map: Option<String>,
+    ) {
+        self.add_key(
+            "unique",
+            AttributeValue::from_index_fields(fields),
+            name,
+            map,
+        );
     }
 
     /// Add a @@id attribute (composite primary key).
-    pub fn add_id(&mut self, fields: Vec<String>) {
-        let field_refs: Vec<SmolStr> = fields.into_iter().map(SmolStr::from).collect();
-        let attr = Attribute {
-            name: Ident::new("id", dummy_span()),
-            args: vec![AttributeArg::positional(
-                AttributeValue::FieldRefList(field_refs),
-                dummy_span(),
-            )],
+    pub fn add_id(&mut self, fields: Vec<String>, map: Option<String>) {
+        let fields = fields.into_iter().map(SmolStr::from).collect();
+        self.add_key("id", AttributeValue::FieldRefList(fields), None, map);
+    }
+
+    /// Add model-level `attribute` over `fields`.
+    fn add_key(
+        &mut self,
+        attribute: &str,
+        fields: AttributeValue,
+        name: Option<String>,
+        map: Option<String>,
+    ) {
+        let mut args = vec![AttributeArg::positional(fields, dummy_span())];
+        for (key, value) in [("name", name), ("map", map)] {
+            if let Some(value) = value {
+                args.push(AttributeArg::named(
+                    Ident::new(key, dummy_span()),
+                    AttributeValue::String(value),
+                    dummy_span(),
+                ));
+            }
+        }
+        self.attributes.push(Attribute {
+            name: Ident::new(attribute, dummy_span()),
+            args,
             span: dummy_span(),
-        };
-        self.attributes.push(attr);
+        });
     }
 
     /// Build the final model.
@@ -319,10 +323,25 @@ impl FieldBuilder {
     }
 
     /// Mark this field as unique.
-    pub fn with_unique(mut self) -> Self {
+    pub fn with_unique(self) -> Self {
+        self.with_unique_named(None)
+    }
+
+    /// Mark this field as unique, with the constraint's name in the
+    /// database (`map:`).
+    pub fn with_unique_named(mut self, map: Option<String>) -> Self {
         let attr = Attribute {
             name: Ident::new("unique", dummy_span()),
-            args: vec![],
+            args: map
+                .map(|map| {
+                    AttributeArg::named(
+                        Ident::new("map", dummy_span()),
+                        AttributeValue::String(map),
+                        dummy_span(),
+                    )
+                })
+                .into_iter()
+                .collect(),
             span: dummy_span(),
         };
         self.attributes.push(attr);
@@ -488,10 +507,12 @@ mod tests {
     #[test]
     fn test_schema_builder() {
         let builder = SchemaBuilder::new();
-        let builder = builder.with_datasource(
-            "postgresql".to_string(),
-            "postgres://localhost/test".to_string(),
-        );
+        let builder = builder
+            .with_datasource(
+                "postgresql".to_string(),
+                "postgres://localhost/test".to_string(),
+            )
+            .unwrap();
 
         let model = ModelBuilder::new("User").with_db_name("users").build();
 

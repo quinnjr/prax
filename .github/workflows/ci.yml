@@ -267,6 +267,55 @@ jobs:
       - name: Run TimescaleDB round-trip suite
         run: cargo test -p prax-orm-cli --features postgres --test timescale_roundtrip -- --ignored
 
+  mariadb-e2e:
+    name: MariaDB E2E
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      PRAX_E2E: "1"
+      # Root: a test reads the server's settings and creates its own tables.
+      MYSQL_URL: mariadb://root:root_password@localhost:3308/prax_test
+    services:
+      mariadb:
+        # The oldest supported long-term release. It differs most from MySQL:
+        # `explicit_defaults_for_timestamp` is off, and it ignores `DESC`.
+        image: mariadb:10.6@sha256:75079c0fb96894284d00d035bc4bef94234814f6f6c28b79877bc69d3285d760
+        env:
+          MARIADB_ROOT_PASSWORD: root_password
+          MARIADB_DATABASE: prax_test
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+        ports:
+          - 3308:3306
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-mariadb-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-mariadb-
+
+      - name: Run the live round-trip tests
+        run: |
+          cargo test -p prax-orm-cli --features mysql --test introspect_roundtrip -- --include-ignored mysql::
+
   sqlite-vector:
     name: SQLite vector extension
     runs-on: ubuntu-latest

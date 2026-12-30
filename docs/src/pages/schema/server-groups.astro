@@ -210,10 +210,8 @@ let client = PraxClient::with_server_group(config).await?;
 let user = client
     .user()
     .create()
-    .data(data! {
-        email: "user@example.com",
-        name: "John"
-    })
+    .set("email", "user@example.com")
+    .set("name", "John")
     .exec()
     .await?;
 

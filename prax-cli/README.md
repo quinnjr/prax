@@ -111,6 +111,8 @@ my-project/
 └── .env                   # Environment variables
 ```
 
+The schema can be split into several files: `--schema` takes a file or a directory, whose `.prax` files (at any depth) are read as one schema. Without `--schema`, commands read `prax/schema.prax` or, when that file does not exist, the directory `prax/schema/`.
+
 ## Configuration
 
 The CLI uses a `prax.toml` configuration file in your project root:
@@ -121,7 +123,7 @@ provider = "postgresql"
 url = "${DATABASE_URL}"
 
 [schema]
-# Schema file location (default: prax/schema.prax)
+# Schema file or directory (default: prax/schema.prax, else prax/schema/)
 path = "prax/schema.prax"
 
 [generator]

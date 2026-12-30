@@ -106,7 +106,9 @@ impl Field {
         self.is_generated() || self.is_aggregate()
     }
 
-    /// Extract the structured `@generated` attribute payload, if any.
+    /// Extract the structured `@generated` attribute payload, if any. A
+    /// `tsvector(...)` is over the fields' names here;
+    /// [`Model::generated`](super::Model::generated) has their columns.
     pub fn generated(&self) -> Option<super::GeneratedAttribute> {
         self.extract_attributes().generated
     }
@@ -191,13 +193,17 @@ impl Field {
                     attrs.relation = Some(rel);
                 }
                 "generated" => {
-                    if let Some(expression) = attr.first_string_arg() {
+                    let expression = match attr.first_arg() {
+                        // Over the fields' names: see `Model::generated`.
+                        Some(super::AttributeValue::SearchVector(vector)) => {
+                            Some(vector.sql(str::to_string))
+                        }
+                        _ => attr.first_string_arg().map(|sql| sql.to_string()),
+                    };
+                    if let Some(expression) = expression {
                         // Default stored=true; flipped if a sibling @virtual exists.
                         let stored = !self.attributes.iter().any(|a| a.name.as_str() == "virtual");
-                        attrs.generated = Some(super::GeneratedAttribute {
-                            expression: expression.to_string(),
-                            stored,
-                        });
+                        attrs.generated = Some(super::GeneratedAttribute { expression, stored });
                     }
                 }
                 "stored" | "virtual" => {

@@ -6,7 +6,6 @@ use std::path::Path;
 use prax_import::prelude::*;
 
 use crate::cli::{ImportArgs, ImportSource};
-use crate::config::SCHEMA_FILE_PATH;
 use crate::error::{CliError, CliResult};
 use crate::output;
 
@@ -40,10 +39,10 @@ pub async fn run(args: ImportArgs) -> CliResult<()> {
                 "Directory inputs are only supported with --from prisma".to_string(),
             ));
         }
-        let output_dir = args
-            .output
-            .clone()
-            .unwrap_or_else(|| std::path::PathBuf::from("./prax/schema"));
+        let output_dir = match args.output {
+            Some(path) => path,
+            None => crate::schema_loader::default_output_directory()?,
+        };
         let count = prax_import::prisma::import_prisma_directory(
             &args.input,
             &output_dir,
@@ -58,9 +57,22 @@ pub async fn run(args: ImportArgs) -> CliResult<()> {
         output::newline();
         output::info("Next steps:");
         output::info("  1. Review the generated schema directory");
-        output::info("  2. Set `[schema].path = \"prax/schema\"` in prax.toml (if needed)");
-        output::info("  3. Run `prax validate` to check the merged schema");
-        output::info("  4. Run `prax generate` to generate Rust client code");
+        output::info("  2. Run `prax validate` to check the merged schema");
+        output::info("  3. Run `prax generate` to generate Rust client code");
+        // Only said when true: another file may be read instead.
+        let read = crate::schema_loader::resolve_schema_path(None)?;
+        let same = fs::canonicalize(&read)
+            .ok()
+            .zip(fs::canonicalize(&output_dir).ok())
+            .is_some_and(|(read, written)| read == written);
+        if !same {
+            output::info(&format!(
+                "Commands read {} by default: set [schema] path in prax.toml to \"{}\", or \
+                 pass --schema, to read this directory.",
+                read.display(),
+                output_dir.display()
+            ));
+        }
         return Ok(());
     }
 
@@ -86,10 +98,10 @@ pub async fn run(args: ImportArgs) -> CliResult<()> {
         println!("{}", schema_text);
     } else {
         // Determine output path
-        let output_path = args.output.unwrap_or_else(|| {
-            // Default to prax/schema.prax
-            std::path::PathBuf::from(SCHEMA_FILE_PATH)
-        });
+        let output_path = match args.output {
+            Some(path) => path,
+            None => crate::schema_loader::default_output(args.force)?,
+        };
 
         // Check if file exists and prompt if not forcing
         if output_path.exists() && !args.force {
@@ -100,6 +112,9 @@ pub async fn run(args: ImportArgs) -> CliResult<()> {
         }
 
         // Write the schema to file
+        if let Some(parent) = output_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
         fs::write(&output_path, schema_text).map_err(|e| {
             CliError::Config(format!(
                 "Failed to write schema to {}: {}",
@@ -318,6 +333,16 @@ fn format_attribute_value(value: &prax_schema::AttributeValue) -> String {
             format!("[{}]", items_str)
         }
         AttributeValue::FieldRef(name) => name.to_string(),
+        AttributeValue::Expr(expr) => expr.to_string(),
+        AttributeValue::SearchVector(vector) => vector.to_string(),
+        AttributeValue::IndexKeyList(keys) => {
+            let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+            format!("[{}]", keys.join(", "))
+        }
+        AttributeValue::IndexFieldList(fields) => {
+            let columns: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+            format!("[{}]", columns.join(", "))
+        }
         AttributeValue::FieldRefList(names) => {
             let names_str = names
                 .iter()

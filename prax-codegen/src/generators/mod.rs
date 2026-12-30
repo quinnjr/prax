@@ -5,7 +5,7 @@ pub(crate) mod count_struct;
 mod derive;
 mod derive_client;
 mod derive_from_row;
-mod derive_model_trait;
+pub(crate) mod derive_model_trait;
 mod derive_model_with_pk;
 mod derive_relation_loader;
 mod enum_gen;

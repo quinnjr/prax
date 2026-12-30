@@ -3,14 +3,12 @@
 //! Bypasses `prax_schema::load` deliberately: formatting is per-file and
 //! syntactic, so cross-file merge/validation would only get in the way.
 //!
-//! Note: plain `//` line comments are not preserved — the schema parser
-//! discards them as trivia, so only `///` documentation comments survive
-//! a round-trip through the formatter.
+//! Comments are written back with the item each is about (see
+//! `prax_schema::parser::with_comments_of`): the schema has none.
 
 use std::path::Path;
 
 use crate::cli::FormatArgs;
-use crate::config::SCHEMA_FILE_PATH;
 use crate::error::{CliError, CliResult};
 use crate::output::{self, success};
 
@@ -19,7 +17,10 @@ pub async fn run(args: FormatArgs) -> CliResult<()> {
     output::header("Format Schema");
 
     let cwd = std::env::current_dir()?;
-    let schema_path = args.schema.unwrap_or_else(|| cwd.join(SCHEMA_FILE_PATH));
+    let schema_path = match args.schema {
+        Some(path) => path,
+        None => cwd.join(crate::schema_loader::resolve_schema_path(None)?),
+    };
 
     if !schema_path.exists() {
         return Err(CliError::Config(format!(
@@ -88,7 +89,10 @@ enum FormatOutcome {
 fn format_one(path: &Path, check: bool) -> CliResult<FormatOutcome> {
     let content = std::fs::read_to_string(path)?;
     let schema = parse_schema(&content)?;
-    let formatted = format_schema(&schema);
+    // Documentation is written back with the other comments.
+    let schema = prax_schema::parser::without_documentation(schema);
+    let formatted = prax_schema::parser::with_comments_of(&content, &format_schema(&schema))
+        .map_err(|e| CliError::Format(format!("{}: {e}", path.display())))?;
     let changed = formatted != content;
 
     if check {
@@ -149,6 +153,14 @@ fn format_schema(schema: &prax_schema::ast::Schema) -> String {
         wrote_section = true;
     }
 
+    for sequence in schema.sequences.values() {
+        if wrote_section {
+            output.push('\n');
+        }
+        format_sequence(&mut output, sequence);
+        wrote_section = true;
+    }
+
     // Format models
     for model in schema.models.values() {
         if wrote_section {
@@ -173,6 +185,31 @@ fn format_schema(schema: &prax_schema::ast::Schema) -> String {
             output.push('\n');
         }
         format_composite(&mut output, composite);
+        wrote_section = true;
+    }
+
+    for group in schema.server_groups.values() {
+        if wrote_section {
+            output.push('\n');
+        }
+        format_server_group(&mut output, group);
+        wrote_section = true;
+    }
+
+    for policy in &schema.policies {
+        if wrote_section {
+            output.push('\n');
+        }
+        format_policy(&mut output, policy);
+        wrote_section = true;
+    }
+
+    for raw in &schema.raw_sql {
+        if wrote_section {
+            output.push('\n');
+        }
+        let name = prax_schema::escape_prax_string(&raw.name);
+        output.push_str(&format!("@@sql(\"{name}\", \"\"\"\n{}\n\"\"\")\n", raw.sql));
         wrote_section = true;
     }
 
@@ -306,6 +343,119 @@ pub(crate) fn format_enum(output: &mut String, enum_def: &prax_schema::ast::Enum
         ));
     }
 
+    output.push_str("}\n");
+}
+
+fn format_documentation(output: &mut String, doc: Option<&prax_schema::ast::Documentation>) {
+    for line in doc.iter().flat_map(|doc| doc.text.lines()) {
+        output.push_str(&format!("/// {line}\n"));
+    }
+}
+
+fn format_server_group(output: &mut String, group: &prax_schema::ast::ServerGroup) {
+    format_documentation(output, group.documentation.as_ref());
+    output.push_str(&format!("serverGroup {} {{\n", group.name.as_str()));
+    for (i, server) in group.servers.values().enumerate() {
+        if i > 0 {
+            output.push('\n');
+        }
+        output.push_str(&format!("    server {} {{\n", server.name.as_str()));
+        let width = server.properties.keys().map(|name| name.len()).max();
+        let width = width.unwrap_or(0);
+        for property in server.properties.values() {
+            output.push_str(&format!(
+                "        {:width$} = {}\n",
+                property.name.as_str(),
+                property.value
+            ));
+        }
+        output.push_str("    }\n");
+    }
+    if !group.servers.is_empty() && !group.attributes.is_empty() {
+        output.push('\n');
+    }
+    for attr in &group.attributes {
+        let attr = format_attribute(attr, AttrLevel::Block);
+        output.push_str(&format!("    {attr}\n"));
+    }
+    output.push_str("}\n");
+}
+
+/// SQL as a string. Several lines are kept as they are.
+fn format_sql(sql: &str) -> String {
+    if sql.contains('\n') && !sql.contains("\"\"\"") && sql.trim() == sql {
+        format!("\"\"\"\n{sql}\n    \"\"\"")
+    } else {
+        format!("\"{}\"", prax_schema::escape_prax_string(sql))
+    }
+}
+
+fn format_policy(output: &mut String, policy: &prax_schema::ast::Policy) {
+    use prax_schema::ast::{PolicyCommand, PolicyType};
+
+    // One alone is written without brackets.
+    let list = |items: Vec<String>| match items.as_slice() {
+        [one] => one.clone(),
+        _ => format!("[{}]", items.join(", ")),
+    };
+    let sql = format_sql;
+    format_documentation(output, policy.documentation.as_ref());
+    output.push_str(&format!(
+        "policy {} on {} {{\n",
+        policy.name.as_str(),
+        policy.table.as_str()
+    ));
+    let mut item = |name: &str, value: String| {
+        output.push_str(&format!("    {name} {value}\n"));
+    };
+    if policy.policy_type != PolicyType::Permissive {
+        item("as", policy.policy_type.to_string());
+    }
+    if policy.commands != [PolicyCommand::All] {
+        let commands = policy.commands.iter().map(ToString::to_string);
+        item("for", list(commands.collect()));
+    }
+    if !policy.roles.is_empty() {
+        item(
+            "to",
+            list(policy.roles.iter().map(ToString::to_string).collect()),
+        );
+    }
+    if let Some(expr) = &policy.using_expr {
+        item("using", sql(expr));
+    }
+    if let Some(expr) = &policy.check_expr {
+        item("check", sql(expr));
+    }
+    if let Some(schema) = &policy.mssql_schema {
+        let schema = prax_schema::escape_prax_string(schema);
+        item("mssqlSchema", format!("\"{schema}\""));
+    }
+    if !policy.mssql_block_operations.is_empty() {
+        let operations = policy.mssql_block_operations.iter();
+        // Named as the schema does: `AFTER_INSERT`.
+        let operations = operations.map(|op| op.as_str().replace(' ', "_"));
+        item("mssqlBlock", list(operations.collect()));
+    }
+    output.push_str("}\n");
+}
+
+pub(crate) fn format_sequence(output: &mut String, sequence: &prax_schema::ast::Sequence) {
+    format_documentation(output, sequence.documentation.as_ref());
+    output.push_str(&format!("sequence {} {{\n", sequence.name()));
+    let width = sequence.properties.iter().map(|(n, _)| n.as_str().len());
+    let width = width.max().unwrap_or(0);
+    for (name, value) in &sequence.properties {
+        let value = format_attribute_value(value);
+        output.push_str(&format!("    {:width$} = {value}\n", name.as_str()));
+    }
+    if !sequence.properties.is_empty() && !sequence.attributes.is_empty() {
+        output.push('\n');
+    }
+    for attr in &sequence.attributes {
+        let attr = format_attribute(attr, AttrLevel::Block);
+        output.push_str(&format!("    {attr}\n"));
+    }
     output.push_str("}\n");
 }
 
@@ -540,6 +690,8 @@ fn format_attribute(attr: &prax_schema::ast::Attribute, level: AttrLevel) -> Str
             .map(|arg| {
                 if let Some(name) = &arg.name {
                     format!("{}: {}", name.as_str(), format_attribute_value(&arg.value))
+                } else if let (true, Some(sql)) = (attr.is("sql"), arg.value.as_string()) {
+                    format_sql(sql)
                 } else {
                     format_attribute_value(&arg.value)
                 }
@@ -577,6 +729,16 @@ fn format_attribute_value(value: &prax_schema::ast::AttributeValue) -> String {
             format!("[{}]", item_strs.join(", "))
         }
         AttributeValue::FieldRef(field) => field.to_string(),
+        AttributeValue::Expr(expr) => expr.to_string(),
+        AttributeValue::SearchVector(vector) => vector.to_string(),
+        AttributeValue::IndexKeyList(keys) => {
+            let keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
+            format!("[{}]", keys.join(", "))
+        }
+        AttributeValue::IndexFieldList(fields) => {
+            let columns: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
+            format!("[{}]", columns.join(", "))
+        }
         AttributeValue::FieldRefList(fields) => {
             format!(
                 "[{}]",

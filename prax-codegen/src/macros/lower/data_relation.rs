@@ -37,12 +37,13 @@
 //! type-explosion cost for no caller benefit.
 
 use crate::casing::{Case, Casing};
-use prax_schema::ast::{Field, FieldType};
+use prax_schema::ast::{AttributeValue, Field, FieldType, KeyKind, RelationAttribute};
 use prax_schema::{Model, ScalarType};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 
 use super::LowerCtx;
+use crate::generators::derive_model_trait::{change_counters_slice, schema_change_counters};
 use crate::macros::dsl::ast::{DslBlock, DslField, DslValue};
 
 /// One nested-write op emitted from a relation block in `data:`.
@@ -391,6 +392,17 @@ pub fn lower_create_relation(
         }
     }
 
+    let counters = schema_change_counters(target_model);
+    if !counters.is_empty() {
+        let counters = change_counters_slice(&counters);
+        for op in &mut ops {
+            let write = &op.op_expr;
+            op.op_expr = quote! {
+                ::prax_query::nested::NestedWriteOp::counted(#counters, #write)
+            };
+        }
+    }
+
     Ok(ops)
 }
 
@@ -714,54 +726,249 @@ fn extract_connect_or_create_entry(
     Ok((where_expr, create_expr))
 }
 
-/// Resolve the FK column on `target_model` that points back at `parent_model`.
+/// The columns that join two models: `near` of the model a relation field is
+/// in, `far` of the model it points to. One of them is the foreign key.
+#[derive(Clone, PartialEq)]
+struct JoinFields {
+    near: Vec<String>,
+    far: Vec<String>,
+}
+
+impl JoinFields {
+    /// What `relation`, of a field of `model`, states: without `references`,
+    /// the primary key of `target`.
+    fn stated(relation: Option<&RelationAttribute>, target: &Model) -> Option<Self> {
+        let relation = relation.filter(|r| !r.fields.is_empty())?;
+        let names = |fields: &[_]| fields.iter().map(ToString::to_string).collect();
+        let far = if relation.references.is_empty() {
+            primary_key(target)
+        } else {
+            names(&relation.references)
+        };
+        let near = names(&relation.fields);
+        Some(Self { near, far })
+    }
+
+    /// The same, seen from the other model.
+    fn mirrored(self) -> Self {
+        Self {
+            near: self.far,
+            far: self.near,
+        }
+    }
+}
+
+/// The names of the primary key's fields.
+fn primary_key(model: &Model) -> Vec<String> {
+    let mut keys = model.unique_key_sets().into_iter();
+    keys.find(|k| k.kind == KeyKind::Id)
+        .map(|k| k.fields)
+        .unwrap_or_default()
+}
+
+/// Whether the foreign key is on the side of `join.far`: of `target`, not of
+/// `parent`, where `field` is. `back` is the field on the other side, and
+/// `stated_by` which of the two state the join.
 ///
-/// Looks for the back-pointer field on the target whose `field_type`
-/// is `Model(parent_model.name)` and that carries a non-empty
-/// `relation.fields = [..]` attribute list — the first entry is the
-/// FK column name on the target table.
+/// `None` when the schema does not tell.
+fn target_has_foreign_key(
+    (field, parent): (&Field, &Model),
+    (back, target): (Option<&Field>, &Model),
+    join: &JoinFields,
+    stated_by: (bool, bool),
+) -> Option<bool> {
+    // The rows of a list have the key.
+    if field.is_list() {
+        return Some(true);
+    }
+    if back.is_some_and(Field::is_list) {
+        return Some(false);
+    }
+    // What a foreign key refers to is unique.
+    let mut keys = parent.unique_key_sets().into_iter();
+    if !keys.any(|k| k.fields == join.near) {
+        return Some(false);
+    }
+    // This side can be what the other refers to. A wrong guess writes over
+    // what identifies the target's row, so the rest is not to guess: whether
+    // the target's column is unique does not tell, nor whether it may be null.
+    let any = |model: &Model, names: &[String], is: fn(&Field) -> bool| {
+        names.iter().any(|n| model.get_field(n).is_some_and(is))
+    };
+    let near_is_generated = any(parent, &join.near, makes_up_ids);
+    let far_is_generated = any(target, &join.far, makes_up_ids);
+    if far_is_generated && !near_is_generated {
+        return Some(false);
+    }
+    // A row can do without the one that refers to it, and not without the one
+    // it refers to.
+    let back_is_required = back.is_some_and(|b| !b.is_optional());
+    if !field.is_optional() && !back_is_required {
+        return if near_is_generated { None } else { Some(false) };
+    }
+    if near_is_generated && !far_is_generated {
+        return Some(true);
+    }
+    if any(parent, &join.near, Field::is_optional) && !any(target, &join.far, Field::is_optional) {
+        return Some(false);
+    }
+    let share_primary_key = join.near == primary_key(parent) && join.far == primary_key(target);
+    let this_can_do_without = field.is_optional() && back_is_required;
+    match (stated_by, back) {
+        ((true, false), Some(_)) => Some(false),
+        // By convention, the side with the key states it.
+        ((false, true), _) if this_can_do_without || !share_primary_key => Some(true),
+        _ if this_can_do_without && !share_primary_key => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether the database or prax makes up the values of `field`, which a
+/// foreign key takes from another row. Any other default may do that.
+fn makes_up_ids(field: &Field) -> bool {
+    let default = field.extract_attributes().default;
+    let generators = ["autoincrement", "uuid", "cuid", "cuid2", "nanoid", "ulid"];
+    field.has_attribute("auto")
+        || matches!(default, Some(AttributeValue::Function(name, _)) if generators.contains(&name.as_str()))
+}
+
+/// The foreign key column on `target_model` that `relation_field`, of
+/// `parent_model`, stands for: what a nested write sets to the parent's
+/// primary key.
+///
+/// An error when the parent has the foreign key itself: the target's column
+/// is then what identifies it, and must not be written. So is a relation that
+/// does not tell which side has it.
 fn resolve_foreign_key(
     relation_field: &Field,
     parent_model: &Model,
     target_model: &Model,
 ) -> syn::Result<String> {
-    // First, try to read the FK from the `references:` clause on the
-    // relation_field itself (the inverse side commonly carries this).
-    let attrs = relation_field.extract_attributes();
-    if let Some(rel) = &attrs.relation
-        && let Some(first) = rel.references.first()
-    {
-        return Ok(first.to_string());
-    }
+    let name = format!("{}.{}", parent_model.name(), relation_field.name());
+    let target_name = target_model.name();
+    let refuse = |problem: String| Err(syn::Error::new(Span::call_site(), problem));
+    let own = relation_field.extract_attributes().relation;
+    let relation_name = own.as_ref().and_then(|r| r.name.clone());
+    let own_join = JoinFields::stated(own.as_ref(), target_model);
 
-    // Otherwise, walk the target model for the back-pointer.
-    for f in target_model.fields.values() {
-        let FieldType::Model(target_pointer) = &f.field_type else {
-            continue;
+    // The fields that point back, each with its relation's name and the join
+    // it states, seen from here.
+    let backs: Vec<(&Field, Option<String>, Option<JoinFields>)> = target_model
+        .fields
+        .values()
+        .filter(|f| {
+            let is_itself = target_name == parent_model.name() && f.name() == relation_field.name();
+            !is_itself && matches!(&f.field_type, FieldType::Model(m) if m == parent_model.name())
+        })
+        .map(|f| {
+            let relation = f.extract_attributes().relation;
+            let join = JoinFields::stated(relation.as_ref(), parent_model);
+            let name = relation.and_then(|r| r.name);
+            (f, name, join.map(JoinFields::mirrored))
+        })
+        .collect();
+    let (same_name, _): (Vec<_>, Vec<_>) = backs
+        .iter()
+        .partition(|(_, name, _)| *name == relation_name);
+
+    let (join, back, stated_by) = if let Some(join) = own_join {
+        // The other side states the same columns, or none.
+        let same: Vec<_> = backs
+            .iter()
+            .filter(|(.., back)| back.as_ref() == Some(&join))
+            .collect();
+        let back = same.iter().find(|(f, ..)| f.is_list()).or(same.first());
+        if let Some((back, ..)) = back {
+            (join, Some(*back), (true, true))
+        } else {
+            if relation_name.is_some()
+                && let Some((back, ..)) = same_name.iter().find(|(.., join)| join.is_some())
+            {
+                return refuse(format!(
+                    "`{name}` and `{target_name}.{}` are one relation, by its name, but state \
+                     different fields",
+                    back.name()
+                ));
+            }
+            let silent = same_name.iter().find(|(.., join)| join.is_none());
+            (join, silent.map(|(back, ..)| *back), (true, false))
+        }
+    } else if let Some(own) = own.filter(|r| !r.references.is_empty()) {
+        // `references` alone: of a list, the column of the target.
+        if !relation_field.is_list() {
+            return refuse(format!(
+                "`{name}` has `references` without `fields`, which does not tell which side has \
+                 the foreign key"
+            ));
+        }
+        let join = JoinFields {
+            near: primary_key(parent_model),
+            far: own.references.iter().map(ToString::to_string).collect(),
         };
-        if target_pointer.as_str() != parent_model.name() {
-            continue;
+        (join, None, (true, false))
+    } else {
+        let mut stated = same_name.iter().filter(|(.., join)| join.is_some());
+        match (stated.next(), stated.next()) {
+            (Some((back, _, Some(join))), None) => (join.clone(), Some(*back), (false, true)),
+            (Some(_), Some(_)) => {
+                return refuse(format!(
+                    "`{name}` may be more than one relation of `{target_name}`: name both sides \
+                     of each, `@relation(\"Name\", ...)`"
+                ));
+            }
+            _ => {
+                return refuse(format!(
+                    "cannot resolve the foreign key of `{name}`: the field of `{target_name}` \
+                     that refers back needs `@relation(fields: [...], references: [...])`"
+                ));
+            }
         }
-        let target_attrs = f.extract_attributes();
-        if let Some(rel) = target_attrs.relation
-            && let Some(first) = rel.fields.first()
-        {
-            return Ok(first.to_string());
+    };
+
+    let set = |fields: &[String]| {
+        let fields: Vec<_> = fields.iter().map(|f| format!("`{f}`")).collect();
+        fields.join(", ")
+    };
+    let sides = ((relation_field, parent_model), (back, target_model));
+    match target_has_foreign_key(sides.0, sides.1, &join, stated_by) {
+        Some(true) => {}
+        Some(false) => {
+            return refuse(format!(
+                "`{name}` is by a foreign key of `{}` itself: set {} instead of writing through \
+                 the relation",
+                parent_model.name(),
+                set(&join.near)
+            ));
+        }
+        None => {
+            return refuse(format!(
+                "`{name}` joins {} of `{}` to {} of `{target_name}`, and either may be the \
+                 foreign key: set it as a field instead of writing through the relation",
+                set(&join.near),
+                parent_model.name(),
+                set(&join.far)
+            ));
         }
     }
 
-    Err(syn::Error::new(
-        Span::call_site(),
-        format!(
-            "cannot resolve FK column on target model `{}` for relation `{}` on `{}`. \
-             Phase 5b requires either `@relation(references: [<col>])` on the inverse side \
-             or `@relation(fields: [<col>])` on the back-pointer field of `{}`.",
-            target_model.name(),
-            relation_field.name(),
-            parent_model.name(),
-            target_model.name(),
-        ),
-    ))
+    // A nested write has one value: the parent's primary key.
+    let primary = primary_key(parent_model);
+    let [column] = join.far.as_slice() else {
+        return refuse(not_by_primary_key(&name, parent_model));
+    };
+    if join.near != primary || (relation_field.is_list() && join.far == primary_key(target_model)) {
+        return refuse(not_by_primary_key(&name, parent_model));
+    }
+    let field = target_model.get_field(column);
+    Ok(field.map_or_else(|| column.clone(), column_name_of))
+}
+
+fn not_by_primary_key(name: &str, parent: &Model) -> String {
+    format!(
+        "`{name}` cannot be written through: a nested write sets one foreign key column to the \
+         primary key of `{}`, and this relation is not by that",
+        parent.name()
+    )
 }
 
 /// Get the SQL column name for a field — honors `@map("col")`.
@@ -834,6 +1041,399 @@ mod tests {
         assert!(s.contains("Connect"), "got: {s}");
         assert!(s.contains("target_pk"), "got: {s}");
         assert!(s.contains("42"), "got: {s}");
+    }
+
+    /// A nested write to a model with a counter carries it, by column.
+    #[test]
+    fn nested_writes_carry_the_targets_change_counters() {
+        let schema = prax_schema::validate_schema(
+            "model Team {\n  id Int @id\n  users User[]\n}\n\
+             model User {\n  id Int @id\n  teamId Int?\n  hash String @map(\"password_hash\")\n  \
+             epoch Int @default(0) @map(\"credential_epoch\") @increment_on_change([hash])\n  \
+             team Team? @relation(fields: [teamId], references: [id])\n}\n",
+        )
+        .unwrap();
+        let team = schema.get_model("Team").unwrap().clone();
+        let ctx = LowerCtx::new(&schema, &team);
+        let field = team.get_field("users").unwrap();
+        let value = DslValue::Block(parse_block(quote!({
+            update: [{ where: { id: 1 }, data: { hash: "x" } }],
+            connect: [{ id: 2 }]
+        })));
+        let ops = lower_create_relation(field, &value, Span::call_site(), &ctx).unwrap();
+        assert_eq!(ops.len(), 2);
+        for op in ops {
+            let s = pretty(op.op_expr);
+            assert!(
+                s.contains("counted (& [:: prax_query :: change_counter :: ChangeCounter { column : \"credential_epoch\" , watches : & [\"password_hash\"]"),
+                "got: {s}"
+            );
+        }
+    }
+
+    /// A nested write is to the target's foreign key, by its column. When
+    /// this model has the key, or it is not clear which key it is, there is
+    /// none to write.
+    #[test]
+    fn nested_writes_need_the_targets_foreign_key() {
+        let schema = prax_schema::validate_schema(
+            r#"
+model Team {
+  id Int @id @auto
+  users User[]
+  badge Badge? @relation(fields: [id], references: [teamId])
+  profile Profile?
+}
+model User {
+  id Int @id
+  teamId Int? @map("team_id")
+  team Team? @relation(fields: [teamId], references: [id])
+  written Post[] @relation("Written")
+  reviewed Post[] @relation("Reviewed")
+}
+model Badge {
+  teamId Int @id @map("team_id")
+  team Team @relation(fields: [teamId], references: [id])
+}
+model Profile {
+  id Int @id
+  teamId Int @unique
+  team Team @relation(fields: [teamId], references: [id])
+}
+model Post {
+  id Int @id
+  authorId Int
+  reviewerId Int? @map("reviewer_id")
+  author User @relation("Written", fields: [authorId], references: [id])
+  reviewer User? @relation("Reviewed", fields: [reviewerId], references: [id])
+}
+model Emp {
+  id Int @id
+  mentorId Int? @unique
+  bossId Int?
+  mentor Emp? @relation("Mentor", fields: [mentorId], references: [id])
+  mentee Emp? @relation("Mentor")
+  boss Emp? @relation("Boss", fields: [bossId], references: [id])
+  reports Emp[] @relation("Boss")
+}
+model Lang {
+  code Int
+  pack Pack? @relation(fields: [code], references: [langCode])
+  @@id([code])
+}
+model Pack {
+  id Int @id
+  langCode Int @unique @map("lang_code")
+  lang Lang @relation(fields: [langCode], references: [code])
+}
+model Org {
+  a Int
+  b Int
+  items Item[]
+  @@id([a, b])
+}
+model Item {
+  id Int @id
+  a Int
+  b Int
+  org Org @relation(fields: [a, b], references: [a, b])
+}
+model Shop {
+  id Int @id
+  code Int @unique
+  sales Sale[]
+}
+model Sale {
+  id Int @id
+  shopCode Int
+  shop Shop @relation(fields: [shopCode], references: [code])
+}
+"#,
+        )
+        .unwrap();
+        let resolve = |model: &str, field: &str| {
+            let model = schema.get_model(model).unwrap();
+            let field = model.get_field(field).unwrap();
+            let FieldType::Model(target) = &field.field_type else {
+                panic!("{field:?}");
+            };
+            resolve_foreign_key(field, model, schema.get_model(target).unwrap())
+        };
+        for (model, field, column) in [
+            ("Team", "users", "team_id"),
+            ("Team", "badge", "team_id"),
+            ("Team", "profile", "teamId"),
+            ("User", "written", "authorId"),
+            ("User", "reviewed", "reviewer_id"),
+            ("Emp", "mentee", "mentorId"),
+            ("Emp", "reports", "bossId"),
+            ("Lang", "pack", "lang_code"),
+        ] {
+            assert_eq!(resolve(model, field).unwrap(), column, "{model}.{field}");
+        }
+        for (model, field, problem) in [
+            ("User", "team", "set `teamId`"),
+            ("Badge", "team", "set `teamId`"),
+            ("Profile", "team", "set `teamId`"),
+            ("Post", "reviewer", "set `reviewerId`"),
+            ("Emp", "mentor", "set `mentorId`"),
+            ("Emp", "boss", "set `bossId`"),
+            ("Pack", "lang", "set `langCode`"),
+            ("Item", "org", "set `a`, `b`"),
+            // The one value a nested write has is the parent's primary key.
+            ("Org", "items", "primary key"),
+            ("Shop", "sales", "primary key"),
+        ] {
+            let error = resolve(model, field).expect_err(field).to_string();
+            assert!(error.contains(problem), "{model}.{field}: {error}");
+        }
+    }
+
+    /// `A.<field>` of `schema`: the foreign key a nested write sets.
+    fn key_of(schema: &str, field: &str) -> Result<String, String> {
+        let schema = parse_schema(schema).unwrap();
+        let a = schema.get_model("A").unwrap();
+        let field = a.get_field(field).unwrap();
+        let FieldType::Model(target) = &field.field_type else {
+            panic!("{field:?}");
+        };
+        let target = schema.get_model(target).unwrap();
+        resolve_foreign_key(field, a, target).map_err(|e| e.to_string())
+    }
+
+    /// The columns a side states go before the names of the relations.
+    #[test]
+    fn a_stated_foreign_key_is_the_one_written() {
+        let a = "model A {\n  id Int @id @auto\n  \
+                 xs B[] @relation(fields: [id], references: [x_id])\n  \
+                 ys B[] @relation(fields: [id], references: [y_id])\n  \
+                 zs B[] @relation(\"Z\", fields: [id], references: [y_id])\n}\n\n";
+        let b = "model B {\n  id Int @id @auto\n  x_id Int\n  y_id Int\n  ";
+        let x = "x A @relation(fields: [x_id], references: [id])\n  ";
+        for y in [
+            "",
+            "y A @relation(fields: [y_id], references: [id])\n",
+            "y A @relation(\"Y\", fields: [y_id], references: [id])\n",
+        ] {
+            let schema = format!("{a}{b}{x}{y}}}\n");
+            assert_eq!(key_of(&schema, "xs").unwrap(), "x_id", "{schema}");
+            assert_eq!(key_of(&schema, "ys").unwrap(), "y_id", "{schema}");
+        }
+        // The two sides of one relation, by its name, that disagree.
+        let z = "z A @relation(\"Z\", fields: [x_id], references: [id])\n";
+        let error = key_of(&format!("{a}{b}{z}}}\n"), "zs").unwrap_err();
+        assert!(error.contains("different fields"), "{error}");
+    }
+
+    /// Between two single rows that both state the columns, the keys tell
+    /// which has the foreign key.
+    #[test]
+    fn a_one_to_one_foreign_key_is_found_by_the_keys() {
+        // `A.b`, its relation to `B.key`, and `B.a` back.
+        let schema = |id: &str, b: &str, key: &str, a: &str| {
+            format!(
+                "model A {{\n  id Int @id {id}\n  \
+                 b {b} @relation(fields: [id], references: [key])\n}}\n\n\
+                 model B {{\n  key {key}\n  \
+                 a {a} @relation(fields: [key], references: [id])\n}}\n"
+            )
+        };
+        for (id, b, key, a) in [
+            ("@auto", "B?", "Int? @unique", "A?"),
+            ("@auto", "B", "Int @unique", "A"),
+            ("@auto", "B?", "Int @id", "A"),
+            ("@default(autoincrement())", "B?", "Int @id", "A"),
+            ("", "B?", "Int @unique", "A"),
+            ("", "B?", "Int? @unique", "A"),
+            ("", "B?", "Int", "A"),
+        ] {
+            let schema = schema(id, b, key, a);
+            assert_eq!(key_of(&schema, "b").as_deref(), Ok("key"), "{schema}");
+        }
+        for (id, b, key, a, problem) in [
+            // The generated one is not the foreign key.
+            ("", "B?", "Int @id @auto", "A", "set `id`"),
+            ("", "B", "Int @unique", "A?", "set `id`"),
+            // `B` may be what `A` refers to, by a natural key.
+            ("", "B?", "Int? @unique", "A?", "either may be"),
+            ("", "B", "Int? @unique", "A", "either may be"),
+            ("", "B?", "Int @unique", "A?", "either may be"),
+            ("", "B", "Int @unique", "A", "either may be"),
+            ("", "B?", "Int @id", "A", "either may be"),
+            ("", "B", "Int @id", "A?", "set `id`"),
+            ("@auto", "B?", "Int @id @auto", "A", "either may be"),
+        ] {
+            let schema = schema(id, b, key, a);
+            let error = key_of(&schema, "b").expect_err(&schema);
+            assert!(error.contains(problem), "{schema}{error}");
+        }
+    }
+
+    /// The other side may be missing, or not say how it is joined.
+    #[test]
+    fn a_foreign_key_is_found_from_one_side() {
+        for (b, key, a) in [
+            (
+                "B? @relation(fields: [id], references: [key])",
+                "Int? @unique",
+                "",
+            ),
+            (
+                "B? @relation(fields: [id], references: [key])",
+                "Int @unique",
+                "",
+            ),
+            ("B? @relation(fields: [id], references: [key])", "Int", ""),
+            ("B[] @relation(references: [key])", "Int", ""),
+            (
+                "B?",
+                "Int @id",
+                "a A @relation(fields: [key], references: [id])",
+            ),
+            ("B[]", "Int", "a A @relation(fields: [key])"),
+        ] {
+            let schema = format!(
+                "model A {{\n  id Int @id @auto\n  b {b}\n}}\n\n\
+                 model B {{\n  key {key}\n  {a}\n}}\n"
+            );
+            assert_eq!(key_of(&schema, "b").as_deref(), Ok("key"), "{schema}");
+        }
+        for (key, b, back) in [
+            // The other side states this one's foreign key.
+            (
+                "Int?",
+                "B?",
+                "a A[] @relation(fields: [key], references: [b_id])",
+            ),
+            (
+                "Int? @unique",
+                "B?",
+                "a A? @relation(fields: [key], references: [b_id])",
+            ),
+            (
+                "Int?",
+                "B? @relation(fields: [b_id], references: [key])",
+                "",
+            ),
+            ("Int?", "B? @relation(fields: [b_id])", "a A[]"),
+        ] {
+            let schema = format!(
+                "model A {{\n  id Int @id\n  b_id {key}\n  b {b}\n}}\n\n\
+                 model B {{\n  key Int @id\n  {back}\n}}\n"
+            );
+            let error = key_of(&schema, "b").expect_err(&schema);
+            assert!(error.contains("set `b_id`"), "{schema}{error}");
+        }
+        // Without `fields`, `references` may be of either side.
+        let schema = "model A {\n  id Int @id\n  b_id Int?\n  \
+                      b B? @relation(references: [id])\n}\n\nmodel B {\n  id Int @id\n}\n";
+        assert!(key_of(schema, "b").is_err());
+    }
+
+    /// A foreign key that is a primary key may refer to any unique column:
+    /// writing that would change what the other row is.
+    #[test]
+    fn a_natural_key_is_not_taken_for_a_foreign_key() {
+        for email in ["String", "String?", "String @unique", "String? @unique"] {
+            for user in ["User", "User?"] {
+                for back in [
+                    "",
+                    "sub Sub?",
+                    "sub Sub? @relation(fields: [email], references: [email])",
+                    "sub Sub[] @relation(fields: [email], references: [email])",
+                ] {
+                    let schema = format!(
+                        "model A {{\n  email String @id\n  \
+                         user {user} @relation(fields: [email], references: [email])\n}}\n\n\
+                         model User {{\n  id Int @id @auto\n  email {email}\n  {back}\n}}\n"
+                    )
+                    .replace("Sub", "A");
+                    assert!(key_of(&schema, "user").is_err(), "{schema}");
+                }
+            }
+        }
+    }
+
+    /// The default of a foreign key that both rows share does not make it the
+    /// key referred to.
+    #[test]
+    fn a_shared_key_with_a_default_is_still_a_foreign_key() {
+        for default in ["dbgenerated(\"current_tenant()\")", "uuid()", "now()"] {
+            for back in [
+                "",
+                "b B?",
+                "b B? @relation(fields: [id], references: [a_id])",
+            ] {
+                let schema = format!(
+                    "model A {{\n  a_id Int @id @default({default})\n  \
+                     t T @relation(fields: [a_id], references: [id])\n}}\n\n\
+                     model T {{\n  id Int @id\n  {back}\n}}\n"
+                )
+                .replace("B?", "A?");
+                assert!(key_of(&schema, "t").is_err(), "{schema}");
+            }
+        }
+    }
+
+    /// Of the two sides of a relation, at most one can be written through,
+    /// whatever their keys are like and whichever of them states the join.
+    #[test]
+    fn only_one_side_of_a_relation_is_written_through() {
+        let keys = [
+            "Int",
+            "Int?",
+            "Int @unique",
+            "Int? @unique",
+            "Int @id",
+            "Int @id @auto",
+            "Int @id @default(dbgenerated(\"f()\"))",
+        ];
+        let mut writable = 0;
+        for (a_key, b_key) in keys.iter().flat_map(|a| keys.iter().map(move |b| (a, b))) {
+            for (b, a) in ["B", "B?", "B[]"]
+                .iter()
+                .flat_map(|b| ["A", "A?", "A[]"].iter().map(move |a| (b, a)))
+            {
+                for (a_states, b_states) in [(true, true), (true, false), (false, true)] {
+                    let states = |yes: bool, own: &str, other: &str| match yes {
+                        true => format!("@relation(fields: [{own}], references: [{other}])"),
+                        false => String::new(),
+                    };
+                    let schema = format!(
+                        "model A {{\n  x {a_key}\n  b {b} {}\n}}\n\n\
+                         model B {{\n  y {b_key}\n  a {a} {}\n}}\n",
+                        states(a_states, "x", "y"),
+                        states(b_states, "y", "x"),
+                    );
+                    let parsed = parse_schema(&schema).unwrap();
+                    let [ma, mb] = ["A", "B"].map(|m| parsed.get_model(m).unwrap());
+                    let from_a = resolve_foreign_key(ma.get_field("b").unwrap(), ma, mb);
+                    let from_b = resolve_foreign_key(mb.get_field("a").unwrap(), mb, ma);
+                    assert!(from_a.is_err() || from_b.is_err(), "{schema}");
+                    writable += usize::from(from_a.is_ok() || from_b.is_ok());
+                }
+            }
+        }
+        assert!(writable > 0);
+    }
+
+    /// Two relations to one model, not told apart.
+    #[test]
+    fn a_nested_write_does_not_guess_its_foreign_key() {
+        let schema = parse_schema(
+            "model A {\n  id Int @id\n  bs B[]\n}\n\
+             model B {\n  id Int @id\n  xId Int\n  yId Int\n  \
+             x A @relation(fields: [xId], references: [id])\n  \
+             y A @relation(fields: [yId], references: [id])\n}\n",
+        )
+        .unwrap();
+        let a = schema.get_model("A").unwrap();
+        let error = resolve_foreign_key(
+            a.get_field("bs").unwrap(),
+            a,
+            schema.get_model("B").unwrap(),
+        );
+        assert!(error.unwrap_err().to_string().contains("more than one"));
     }
 
     #[test]

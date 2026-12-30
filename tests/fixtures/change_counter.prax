@@ -1,0 +1,7 @@
+// An account whose credential epoch moves with its password and status.
+model Account {
+    id              Int     @id @auto
+    passwordHash    String? @map("password_hash")
+    status          String
+    credentialEpoch BigInt  @default(0) @map("credential_epoch") @increment_on_change([passwordHash, status])
+}

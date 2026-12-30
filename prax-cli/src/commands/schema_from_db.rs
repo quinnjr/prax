@@ -38,15 +38,21 @@
 //!   renamed to the schema's name; pin the database's name with
 //!   `@relation(map: ...)` to keep it.
 
+use prax_migrate::checks::{CheckInfo, check_attribute, unmanaged_check_attribute};
+use prax_migrate::introspect::{index_keys_value, unmanaged_index_attribute};
 use prax_migrate::{
     ColumnInfo as MigrateColumn, ConstraintInfo, EnumInfo as MigrateEnum,
     IndexInfo as MigrateIndex, IntrospectionConfig, IntrospectionResult, SchemaBuilder,
-    TableInfo as MigrateTable,
+    TableInfo as MigrateTable, record_column_dependent, record_column_type,
+    record_foreign_key_index, record_implicit_default, record_server_version,
+    record_unordered_indexes,
 };
 use prax_query::introspection::{
     ColumnInfo, DatabaseSchema, ForeignKeyInfo, IndexColumn, IndexInfo, NormalizedType,
     ReferentialAction, TableInfo,
 };
+
+use prax_schema::ast::IndexOrder;
 
 use crate::error::CliResult;
 use std::collections::HashSet;
@@ -61,12 +67,48 @@ pub fn schema_from_database(
     db: &DatabaseSchema,
     config: IntrospectionConfig,
 ) -> CliResult<IntrospectionResult> {
-    build_schema(
+    let mut result = build_schema(
         db,
         SchemaBuilder::new(config),
         |c| udt_name_for(&c.normalized_type),
         &HashSet::new(),
-    )
+    )?;
+    if let Some(version) = &db.server_version {
+        record_server_version(&mut result.schema, version);
+    }
+    // The types in full, for the fields a schema gives a `@db.*` type.
+    for table in &db.tables {
+        for column in &table.columns {
+            if let Some(sql_type) = &column.column_type {
+                record_column_type(
+                    &mut result.schema,
+                    &table.name,
+                    &column.name,
+                    sql_type,
+                    column.column_options.as_deref(),
+                );
+            }
+            for dependent in &column.dependents {
+                record_column_dependent(
+                    &mut result.schema,
+                    &table.name,
+                    &column.name,
+                    &dependent.kind,
+                    &dependent.name,
+                );
+            }
+            if column.implicit_default {
+                record_implicit_default(&mut result.schema, &table.name, &column.name);
+            }
+        }
+        for name in &table.foreign_key_indexes {
+            record_foreign_key_index(&mut result.schema, &table.name, name);
+        }
+        if table.ignores_index_order {
+            record_unordered_indexes(&mut result.schema, &table.name);
+        }
+    }
+    Ok(result)
 }
 
 /// [`schema_from_database`] for a database introspected from PostgreSQL:
@@ -146,7 +188,12 @@ pub fn render_postgres_pull(
     let mut schema = result.schema;
     let span = Span::new(0, 0);
     camel_case_fields(&mut schema);
+    type_index_conditions(&mut schema);
+    type_search_columns(&mut schema);
+    name_index_keys(&mut schema, db);
+    let undeclared = name_check_conditions(&mut schema, db);
     let enums: Vec<prax_schema::ast::Enum> = schema.enums.values().cloned().collect();
+    let known = schema.clone();
 
     let mut comments: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
@@ -248,6 +295,7 @@ pub fn render_postgres_pull(
             };
             let value = if list {
                 postgres_array_elements(&stored)
+                    .filter(|_| !has_null_element(&stored))
                     .and_then(|items| items.iter().map(|i| variant(i)).collect::<Option<Vec<_>>>())
                     .map(AttributeValue::Array)
             } else {
@@ -272,6 +320,47 @@ pub fn render_postgres_pull(
                                         .is_some_and(|e| e.starts_with("nextval("))
                         ))
                 });
+            }
+        }
+
+        // A list's default is a list, and one that a schema cannot write as
+        // a value of the field's type is the database's expression.
+        for field in model.fields.values_mut() {
+            let column = field
+                .get_attribute("map")
+                .and_then(|a| a.first_arg())
+                .and_then(|v| v.as_string())
+                .unwrap_or_else(|| field.name());
+            let stored = table
+                .and_then(|t| t.columns.iter().find(|c| c.name == column))
+                .and_then(|c| c.default.clone());
+            let (Some(stored), Some(value)) = (
+                stored,
+                field
+                    .get_attribute("default")
+                    .and_then(|a| a.first_arg())
+                    .cloned(),
+            ) else {
+                continue;
+            };
+            let value = match (&value, &field.field_type) {
+                (AttributeValue::String(text), FieldType::Scalar(scalar)) if field.is_list() => {
+                    list_default(text, scalar).unwrap_or(value)
+                }
+                _ => value,
+            };
+            let has_scale = table
+                .and_then(|t| t.columns.iter().find(|c| c.name == column))
+                .is_some_and(|c| c.scale.is_some() || !c.db_type.eq_ignore_ascii_case("numeric"));
+            let value = if keeps_default(&value, &stored, has_scale)
+                && prax_schema::Validator::accepts_default(&value, field, &known)
+            {
+                value
+            } else {
+                AttributeValue::Function("dbgenerated".into(), vec![AttributeValue::String(stored)])
+            };
+            if let Some(default) = field.attributes.iter_mut().find(|a| a.is("default")) {
+                default.args = vec![AttributeArg::positional(value, span)];
             }
         }
 
@@ -306,12 +395,16 @@ pub fn render_postgres_pull(
         let mut declared = Vec::new();
         let attributes = std::mem::take(&mut model.attributes);
         for attr in attributes {
-            let unmanaged = attr.is("index")
-                && matches!(
-                    attr.get_arg("unmanaged"),
-                    Some(AttributeValue::Boolean(true))
-                );
-            if !unmanaged {
+            if attr.is("check") && attr.condition().is_none() {
+                let name = attr.get_arg("map").and_then(|v| v.as_string());
+                notes.push(format!(
+                    "    // check constraint \"{}\" has a condition a schema cannot declare: \
+                     left out (migrations leave it as it is)",
+                    name.unwrap_or_default().replace(['\n', '\r'], " ")
+                ));
+                continue;
+            }
+            if !is_unmanaged_index(&attr) {
                 model.attributes.push(attr);
                 continue;
             }
@@ -321,9 +414,7 @@ pub fn render_postgres_pull(
                 .unwrap_or_default()
                 .to_string();
             let index = table.and_then(|t| t.indexes.iter().find(|i| i.name == name));
-            let reason = index
-                .and_then(|i| i.unsupported_reason())
-                .unwrap_or("a definition");
+            let reason = undeclarable_reason(index, model.fields.values());
             let referenced = index.is_some_and(|index| {
                 let mut key: Vec<&str> = index.columns.iter().map(|c| c.name.as_str()).collect();
                 key.sort_unstable();
@@ -445,7 +536,28 @@ pub fn render_postgres_pull(
         taken.insert(name.clone());
         let mut view = view_from_database(db, info, &name, true)?;
         without_default_opclasses(&mut view.attributes);
-        crate::commands::format::format_view(&mut views, &view);
+        // Indexes a schema cannot declare: a comment, as a table's.
+        let (unmanaged, attributes) = std::mem::take(&mut view.attributes)
+            .into_iter()
+            .partition(is_unmanaged_index);
+        view.attributes = attributes;
+        let mut text = String::new();
+        crate::commands::format::format_view(&mut text, &view);
+        let end = text.rfind('}').unwrap_or(text.len());
+        views.push_str(&text[..end]);
+        let unmanaged: Vec<prax_schema::ast::Attribute> = unmanaged;
+        for attr in &unmanaged {
+            let name = attr.get_arg("map").and_then(|v| v.as_string());
+            let name = name.unwrap_or_default();
+            let index = info.indexes.iter().find(|i| i.name == name);
+            views.push_str(&format!(
+                "    // index \"{}\" has {}, which a schema cannot declare: left out \
+                 (migrations leave it as it is unless they change the view)\n",
+                name.replace(['\n', '\r'], " "),
+                undeclarable_reason(index, view.fields.values())
+            ));
+        }
+        views.push_str(&text[end..]);
         views.push('\n');
     }
 
@@ -478,6 +590,34 @@ pub fn render_postgres_pull(
             output.push('\n');
         }
     }
+    // Named as an enum is, with `@@map` when that is not its name.
+    let mut taken = HashSet::new();
+    for sequence in schema.sequences.values() {
+        if sequence.attributes.iter().any(|a| a.is("unmanaged")) {
+            continue;
+        }
+        let mut sequence = sequence.clone();
+        sequence.attributes.retain(|a| !a.is("kept"));
+        let stored = sequence.database_name().to_string();
+        let base = prax_query::introspection::pascal_case(&stored);
+        let base = if base.is_empty() {
+            "V".to_string()
+        } else {
+            base
+        };
+        let name = std::iter::once(base.clone())
+            .chain((2..).map(|n| format!("{base}{n}")))
+            .find(|name| taken.insert(name.clone()))
+            .unwrap_or(base);
+        if name != stored {
+            let map = AttributeArg::positional(AttributeValue::String(stored), span);
+            let map = Attribute::new(Ident::new("map", span), vec![map], span);
+            sequence.attributes.push(map);
+        }
+        sequence.name = Ident::new(name, span);
+        crate::commands::format::format_sequence(&mut output, &sequence);
+        output.push('\n');
+    }
     for model in schema.models.values() {
         let mut text = String::new();
         crate::commands::format::format_model(&mut text, model);
@@ -509,7 +649,52 @@ pub fn render_postgres_pull(
         .map(|u| u.warning.clone())
         .collect::<Vec<_>>();
     warnings.extend(result.warnings);
+    warnings.extend(undeclared);
     Ok((output, warnings))
+}
+
+/// Whether `attr` stands for an index a schema cannot declare.
+fn is_unmanaged_index(attr: &prax_schema::ast::Attribute) -> bool {
+    attr.is("index")
+        && matches!(
+            attr.get_arg("unmanaged"),
+            Some(prax_schema::ast::AttributeValue::Boolean(true))
+        )
+}
+
+/// What a schema cannot declare of `index`, whose columns are among
+/// `fields`.
+fn undeclarable_reason<'a>(
+    index: Option<&IndexInfo>,
+    fields: impl Iterator<Item = &'a prax_schema::ast::Field>,
+) -> String {
+    let own = index.and_then(|i| i.unsupported_reason());
+    let of_column = || {
+        let index = index?;
+        fields.filter(|f| !f.is_relation()).find_map(|f| {
+            let column = f
+                .get_attribute("map")
+                .and_then(|a| a.first_arg())
+                .and_then(|v| v.as_string())
+                .unwrap_or_else(|| f.name());
+            match &f.field_type {
+                prax_schema::ast::FieldType::Unsupported(name)
+                    if index.columns.iter().any(|c| c.name == column) =>
+                {
+                    Some(format!("a column of type `{name}`"))
+                }
+                _ => None,
+            }
+        })
+    };
+    own.map(str::to_string)
+        .or_else(of_column)
+        .or_else(|| {
+            index
+                .filter(|i| i.has_expressions)
+                .map(|_| "a key that is an expression".to_string())
+        })
+        .unwrap_or_else(|| "a definition".to_string())
 }
 
 /// `attributes` without the default operator classes of their `@@index`
@@ -558,6 +743,8 @@ pub(crate) fn view_from_database(
         postgres_schema_declaring(&as_table, IntrospectionConfig::default(), &declared)?.schema;
     if camel {
         camel_case_fields(&mut built);
+        type_index_conditions(&mut built);
+        name_index_keys(&mut built, &as_table);
     }
     let mut view = View::new(Ident::new(name, span), span);
     let mut indexes = Vec::new();
@@ -666,7 +853,23 @@ fn camel_case_fields(schema: &mut prax_schema::ast::Schema) {
                     }
                 }
             }
+            AttributeValue::IndexFieldList(fields) => {
+                for field in fields.iter_mut() {
+                    if let Some(new) = names.get(field.name.as_str()) {
+                        field.name = new.as_str().into();
+                    }
+                }
+            }
             AttributeValue::FieldRef(r) => {
+                if let Some(new) = names.get(r.as_str()) {
+                    *r = new.as_str().into();
+                }
+            }
+            // A condition; `@@check(isActive)` is only a name.
+            AttributeValue::Expr(expr) => {
+                expr.rename(&|name| names.get(name).cloned());
+            }
+            AttributeValue::Ident(r) => {
                 if let Some(new) = names.get(r.as_str()) {
                     *r = new.as_str().into();
                 }
@@ -696,12 +899,201 @@ fn camel_case_fields(schema: &mut prax_schema::ast::Schema) {
     }
 }
 
+/// Write each `@@check` with the names the fields have now: one may be an
+/// enum value's, which was none before. Returns a warning for each that a
+/// schema can then no longer declare.
+fn name_check_conditions(schema: &mut prax_schema::Schema, db: &DatabaseSchema) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let whole = schema.clone();
+    for (key, model) in &mut schema.models {
+        let Some(table) = db.tables.iter().find(|t| t.name == model.table_name()) else {
+            continue;
+        };
+        let checks = map_checks(&table.check_constraints);
+        let table = model.table_name().to_string();
+        for attr in model.attributes.iter_mut().filter(|a| a.is("check")) {
+            let name = attr.get_arg("map").and_then(|v| v.as_string());
+            if let Some(check) = checks.iter().find(|c| Some(c.name.as_str()) == name) {
+                let declared = check_attribute(check, &whole.models[key], &whole);
+                if declared.is_none() && attr.condition().is_some() {
+                    warnings.push(format!(
+                        "check constraint \"{}\" on \"{table}\" has a condition a prax schema \
+                         cannot declare: migrations leave it as it is",
+                        check.name
+                    ));
+                }
+                *attr = declared.unwrap_or_else(|| unmanaged_check_attribute(check));
+            }
+        }
+    }
+    warnings
+}
+
+/// Write the keys of each index with an expression with the names the fields
+/// have now. One a schema can then no longer declare is unmanaged.
+fn name_index_keys(schema: &mut prax_schema::Schema, db: &DatabaseSchema) {
+    let whole = schema.clone();
+    for (key, model) in &mut schema.models {
+        let Some(table) = db.tables.iter().find(|t| t.name == model.table_name()) else {
+            continue;
+        };
+        let indexes = map_indexes(&table.indexes, &table.name);
+        for attr in &mut model.attributes {
+            if !matches!(
+                attr.first_arg(),
+                Some(prax_schema::ast::AttributeValue::IndexKeyList(_))
+            ) {
+                continue;
+            }
+            let name = attr.get_arg("map").and_then(|v| v.as_string());
+            let Some(index) = indexes.iter().find(|i| Some(i.name.as_str()) == name) else {
+                continue;
+            };
+            match index_keys_value(index, &whole.models[key], &whole) {
+                Some(keys) => attr.args[0].value = keys,
+                None => *attr = unmanaged_index_attribute(&index.name),
+            }
+        }
+    }
+}
+
+/// Write each search column of `schema` with its fields and weights.
+fn type_search_columns(schema: &mut prax_schema::Schema) {
+    use prax_schema::ast::{AttributeValue, FieldType, ScalarType, SearchVector};
+
+    for model in schema.models.values_mut() {
+        let whole = model.clone();
+        // A text column's field.
+        let field_of = |column: &str| {
+            let is_it = |f: &&prax_schema::ast::Field| {
+                let map = f.get_attribute("map").and_then(|a| a.first_arg());
+                map.and_then(|v| v.as_string()).unwrap_or_else(|| f.name()) == column
+                    && matches!(f.field_type, FieldType::Scalar(ScalarType::String))
+                    && !f.is_list()
+                    && !f.is_generated()
+            };
+            whole
+                .fields
+                .values()
+                .find(is_it)
+                .map(|f| f.name.name.clone())
+        };
+        for field in model.fields.values_mut() {
+            let is_search = field.has_attribute("db.TsVector");
+            for attr in field.attributes.iter_mut().filter(|a| a.is("generated")) {
+                let Some(arg) = attr.args.first_mut().filter(|_| is_search) else {
+                    continue;
+                };
+                let sql = arg.value.as_string().unwrap_or_default();
+                if let Some(vector) = SearchVector::from_sql(sql, field_of) {
+                    arg.value = AttributeValue::SearchVector(vector);
+                }
+            }
+        }
+    }
+}
+
+/// Write each index's `where:` as an expression, where one says it; the
+/// others stay SQL.
+fn type_index_conditions(schema: &mut prax_schema::Schema) {
+    let whole = schema.clone();
+    for (key, model) in &mut schema.models {
+        let indexes = model.attributes.iter_mut();
+        for attr in indexes.filter(|a| a.is("index") || a.is("unique")) {
+            for arg in &mut attr.args {
+                if arg.name.as_ref().is_some_and(|n| n.as_str() == "where")
+                    && let Some(sql) = arg.value.as_string()
+                    && let Some(typed) =
+                        prax_migrate::checks::declared_condition(sql, &whole.models[key], &whole)
+                {
+                    arg.value = typed;
+                }
+            }
+        }
+    }
+}
+
+/// Array literal `text`, the default of a list of `scalar`s, as a list of
+/// values. `None` unless they are the ones stored, digit for digit.
+fn list_default(
+    text: &str,
+    scalar: &prax_schema::ast::ScalarType,
+) -> Option<prax_schema::ast::AttributeValue> {
+    use prax_schema::ast::{AttributeValue, ScalarType};
+
+    // An element that is NULL, not the text.
+    if has_null_element(text) {
+        return None;
+    }
+    let same =
+        |value: AttributeValue, printed: String, item: &str| (printed == item).then_some(value);
+    let items = postgres_array_elements(text)?;
+    let items = items.iter().map(|item| match scalar {
+        ScalarType::Int | ScalarType::BigInt => {
+            let value: i64 = item.parse().ok()?;
+            same(AttributeValue::Int(value), value.to_string(), item)
+        }
+        ScalarType::Float | ScalarType::Decimal => {
+            let value: f64 = item.parse().ok()?;
+            same(AttributeValue::Float(value), value.to_string(), item)
+        }
+        ScalarType::Boolean => match item.as_str() {
+            "t" => Some(AttributeValue::Boolean(true)),
+            "f" => Some(AttributeValue::Boolean(false)),
+            _ => None,
+        },
+        _ => Some(AttributeValue::String(item.clone())),
+    });
+    Some(AttributeValue::Array(items.collect::<Option<_>>()?))
+}
+
+/// Whether array literal `text` has an element that is NULL, not the text
+/// (`"NULL"`).
+fn has_null_element(text: &str) -> bool {
+    let inner = text.strip_prefix('{').and_then(|t| t.strip_suffix('}'));
+    let is_null = |item: &str| item.eq_ignore_ascii_case("null");
+    inner.is_some_and(|inner| inner.split(',').any(is_null))
+}
+
+/// Whether `value`, read from the default `stored` as PostgreSQL prints it,
+/// is all of it: no cast that cuts or rounds it (`'abc'::varchar(2)`), and
+/// a number with each of its digits. Zeros at its end count only for a
+/// column without a scale.
+fn keeps_default(value: &prax_schema::ast::AttributeValue, stored: &str, has_scale: bool) -> bool {
+    use prax_schema::ast::AttributeValue;
+
+    if matches!(value, AttributeValue::Function(name, _) if name == "dbgenerated") {
+        return true;
+    }
+    // After the literal, which can have `::` in it.
+    let after = stored.rfind('\'').map_or(0, |end| end + 1);
+    let cast = stored[after..].split_once("::").map(|(_, cast)| cast);
+    if cast.is_some_and(|cast| cast.contains('(')) {
+        return false;
+    }
+    let read = match value {
+        AttributeValue::Int(value) => value.to_string(),
+        AttributeValue::Float(value) => value.to_string(),
+        _ => return true,
+    };
+    let number = stored.split("::").next().unwrap_or_default();
+    let number = number.trim_matches(|c| matches!(c, '(' | ')' | '\''));
+    let shortest = |number: &str| match number.split_once('.') {
+        Some(_) if has_scale => {
+            let number = number.trim_end_matches('0');
+            number.trim_end_matches('.').to_string()
+        }
+        _ => number.to_string(),
+    };
+    shortest(number) == shortest(&read)
+}
+
 /// The elements of a PostgreSQL array literal (`{a,"b c"}`), unquoted;
 /// `None` when `text` is not one, or nests.
 fn postgres_array_elements(text: &str) -> Option<Vec<String>> {
-    let inner = text.trim().strip_prefix('{')?.strip_suffix('}')?;
+    let inner = text.strip_prefix('{')?.strip_suffix('}')?;
     let mut items = Vec::new();
-    if inner.trim().is_empty() {
+    if inner.is_empty() {
         return Some(items);
     }
     let mut chars = inner.chars().peekable();
@@ -727,7 +1119,6 @@ fn postgres_array_elements(text: &str) -> Option<Vec<String>> {
                 item.push(c);
                 chars.next();
             }
-            item = item.trim().to_string();
         }
         items.push(item);
         match chars.next() {
@@ -994,7 +1385,8 @@ fn build_schema(
         builder = builder
             .with_columns(&table.name, map_columns(&table.columns, udt_name))
             .with_constraints(&table.name, map_constraints(table))
-            .with_indexes(&table.name, map_indexes(&table.indexes, &table.name));
+            .with_indexes(&table.name, map_indexes(&table.indexes, &table.name))
+            .with_checks(&table.name, map_checks(&table.check_constraints));
     }
 
     builder = builder.with_enums(map_enums(db));
@@ -1007,7 +1399,128 @@ fn build_schema(
     let mut warnings: Vec<String> = unsupported.into_iter().map(|u| u.warning).collect();
     warnings.append(&mut result.warnings);
     result.warnings = warnings;
+    mark_serial_columns(&mut result.schema, db);
+    for info in &db.sequences {
+        let sequence = sequence_from_database(info, &result.schema);
+        result.schema.add_sequence(sequence);
+    }
     Ok(result)
+}
+
+/// The field of column `column`, `(table, column)`, in `schema`.
+fn field_of_column<'a>(
+    schema: &'a prax_schema::ast::Schema,
+    (table, column): &(String, String),
+) -> Option<&'a prax_schema::ast::Field> {
+    let model = schema.models.values().find(|m| m.table_name() == table)?;
+    model.fields.values().find(|f| {
+        let map = f.get_attribute("map").and_then(|a| a.first_arg());
+        map.and_then(|v| v.as_string()).unwrap_or_else(|| f.name()) == column
+    })
+}
+
+/// Make `@auto` each column that is what `serial` makes, and no other whose
+/// default uses a sequence: a new database would have a different one.
+fn mark_serial_columns(schema: &mut prax_schema::ast::Schema, db: &DatabaseSchema) {
+    use prax_schema::ast::{Attribute, Ident, SequenceType, Span};
+
+    // The default is the next value, of a column that `serial` can make.
+    let takes_next = |c: &ColumnInfo| {
+        let default = c.default.as_deref().unwrap_or_default().trim();
+        let name = default.strip_prefix("nextval('");
+        let name = name.and_then(|d| d.strip_suffix("'::regclass)"));
+        let udt = c.udt_name.as_deref().unwrap_or_default();
+        name.is_some_and(|n| !n.contains('\'')) && ["int2", "int4", "int8"].contains(&udt)
+    };
+    let computed: HashSet<(String, String)> = (db.tables.iter())
+        .flat_map(|t| t.columns.iter().map(move |c| (t, c)))
+        .filter(|(_, c)| c.default.as_deref().is_some_and(|d| d.contains("nextval(")))
+        .filter(|(_, c)| !takes_next(c))
+        .map(|(t, c)| (t.name.clone(), c.name.clone()))
+        .collect();
+    let is_serial = |info: &prax_query::introspection::SequenceInfo| {
+        // Its owner, or by its name the one `serial` made it for.
+        let of_column = matches!(info.used_by.as_slice(), [column] if {
+            let is_own = !computed.contains(column) && match &info.owned_by {
+                Some(owner) => owner == column,
+                None => info.name == format!("{}_{}_seq", column.0, column.1),
+            };
+            is_own && field_of_column(schema, column).is_some_and(|f| !f.is_optional())
+        });
+        let data_type = info.data_type.as_deref().and_then(SequenceType::from_name);
+        let highest = data_type.unwrap_or_default().range().1;
+        of_column
+            && (info.start, info.increment, info.cycle) == (1, 1, false)
+            && info.min_value.is_none_or(|min| min == 1)
+            && info.max_value.is_none_or(|max| max == highest)
+            && info.cache.is_none_or(|cache| cache == 1)
+    };
+    let (serial, other): (Vec<_>, Vec<_>) = db.sequences.iter().partition(|s| is_serial(s));
+    let columns = |sequences: Vec<&prax_query::introspection::SequenceInfo>| {
+        let used = sequences.into_iter().flat_map(|s| s.used_by.clone());
+        used.collect::<HashSet<(String, String)>>()
+    };
+    let (serial, other) = (columns(serial), columns(other));
+    let span = Span::new(0, 0);
+    for model in schema.models.values_mut() {
+        let table = model.table_name().to_string();
+        for field in model.fields.values_mut() {
+            let map = field.get_attribute("map").and_then(|a| a.first_arg());
+            let column = map.and_then(|v| v.as_string()).unwrap_or(field.name());
+            let key = (table.clone(), column.to_string());
+            if other.contains(&key) || computed.contains(&key) {
+                field.attributes.retain(|a| !a.is("auto"));
+            } else if serial.contains(&key) && !field.has_attribute("auto") {
+                let auto = Attribute::simple(Ident::new("auto", span), span);
+                field.attributes.insert(0, auto);
+            }
+        }
+    }
+}
+
+/// Sequence `info` as the schema declares one. One no default needs is
+/// marked `unmanaged`, never pulled or dropped, when it is an `@auto`
+/// column's, another column's or one's that the schema does not have. One a
+/// default needs is only `kept`, not dropped, in the same cases.
+fn sequence_from_database(
+    info: &prax_query::introspection::SequenceInfo,
+    schema: &prax_schema::ast::Schema,
+) -> prax_schema::ast::Sequence {
+    use prax_schema::ast::{
+        Attribute, AttributeArg, AttributeValue, Ident, Sequence, SequenceOptions, SequenceType,
+        Span,
+    };
+
+    let span = Span::new(0, 0);
+    let mut sequence = Sequence::new(Ident::new(info.name.as_str(), span), span);
+    let data_type = info.data_type.as_deref().and_then(SequenceType::from_name);
+    let data_type = data_type.unwrap_or_default();
+    let (lowest, highest) = data_type.range();
+    let options = SequenceOptions {
+        data_type,
+        start: info.start,
+        increment: info.increment,
+        min: info.min_value.unwrap_or(lowest),
+        max: info.max_value.unwrap_or(highest),
+        cache: info.cache.unwrap_or(1),
+        cycle: info.cycle,
+    };
+    sequence.properties = options
+        .properties()
+        .into_iter()
+        .map(|(name, value)| (Ident::new(name, span), value))
+        .collect();
+    let is_declared = |column: &&(String, String)| {
+        field_of_column(schema, column).is_some_and(|f| !f.has_attribute("auto"))
+    };
+    let declared = info.used_by.iter().filter(is_declared).count();
+    if info.owned_by.is_some() || declared < info.used_by.len() {
+        let name = if declared == 0 { "unmanaged" } else { "kept" };
+        let marker = AttributeArg::positional(AttributeValue::Boolean(true), span);
+        let marker = Attribute::new(Ident::new(name, span), vec![marker], span);
+        sequence.attributes.push(marker);
+    }
+    sequence
 }
 
 /// Map every discovered table (base tables only; the query layer's `db pull`
@@ -1046,6 +1559,13 @@ fn map_columns(columns: &[ColumnInfo], udt_name: fn(&ColumnInfo) -> String) -> V
             datetime_precision: c.datetime_precision,
             is_nullable: c.nullable,
             column_default: c.default.clone(),
+            generated: c
+                .generated
+                .as_ref()
+                .map(|g| prax_schema::ast::GeneratedAttribute {
+                    expression: g.expression.clone(),
+                    stored: g.stored,
+                }),
             ordinal_position: i as i32,
             comment: c.comment.clone(),
         })
@@ -1158,6 +1678,17 @@ fn map_constraints(table: &TableInfo) -> Vec<ConstraintInfo> {
     constraints
 }
 
+/// Map CHECK constraints.
+fn map_checks(checks: &[prax_query::introspection::CheckConstraint]) -> Vec<CheckInfo> {
+    checks
+        .iter()
+        .map(|check| CheckInfo {
+            name: check.name.clone(),
+            expression: check.expression.clone(),
+        })
+        .collect()
+}
+
 /// Map a foreign key, translating referential actions to the SQL keyword
 /// form the engine expects (`NoAction` collapses to `None` — the SQL default
 /// — so it is not rendered redundantly).
@@ -1190,8 +1721,8 @@ fn referential_action_sql(action: ReferentialAction) -> Option<String> {
     }
 }
 
-/// Map indexes, flattening the query layer's `IndexColumn` (which carries sort
-/// order/nulls position) to the engine's plain column-name list.
+/// Map indexes, splitting the query layer's `IndexColumn` into the engine's
+/// column names, orders and operator classes.
 ///
 /// Every index reaching this function is carried through verbatim. MySQL's
 /// implicit FK-backing indexes (which would otherwise churn the diff against
@@ -1217,6 +1748,8 @@ fn map_indexes(indexes: &[IndexInfo], table_name: &str) -> Vec<MigrateIndex> {
                 name: idx.name.clone(),
                 table_name: table_name.to_string(),
                 columns: idx.columns.iter().map(|c| c.name.clone()).collect(),
+                expressions: idx.columns.iter().map(|c| c.expression.clone()).collect(),
+                orders: index_orders(&idx.columns),
                 is_unique: idx.is_unique,
                 is_primary: idx.is_primary,
                 index_method: idx
@@ -1233,6 +1766,35 @@ fn map_indexes(indexes: &[IndexInfo], table_name: &str) -> Vec<MigrateIndex> {
             }
         })
         .collect()
+}
+
+/// How each of an index's columns sorts, with its NULLs position only when
+/// that is not the default for its sort order; empty when every one is
+/// ascending with NULLs last.
+fn index_orders(columns: &[IndexColumn]) -> Vec<IndexOrder> {
+    use prax_query::introspection::{NullsOrder, SortOrder};
+
+    let orders: Vec<IndexOrder> = columns
+        .iter()
+        .map(|c| {
+            IndexOrder {
+                sort: match c.order {
+                    SortOrder::Asc => prax_schema::ast::SortOrder::Asc,
+                    SortOrder::Desc => prax_schema::ast::SortOrder::Desc,
+                },
+                nulls: Some(match c.nulls {
+                    NullsOrder::First => prax_schema::ast::NullsOrder::First,
+                    NullsOrder::Last => prax_schema::ast::NullsOrder::Last,
+                }),
+            }
+            .normalized()
+        })
+        .collect();
+    if orders.iter().all(IndexOrder::is_default) {
+        Vec::new()
+    } else {
+        orders
+    }
 }
 
 /// An index's operator classes as `(opclasses, default_opclasses)`: when
@@ -2291,6 +2853,83 @@ mod tests {
         assert!(alter.drop_fields.is_empty());
     }
 
+    /// An index's column orders are pulled as `sort:` and `nulls:`, without
+    /// the default NULLs position of a sort order, and the pulled schema
+    /// diffs empty against the database it came from.
+    #[test]
+    fn pulled_index_orders_round_trip() {
+        use prax_query::introspection::{NullsOrder, RenderExtras, SortOrder};
+        let key = |name: &str, order, nulls| IndexColumn {
+            name: name.to_string(),
+            order,
+            nulls,
+            opclass: Some("int4_ops".to_string()),
+            opclass_is_default: true,
+            ..Default::default()
+        };
+        let index = |name: &str, columns, is_unique| IndexInfo {
+            name: name.to_string(),
+            columns,
+            is_unique,
+            index_type: Some("btree".to_string()),
+            ..Default::default()
+        };
+        let (asc, desc) = (SortOrder::Asc, SortOrder::Desc);
+        let (first, last) = (NullsOrder::First, NullsOrder::Last);
+        let mut partial = index(
+            "t_ab",
+            vec![key("a_id", asc, last), key("b", desc, first)],
+            false,
+        );
+        partial.filter = Some("(b > 0)".to_string());
+        let db = DatabaseSchema {
+            name: "db".to_string(),
+            schema: Some("public".to_string()),
+            tables: vec![TableInfo {
+                name: "T".to_string(),
+                columns: vec![
+                    column("id", NormalizedType::Int, false),
+                    column("a_id", NormalizedType::Int, false),
+                    column("b", NormalizedType::Int, true),
+                ],
+                primary_key: vec!["id".to_string()],
+                indexes: vec![
+                    partial,
+                    index("t_b_last", vec![key("b", desc, last)], false),
+                    index("t_b_first", vec![key("b", asc, first)], true),
+                    index("t_plain", vec![key("a_id", asc, last)], false),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (pulled, warnings) = crate::commands::introspect::format_postgres_as_prax_with(
+            &db,
+            &crate::config::Config::default(),
+            &[],
+            &RenderExtras::default(),
+        )
+        .unwrap();
+        assert_eq!(warnings, Vec::<String>::new());
+        for line in [
+            "@@index([aId, b(sort: Desc)], map: \"t_ab\", where: b > 0)",
+            "@@index([b(sort: Desc, nulls: Last)], map: \"t_b_last\")",
+            "@@unique([b(nulls: First)], map: \"t_b_first\")",
+            "@@index([aId], map: \"t_plain\")",
+        ] {
+            assert!(pulled.contains(line), "{line}\n{pulled}");
+        }
+        let source = postgres_schema_from_database(&db, IntrospectionConfig::default())
+            .unwrap()
+            .schema;
+        let target = prax_schema::validate_schema(&pulled).unwrap();
+        let diff = prax_migrate::SchemaDiffer::new(target)
+            .with_source(source)
+            .diff()
+            .unwrap();
+        assert!(diff.is_empty(), "{pulled}\n{}", diff.summary());
+    }
+
     /// Operator classes map to `opclass` when any is not the column type's
     /// default, else to the shared default one.
     #[test]
@@ -2337,7 +2976,6 @@ mod tests {
     /// the warning `migrate dev` prints about it.
     #[test]
     fn each_unmanaged_index_warning_reads_once() {
-        use prax_query::introspection::{NullsOrder, SortOrder};
         let key = |name: &str| IndexColumn {
             name: name.to_string(),
             ..Default::default()
@@ -2353,10 +2991,6 @@ mod tests {
         expression.columns.clear();
         let mut include = index("t_include");
         include.include = vec!["b".to_string()];
-        let mut desc = index("t_desc");
-        desc.columns[0].order = SortOrder::Desc;
-        let mut nulls_first = index("t_nulls");
-        nulls_first.columns[0].nulls = NullsOrder::First;
         let mut collated = index("t_collate");
         collated.columns[0].collation = Some("C".to_string());
         let mut stored = index("t_fill");
@@ -2372,15 +3006,7 @@ mod tests {
                     column("a", NormalizedType::Int, false),
                     column("b", NormalizedType::Int, false),
                 ],
-                indexes: vec![
-                    bloom,
-                    collated,
-                    desc,
-                    expression,
-                    stored,
-                    include,
-                    nulls_first,
-                ],
+                indexes: vec![bloom, collated, expression, stored, include],
                 primary_key: vec!["a".to_string()],
                 ..Default::default()
             }],
@@ -2398,18 +3024,12 @@ mod tests {
                     "index \"t_collate\" on \"t\" has a column with a non-default collation, \
                      {tail}"
                 ),
-                format!(
-                    "index \"t_desc\" on \"t\" has a column sorted DESC or NULLS FIRST, {tail}"
-                ),
                 format!("index \"t_expr\" on \"t\" has a key that is an expression, {tail}"),
                 format!(
                     "index \"t_fill\" on \"t\" has storage parameters other than `m`, \
                      `ef_construction` and `lists`, {tail}"
                 ),
                 format!("index \"t_include\" on \"t\" has INCLUDE columns, {tail}"),
-                format!(
-                    "index \"t_nulls\" on \"t\" has a column sorted DESC or NULLS FIRST, {tail}"
-                ),
             ]
         );
         for warning in &warnings {
@@ -2761,23 +3381,23 @@ mod tests {
     }
 
     /// `db pull` of a database whose foreign key references a unique index
-    /// a schema cannot declare as it is (DESC) writes a schema whose
+    /// a schema cannot declare as it is (`fillfactor`) writes a schema whose
     /// relation references a unique key: `relation_reference_problems`
     /// finds nothing.
     #[test]
     fn a_pulled_relation_to_an_unmanaged_unique_validates() {
-        use prax_query::introspection::{SortOrder, generate_prax_schema};
-        let mut desc = IndexInfo {
-            name: "org_code_desc".to_string(),
+        use prax_query::introspection::generate_prax_schema;
+        let mut filled = IndexInfo {
+            name: "org_code_fill".to_string(),
             columns: vec![IndexColumn {
                 name: "code".to_string(),
-                order: SortOrder::Desc,
                 ..Default::default()
             }],
             is_unique: true,
             ..Default::default()
         };
-        desc.index_type = Some("btree".to_string());
+        filled.index_type = Some("btree".to_string());
+        filled.options = vec!["fillfactor=70".to_string()];
         let db = DatabaseSchema {
             name: "db".to_string(),
             tables: vec![
@@ -2788,7 +3408,7 @@ mod tests {
                         column("code", NormalizedType::Int, false),
                     ],
                     primary_key: vec!["id".to_string()],
-                    indexes: vec![desc],
+                    indexes: vec![filled],
                     ..Default::default()
                 },
                 TableInfo {

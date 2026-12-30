@@ -130,7 +130,7 @@ impl InterfaceGenerator {
                 continue;
             }
             let attrs = field.extract_attributes();
-            if attrs.is_auto || attrs.is_updated_at {
+            if attrs.is_auto || attrs.is_updated_at || field.is_computed() {
                 continue;
             }
 
@@ -153,7 +153,7 @@ impl InterfaceGenerator {
                 continue;
             }
             let attrs = field.extract_attributes();
-            if attrs.is_auto || attrs.is_updated_at {
+            if attrs.is_auto || attrs.is_updated_at || field.is_computed() {
                 continue;
             }
 
@@ -187,7 +187,7 @@ fn resolve_ts_type(field: &Field, _schema: &Schema) -> String {
 fn write_jsdoc(out: &mut String, text: &str, indent: usize) {
     let pad = " ".repeat(indent);
     out.push_str(&format!("{pad}/**\n"));
-    for line in text.lines() {
+    for line in text.replace("*/", "*\\/").lines() {
         out.push_str(&format!("{pad} * {line}\n"));
     }
     out.push_str(&format!("{pad} */\n"));
@@ -197,6 +197,24 @@ fn write_jsdoc(out: &mut String, text: &str, indent: usize) {
 mod tests {
     use super::*;
     use prax_schema::parse_schema;
+
+    #[test]
+    fn documentation_cannot_end_its_comment() {
+        let schema = parse_schema("/// In src/*/x.\nmodel User {\n  id Int @id\n}\n").unwrap();
+        let output = InterfaceGenerator::generate(&schema);
+        assert!(output.contains(" * In src/*\\/x."), "{output}");
+    }
+
+    #[test]
+    fn a_generated_column_is_read_only() {
+        let schema = parse_schema(
+            "model User {\n  id Int @id\n  first String\n  full String @generated(\"first\")\n}\n",
+        )
+        .unwrap();
+        let output = InterfaceGenerator::generate(&schema);
+        assert_eq!(output.matches("first").count(), 3, "{output}");
+        assert_eq!(output.matches("full").count(), 1, "{output}");
+    }
 
     #[test]
     fn test_generate_simple_model() {

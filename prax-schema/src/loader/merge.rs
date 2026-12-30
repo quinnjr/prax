@@ -31,6 +31,11 @@ pub enum MergeConflict {
         existing: SourceLoc,
         incoming: SourceLoc,
     },
+    DuplicateSequence {
+        name: SmolStr,
+        existing: SourceLoc,
+        incoming: SourceLoc,
+    },
     DuplicateServerGroup {
         name: SmolStr,
         existing: SourceLoc,

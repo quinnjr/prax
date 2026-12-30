@@ -52,17 +52,14 @@ model PostTag {
     @@index([tagId])
 }`;
 
-const blogUsage = `use prax_query::{data, connect};
-
-// Create a post with tags
+const blogUsage = `// Create a post with tags
 let post = client
     .post()
-    .create(data! {
-        title: "Getting Started with Prax",
-        slug: "getting-started-prax",
-        content: "...",
-        author: connect!(id: author_id),
-    })
+    .create()
+    .set("title", "Getting Started with Prax")
+    .set("slug", "getting-started-prax")
+    .set("content", "...")
+    .set("author_id", author_id)
     .exec()
     .await?;
 
@@ -70,10 +67,9 @@ let post = client
 for tag_id in [rust_tag_id, orm_tag_id] {
     client
         .post_tag()
-        .create(data! {
-            post: connect!(id: post.id),
-            tag: connect!(id: tag_id),
-        })
+        .create()
+        .set("post_id", post.id)
+        .set("tag_id", tag_id)
         .exec()
         .await?;
 }
@@ -134,20 +130,24 @@ enum OrderStatus {
     CANCELLED
 }`;
 
-const ecomUsage = `use prax_query::{data, connect};
-
-// Create order with items
+const ecomUsage = `// Create order with items
 let order = client
     .order()
-    .create(data! {
-        customer: connect!(id: customer_id),
-        total: total,
-        items: cart_items.iter().map(|item| data! {
-            product: connect!(id: item.product_id),
-            quantity: item.quantity,
-            price: item.price,
-        }).collect(),
-    })
+    .create()
+    .set("customer_id", customer_id)
+    .set("total", total)
+    .with(order::items::create(
+        cart_items
+            .iter()
+            .map(|item| {
+                vec![
+                    ("product_id".to_string(), item.product_id.into()),
+                    ("quantity".to_string(), item.quantity.into()),
+                    ("price".to_string(), item.price.into()),
+                ]
+            })
+            .collect(),
+    ))
     .exec()
     .await?;
 
@@ -212,7 +212,7 @@ async fn get_user(
         .ok_or(StatusCode::NOT_FOUND)
 }`;
 
-const transactionExample = `use prax_query::{data, decrement, increment};
+const transactionExample = `use prax_query::inputs::WriteOp;
 
 // Transfer funds between accounts (must be atomic)
 let result = client
@@ -222,7 +222,7 @@ let result = client
             .account()
             .update()
             .where(account::id::equals(from_id))
-            .data(data! { balance: decrement!(amount) })
+            .set_op("balance", WriteOp::Decrement(amount.into()))
             .exec()
             .await?;
 
@@ -236,18 +236,17 @@ let result = client
             .account()
             .update()
             .where(account::id::equals(to_id))
-            .data(data! { balance: increment!(amount) })
+            .set_op("balance", WriteOp::Increment(amount.into()))
             .exec()
             .await?;
 
         // Record the transfer
         tx
             .transfer()
-            .create(data! {
-                from_id: from_id,
-                to_id: to_id,
-                amount: amount,
-            })
+            .create()
+            .set("from_id", from_id)
+            .set("to_id", to_id)
+            .set("amount", amount)
             .exec()
             .await?;
 

@@ -86,7 +86,7 @@ Scripts live in `scripts/`:
 - **`scripts/release.sh <version> [--no-push]`** — bumps workspace version in `Cargo.toml` (workspace.package and all internal workspace.dependencies), updates CHANGELOG, runs checks. Example: `./scripts/release.sh 0.7.4 --no-push`.
 - **`scripts/publish.sh [--dry-run | --allow-dirty | --version VER]`** — publishes all crates to crates.io in dependency order, waiting for the index between tiers, skipping already-published versions.
 
-Publish order (enforced by the script): Tier 1 `prax-schema`, `prax-query` → Tier 2 `prax-codegen`, `prax-import`, `prax-migrate`, `prax-postgres`, `prax-mysql`, `prax-sqlite`, `prax-mssql`, `prax-mongodb`, `prax-duckdb`, `prax-redb`, `prax-scylladb`, `prax-cassandra`, `prax-sqlx`, `prax-typegen` → Tier 3 `prax-armature`, `prax-axum`, `prax-actix`, `prax-cli`, `prax-pgvector` → Tier 4 `prax-orm`.
+Publish order (enforced by the script): Tier 1 `prax-schema`, `prax-query` → Tier 2 `prax-codegen`, `prax-import`, `prax-postgres`, `prax-mysql`, `prax-sqlite`, `prax-mssql`, `prax-mongodb`, `prax-duckdb`, `prax-redb`, `prax-scylladb`, `prax-cassandra`, `prax-sqlx`, `prax-typegen` → Tier 3 `prax-migrate`, `prax-armature`, `prax-axum`, `prax-actix`, `prax-cli`, `prax-pgvector` → Tier 4 `prax-orm`.
 
 The CLI test assertions hardcode the current version (`prax-cli/tests/cli_tests.rs`) — bump them when changing the workspace version.
 

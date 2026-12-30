@@ -36,6 +36,10 @@ pub enum SchemaError {
     #[error("invalid model `{name}`: {message}")]
     #[diagnostic(code(prax::schema::invalid_model))]
     InvalidModel { name: String, message: String },
+    /// Invalid sequence definition.
+    #[error("invalid sequence `{name}`: {message}")]
+    #[diagnostic(code(prax::schema::invalid_sequence))]
+    InvalidSequence { name: String, message: String },
 
     /// Invalid field definition.
     #[error("invalid field `{model}.{field}`: {message}")]
@@ -175,6 +179,7 @@ pub enum DuplicateKind {
     Enum,
     Type,
     View,
+    Sequence,
     ServerGroup,
     Policy,
     Generator,
@@ -189,6 +194,7 @@ impl std::fmt::Display for DuplicateKind {
             DuplicateKind::Enum => "enum",
             DuplicateKind::Type => "type",
             DuplicateKind::View => "view",
+            DuplicateKind::Sequence => "sequence",
             DuplicateKind::ServerGroup => "serverGroup",
             DuplicateKind::Policy => "policy",
             DuplicateKind::Generator => "generator",
@@ -217,6 +223,14 @@ impl SchemaError {
     /// Create an invalid model error.
     pub fn invalid_model(name: impl Into<String>, message: impl Into<String>) -> Self {
         Self::InvalidModel {
+            name: name.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Create an invalid sequence error.
+    pub fn invalid_sequence(name: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::InvalidSequence {
             name: name.into(),
             message: message.into(),
         }

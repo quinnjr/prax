@@ -148,12 +148,15 @@ impl Env {
     }
 
     fn adoption(&self) -> AdoptionConfig {
-        AdoptionConfig::new(
+        let mut config = AdoptionConfig::new(
             "_prax_migrations",
             "filename",
             LEGACY_FILES.iter().map(|s| s.to_string()).collect(),
             BASELINE_ID,
-        )
+        );
+        // Compared in `postgres_catalog.rs`.
+        config.verify_catalog = false;
+        config
     }
 
     /// Give both migrations a `down.sql`; the baseline's would drop
@@ -850,9 +853,10 @@ async fn adoption_lock_timeout_retries_then_fails_untouched() {
     env.teardown().await;
 }
 
-/// Commits a new row to the legacy table from another connection, after
-/// the entry set was verified and before the adoption transaction.
+/// Commits a new row to the legacy table from another connection, once,
+/// after the entry set was verified and before the adoption transaction.
 struct LateLegacyInsert {
+    done: std::sync::atomic::AtomicBool,
     admin: PgEngine,
     table: String,
 }
@@ -865,6 +869,9 @@ impl AdoptionVerifier for LateLegacyInsert {
         _config: &AdoptionConfig,
         _baseline: &MigrationFile,
     ) -> MigrateResult<Vec<String>> {
+        if self.done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
         self.admin
             .batch_execute(&format!(
                 "INSERT INTO {} (filename) VALUES ('004_late.sql')",
@@ -891,6 +898,7 @@ async fn entry_set_changed_during_adoption_rolls_back_in_place() {
         .migrator()
         .adoption(env.adoption())
         .adoption_verifier(Arc::new(LateLegacyInsert {
+            done: Default::default(),
             admin: env.admin.clone(),
             table: env.t("_prax_migrations"),
         }))

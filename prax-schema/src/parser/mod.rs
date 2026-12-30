@@ -1,16 +1,20 @@
 //! Schema parser for `.prax` files.
 
+mod comments;
 mod grammar;
 
 use std::path::Path;
 
+use indexmap::IndexMap;
 use pest::Parser;
 use smol_str::SmolStr;
 use tracing::{debug, info};
 
 use crate::ast::*;
 use crate::error::{SchemaError, SchemaResult};
+use crate::expr::SchemaExpr;
 
+pub use comments::{with_comments_of, without_documentation};
 pub use grammar::{PraxParser, Rule};
 
 use crate::ast::{
@@ -65,85 +69,62 @@ pub fn parse_schema(input: &str) -> SchemaResult<Schema> {
     let pairs = PraxParser::parse(Rule::schema, input).map_err(|e| syntax_error(input, &e))?;
 
     let mut schema = Schema::new();
-    let mut current_doc: Option<Documentation> = None;
 
     // The top-level parse result contains a single "schema" rule - get its inner pairs
     let schema_pair = pairs.into_iter().next().unwrap();
 
     for pair in schema_pair.into_inner() {
         match pair.as_rule() {
-            Rule::documentation => {
-                let span = pair.as_span();
-                let text = pair
-                    .into_inner()
-                    .map(|p| p.as_str().trim_start_matches("///").trim())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                current_doc = Some(Documentation::new(
-                    text,
-                    Span::new(span.start(), span.end()),
-                ));
-            }
             Rule::model_def => {
-                let mut model = parse_model(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    model = model.with_documentation(doc);
-                }
+                let model = parse_model(pair)?;
                 schema.add_model(model);
             }
             Rule::enum_def => {
-                let mut e = parse_enum(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    e = e.with_documentation(doc);
-                }
+                let e = parse_enum(pair)?;
                 schema.add_enum(e);
             }
             Rule::type_def => {
-                let mut t = parse_composite_type(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    t = t.with_documentation(doc);
-                }
+                let t = parse_composite_type(pair)?;
                 schema.add_type(t);
             }
             Rule::view_def => {
-                let mut v = parse_view(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    v = v.with_documentation(doc);
-                }
+                let v = parse_view(pair)?;
                 schema.add_view(v);
+            }
+            Rule::sequence_def => {
+                let sequence = parse_sequence(pair)?;
+                // A second one of the name replaces it otherwise.
+                if schema.sequences.contains_key(sequence.name()) {
+                    return Err(SchemaError::duplicate("sequence", sequence.name()));
+                }
+                schema.add_sequence(sequence);
             }
             Rule::raw_sql_def => {
                 let sql = parse_raw_sql(pair)?;
                 schema.add_raw_sql(sql);
             }
             Rule::server_group_def => {
-                let mut sg = parse_server_group(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    sg.set_documentation(doc);
-                }
+                let sg = parse_server_group(pair)?;
                 schema.add_server_group(sg);
             }
             Rule::policy_def => {
-                let mut policy = parse_policy(pair)?;
-                if let Some(doc) = current_doc.take() {
-                    policy = policy.with_documentation(doc);
-                }
+                let policy = parse_policy(pair)?;
                 schema.add_policy(policy);
             }
             Rule::datasource_def => {
                 let ds = parse_datasource(pair)?;
                 schema.set_datasource(ds);
-                current_doc = None;
             }
             Rule::generator_def => {
                 let generator = parse_generator(pair)?;
                 schema.add_generator(generator);
-                current_doc = None;
             }
             Rule::EOI => {}
             _ => {}
         }
     }
+
+    comments::document(&mut schema, input);
 
     info!(
         models = schema.models.len(),
@@ -211,7 +192,46 @@ fn parse_model(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Model> {
         }
     }
 
+    name_constant_keys(&mut model.attributes, &model.fields);
     Ok(model)
+}
+
+/// Read a key `true` or `false` of an index as the constant, where no field
+/// has that name. One with an order stays a field, for the validator to
+/// refuse.
+fn name_constant_keys(attributes: &mut [Attribute], fields: &IndexMap<SmolStr, Field>) {
+    let constant = |key: &IndexKey| match key {
+        IndexKey::Field(field)
+            if field.order().is_default() && !fields.contains_key(&field.name) =>
+        {
+            match field.name.as_str() {
+                "true" => Some(IndexKey::Expr(SchemaExpr::Bool(true))),
+                "false" => Some(IndexKey::Expr(SchemaExpr::Bool(false))),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    for attr in attributes {
+        if !attr.is("index") && !attr.is("unique") {
+            continue;
+        }
+        for arg in &mut attr.args {
+            if arg.name.as_ref().is_some_and(|n| n.as_str() != "fields") {
+                continue;
+            }
+            if let Some(mut keys) = arg.value.index_keys()
+                && keys.iter().any(|key| constant(key).is_some())
+            {
+                for key in &mut keys {
+                    if let Some(constant) = constant(key) {
+                        *key = constant;
+                    }
+                }
+                arg.value = AttributeValue::from_index_keys(keys);
+            }
+        }
+    }
 }
 
 /// Parse an enum definition.
@@ -347,6 +367,7 @@ fn parse_view(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<View> {
         }
     }
 
+    name_constant_keys(&mut v.attributes, &v.fields);
     Ok(v)
 }
 
@@ -446,8 +467,50 @@ fn parse_attribute(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Attrib
 
     let mut args = vec![];
     for item in inner {
-        if item.as_rule() == Rule::attribute_args {
-            args = parse_attribute_args(item)?;
+        if matches!(
+            item.as_rule(),
+            Rule::attribute_args | Rule::check_args | Rule::index_args
+        ) {
+            args = parse_attribute_args(item.clone())?;
+            // SQL in three quotes begins on the next line.
+            let text = item.as_str().trim_start_matches('(').trim_start();
+            if name.as_str() == "sql" && text.starts_with("\"\"\"") {
+                for arg in &mut args {
+                    if let AttributeValue::String(sql) = &mut arg.value {
+                        *sql = sql.trim().to_string();
+                    }
+                }
+            }
+            let is_search =
+                |arg: &AttributeArg| matches!(arg.value, AttributeValue::SearchVector(_));
+            if name.as_str() != "generated" && args.iter().any(is_search) {
+                return Err(error_at(
+                    &item,
+                    format!(
+                        "`tsvector(...)` is allowed only in @generated, not in `{}`",
+                        name.as_str()
+                    ),
+                ));
+            }
+            // Only an index's column list, not named or `fields:`, has
+            // columns with options.
+            let is_index = matches!(name.as_str(), "index" | "unique");
+            let is_list = |arg: &AttributeArg| {
+                is_index && arg.name.as_ref().is_none_or(|n| n.as_str() == "fields")
+            };
+            if args.iter().any(|arg| match &arg.value {
+                AttributeValue::IndexFieldList(_) => !is_list(arg),
+                value => nests_index_fields(value),
+            }) {
+                return Err(error_at(
+                    &item,
+                    format!(
+                        "a column with options, `column(sort: Desc)`, is allowed only in the \
+                         column list of @@index and @@unique, not in `{}`",
+                        name.as_str()
+                    ),
+                ));
+            }
         }
     }
 
@@ -458,14 +521,29 @@ fn parse_attribute(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Attrib
     ))
 }
 
+/// Whether a list or call `value` has an index column list in it.
+fn nests_index_fields(value: &AttributeValue) -> bool {
+    match value {
+        AttributeValue::Array(items) | AttributeValue::Function(_, items) => items
+            .iter()
+            .any(|i| matches!(i, AttributeValue::IndexFieldList(_)) || nests_index_fields(i)),
+        _ => false,
+    }
+}
+
 /// Parse attribute arguments.
 fn parse_attribute_args(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Vec<AttributeArg>> {
     let mut args = vec![];
 
     for item in pair.into_inner() {
-        if item.as_rule() == Rule::attribute_arg {
-            let arg = parse_attribute_arg(item)?;
-            args.push(arg);
+        match item.as_rule() {
+            Rule::attribute_arg | Rule::check_arg => args.push(parse_attribute_arg(item)?),
+            Rule::index_fields_arg => args.push(parse_attribute_arg(item)?),
+            Rule::index_keys => {
+                let span = Span::new(item.as_span().start(), item.as_span().end());
+                args.push(AttributeArg::positional(parse_attribute_value(item)?, span));
+            }
+            _ => {}
         }
     }
 
@@ -510,12 +588,20 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
             // Remove quotes and interpret `\"`/`\\` escapes.
             Ok(AttributeValue::String(unquote_string_literal(s)))
         }
+        Rule::multiline_string => {
+            let text = pair.as_str();
+            Ok(AttributeValue::String(text[3..text.len() - 3].to_string()))
+        }
         Rule::number_literal => {
             let s = pair.as_str();
             if s.contains('.') {
                 Ok(AttributeValue::Float(s.parse().unwrap()))
             } else {
-                Ok(AttributeValue::Int(s.parse().unwrap()))
+                let (at, message) = (pair.as_span().start(), "is too large a number");
+                let source = pair.as_span().get_input();
+                s.parse()
+                    .map(AttributeValue::Int)
+                    .map_err(|_| SchemaError::syntax(source, at, s.len(), format!("{s} {message}")))
             }
         }
         Rule::boolean_literal => Ok(AttributeValue::Boolean(pair.as_str() == "true")),
@@ -523,6 +609,20 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
         Rule::dotted_identifier => {
             // Represent "rel.field" as a String so callers can split on '.'
             Ok(AttributeValue::String(pair.as_str().to_string()))
+        }
+        Rule::search_vector => {
+            let mut inner = pair.into_inner();
+            let language = unquote_string_literal(inner.next().unwrap().as_str());
+            let weights = inner
+                .map(|weight| {
+                    let mut parts = weight.into_inner().map(|p| SmolStr::new(p.as_str()));
+                    (parts.next().unwrap(), parts.next().unwrap())
+                })
+                .collect();
+            Ok(AttributeValue::SearchVector(SearchVector {
+                language,
+                weights,
+            }))
         }
         Rule::function_call => {
             let mut inner = pair.into_inner();
@@ -540,10 +640,20 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
                 .collect();
             Ok(AttributeValue::FieldRefList(refs))
         }
+        Rule::index_keys => parse_attribute_value(pair.into_inner().next().unwrap()),
+        Rule::index_field_list => {
+            let fields: SchemaResult<Vec<_>> = pair.into_inner().map(parse_index_field).collect();
+            Ok(AttributeValue::IndexFieldList(fields?))
+        }
+        Rule::index_key_list => {
+            let keys: SchemaResult<Vec<_>> = pair.into_inner().map(parse_index_key).collect();
+            Ok(AttributeValue::from_index_keys(keys?))
+        }
         Rule::array_literal => {
             let values: Result<Vec<_>, _> = pair.into_inner().map(parse_attribute_value).collect();
             Ok(AttributeValue::Array(values?))
         }
+        Rule::expression => parse_expression(&pair).map(Into::into),
         Rule::attribute_value => {
             // Unwrap nested attribute_value
             parse_attribute_value(pair.into_inner().next().unwrap())
@@ -553,6 +663,108 @@ fn parse_attribute_value(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<
             Ok(AttributeValue::Ident(SmolStr::new(pair.as_str())))
         }
     }
+}
+
+/// Parse a key of an index that is not only columns.
+fn parse_index_key(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<IndexKey> {
+    let key = pair.into_inner().next().unwrap();
+    if key.as_rule() == Rule::index_field {
+        return parse_index_field(key).map(IndexKey::Field);
+    }
+    // `createdAt(Desc)` reads as a call.
+    let call = key.as_str().trim().strip_suffix(')');
+    if let Some((column, order)) = call.and_then(|call| call.split_once('('))
+        && matches!(order.trim().to_ascii_lowercase().as_str(), "asc" | "desc")
+        && SchemaExpr::parse(key.as_str()).is_err()
+    {
+        return Err(error_at(
+            &key,
+            format!(
+                "write the order of column `{column}` as `{column}(sort: {})`, optionally with \
+                 `nulls: First` or `nulls: Last`",
+                order.trim()
+            ),
+        ));
+    }
+    parse_expression(&key).map(IndexKey::Expr)
+}
+
+/// Parse a condition, or an index's key.
+fn parse_expression(pair: &pest::iterators::Pair<'_, Rule>) -> SchemaResult<SchemaExpr> {
+    match SchemaExpr::parse(pair.as_str()) {
+        Ok(expr) => Ok(expr),
+        Err(error) => {
+            let input = pair.get_input();
+            let at = pair.as_span().start() + error.offset;
+            let position = pest::Position::new(input, at).unwrap_or(pair.as_span().start_pos());
+            let error = pest::error::Error::new_from_pos(
+                pest::error::ErrorVariant::CustomError {
+                    message: error.message,
+                },
+                position,
+            );
+            Err(syntax_error(input, &error))
+        }
+    }
+}
+
+/// Parse a column of an index column list, `createdAt(sort: Desc, nulls:
+/// Last)`. An unknown option or value, or an option given twice, is an
+/// error at it.
+fn parse_index_field(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<IndexField> {
+    let mut inner = pair.into_inner();
+    let mut field = IndexField::asc(inner.next().unwrap().as_str());
+    let mut sorted = false;
+    for option in inner {
+        let error = |message: String| error_at(&option, message);
+        let mut parts = option.clone().into_inner();
+        let name = parts.next().unwrap().as_str();
+        let value = parts.next().unwrap().as_str().trim();
+        let repeated = match name {
+            "sort" => std::mem::replace(&mut sorted, true),
+            "nulls" => field.nulls.is_some(),
+            _ => {
+                return Err(error(format!(
+                    "unknown option `{name}:` of index column `{}` (expected `sort:` or `nulls:`)",
+                    field.name
+                )));
+            }
+        };
+        if repeated {
+            return Err(error(format!(
+                "index column `{}` has `{name}:` twice",
+                field.name
+            )));
+        }
+        match (name, value.to_ascii_lowercase().as_str()) {
+            ("sort", "asc") => field.sort = SortOrder::Asc,
+            ("sort", "desc") => field.sort = SortOrder::Desc,
+            ("nulls", "first") => field.nulls = Some(NullsOrder::First),
+            ("nulls", "last") => field.nulls = Some(NullsOrder::Last),
+            _ => {
+                let expected = if name == "sort" {
+                    "Asc or Desc"
+                } else {
+                    "First or Last"
+                };
+                return Err(error(format!(
+                    "unknown `{name}: {value}` of index column `{}` (expected {expected})",
+                    field.name
+                )));
+            }
+        }
+    }
+    Ok(field)
+}
+
+/// A syntax error at `pair`, whose message names its line as a parse
+/// error's does (see [`syntax_error`]).
+fn error_at(pair: &pest::iterators::Pair<'_, Rule>, message: String) -> SchemaError {
+    let error = pest::error::Error::new_from_span(
+        pest::error::ErrorVariant::CustomError { message },
+        pair.as_span(),
+    );
+    syntax_error(pair.get_input(), &error)
 }
 
 /// Parse a raw SQL definition.
@@ -619,6 +831,31 @@ fn parse_server_group(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Ser
     }
 
     Ok(server_group)
+}
+
+/// Parse a sequence.
+fn parse_sequence(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Sequence> {
+    let span = pair.as_span();
+    let mut inner = pair.into_inner();
+    let ident = |pair: &pest::iterators::Pair<'_, Rule>| {
+        let span = pair.as_span();
+        Ident::new(pair.as_str(), Span::new(span.start(), span.end()))
+    };
+    let name = ident(&inner.next().unwrap());
+    let mut sequence = Sequence::new(name, Span::new(span.start(), span.end()));
+    for item in inner.flat_map(|item| item.into_inner()) {
+        match item.as_rule() {
+            Rule::server_property => {
+                let mut parts = item.into_inner();
+                let name = ident(&parts.next().unwrap());
+                let value = parse_attribute_value(parts.next().unwrap())?;
+                sequence.properties.push((name, value));
+            }
+            Rule::model_attribute => sequence.attributes.push(parse_attribute(item)?),
+            _ => {}
+        }
+    }
+    Ok(sequence)
 }
 
 /// Parse a server definition within a server group.
@@ -810,9 +1047,17 @@ fn parse_datasource(pair: pest::iterators::Pair<'_, Rule>) -> SchemaResult<Datas
             match key {
                 "provider" => {
                     let provider_str = extract_datasource_string(&value_pair);
-                    if let Some(provider) = DatabaseProvider::from_str(&provider_str) {
-                        datasource.provider = provider;
-                    }
+                    datasource.provider =
+                        DatabaseProvider::from_str(&provider_str).ok_or_else(|| {
+                            SchemaError::ConfigError {
+                                message: format!(
+                                    "datasource `{}`: unknown provider {}; it must be one of {}",
+                                    datasource.name,
+                                    value_pair.as_str(),
+                                    DatabaseProvider::accepted_names()
+                                ),
+                            }
+                        })?;
                 }
                 "url" => {
                     match value_pair.as_rule() {
@@ -1848,7 +2093,119 @@ mod tests {
         assert_eq!(rel.on_update, Some(ReferentialAction::Restrict));
     }
 
+    #[test]
+    fn a_search_column_is_sql_over_its_columns() {
+        let schema = |args: &str| {
+            crate::validate_schema(&format!(
+                "model Page {{\n  id Int @id\n  title String @map(\"page_title\")\n  tags String[]\n  \
+                 body String?\n  search String? @db.TsVector @generated({args})\n}}\n"
+            ))
+        };
+        let good = "tsvector(language: \"english\", weights: { title: A, body: B })";
+        let good = schema(good).unwrap();
+        let page = &good.models["Page"];
+        let generated = page.generated(&page.fields["search"]).unwrap();
+        assert_eq!(
+            generated.expression,
+            "setweight(to_tsvector('english'::regconfig, coalesce(\"page_title\", '')), 'A') || \
+             setweight(to_tsvector('english'::regconfig, coalesce(\"body\", '')), 'B')"
+        );
+        assert!(generated.stored);
+        for (args, message) in [
+            (
+                "tsvector(language: \"english\", weights: { nothing: A })",
+                "nothing",
+            ),
+            (
+                "tsvector(language: \"english\", weights: { title: E })",
+                "A, B, C or D",
+            ),
+            (
+                "tsvector(language: \"english\", weights: { tags: A })",
+                "text",
+            ),
+            (
+                "tsvector(language: \"english\", weights: { search: A })",
+                "itself",
+            ),
+            (
+                "tsvector(language: \"\", weights: { title: A })",
+                "language",
+            ),
+        ] {
+            let error = format!("{:?}", schema(args).unwrap_err());
+            assert!(error.contains(message), "{args}: {error}");
+        }
+    }
+
     // ==================== Documentation Parsing ====================
+
+    #[test]
+    fn a_text_in_three_quotes_is_as_written() {
+        let schema = parse_schema(
+            "model A {\n  id Int @id\n  a String @default(\"\"\"  a \"b\" \"\"\")\n  \
+             @@index([a], where: \"\"\"id > 0, 1\"\"\")\n}\n",
+        )
+        .unwrap();
+        let model = &schema.models["A"];
+        let default = model.fields["a"].get_attribute("default").unwrap();
+        let text = default.first_arg().and_then(|v| v.as_string());
+        assert_eq!(text, Some("  a \"b\" "));
+        let condition = model.attributes[0]
+            .get_arg("where")
+            .and_then(|v| v.as_string());
+        assert_eq!(condition, Some("id > 0, 1"));
+    }
+
+    #[test]
+    fn a_number_too_large_is_an_error() {
+        let error = parse_schema("sequence S {\n  start = 99999999999999999999\n}\n").unwrap_err();
+        assert!(
+            error.to_string().contains("99999999999999999999"),
+            "{error}"
+        );
+    }
+
+    /// Each schema the repository shows is one.
+    #[test]
+    fn the_example_schemas_validate() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut errors = Vec::new();
+        for name in [
+            "examples/schema.prax",
+            "examples/prax/schema.prax",
+            "prax/schema.prax",
+        ] {
+            let schema = parse_schema_file(root.join(name))
+                .and_then(|schema| crate::Validator::new().validate(schema));
+            errors.extend(schema.err().map(|e| format!("{name}: {e:?}")));
+        }
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    #[test]
+    fn a_doc_comment_is_of_what_follows_it() {
+        let schema = parse_schema(
+            "/// Lost.\n\n/// A user.\n/// Of the app.\nmodel User {\n  /// Its id.\n  id Int @id \
+             // key\n  // plain\n  name String\n}\n\n/// Roles.\nenum Role {\n  /// Boss.\n  ADMIN\n  \
+             USER\n}\n/// Tickets.\nsequence S {\n}\n/// Mine.\npolicy P on User {\n  for SELECT\n}\n",
+        )
+        .unwrap();
+        let text = |doc: &Option<Documentation>| doc.as_ref().map(|d| d.text.to_string());
+        let user = &schema.models["User"];
+        assert_eq!(text(&user.documentation).unwrap(), "A user.\nOf the app.");
+        assert_eq!(text(&user.fields["id"].documentation).unwrap(), "Its id.");
+        assert_eq!(text(&user.fields["name"].documentation), None);
+        let role = &schema.enums["Role"];
+        assert_eq!(text(&role.documentation).unwrap(), "Roles.");
+        assert_eq!(text(&role.variants[0].documentation).unwrap(), "Boss.");
+        assert_eq!(text(&role.variants[1].documentation), None);
+        assert_eq!(
+            text(&schema.sequences["S"].documentation).unwrap(),
+            "Tickets."
+        );
+        assert_eq!(text(&schema.policies[0].documentation).unwrap(), "Mine.");
+    }
 
     #[test]
     fn test_parse_model_documentation() {
@@ -3042,6 +3399,55 @@ model User {
         assert!(ds.url.is_none());
     }
 
+    /// SQL Server and DuckDB are providers, under the names `prax.toml`
+    /// takes; `mongo` and `pg` are aliases there too.
+    #[test]
+    fn every_provider_name_is_read() {
+        for (name, provider) in [
+            ("postgresql", "postgresql"),
+            ("Postgres", "postgresql"),
+            ("pg", "postgresql"),
+            ("mysql", "mysql"),
+            ("mariadb", "mariadb"),
+            ("sqlite", "sqlite"),
+            ("sqlite3", "sqlite"),
+            ("mssql", "mssql"),
+            ("sqlserver", "mssql"),
+            ("sql_server", "mssql"),
+            ("duckdb", "duckdb"),
+            ("mongodb", "mongodb"),
+            ("mongo", "mongodb"),
+        ] {
+            let schema = parse_schema(&format!("datasource db {{\n  provider = \"{name}\"\n}}\n"))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let read = schema.datasource.map(|d| d.provider.as_str());
+            assert_eq!(read, Some(provider), "{name}");
+        }
+    }
+
+    /// Any other provider is an error, not PostgreSQL, and names those there
+    /// are. Without `provider`, the datasource is PostgreSQL's.
+    #[test]
+    fn an_unknown_provider_is_an_error() {
+        for value in ["\"oracle\"", "\"\"", "env(\"PROVIDER\")"] {
+            let error = parse_schema(&format!("datasource main {{\n  provider = {value}\n}}\n"))
+                .expect_err(value)
+                .to_string();
+            for needle in [
+                "main",
+                value.trim_matches('"'),
+                "\"postgresql\" (or \"postgres\", \"pg\")",
+                "\"mssql\" (or \"sqlserver\", \"sql_server\")",
+                "\"duckdb\"",
+            ] {
+                assert!(error.contains(needle), "{needle}: {error}");
+            }
+        }
+        let schema = parse_schema("datasource db {\n  url = \"x://y\"\n}\n").unwrap();
+        let provider = schema.datasource.map(|d| d.provider.as_str());
+        assert_eq!(provider, Some("postgresql"));
+    }
+
     #[test]
     fn test_parse_datasource_url_literal() {
         let schema = parse_schema(
@@ -3203,5 +3609,108 @@ model User {
             err.to_string().contains("version"),
             "error should mention `version`: {err}"
         );
+    }
+
+    fn index_schema(attr: &str) -> String {
+        format!("model Doc {{\n  id     Int @id\n  userId Int\n  at     DateTime\n\n  {attr}\n}}\n")
+    }
+
+    /// `[userId, at(sort: Desc)]`: a column's order, on `@@index` and
+    /// `@@unique`, with the index's own options after it.
+    #[test]
+    fn index_columns_have_an_order() {
+        use crate::ast::{IndexField, NullsOrder, SortOrder};
+        let field = |name: &str, sort, nulls| IndexField {
+            name: name.into(),
+            sort,
+            nulls,
+        };
+        let plain = |name: &str| field(name, SortOrder::Asc, None);
+        for (columns, expected, written) in [
+            (
+                "[userId, at(sort: Desc)]",
+                vec![plain("userId"), field("at", SortOrder::Desc, None)],
+                "[userId, at(sort: Desc)]",
+            ),
+            (
+                "[ at ( sort : desc , nulls : LAST ) , userId ]",
+                vec![
+                    field("at", SortOrder::Desc, Some(NullsOrder::Last)),
+                    plain("userId"),
+                ],
+                "[at(sort: Desc, nulls: Last), userId]",
+            ),
+            (
+                "[userId(nulls: First), at(sort: Asc)]",
+                vec![
+                    field("userId", SortOrder::Asc, Some(NullsOrder::First)),
+                    plain("at"),
+                ],
+                "[userId(nulls: First), at]",
+            ),
+        ] {
+            for attribute in ["index", "unique"] {
+                let source = index_schema(&format!(
+                    "@@{attribute}({columns}, where: \"id > 0\", type: BTree, map: \"i\")"
+                ));
+                let schema = parse_schema(&source).unwrap();
+                let attr = schema.models["Doc"].get_attribute(attribute).unwrap();
+                let value = attr.first_arg().unwrap();
+                assert_eq!(value, &AttributeValue::IndexFieldList(expected.clone()));
+                assert_eq!(value.index_fields(), Some(expected.clone()));
+                assert_eq!(attr.get_arg("map").and_then(|v| v.as_string()), Some("i"));
+                let shown: Vec<String> = expected.iter().map(ToString::to_string).collect();
+                assert_eq!(format!("[{}]", shown.join(", ")), written);
+            }
+        }
+        // Without options the list is what it always was.
+        let schema = parse_schema(&index_schema("@@index([userId, at])")).unwrap();
+        assert!(matches!(
+            schema.models["Doc"].get_attribute("index").unwrap().first_arg(),
+            Some(AttributeValue::FieldRefList(names)) if names.len() == 2
+        ));
+    }
+
+    /// A unique index on sorted columns is a unique key all the same.
+    #[test]
+    fn a_unique_with_an_order_is_a_unique_key() {
+        let schema = parse_schema(&index_schema("@@unique([userId, at(sort: Desc)])")).unwrap();
+        let keys = schema.models["Doc"].unique_key_sets();
+        assert!(keys.iter().any(|k| k.fields == ["userId", "at"]));
+    }
+
+    /// Mistakes in a column's options name the line and what is expected.
+    #[test]
+    fn index_column_option_errors() {
+        for (attr, message) in [
+            (
+                "@@index([at(sort: Down)])",
+                "unknown `sort: Down` of index column `at` (expected Asc or Desc)",
+            ),
+            (
+                "@@index([at(nulls: NotDistinct)])",
+                "unknown `nulls: NotDistinct` of index column `at` (expected First or Last)",
+            ),
+            (
+                "@@index([at(length: 10)])",
+                "unknown option `length:` of index column `at` (expected `sort:` or `nulls:`)",
+            ),
+            (
+                "@@index([at(sort: Asc, sort: Desc)])",
+                "index column `at` has `sort:` twice",
+            ),
+            (
+                "@@id([id, at(sort: Desc)])",
+                "allowed only in the column list of @@index and @@unique, not in `id`",
+            ),
+            (
+                "@@index([at], ops: [at(sort: Desc)])",
+                "allowed only in the column list",
+            ),
+        ] {
+            let error = parse_schema(&index_schema(attr)).unwrap_err().to_string();
+            assert!(error.contains(message), "{attr}: {error}");
+            assert!(error.contains("line 6"), "{attr}: {error}");
+        }
     }
 }

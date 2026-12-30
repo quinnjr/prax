@@ -6,8 +6,12 @@
 //! - Required attributes are present
 //! - No duplicate definitions
 
+use indexmap::IndexMap;
+use smol_str::SmolStr;
+
 use crate::ast::*;
 use crate::error::{SchemaError, SchemaResult};
+use crate::expr::{Function, SchemaExpr};
 
 mod timescale;
 
@@ -30,6 +34,23 @@ impl Validator {
         Self { errors: vec![] }
     }
 
+    /// Whether `value` can be the `@default` of `field`, whose type is one
+    /// of `schema`'s.
+    #[must_use]
+    pub fn accepts_default(value: &AttributeValue, field: &Field, schema: &Schema) -> bool {
+        // Written, `NaN` is a name, an infinity nothing, and an enum's value
+        // named `true` a boolean.
+        let is_written = |v: &AttributeValue| match v {
+            AttributeValue::Float(f) => f.is_finite(),
+            AttributeValue::Ident(name) => !matches!(name.as_str(), "true" | "false"),
+            _ => true,
+        };
+        let items_are_written = |v: &AttributeValue| !matches!(v, AttributeValue::Array(i) if !i.iter().all(is_written));
+        let mut validator = Self::new();
+        validator.validate_default_value(value, field, "", schema);
+        validator.errors.is_empty() && is_written(value) && items_are_written(value)
+    }
+
     /// Validate a schema and return the validated schema or errors.
     pub fn validate(&mut self, mut schema: Schema) -> SchemaResult<Schema> {
         self.errors.clear();
@@ -47,6 +68,10 @@ impl Validator {
 
         // Validate computed / virtual field combinations
         self.validate_computed_fields(&schema);
+
+        for sequence in schema.sequences.values() {
+            self.validate_sequence(sequence, &schema);
+        }
 
         // Validate each enum
         for e in schema.enums.values() {
@@ -198,7 +223,7 @@ impl Validator {
 
         // Validate model attributes
         for attr in &model.attributes {
-            self.validate_model_attribute(attr, model);
+            self.validate_model_attribute(attr, model, schema);
         }
     }
 
@@ -265,13 +290,10 @@ impl Validator {
                 let attrs = field.extract_attributes();
                 if let Some(rel) = attrs.relation.as_ref() {
                     // Validate foreign key fields exist
+                    let view = schema.views.get(model_name).map(|v| &v.fields);
+                    let fields = schema.models.get(model_name).map(|m| &m.fields).or(view);
                     for fk_field in &rel.fields {
-                        if !schema
-                            .models
-                            .get(model_name)
-                            .map(|m| m.fields.contains_key(fk_field.as_str()))
-                            .unwrap_or(false)
-                        {
+                        if !fields.is_some_and(|f| f.contains_key(fk_field.as_str())) {
                             self.errors.push(SchemaError::invalid_relation(
                                 model_name,
                                 field.name(),
@@ -293,6 +315,25 @@ impl Validator {
         schema: &Schema,
     ) {
         match attr.name() {
+            "comment" => {
+                let problem = if field.field_type.is_relation() {
+                    Some("@comment is of a column, and a relation has none".to_string())
+                } else {
+                    comment_problem("@", attr, &field.attributes)
+                };
+                if let Some(problem) = problem {
+                    let error = SchemaError::invalid_field(model_name, field.name(), problem);
+                    self.errors.push(error);
+                }
+            }
+            "increment_on_change" => {
+                let model = schema.models.get(model_name);
+                for problem in model.map_or(vec![], |m| counter_problems(attr, field, m, schema)) {
+                    let problem = format!("@increment_on_change: {problem}");
+                    let error = SchemaError::invalid_field(model_name, field.name(), problem);
+                    self.errors.push(error);
+                }
+            }
             "id" => {
                 // @id should be on a scalar or composite type, not a relation
                 if field.field_type.is_relation() {
@@ -454,7 +495,7 @@ impl Validator {
             // Boolean fields should have boolean defaults
             (FieldType::Scalar(ScalarType::Boolean), AttributeValue::Boolean(_)) => {}
 
-            // Date/time, UUID and bytes literals are written as strings
+            // Date/time, UUID, bytes and bit literals are written as strings
             // (`"2024-01-01T00:00:00Z"`, `"00000000-..."`, `""`).
             (
                 FieldType::Scalar(
@@ -462,7 +503,8 @@ impl Validator {
                     | ScalarType::Date
                     | ScalarType::Time
                     | ScalarType::Uuid
-                    | ScalarType::Bytes,
+                    | ScalarType::Bytes
+                    | ScalarType::Bit(_),
                 ),
                 AttributeValue::String(_),
             ) => {}
@@ -502,6 +544,15 @@ impl Validator {
                 // but we skip that here since it's likely a valid enum
             }
 
+            // The database's own, which migrations leave as it is.
+            (
+                FieldType::Unsupported(_),
+                AttributeValue::String(_)
+                | AttributeValue::Int(_)
+                | AttributeValue::Float(_)
+                | AttributeValue::Boolean(_),
+            ) => {}
+
             // Type mismatch
             _ => {
                 self.errors.push(SchemaError::invalid_field(
@@ -517,24 +568,18 @@ impl Validator {
     }
 
     /// Validate a model-level attribute.
-    fn validate_model_attribute(&mut self, attr: &Attribute, model: &Model) {
+    fn validate_model_attribute(&mut self, attr: &Attribute, model: &Model, schema: &Schema) {
         match attr.name() {
-            "index" | "unique" => {
-                // Validate referenced fields exist
-                if let Some(AttributeValue::FieldRefList(fields)) = attr.first_arg() {
-                    for field_name in fields {
-                        if !model.fields.contains_key(field_name.as_str()) {
-                            self.errors.push(SchemaError::invalid_model(
-                                model.name(),
-                                format!(
-                                    "@@{} references non-existent field '{}'",
-                                    attr.name(),
-                                    field_name
-                                ),
-                            ));
-                        }
-                    }
+            "check" => self.validate_check(attr, model, schema),
+            "comment" => {
+                if let Some(problem) = comment_problem("@@", attr, &model.attributes) {
+                    let error = SchemaError::invalid_model(model.name(), problem);
+                    self.errors.push(error);
                 }
+            }
+            "index" | "unique" => {
+                self.validate_index_condition(attr, model.name(), &model.fields, schema);
+                self.validate_index_columns(attr, model.name(), &model.fields, schema);
             }
             "id" => {
                 // Composite primary key
@@ -600,6 +645,8 @@ impl Validator {
 
     /// Validate an enum definition.
     fn validate_enum(&mut self, e: &Enum) {
+        let of_variants = e.variants.iter().flat_map(|v| &v.attributes);
+        self.refuse_comments(e.name(), e.attributes.iter().chain(of_variants));
         if e.variants.is_empty() {
             self.errors.push(SchemaError::invalid_model(
                 e.name(),
@@ -619,8 +666,24 @@ impl Validator {
         }
     }
 
+    /// Refuse comments among `attributes`, of `owner`: migrations would not
+    /// write them.
+    fn refuse_comments<'a>(
+        &mut self,
+        owner: &str,
+        attributes: impl IntoIterator<Item = &'a Attribute>,
+    ) {
+        if attributes.into_iter().any(|a| a.is("comment")) {
+            self.errors.push(SchemaError::invalid_model(
+                owner,
+                "only a model and its fields have database comments".to_string(),
+            ));
+        }
+    }
+
     /// Validate a composite type definition.
     fn validate_composite_type(&mut self, t: &CompositeType, schema: &Schema) {
+        self.refuse_comments(t.name(), t.fields.values().flat_map(|f| &f.attributes));
         if t.fields.is_empty() {
             self.errors.push(SchemaError::invalid_model(
                 t.name(),
@@ -661,6 +724,8 @@ impl Validator {
 
     /// Validate a view definition.
     fn validate_view(&mut self, v: &View, schema: &Schema) {
+        let of_fields = v.fields.values().flat_map(|f| &f.attributes);
+        self.refuse_comments(v.name(), v.attributes.iter().chain(of_fields));
         // Views should have at least one field
         if v.fields.is_empty() {
             self.errors.push(SchemaError::invalid_model(
@@ -672,6 +737,11 @@ impl Validator {
         // Validate field types
         for field in v.fields.values() {
             self.validate_field(field, v.name(), schema);
+        }
+
+        if let Some(problem) = v.statement_problem(schema) {
+            self.errors
+                .push(SchemaError::invalid_model(v.name(), problem));
         }
 
         // A materialized view's indexes, on its fields.
@@ -689,19 +759,225 @@ impl Validator {
                     ),
                 ));
             }
-            if let Some(AttributeValue::FieldRefList(fields)) = attr.first_arg() {
-                for field_name in fields {
-                    if !v.fields.contains_key(field_name.as_str()) {
-                        self.errors.push(SchemaError::invalid_model(
-                            v.name(),
-                            format!(
-                                "@@{} references non-existent field '{}'",
-                                attr.name(),
-                                field_name
-                            ),
-                        ));
+            self.validate_index_columns(attr, v.name(), &v.fields, schema);
+            self.validate_index_condition(attr, v.name(), &v.fields, schema);
+        }
+        if v.attributes.iter().any(|a| a.is("check")) {
+            self.errors.push(SchemaError::invalid_model(
+                v.name(),
+                "@@check is for models: a view has no constraints",
+            ));
+        }
+    }
+
+    /// Validate a sequence: what it sets, and that the database has them.
+    fn validate_sequence(&mut self, sequence: &Sequence, schema: &Schema) {
+        let mut problem = |message: String| {
+            self.errors
+                .push(SchemaError::invalid_sequence(sequence.name(), message));
+        };
+        if let Some(datasource) = &schema.datasource
+            && datasource.provider != crate::ast::DatabaseProvider::PostgreSQL
+        {
+            problem(format!(
+                "not supported on {}, only on PostgreSQL",
+                datasource.provider.as_str()
+            ));
+        }
+        if let Err(reason) = sequence.options() {
+            problem(reason);
+        }
+        for attr in &sequence.attributes {
+            let name = attr.first_arg().and_then(|v| v.as_string());
+            if !attr.is("map") {
+                problem(format!("unknown attribute `@@{}`", attr.name()));
+            } else if name.is_none_or(str::is_empty) {
+                problem("@@map must be a non-empty string".to_string());
+            }
+        }
+    }
+
+    /// Validate an `@@check`: one condition on the model's fields, and an
+    /// optional `map:`, the constraint's name, used once in the model.
+    fn validate_check(&mut self, attr: &Attribute, model: &Model, schema: &Schema) {
+        let mut problem = |message: String| {
+            self.errors
+                .push(SchemaError::invalid_model(model.name(), message));
+        };
+        if let Some(datasource) = &schema.datasource
+            && datasource.provider != crate::ast::DatabaseProvider::PostgreSQL
+        {
+            problem(format!(
+                "@@check is not supported on {}, only on PostgreSQL",
+                datasource.provider.as_str()
+            ));
+        }
+        for arg in &attr.args {
+            match arg.name.as_ref().map(|n| n.as_str()) {
+                None | Some("map") => {}
+                Some(other) => problem(format!(
+                    "@@check has the unknown option `{other}:` (expected `map:`)"
+                )),
+            }
+        }
+        match attr.get_arg("map") {
+            None => {}
+            Some(AttributeValue::String(name)) if !name.is_empty() => {
+                let same = |a: &&Attribute| {
+                    a.is("check") && a.get_arg("map").and_then(|v| v.as_string()) == Some(name)
+                };
+                // Reported once, at the second.
+                if model.attributes.iter().filter(same).nth(1) == Some(attr) {
+                    problem(format!("two @@check constraints are named `{name}`"));
+                }
+            }
+            Some(_) => problem("@@check `map:` must be a non-empty string".to_string()),
+        }
+        match attr.args.iter().filter(|a| a.name.is_none()).count() {
+            0 => problem("@@check needs a condition".to_string()),
+            1 => match attr.condition() {
+                Some(condition) => {
+                    if let Err(reason) = condition.resolve(&model.fields, schema) {
+                        problem(format!("@@check({condition}): {reason}"));
                     }
                 }
+                None => problem("@@check: a string is not a condition".to_string()),
+            },
+            _ => problem("@@check takes one condition: join several with `and`".to_string()),
+        }
+    }
+
+    /// Validate an index's `where:` when it is an expression.
+    fn validate_index_condition(
+        &mut self,
+        attr: &Attribute,
+        owner: &str,
+        fields: &IndexMap<SmolStr, Field>,
+        schema: &Schema,
+    ) {
+        let Some(condition) = attr.condition() else {
+            return;
+        };
+        let is_now = |e: &SchemaExpr| matches!(e, SchemaExpr::Call(Function::Now, _));
+        let problem = if condition.any(&is_now) {
+            Some("`now()` changes, and an index's condition must not".to_string())
+        } else {
+            condition
+                .resolve(fields, schema)
+                .and_then(|_| condition.check_time_zones(fields))
+                .err()
+        };
+        if let Some(reason) = problem {
+            self.errors.push(SchemaError::invalid_model(
+                owner,
+                format!("@@{} `where: {condition}`: {reason}", attr.name()),
+            ));
+        }
+    }
+
+    /// Validate the column list of `@@index`/`@@unique` `attr` of model or
+    /// view `owner`: its fields exist, its expressions can be keys (on
+    /// PostgreSQL), and an order (`sort:`,
+    /// `nulls:`) is given only to a B-tree index's, the one method that
+    /// keeps its columns sorted.
+    fn validate_index_columns(
+        &mut self,
+        attr: &Attribute,
+        owner: &str,
+        fields: &IndexMap<SmolStr, Field>,
+        schema: &Schema,
+    ) {
+        let keys = attr.index_key_list().and_then(AttributeValue::index_keys);
+        let Some(keys) = keys else {
+            // How introspection writes one no schema can declare.
+            let unmanaged = Some(&AttributeValue::Boolean(true));
+            if attr.get_arg("unmanaged") != unmanaged {
+                self.errors.push(SchemaError::invalid_model(
+                    owner,
+                    format!(
+                        "@@{0} needs a list of fields, as in `@@{0}([id])`",
+                        attr.name()
+                    ),
+                ));
+            }
+            return;
+        };
+        let lists = attr.args.iter().filter(|a| {
+            a.name.as_ref().is_none_or(|n| n.as_str() == "fields") && a.value.index_keys().is_some()
+        });
+        if lists.count() > 1 {
+            self.errors.push(SchemaError::invalid_model(
+                owner,
+                format!("@@{} takes one list of fields", attr.name()),
+            ));
+        }
+        let mut expressions = Vec::new();
+        let mut columns = Vec::new();
+        for key in keys {
+            match key {
+                IndexKey::Field(field) => columns.push(field),
+                IndexKey::Expr(expr) => expressions.push(expr),
+            }
+        }
+        for expr in &expressions {
+            if let Err(reason) = expr.resolve_key(fields, schema) {
+                self.errors.push(SchemaError::invalid_model(
+                    owner,
+                    format!("@@{} key `{expr}`: {reason}", attr.name()),
+                ));
+            }
+        }
+        if !expressions.is_empty()
+            && let Some(datasource) = &schema.datasource
+            && datasource.provider != crate::ast::DatabaseProvider::PostgreSQL
+        {
+            self.errors.push(SchemaError::invalid_model(
+                owner,
+                format!(
+                    "@@{} key `{}`: an expression is not supported on {}, only on PostgreSQL",
+                    attr.name(),
+                    expressions[0],
+                    datasource.provider.as_str()
+                ),
+            ));
+        }
+        let method = match attr.get_arg("type") {
+            Some(AttributeValue::Ident(method)) => Some(method.as_str()),
+            Some(AttributeValue::String(method)) => Some(method.as_str()),
+            _ => None,
+        }
+        .filter(|method| !method.eq_ignore_ascii_case("btree"));
+        for field in columns {
+            if matches!(field.name.as_str(), "true" | "false") && !fields.contains_key(&field.name)
+            {
+                self.errors.push(SchemaError::invalid_model(
+                    owner,
+                    format!(
+                        "@@{} key `{field}`: a constant takes no `sort:` or `nulls:`",
+                        attr.name()
+                    ),
+                ));
+            } else if !fields.contains_key(&field.name) {
+                self.errors.push(SchemaError::invalid_model(
+                    owner,
+                    format!(
+                        "@@{} references non-existent field '{}'",
+                        attr.name(),
+                        field.name
+                    ),
+                ));
+            }
+            if let Some(method) = method
+                && !field.order().is_default()
+            {
+                self.errors.push(SchemaError::invalid_model(
+                    owner,
+                    format!(
+                        "@@{} column `{field}`: only a B-tree index sorts its columns, not \
+                         `type: {method}`",
+                        attr.name()
+                    ),
+                ));
             }
         }
     }
@@ -890,6 +1166,17 @@ impl Validator {
                     }
                 }
 
+                let arg = field.get_attribute("generated").and_then(|a| a.first_arg());
+                if let Some(AttributeValue::SearchVector(vector)) = arg {
+                    for problem in search_vector_problems(vector, field, model, schema) {
+                        self.errors.push(SchemaError::invalid_field(
+                            model.name(),
+                            field.name(),
+                            format!("field `{}`: tsvector: {problem}", field.name()),
+                        ));
+                    }
+                }
+
                 // ── aggregate validations ──────────────────────────────────
                 // Check each raw aggregate attribute so we can also detect
                 // malformed forms that the extractor silently drops (e.g.
@@ -1067,6 +1354,53 @@ fn is_safe_sql_identifier(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
 }
 
+/// What is wrong with search column `field` of `model`.
+fn search_vector_problems(
+    vector: &SearchVector,
+    field: &Field,
+    model: &Model,
+    schema: &Schema,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(datasource) = &schema.datasource
+        && datasource.provider != crate::ast::DatabaseProvider::PostgreSQL
+    {
+        problems.push(format!(
+            "not supported on {}, only on PostgreSQL",
+            datasource.provider.as_str()
+        ));
+    }
+    if vector.language.trim().is_empty() {
+        problems.push("`language` must not be empty".to_string());
+    }
+    if !field.has_attribute("db.TsVector") {
+        problems.push("the field must be a `String` with @db.TsVector".to_string());
+    }
+    for (i, (name, weight)) in vector.weights.iter().enumerate() {
+        if !matches!(weight.as_str(), "A" | "B" | "C" | "D") {
+            problems.push(format!(
+                "the weight of `{name}` must be A, B, C or D, not `{weight}`"
+            ));
+        }
+        if vector.weights[..i].iter().any(|(n, _)| n == name) {
+            problems.push(format!("`{name}` is weighted twice"));
+        }
+        let is_text = |f: &Field| {
+            matches!(f.field_type, FieldType::Scalar(ScalarType::String)) && !f.is_list()
+        };
+        match model.fields.get(name) {
+            _ if name == field.name() => problems.push(format!("`{name}` is the column itself")),
+            None => problems.push(format!("model {} has no field `{name}`", model.name())),
+            Some(f) if f.is_generated() => {
+                problems.push(format!("`{name}` is generated: it cannot be read"));
+            }
+            Some(f) if !is_text(f) => problems.push(format!("`{name}` is not text")),
+            Some(_) => {}
+        }
+    }
+    problems
+}
+
 /// Validate a schema string and return the validated schema.
 pub fn validate_schema(input: &str) -> SchemaResult<Schema> {
     let schema = crate::parser::parse_schema(input)?;
@@ -1074,9 +1408,233 @@ pub fn validate_schema(input: &str) -> SchemaResult<Schema> {
     validator.validate(schema)
 }
 
+/// What is wrong with `attr`, the `@increment_on_change` of `counter`.
+fn counter_problems(
+    attr: &Attribute,
+    counter: &Field,
+    model: &Model,
+    schema: &Schema,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut given = counter.attributes.iter().filter(|a| a.is(attr.name()));
+    if given.next().is_some_and(|first| first.span != attr.span) {
+        problems.push("it is given twice: list every field in one".to_string());
+    }
+    // The native types whose values the database does not compare.
+    let provider = schema.datasource.as_ref().map(|d| &d.provider);
+    let incomparable: &[(&str, &str)] = match provider {
+        None | Some(DatabaseProvider::PostgreSQL) => {
+            &[("db.Json", ": use @db.JsonB"), ("db.Xml", "")]
+        }
+        Some(DatabaseProvider::SqlServer) => &[
+            ("db.Text", ": use @db.VarChar(Max)"),
+            ("db.NText", ": use @db.NVarChar(Max)"),
+            ("db.Image", ": use @db.VarBinary(Max)"),
+            ("db.Xml", ""),
+        ],
+        _ => &[],
+    };
+    let counts = matches!(
+        counter.field_type,
+        FieldType::Scalar(ScalarType::Int | ScalarType::BigInt)
+    );
+    if !counts || counter.is_list() || counter.is_optional() || counter.is_generated() {
+        problems.push("the counter must be a required `Int` or `BigInt`".to_string());
+    }
+    let watches = match attr.args.as_slice() {
+        [arg] if arg.name.is_none() => arg.value.as_field_names().unwrap_or_default(),
+        _ => vec![],
+    };
+    if watches.is_empty() {
+        problems.push(
+            "it takes the fields to watch: @increment_on_change([password, status])".to_string(),
+        );
+    }
+    for (i, name) in watches.iter().enumerate() {
+        if watches[..i].contains(name) {
+            problems.push(format!("`{name}` is listed twice"));
+        }
+        let problem = match model.fields.get(*name) {
+            None => format!("model {} has no field `{name}`", model.name()),
+            Some(f) if f.has_attribute("increment_on_change") => {
+                format!("`{name}` is a counter itself")
+            }
+            Some(f) if f.is_generated() => format!("`{name}` is generated: no update writes it"),
+            Some(f) if !matches!(f.field_type, FieldType::Scalar(_) | FieldType::Enum(_)) => {
+                format!("`{name}` is not a column")
+            }
+            Some(f) => match incomparable.iter().find(|(ty, _)| f.has_attribute(ty)) {
+                Some((ty, instead)) => {
+                    format!("`{name}` is @{ty}, which cannot be compared{instead}")
+                }
+                None => continue,
+            },
+        };
+        problems.push(problem);
+    }
+    problems
+}
+
+/// What is wrong with comment `attr`, one of `attributes`: it is one text,
+/// given once.
+fn comment_problem(at: &str, attr: &Attribute, attributes: &[Attribute]) -> Option<String> {
+    let one_text = matches!(
+        attr.args.as_slice(),
+        [arg] if arg.name.is_none() && matches!(arg.value, AttributeValue::String(_))
+    );
+    if !one_text {
+        return Some(format!("{at}comment takes one text: {at}comment(\"...\")"));
+    }
+    let first = attributes.iter().find(|a| a.is("comment"));
+    first
+        .filter(|first| first.span != attr.span)
+        .map(|_| format!("{at}comment is given twice"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A counter is a required integer, and watches other written columns.
+    #[test]
+    fn a_change_counter_watches_other_columns() {
+        let check = |counter: &str| {
+            validate_schema(&format!(
+                "enum State {{\n  On\n  Off\n}}\nmodel A {{\n  id Int @id\n  hash String?\n  \
+                 state State\n  raw Json @db.Json\n  doc String @db.Xml\n  low String @generated(\"lower(hash)\") @stored\n  \
+                 bs B[]\n  other Int @increment_on_change([hash])\n  {counter}\n}}\n\
+                 model B {{\n  id Int @id\n  aId Int\n  a A @relation(fields: [aId], \
+                 references: [id])\n}}\n"
+            ))
+        };
+        for good in [
+            "n BigInt @default(0) @increment_on_change([hash, state])",
+            "",
+        ] {
+            assert!(check(good).is_ok(), "{good}: {:?}", check(good));
+        }
+        for (bad, problem) in [
+            ("n String @increment_on_change([hash])", "required `Int`"),
+            ("n Int? @increment_on_change([hash])", "required `Int`"),
+            ("n Int[] @increment_on_change([hash])", "required `Int`"),
+            ("n Int @increment_on_change", "takes the fields"),
+            ("n Int @increment_on_change([])", "takes the fields"),
+            ("n Int @increment_on_change(\"hash\")", "takes the fields"),
+            ("n Int @increment_on_change([hash, hash])", "listed twice"),
+            ("n Int @increment_on_change([nope])", "no field `nope`"),
+            ("n Int @increment_on_change([n])", "a counter itself"),
+            ("n Int @increment_on_change([other])", "a counter itself"),
+            ("n Int @increment_on_change([low])", "is generated"),
+            ("n Int @increment_on_change([bs])", "not a column"),
+            ("n Int @increment_on_change([raw])", "cannot be compared"),
+            ("n Int @increment_on_change([doc])", "cannot be compared"),
+            (
+                "n Int @increment_on_change([hash]) @increment_on_change([state])",
+                "given twice",
+            ),
+        ] {
+            let error = check(bad).expect_err(bad);
+            assert!(format!("{error:?}").contains(problem), "{bad}: {error:?}");
+        }
+    }
+
+    /// A comment is one text, on a table or a column, given once.
+    #[test]
+    fn a_comment_is_one_text() {
+        let check = |field: &str, relation: &str, model: &str| {
+            validate_schema(&format!(
+                "model A {{\n  id Int @id {field}\n  bs B[] {relation}\n  {model}\n}}\n\
+                 model B {{\n  id Int @id\n  aId Int\n  a A @relation(fields: [aId], \
+                 references: [id])\n}}\n"
+            ))
+        };
+        assert!(check("@comment(\"x\")", "", "@@comment(\"\")").is_ok());
+        for (field, relation, model) in [
+            ("@comment", "", ""),
+            ("@comment(1)", "", ""),
+            ("@comment(\"a\", \"b\")", "", ""),
+            ("@comment(\"a\") @comment(\"b\")", "", ""),
+            ("", "@comment(\"a\")", ""),
+            ("", "", "@@comment"),
+            ("", "", "@@comment(text: \"a\")"),
+            ("", "", "@@comment(\"a\")\n  @@comment(\"b\")"),
+        ] {
+            let error = check(field, relation, model).expect_err(&format!("{field}{model}"));
+            assert!(format!("{error:?}").contains("comment"), "{error:?}");
+        }
+    }
+
+    /// Migrations manage the comments of tables and their columns, no others.
+    #[test]
+    fn only_tables_and_their_columns_have_comments() {
+        let check = |field: &str, view: &str, of_enum: &str, variant: &str| {
+            validate_schema(&format!(
+                "view V {{\n  id Int @unique {field}\n  {view}\n  @@sql(\"SELECT 1 AS id\")\n}}\n\
+                 enum E {{\n  A {variant}\n  {of_enum}\n}}\n"
+            ))
+        };
+        assert!(check("", "", "", "").is_ok());
+        for at in 0..4 {
+            let comment = [
+                "@comment(\"x\")",
+                "@@comment(\"x\")",
+                "@@comment(\"x\")",
+                "@comment(\"x\")",
+            ];
+            let part = |i: usize| if i == at { comment[i] } else { "" };
+            let error = check(part(0), part(1), part(2), part(3)).expect_err(comment[at]);
+            assert!(
+                format!("{error:?}").contains("only a model"),
+                "{at}: {error:?}"
+            );
+        }
+    }
+
+    /// A view's SQL that is a statement creates that view, and nothing else.
+    #[test]
+    fn a_view_statement_is_of_the_view() {
+        let error = |sql: &str, attributes: &str| {
+            let schema = format!(
+                "view V {{\n  id Int @unique\n  @@map(\"v\")\n  {attributes}\n  @@sql(\"\"\"{sql}\"\"\")\n}}\n"
+            );
+            validate_schema(&schema).err().map(|e| format!("{e:?}"))
+        };
+        assert_eq!(error("CREATE VIEW V AS SELECT 1 AS id", ""), None);
+        assert_eq!(error("CREATE VIEW app.\"v\" AS SELECT 1 AS id", ""), None);
+        let mapped = "view V {\n  id Int @unique\n  @@map(\"app.v\")\n  @@sql(\"CREATE VIEW app.v AS SELECT 1 AS id\")\n}\n";
+        assert!(validate_schema(mapped).is_ok());
+        assert_eq!(
+            error(
+                "CREATE MATERIALIZED VIEW v AS SELECT 1 AS id",
+                "@@materialized"
+            ),
+            None
+        );
+        for (sql, attributes, says) in [
+            (
+                "CREATE MATERIALIZED VIEW v AS SELECT 1 AS id",
+                "",
+                "@@materialized",
+            ),
+            (
+                "CREATE VIEW v AS SELECT 1 AS id",
+                "@@materialized",
+                "@@materialized",
+            ),
+            ("CREATE VIEW other AS SELECT 1 AS id", "", "other"),
+            ("CREATE VIEW v (id) AS SELECT 1", "", "only its query"),
+            ("CREATE RECURSIVE VIEW v AS SELECT 1", "", "only its query"),
+            ("-- nothing", "", "no query"),
+            (
+                "-- a\nCREATE TEMP VIEW v AS SELECT 1 AS id",
+                "",
+                "only its query",
+            ),
+        ] {
+            let found = error(sql, attributes).unwrap_or_default();
+            assert!(found.contains(says), "{sql}: {found}");
+        }
+    }
 
     #[test]
     fn test_validate_simple_model() {
@@ -1091,6 +1649,65 @@ mod tests {
         .unwrap();
 
         assert_eq!(schema.models.len(), 1);
+    }
+
+    /// `db pull` writes the default of a column with a type prax cannot map.
+    #[test]
+    fn an_unsupported_column_has_any_value_as_default() {
+        for default in ["\"1 day\"", "5", "true"] {
+            validate_schema(&format!(
+                "model T {{\n  id Int @id\n  a Unsupported(\"interval\")? @default({default})\n}}\n"
+            ))
+            .unwrap_or_else(|e| panic!("{default}: {e:?}"));
+        }
+        validate_schema("model T {\n  id Int @id\n  b Bit? @default(\"101\")\n}\n").unwrap();
+        // But one that is a value.
+        for default in ["foo", "[1]", "[foo]"] {
+            for ty in ["Unsupported(\"interval\")", "Bit"] {
+                let schema =
+                    format!("model T {{\n  id Int @id\n  a {ty}? @default({default})\n}}\n");
+                assert!(validate_schema(&schema).is_err(), "{ty}: {default}");
+            }
+        }
+    }
+
+    /// An index column's order: its field must exist, only a B-tree index
+    /// has one.
+    #[test]
+    fn index_column_orders_are_validated() {
+        let errors = |attr: &str| {
+            let schema = crate::parse_schema(&format!(
+                "model Doc {{\n  id Int @id\n  at DateTime\n  meta Json\n  name String\n  {attr}\n}}\n"
+            ))
+            .unwrap();
+            match Validator::new().validate(schema) {
+                Ok(_) => String::new(),
+                Err(e) => format!("{e:?}"),
+            }
+        };
+        for valid in [
+            "@@index([id, at(sort: Desc)])",
+            "@@index([at(sort: Desc, nulls: Last)], type: BTree, where: \"id > 1\")",
+            "@@unique([id, at(nulls: First)], map: \"u\")",
+            "@@index([meta(sort: Asc)], type: Gin)",
+            "@@index([lower(name)])",
+            "@@index([id, lower(name)], type: BTree)",
+        ] {
+            assert_eq!(errors(valid), "", "{valid}");
+        }
+        for (invalid, message) in [
+            (
+                "@@index([id, gone(sort: Desc)])",
+                "@@index references non-existent field 'gone'",
+            ),
+            (
+                "@@index([meta(sort: Desc)], type: Gin)",
+                "only a B-tree index sorts its columns, not `type: Gin`",
+            ),
+        ] {
+            let found = errors(invalid);
+            assert!(found.contains(message), "{invalid}: {found}");
+        }
     }
 
     /// A materialized view takes `@@index`/`@@unique` on its fields; a

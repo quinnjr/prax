@@ -7,6 +7,567 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-29
+
+### Added
+
+- **schema/query/codegen**: `@increment_on_change([passwordHash, status])`, or
+  `#[prax(increment_on_change(password_hash, status))]` on a derived model, is
+  a counter that every typed update increments, in the same statement, when it
+  changes a listed column: update, update many, the update branch of an upsert
+  and nested writes. New: `prax_query::change_counter::ChangeCounter`,
+  `Model::CHANGE_COUNTERS`, `NestedWriteOp::Counted`,
+  `SqlDialect::distinct_sql` and `SqlDialect::json_sql`.
+  `NestedWriteBuilder::build_disconnect_sql` takes the related model as a type
+  argument, as its siblings do.
+- **redb**: `CASE`, `IS [NOT]` between any two values, and
+  `IS [NOT] DISTINCT FROM`.
+- **migrate/cli**: adopting a legacy tracking table compares the database with
+  what the baseline builds, and refuses with every difference listed. It does
+  so again with the legacy table locked, as every `AdoptionVerifier` now does.
+  `prax migrate snapshot` writes that to `catalog.txt` in the baseline's
+  directory. New in `prax_migrate::postgres`: `Catalog`, `CatalogVerifier`
+  and `CATALOG_FILE`; new `[migrate.adopt]` key and public field of
+  `AdoptionConfig`: `verify_catalog`.
+- **schema/migrate/cli**: `@comment("...")` and `@@comment("...")` are the
+  comments of a column and a table on PostgreSQL. Migrations set, change and
+  (with an empty text) remove them; one the schema does not declare is left,
+  with a warning. `prax db pull --comments` writes them. New:
+  `prax_migrate::comments::CommentDiff` and the public field `comments` of
+  `ModelDiff` and `ModelAlterDiff`.
+- **migrate/query**: `prax_migrate::record_server_version` and the new public
+  fields `DatabaseSchema::server_version` and
+  `SchemaDiff::explicit_timestamps`.
+- **migrate/query**: `prax_migrate::record_foreign_key_index` and the new
+  public field `TableInfo::foreign_key_indexes`: the foreign keys of a MySQL
+  table that have an index the server made for them.
+- **migrate/query**: `prax_migrate::record_column_dependent`, the new public
+  field `ColumnInfo::dependents` with its type `ColumnDependent`, and
+  `prax_query::introspection::queries::dependents_query`: what SQL Server
+  refuses to change a column under.
+- **migrate/query**: `prax_migrate::record_unordered_indexes`, the new public
+  field `TableInfo::ignores_index_order`, and
+  `prax_query::introspection::mysql_ignores_index_order`.
+- **migrate/query**: `prax_migrate::record_implicit_default`, the new public
+  field `ColumnInfo::implicit_default`, and `prax_query::introspection`'s
+  `is_implicit_mysql_default` and `mssql_column_default`.
+- **migrate/query**: `prax_migrate::MARIADB_JSON`, the new public field
+  `ColumnInfo::column_options`, and `prax_query::introspection`'s
+  `mysql_column_options` and `mysql_column_default`.
+- **schema/cli**: SQL Server and DuckDB are providers of a schema's
+  `datasource` and of `PraxConfig`: `provider = "mssql"` (or `"sqlserver"`,
+  `"sql_server"`) and `"duckdb"`. `"pg"`, `"sqlite3"` and `"mongo"` are read
+  in a schema as in `prax.toml`. New: `DatabaseProvider::ALL`, `aliases()`
+  and `accepted_names()`.
+- **migrate/query**: `prax_migrate::record_column_type`,
+  `prax_query::introspection::mssql_column_type` and the new public field
+  `ColumnInfo::column_type`, the column's type in full on MySQL and SQL
+  Server.
+- **schema/cli/mysql**: `provider = "mariadb"` is supported wherever `mysql`
+  is: in a schema's `datasource`, where it was silently read as PostgreSQL,
+  in the runtime `PraxConfig`, which refused it, and in `prax db seed`.
+  `prax-mysql` takes `mariadb://` URLs, as the documentation says.
+- **cli**: `[schema] path` in `prax.toml`, a file or a directory, is read by
+  every command that reads the schema, and is where `db pull` and `import`
+  write by default. The documentation described it, but it was ignored.
+  `--schema` and `--output` override it.
+- **cli**: without `--schema`, and when `prax/schema.prax` does not exist,
+  every command that reads the schema (`validate`, `format`, `generate`,
+  `migrate dev`, `migrate diff`, `db push`) reads the directory
+  `prax/schema/`, as `--schema prax/schema` does. When `prax/schema.prax`
+  exists nothing changes. `db pull` and `import`, whose default output is
+  `prax/schema.prax`, refuse to create it beside a schema directory (it
+  would be read in the directory's place) without `--force` or `--output`.
+  `prax init` beside a schema directory, or over a `prax.toml` that sets
+  `[schema] path`, keeps that schema and creates no `prax/schema.prax`.
+- **codegen**: the query macros (`find_many!` and the others) find the
+  schema as the CLI does when `PRAX_SCHEMA` and `[generator.client] schema`
+  are not set: `[schema] path`, `prax/schema.prax`, then `prax/schema/`. Any
+  of these settings may name a directory. A file added to it is noticed the
+  next time the crate is compiled.
+- **schema/migrate/cli**: a column of `@@index` and `@@unique` can have a
+  sort order: `@@index([userId, createdAt(sort: Desc)])`, with `nulls:
+  First` or `nulls: Last` on PostgreSQL. It combines with `where:`,
+  `type: BTree`, `ops:` and `map:`; `db pull` writes it, and `migrate dev`
+  and `migrate diff` compare it (a changed order recreates the index, a
+  spelled-out default does not). Until now such an index was left alone
+  with a warning, and pulled as a comment. A `@@unique` with an order is a
+  unique index, not a constraint. MySQL, SQLite and SQL Server support
+  `sort: Desc` (not `nulls:`); DuckDB refuses both.
+- **schema/migrate/cli**: CHECK constraints, on PostgreSQL:
+  `@@check(iff(state = Merged, mergedAt is not null), map: "merged")`. The
+  condition is an expression on the model's fields, checked against their
+  types: comparisons, `in [...]`, `is null`, `and`/`or`/`not`, `+`/`-`, and
+  `iff`, `both_or_neither`, `exactly_one`, `not_both`, `is_distinct_from`,
+  `coalesce`, `lower` and `now`. `migrate dev` and `migrate diff` create,
+  compare, rename and drop them, and `db pull` writes them. One whose
+  condition a schema cannot declare (it has a cast of its own, `LIKE`, or is
+  `NOT VALID` or inherited) is left alone, with a warning. On other
+  databases `@@check` is a schema error.
+  `detect_drift` reports them in the new `SchemaDrift::check_differences`.
+- **schema/migrate/cli**: an index's `where:` can be such an expression too
+  (`where: state in [Draft, Open]`), and `db pull` writes one where it can.
+  SQL in a string still works, and the two are compared by meaning.
+- **schema/migrate/cli**: a key of `@@index` and `@@unique` can be an
+  expression, on PostgreSQL: `@@unique([lower(email)])`,
+  `@@index([coalesce(sentAt, failedAt)])`, or `@@unique([true])` for a table
+  of at most one row. It is written as in `@@check`, without `now()`, takes
+  no `sort:` or `nulls:`, and mixes with fields, `where:`, `ops:` and `map:`.
+  `migrate dev` and `migrate diff` create, compare and drop such an index,
+  and `db pull` writes it. Such a `@@unique` is a unique index, not a
+  constraint, and is no key a relation can reference.
+- **schema/migrate**: the keys of `@@index` and `@@unique` can be given as
+  `fields:`, and after other arguments (`@@index(map: "a", [id])`).
+
+- **schema/migrate/cli**: a PostgreSQL sequence of its own is declared with
+  `sequence TicketNumber { start = 1000 @@map("ticket_number_seq") }`:
+  `type`, `start`, `increment`, `min`, `max`, `cache` and `cycle`, each with
+  PostgreSQL's default. Migrations create, alter and drop it (the drop needs
+  `--allow-destructive`), and `db pull` writes it. An undeclared sequence a
+  column's default uses is kept, with a warning. An undeclared one nothing
+  uses, which was ignored, is now reported as a drop held back. New:
+  `Schema::sequences`, `SchemaDiff::{create,alter,drop}_sequences`.
+
+- **schema/migrate/cli**: a PostgreSQL search column is declared with its
+  fields and weights: `search String? @db.TsVector @generated(tsvector(
+  language: "english", weights: { title: A, content: B }))`. `db pull` writes
+  one so. New: `AttributeValue::SearchVector` and `Model::generated`.
+- **migrate/cli**: what generates a PostgreSQL column is read, pulled and
+  compared. `@generated` was only used to create a column: a changed
+  expression was ignored, and `db pull` wrote an ordinary column. A changed
+  one is dropped and added again, with its indexes, CHECK constraints and the
+  views on it. Removing `@generated` keeps the values. Adding it to an
+  ordinary column loses them, so it needs `--allow-destructive`.
+
+### Changed
+
+- **migrate** (breaking): adoption without a `catalog.txt` in the baseline's
+  directory is refused. Write it with `prax migrate snapshot`, or set
+  `verify_catalog = false`.
+- **migrate**: on MySQL, MariaDB, SQL Server and SQLite, the default of a list
+  is the JSON array it is stored as (`'["a"]'`), not PostgreSQL's `'{a}'`. The
+  next migration changes the default of existing columns (on SQLite, which
+  cannot, it warns); rows that got the old one keep it, and have to be
+  updated by hand.
+- **migrate**: on MySQL before 8.0.13, a default it cannot take, that is
+  `@default(uuid())` or any on a text or JSON column, is an error that says
+  what to declare instead; the migration failed with a syntax error (1064). A
+  `@db.Text` with a default, a `VARCHAR(255)` until 0.18.1, is one: before
+  upgrading, declare such a field `@db.VarChar(n)` or remove the default.
+- **migrate**: **breaking** on SQL Server: `@db.DateTime2(n)` creates a
+  `DATETIME2(n)`; the precision was ignored, for 7. The next migration changes
+  existing columns, rounding their values to `n` digits.
+- **migrate**: **breaking** on MySQL and MariaDB: `@db.Text` is a `TEXT`
+  column; it was created as `VARCHAR(255)`. The next migration changes
+  existing ones to `TEXT` (a `MEDIUMTEXT` or `LONGTEXT` is left alone). In a
+  primary key, unique, index or foreign key, where MySQL refuses `TEXT`, it
+  is an error. Remove `@db.Text` there: a plain `String` keeps an existing
+  column as it is, whatever its type. Or declare `@db.VarChar(n)`, with `n` no
+  less than the longest value: the migration fails on a longer one.
+- **migrate/cli**: on MySQL and SQL Server, a change of nullability alone is
+  applied; it was a comment in the migration. The next migration makes the
+  changes left out until now, and one to `NOT NULL` fails if there are NULLs.
+- **cli**: on MariaDB, `db pull` writes `Json` for a `JSON` column, not
+  `String`. A schema with `String` there still matches.
+- **schema/import**: an unknown `provider` in a schema's `datasource`, or in
+  an imported Prisma schema, is an error that lists the accepted names. It
+  was read as PostgreSQL without a word. Prisma's `cockroachdb` is still
+  imported as `postgresql`.
+- **schema/import**: new variants `SqlServer` and `DuckDB` of
+  `ast::DatabaseProvider`, and `Mssql` and `DuckDb` of
+  `config::DatabaseProvider`: code that matches these exhaustively needs
+  updating. `prax_import`'s `SchemaBuilder::with_datasource` returns a
+  `Result`.
+- **schema**: new variant `ast::DatabaseProvider::MariaDB`: code that matches
+  the provider exhaustively needs updating. `is_mysql()` is true for it and
+  for `MySQL`.
+- **migrate**: on SQL Server, a `String` column in a primary key, unique,
+  index or foreign key is created as `NVARCHAR(450)` instead of
+  `NVARCHAR(MAX)`, which SQL Server refuses there. That is 900 bytes, the
+  most a clustered key can hold. `@db.VarChar(n)` or `@db.NVarChar(n)` sets
+  another length. Existing columns are not changed: `migrate dev` and
+  `migrate diff` warn when one becomes part of a key or index, with the
+  `ALTER COLUMN` to run first if it is `NVARCHAR(MAX)`.
+- **migrate**: on SQL Server, a field's `@unique` is now created. Until
+  0.18.1 it was left out of new tables and columns without a word, so the
+  next `migrate dev` or `migrate diff` adds the missing constraints; it
+  fails if there are duplicates. SQL Server's UNIQUE allows one NULL.
+- **import**: `PrismaFieldAttribute::Unique` is now a struct variant with
+  `map` and `descending`.
+- **schema/migrate**: new variant `AttributeValue::IndexFieldList` and new
+  public fields `IndexField::nulls`, `IndexDiff::orders` and
+  `prax_migrate::IndexInfo::orders`: code that matches or builds these
+  exhaustively needs updating.
+- **migrate/cli**: an index on an expression that a schema can now declare,
+  and yours does not, is dropped by the next `migrate dev`, which left it
+  alone until now. `migrate dev` and `migrate diff` warn about each, with the
+  `@@index` or `@@unique` line that keeps it.
+- **schema**: an `@@index` or `@@unique` without a list of fields is an
+  error. It was skipped, and nothing was created.
+- **schema**: an index's `where:` that compares a time with a time zone and
+  one without is an error: PostgreSQL refuses such an index.
+- **schema/migrate**: new variant `ast::AttributeValue::IndexKeyList`, and new
+  fields `IndexDiff::expressions`, `prax_migrate::IndexInfo::expressions` and
+  `prax_query`'s `IndexColumn::expression` and `IndexInfo::is_exclusion`: code that matches the values
+  exhaustively, or builds these by hand, needs updating.
+- **migrate/cli**: a CHECK constraint that the schema does not declare, and
+  could, is now **dropped** by `migrate dev`: until 0.18.1 migrations ignored
+  them all. Before the first `migrate dev`, declare them, or run `db pull`,
+  which writes them. `migrate dev` and `migrate diff` warn about each one
+  they drop, with the `@@check` line that keeps it.
+- **schema/migrate**: new variant `AttributeValue::Expr` and new public
+  fields `IndexDiff::condition`, `ModelDiff::checks`, `ModelAlterDiff::add_checks`, `drop_checks` and
+  `rename_checks`: code that matches or builds these exhaustively needs
+  updating.
+- **migrate/cli**: an index with a sort order that the schema does not
+  declare is now **dropped** by `migrate dev`, like any other undeclared
+  index. Until 0.18.1 these indexes were reported as never compared, dropped
+  or recreated. Before the first `migrate dev`, declare them, or run `db
+  pull`, which writes them. `migrate dev` and `migrate diff` warn about each
+  one they drop, or recreate without its order, with the `@@index` line that
+  keeps it.
+- **cli**: commands that read the schema now read `prax.toml` for `[schema]
+  path`, so an invalid `prax.toml` fails `validate`, `format` and `import`,
+  which ignored it before.
+- **migrate**: on SQLite, removing or changing a `@unique` or `@@unique` that
+  was created with its table is an error: SQLite cannot drop the constraint,
+  and the SQL generated before failed when it ran.
+- **migrate**: on MySQL and SQL Server, a new table's foreign keys are added
+  after every table and index is created, not in `CREATE TABLE`.
+- **import**: `PrismaModelAttribute::Id` is now a struct variant, and `Id`,
+  `Unique` and `Index` have a `map`; the fields of the last two are
+  `PrismaIndexField`s.
+- **migrate/cli**: an existing descending index column is now compared. On
+  PostgreSQL, an `@@index` or `@@unique` declared without the order of the
+  database's index of that name (which was taken to be it) is a change:
+  add `sort:`/`nulls:` to keep the index. MySQL, SQLite and SQL Server
+  index columns are now read as descending where they are, instead of
+  always ascending.
+
+### Fixed
+
+- **query**: `increment`, `decrement`, `multiply` and `divide` in the update
+  of an upsert. PostgreSQL refused the statement: the column was ambiguous.
+- **query**: a nullable column that is not text can be read when it has a
+  value, on SQLite, DuckDB, MySQL, SQL Server, Cassandra, ScyllaDB and
+  MongoDB. Reading one failed with "not text".
+- **codegen**: writing through a relation whose foreign key the model itself
+  holds (`team: { connect: ... }` on the model with `teamId`) does not compile.
+  It set the primary key of the related row. Set `teamId` instead. Derived
+  models have no `connect` and `create` for such a relation any more. Neither
+  does writing through a relation whose key is of several columns or does not
+  refer to the primary key: the key got the wrong value. Nor does writing
+  through a one-to-one relation that does not tell which side has the key,
+  such as by a primary key that both rows share: mark the generated one
+  `@auto` or `@default(uuid())`, or set the key as a field.
+- **query**: a nested `create` of rows with different columns puts each value
+  in its own column. It went by the columns of the first row.
+- **codegen**: with several relations between two models, a nested write goes
+  by the fields that the relation states, or else by its name. It wrote the
+  foreign key of the first.
+- **codegen**: a derived `#[prax(relation(...))]` field that is not a `Vec` is
+  a clear error. It never compiled.
+- **codegen**: nested writes in macros, and the precompiled SQL constants of a
+  schema's models, name columns: `@map` was ignored.
+- **query**: connecting a row that does not exist is a "not found" error, also
+  when it is the only one.
+- **mssql**: a row with a `NULL` in a column that is not `INT` can be read.
+- **mysql**: an update counts the rows it finds, not only those it changes, as
+  on other databases. A nested update to the values a row already had failed
+  with "not found", and an upsert with nested writes inserted the row again.
+  `execute_raw` of an upsert that changes nothing returns 1, not 0.
+- **postgres/mysql/sqlite**: `QueryEngine::in_transaction` is true for the
+  engine a transaction's closure gets. It was always false.
+- **query/cli**: `prax db pull --comments` writes each line of a table's
+  comment as documentation. A comment of several lines made a schema that
+  does not parse.
+- **schema**: the `@@sql` of a view can be its whole `CREATE VIEW name AS`
+  statement. It was written after another one, which no database takes. One
+  that says more, or creates another view, is an error.
+- **schema**: `@@sql("""...""")` is read inside a view, as documented, and an
+  index's `where:` can be in three quotes. `prax format` keeps SQL of several
+  lines in them.
+- **migrate**: an optional `@auto` column settles. Its `NOT NULL`, which
+  `SERIAL` brings, was dropped by the next migration.
+- **schema**: a view can have a relation to a model on one of its fields.
+  `prax validate` said that the field did not exist.
+- **cli**: `prax format` keeps comments, each with the item it is above, or
+  after on its line. It deleted every comment from the file.
+- **schema**: `///` lines are the documentation of the item right below them,
+  as documented: they are in the generated code. They were ignored.
+- **cli**: `db pull` writes a column as `@auto` when it is what `serial`
+  makes, key or not, and otherwise its `nextval(...)` and the sequence: one
+  that is shared, has other options or fills a nullable column. A new
+  database lacked the sequence, or had another.
+- **migrate**: `@auto` on a `@db.SmallInt` column is a `SMALLSERIAL`. It had
+  no sequence.
+- **migrate**: a generated column is added after the columns it reads and
+  their type changes, and dropped before them. PostgreSQL and SQL Server
+  refused the others.
+- **typegen**: documentation with `*/` in it does not end its comment.
+- **schema**: a whole number that is too large is an error. It panicked.
+- **postgres**: a `String @db.TsVector` field is read, as PostgreSQL prints
+  it. Reading a row with one failed.
+- **codegen/typegen**: create and update inputs leave out `@generated` and
+  aggregate fields, which cannot be written.
+- **migrate**: a PostgreSQL `@generated` column that is not optional is
+  created `NOT NULL`, and one with `@unique` with its constraint. Both were
+  left out.
+- **cli**: `prax format` keeps `policy`, `serverGroup` and `@@sql` blocks. It
+  deleted them from the file.
+- **cli**: `db pull` writes a default as SQL (`dbgenerated`) when a value of
+  the schema would not be all of it: a number with more digits than a float
+  keeps, a cast that cuts or rounds (`'abc'::varchar(2)`), `CURRENT_DATE`,
+  an enum value named `true`, a list of enum values with a NULL.
+- **migrate/cli**: the index of an EXCLUDE constraint is left alone, with a
+  warning. `migrate dev` tried to drop it, which PostgreSQL refuses, and `db
+  pull` wrote it as a plain index.
+- **cli**: on PostgreSQL, a column whose type is an enum of another schema is
+  `Unsupported("other.Mood")`, which migrations leave alone. It was taken for
+  the enum of the same name in the migrated schema.
+- **schema**: a pulled `Unsupported(...)` or `Bit` column with a literal
+  default validates.
+- **cli**: `db pull` says in a comment that it leaves out an index on a column
+  of a type prax cannot map. It said nothing.
+- **cli**: `db pull --include-materialized-views` writes a view's index that a
+  schema cannot declare (with `INCLUDE`, say) as a comment. It wrote
+  `@@index([], ..., unmanaged: true)`, from which `migrate dev` made invalid SQL.
+- **migrate**: a materialized view with such an index can be changed and rolled
+  back. The view is recreated without the index, and a warning says so.
+- **cli**: `db pull` writes a list's default as a list (`@default([])`, not
+  `"{}"`), and one that a schema has no value for (`NaN`, an infinity, `money`,
+  a list with a NULL) as `dbgenerated("...")`. `prax validate` refused them.
+- **migrate**: an index's `where:` can end in a `--` comment.
+- **migrate/cli**: a partial index of a materialized view is no longer dropped
+  and created again by every `migrate dev` when PostgreSQL writes its `where:`
+  another way.
+- **migrate**: on MySQL and MariaDB, a variant added to an enum is added to a
+  native `ENUM` column of it; the diff reported no changes, and a default of
+  the new variant failed (error 1067). Variants the schema lacks stay. One
+  that differs from an existing one in case only is warned about.
+- **migrate**: on MySQL and MariaDB, a time default such as
+  `@default("2020-01-01")` no longer repeats on every diff: it is compared as
+  the server completes it, `2020-01-01 00:00:00`.
+- **migrate**: `Json` and list fields such as `String[]` no longer repeat on
+  every diff on SQL Server, nor lists on MySQL, MariaDB and SQLite.
+- **migrate/cli**: on MySQL and MariaDB, a foreign key with `onDelete` or
+  `onUpdate` is no longer dropped and added again on every diff: its actions
+  are read, where `NO ACTION` was assumed. `db pull` writes them. A schema
+  pulled before lacks them, so the next migration would take the action off
+  the foreign key: before upgrading, pull again or add them.
+- **cli**: on MySQL and MariaDB, `db pull` writes the default of an `ENUM`
+  column as the variant, `@default(A)`; `@default("A")` was refused by prax
+  itself.
+- **migrate/cli**: on SQL Server, a default too large for an `INT`, such as
+  `@default(9007199254740993)`, no longer repeats on every diff, and `db pull`
+  no longer writes a point after it.
+- **migrate/cli**: on MariaDB, a change of a column's nullability, type or
+  default keeps its `CHECK`; the `MODIFY COLUMN` deleted it without a word.
+- **migrate/cli**: on MariaDB, removing `@default(now())` from a required
+  `TIMESTAMP` removes it (`SET STATEMENT explicit_defaults_for_timestamp = 1
+  FOR ALTER TABLE ...`); it was reported as no change. This needs MariaDB
+  10.3.36, 10.4.26, 10.5.17, 10.6.9 or later. Where the setting is off, as it
+  is by default before 10.10, almost any later change of the table, such as
+  `ADD COLUMN` or `CREATE INDEX`, makes the server give the default back.
+  Every statement prax writes for such a table therefore has the prefix; a
+  change made without prax needs it too, for prax does not report that the
+  default is back. So has the one that creates the table or adds the column,
+  where the first such column of a table was given that default. The rows
+  already there then get `0000-00-00 00:00:00`, as on MySQL 8, where they got
+  the time of the migration: see the next entry.
+- **migrate**: on MySQL and MariaDB, a migration that adds a required
+  `DateTime` or `Date` without a default to an existing table has a warning.
+  The rows already there get `0000-00-00 00:00:00` in a `TIMESTAMP`, which is
+  no date and cannot be read as one, without an error; in a `DATETIME` or
+  `DATE` MariaDB does the same and MySQL refuses it. Give the column a
+  `@default(...)`, or add it optional, fill it, and make it required later. So
+  does one that makes an optional `TIMESTAMP` required: MariaDB gives the rows
+  where it is `NULL` the time of the migration.
+- **migrate**: on MySQL and MariaDB, replacing an index that a foreign key
+  needs works together with a new type of one of its columns: `DROP INDEX`,
+  `MODIFY COLUMN` and `ADD INDEX` are one `ALTER TABLE`.
+- **migrate/cli**: on MySQL and MariaDB, removing the last index a foreign key
+  can use works: the migration adds the one the server would have made for it,
+  named as the foreign key. The server refused it (errors 1553 and 1025).
+  Where that cannot be done, as for a primary key that changes, the diff is an
+  error that says which `@@index` to add first. Indexes that go and those that
+  come are one `ALTER TABLE`: the server drops the one it made for an unnamed
+  foreign key by itself as soon as another can take its place, so dropping it
+  afterwards failed (error 1091), and an index could go before its replacement
+  was there (error 1553).
+- **migrate/cli**: on MySQL and MariaDB, a schema can declare the index of a
+  foreign key under the name of the foreign key
+  (`@@index([userId], map: "posts_user_fk")`). `db pull` leaves that index out,
+  as the server makes it, and every diff created it again (error 1061).
+  Dropping or renaming the foreign key drops the index the server made for it
+  in the same migration, not in the next one, and the down migration of an
+  index that takes its place works.
+- **migrate**: on MySQL and MariaDB, an index the schema declares stays when a
+  foreign key is added, renamed or replaced, or the primary key changes. The
+  server drops one it made for a foreign key by itself when the index of
+  another foreign key, or the primary key, begins with the same columns, so the
+  next diff was not empty. The migration now drops and adds such an index
+  first, which builds it again; so does one that drops a foreign key on those
+  columns and keeps the index. An index beside another that begins with the
+  same columns is not built again, for the server did not make it. The down of
+  a primary key that takes the place of such an index works (errors 1553 and
+  1025).
+- **migrate**: on MySQL and MariaDB, a new foreign key whose name an index on
+  other columns has is an error of the diff that says which `@@index` to add,
+  unless a foreign key added before it has an index for both; the migration
+  failed halfway (error 1061).
+- **migrate**: on MySQL and MariaDB, an index can take the name of a full-text
+  index that is renamed in the same migration (error 1061), and a migration
+  that turns several full-text indexes into others has a down.
+- **migrate**: on MySQL and MariaDB, a full-text index can take the name of the
+  index the server made for a foreign key, if the foreign key can use another;
+  if not, the diff says which `@@index` to add. The migration failed halfway
+  (errors 1091 and 1061).
+- **migrate**: on SQL Server, MySQL and MariaDB, computed columns are dropped
+  before the columns they read; the server refused it (errors 5074, 3108 and
+  1054).
+- **migrate/cli**: on MySQL and MariaDB, a time default with a zone, such as
+  `@default("2020-01-01T10:00:00Z")` or, of a `Time`, `@default("10:00:00Z")`,
+  is written in UTC without it; the server refused it. A `TIMESTAMP` default
+  is read in the time zone of the session that runs the migration, so run it
+  in UTC.
+- **migrate/cli**: on MySQL and MariaDB, the default of a `BIT` column no
+  longer repeats on every diff, and `db pull` writes `@default(true)` or
+  `@default(false)` for a `BIT(1)`.
+- **cli**: `db pull` gives each foreign key a field name of its own; two to
+  the same table had the same, and the next diff dropped them and added one
+  back. It also writes the name of a foreign key that is not prax's default
+  (`map:`), where the next diff renamed it, or dropped it and added it again.
+  Pulling again on MySQL, MariaDB, SQL Server or SQLite can change the
+  generated client: of relations that had the same name, the first keeps it
+  now and the others get a number (`user`, `user_2`); before, the last one was
+  the one the client had.
+- **migrate/cli**: on MariaDB, a `Json` field on a `LONGTEXT` whose `CHECK`
+  asks for more than `json_valid`, and a `@unique` on a `TEXT` column, no
+  longer repeat on every diff. A column changed to `Json` that keeps a `CHECK`
+  of its own is given `json_valid` too.
+- **migrate/cli**: on SQL Server, a column under an index or unique can be
+  given another type, a shorter length or precision, or be made `NOT NULL`:
+  the index is dropped before and created again after, which takes time and
+  locks on a large table. SQL Server refused the change (error 5074). What
+  prax cannot create again as it was (a clustered, filtered or compressed
+  index, one with `INCLUDE`, statistics, a primary key, a foreign key, a
+  `CHECK`, a computed column, a schema-bound view) is named in a warning: drop
+  it before the migration, and create it again after. A computed column the
+  migration itself drops is not.
+- **migrate**: on SQL Server, a migration that changes or drops something of a
+  table makes all its changes of tables, indexes and foreign keys in one
+  transaction (one batch, with `XACT_ABORT ON`): if one fails, every table is
+  left as it was, and the same file can be run again. An index, default or
+  foreign key dropped for a change that failed was lost. The locks are held
+  until the end. Views and procedures come after, in batches of their own.
+- **migrate**: dropping a column works when an index that covers it keeps its
+  name but loses the column. On SQLite and SQL Server the old index is dropped
+  first; on MySQL and MariaDB the column is dropped last, and an index removed
+  with a change of its column to `TEXT` is dropped in the same statement.
+- **migrate**: on MySQL and MariaDB, a column given another type keeps its
+  collation, comment, `ON UPDATE`, `AUTO_INCREMENT` and `INVISIBLE`, as far as
+  the new type can have them; the migration dropped them. On SQL Server it
+  keeps its collation, and one with a default can be given another type.
+- **migrate**: on MariaDB 10.6, removing a `@default(now())` from a `DateTime`
+  works: the server ignores `DROP DEFAULT` for one, so the column is defined
+  again without it.
+- **migrate/cli**: on MySQL 5.7 and MariaDB before 10.8, which take a `DESC`
+  index column but index it ascending, such an index no longer differs from
+  the schema on every diff.
+- **migrate/cli**: on MySQL 5.7 and MariaDB without
+  `explicit_defaults_for_timestamp`, the default and `ON UPDATE` the server
+  gives a required `TIMESTAMP` on its own are no longer a change to undo on
+  every diff. An optional one is now created as `TIMESTAMP NULL`; it came out
+  required there.
+- **migrate/cli**: on SQL Server and MariaDB, defaults no longer repeat on
+  every diff: they are read without the server's own spelling of them
+  (`('x')`, `((0))`, `(getdate())`, `current_timestamp()`). On MySQL and
+  MariaDB, neither do a string default that looks like a number or a keyword,
+  `@default(uuid())`, or a plain `Boolean` field. `db pull` writes such
+  defaults as values, not as `dbgenerated(...)`.
+- **migrate**: on SQL Server, `@default(true)` is written as `1`; `TRUE` was an
+  error. A change of nullability alone no longer drops the default and adds it
+  again.
+- **migrate**: on MySQL, `@default(now())` works with `@db.Timestamp(n)`, whose
+  precision the default must repeat, and can be set on an existing column. A
+  backslash in a string default is kept.
+- **migrate/cli**: on SQLite, a field with a type such as `@db.VarChar(64)` or
+  `@db.Decimal(10, 2)` no longer warns on every diff that its column's type
+  changes.
+- **migrate**: on SQLite, adding a column whose default is computed (`now()`,
+  `uuid()`) warns that it fails if the table has rows, and what to do instead.
+- **migrate/cli**: on MariaDB, a `Json` field no longer repeats its `MODIFY
+  COLUMN` on every diff: a `longtext` with a `json_valid` check is read as
+  JSON.
+- **migrate**: on MySQL, a column given another type gets the type `CREATE
+  TABLE` would give it, not PostgreSQL's name for it (`TIMESTAMP WITH TIME
+  ZONE`), which MySQL refuses. On MySQL, SQL Server and SQLite an enum field
+  is text, and no longer differs from the text column it created.
+- **migrate**: on MySQL, the default of a text or JSON column is written as an
+  expression, `DEFAULT ('x')`, the only form MySQL takes (since 8.0.13).
+- **migrate**: on SQLite, adding a required column without a default warns
+  that it fails if the table has rows, and what to do instead. On an empty
+  table it works, as on PostgreSQL.
+- **migrate/cli**: on MySQL, MariaDB and SQL Server, a column's length and
+  precision are read. A `@db.*` type such as `@db.VarChar(64)` or
+  `@db.Decimal(10, 2)` no longer repeats its `MODIFY COLUMN` or `ALTER
+  COLUMN` on every `migrate dev` and `migrate diff`, and `@db.TinyText` and
+  `@db.Year` are no longer reported as types prax cannot change. A field
+  without a `@db.*` type still accepts a column of any length.
+- **migrate**: on SQLite, adding a `@unique` column to an existing table
+  works: the column is added plain and given a unique index, as SQLite refuses
+  `ADD COLUMN ... UNIQUE`. It can be rolled back.
+- **migrate**: on SQL Server, a dropped column's default constraint is dropped
+  first; the migration failed on it. Adding a column with a default or
+  `@unique` can now be rolled back.
+- **migrate**: on SQL Server, an index or unique is renamed in place
+  (`sp_rename`) instead of dropped and created again, which fails while a
+  foreign key references it.
+- **migrate**: on SQL Server, a multi-column UNIQUE constraint is read as one,
+  so rolling back its removal restores a constraint, not an index.
+- **migrate**: on SQLite and SQL Server, the indexes on a dropped column are
+  dropped before it. SQLite cannot drop a column that was created `UNIQUE`
+  with its table: `--allow-destructive` now reports that as an error instead
+  of writing a migration that fails.
+- **migrate**: the warning about a sort-ordered index a migration drops no
+  longer suggests an `@@index` on a field the schema does not have.
+- **cli**: `prax init` creates the schema `[schema] path` names when it does
+  not exist, and takes a directory without `.prax` files as no schema. It
+  used to say that the schema was there, and create none.
+- **import**: a Prisma field's `@unique(map: "...")` keeps its name, and one
+  with `sort: Desc` becomes an `@@unique` with that order (it was a syntax
+  error). A field or attribute that spans lines, such as a multi-line
+  `@@index([...])`, is read instead of dropped.
+- **codegen**: a crate that uses the query macros is compiled again when the
+  `prax.toml` that chooses its schema changes, not only the schema files.
+- **cli**: `prax init` keeps an existing `prax/schema.prax`, says so, and
+  creates the rest. It used to replace the file with the example schema,
+  without asking when there was no `prax.toml`.
+- **cli/migrate**: on MySQL, `validate`, `migrate dev` and `migrate diff`
+  warn about a relation that references columns with only a non-unique
+  index, and say to add `@@unique`: MySQL 8.4 refuses that foreign key by
+  default. It is not an error because MariaDB, which may also be used with
+  `provider = "mysql"`, accepts it; `provider = "mariadb"` is not warned. The error for columns with no index at all now
+  suggests `@@unique` too, instead of `@@index`.
+- **import**: a Prisma `@@index` or `@@unique` keeps its fields' `sort:` and
+  its `map:`. A sorted field used to be written as `created_at(sort:_desc)`,
+  which prax cannot read, and the name was lost. `@@id` with `map:`, and all
+  three with `fields:`, are no longer left out.
+- **cli**: importing a Prisma directory writes `[schema] path` by default,
+  and refuses `prax/schema/` when `prax/schema.prax` would be read in its
+  place. `import` creates the directory of the file it writes. `import` and
+  `db pull` refuse a `[schema] path` that does not exist and does not end in
+  `.prax`.
+- **migrate**: on SQL Server, a plain `@@unique` or `@unique` removed or
+  changed is dropped as the constraint it is; `DROP INDEX` fails on one.
+- **migrate**: on SQLite, a `@@unique` with `map:` created with its table no
+  longer shows as renamed on every diff.
+- **migrate**: on MySQL, a changed index is replaced in one statement, so one
+  that a foreign key of the table needs can change.
+- **cli**: a schema path that cannot be read says why (`failed to read
+  file: prax/schema (No such file or directory (os error 2))`).
+
 ## [0.18.1] - 2026-12-27
 
 ### Fixed
@@ -3703,7 +4264,8 @@ partial-struct complexity. Leave `.select(...)` unset to keep the old
 - N/A
 -->
 
-[Unreleased]: https://github.com/quinnjr/prax/compare/v0.18.1...HEAD
+[Unreleased]: https://github.com/quinnjr/prax/compare/v0.19.0...HEAD
+[0.19.0]: https://github.com/quinnjr/prax/compare/v0.18.1...v0.19.0
 [0.18.1]: https://github.com/quinnjr/prax/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/quinnjr/prax/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/quinnjr/prax/compare/v0.16.0...v0.17.0

@@ -36,12 +36,14 @@
 //! ```
 
 mod adopt;
+mod catalog;
 mod executor;
 mod lock;
 mod migrator;
 mod store;
 
 pub use adopt::{AdoptionVerifier, CONFIGURE_ADOPTION_HINT, EntrySetVerifier};
+pub use catalog::{CATALOG_FILE, Catalog, CatalogVerifier};
 pub use executor::DataStepFn;
 pub use lock::pg_advisory_lock;
 pub use migrator::{

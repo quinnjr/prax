@@ -1261,6 +1261,11 @@ fn test_import_prisma_directory_creates_mirrored_prax_directory() {
 
     assert!(output_dir.path().join("schema.prax").exists());
     assert!(output_dir.path().join("models/u.prax").exists());
+    prax_cmd()
+        .args(["validate", "--schema"])
+        .arg(output_dir.path())
+        .assert()
+        .success();
 }
 
 // =============================================================================
@@ -1648,6 +1653,597 @@ fn dev_with_an_invalid_migration_and_an_unreachable_database_writes_nothing() {
         .failure()
         .stderr(predicate::str::contains("BEGIN"));
     assert_eq!(dev_migration_dirs(&dir), [broken]);
+}
+
+// =============================================================================
+// A schema directory (`prax/schema/`), given or found by default
+// =============================================================================
+
+/// A project whose schema is the directory `prax/schema/`: `Team` and
+/// `Member` in files of their own, each with a relation to the other.
+fn schema_dir_project() -> TempDir {
+    let dir = dev_project(None);
+    fs::remove_file(dir.path().join("prax/schema.prax")).unwrap();
+    write_schema_dir(dir.path());
+    dir
+}
+
+/// Write the schema directory of [`schema_dir_project`] under `root`.
+fn write_schema_dir(root: &std::path::Path) {
+    fs::create_dir_all(root.join("prax/schema/people")).unwrap();
+    fs::write(
+        root.join("prax/schema/team.prax"),
+        "model Team {\n    id      Int      @id @auto\n    members Member[]\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("prax/schema/people/member.prax"),
+        "model Member {\n    id     Int  @id @auto\n    teamId Int\n    \
+         team   Team @relation(fields: [teamId], references: [id])\n}\n",
+    )
+    .unwrap();
+}
+
+/// `prax <args>` in `dir`, without a database.
+fn prax_in(dir: &TempDir, args: &[&str]) -> Command {
+    let mut cmd = prax_cmd();
+    cmd.current_dir(dir.path())
+        .env_remove("DATABASE_URL")
+        .args(args);
+    cmd
+}
+
+/// `migrate diff` and `migrate dev` read a schema directory, whether
+/// `--schema` names it or it is the default (no `prax/schema.prax`).
+#[test]
+fn migrate_reads_a_schema_directory() {
+    for schema in [&["--schema", "prax/schema"][..], &[][..]] {
+        let dir = schema_dir_project();
+        let mut diff = vec!["migrate", "diff", "--from-empty"];
+        diff.extend(schema);
+        prax_in(&dir, &diff).assert().success().stdout(
+            predicate::str::contains("CREATE TABLE \"Team\"")
+                .and(predicate::str::contains("CREATE TABLE \"Member\""))
+                .and(predicate::str::contains("REFERENCES \"Team\"")),
+        );
+        let mut dev = vec!["--create-only", "--name", "init"];
+        dev.extend(schema);
+        dev_cmd(&dir, &dev)
+            .assert()
+            .success()
+            .stdout(predicate::str::is_match(r"Schema: prax/schema\n").unwrap());
+        let [migration] = &dev_migration_dirs(&dir)[..] else {
+            panic!("one migration expected");
+        };
+        let up = fs::read_to_string(migration.join("up.sql")).unwrap();
+        assert!(up.contains("CREATE TABLE \"Team\""), "{up}");
+        assert!(up.contains("CREATE TABLE \"Member\""), "{up}");
+    }
+}
+
+/// Without `--schema` and without `prax/schema.prax`, every command that
+/// reads the schema reads the directory `prax/schema/`.
+#[test]
+fn every_command_defaults_to_the_schema_directory() {
+    let dir = schema_dir_project();
+    for args in [&["validate"][..], &["generate"][..]] {
+        prax_in(&dir, args)
+            .assert()
+            .success()
+            .stdout(predicate::str::is_match(r"Schema: prax/schema\n").unwrap())
+            .stdout(predicate::str::contains("Source files: 2"));
+    }
+    prax_in(&dir, &["format"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("2 schema file(s)"));
+    // `db push` reads the schema before it says it is not available.
+    prax_in(&dir, &["db", "push"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not yet available"));
+}
+
+/// `prax/schema.prax` stays the default whenever it exists, a schema
+/// directory beside it or not.
+#[test]
+fn an_existing_schema_file_wins_over_the_directory() {
+    let dir = dev_project(None);
+    write_schema_dir(dir.path());
+    prax_in(&dir, &["migrate", "diff", "--from-empty"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("CREATE TABLE \"Alpha\"")
+                .and(predicate::str::contains("\"Team\"").not()),
+        );
+    prax_in(&dir, &["validate"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Schema: prax/schema.prax"));
+}
+
+/// Add `[schema] path` to the project's `prax.toml`.
+fn set_schema_path(dir: &TempDir, path: &str) {
+    let config = dir.path().join("prax.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{text}\n[schema]\npath = \"{path}\"\n")).unwrap();
+}
+
+/// `[schema] path` in `prax.toml`, a file or a directory, is read before
+/// the defaults, and `--schema` before it.
+#[test]
+fn the_configured_schema_path_is_read() {
+    let dir = dev_project(None);
+    write_schema_dir(dir.path());
+    set_schema_path(&dir, "prax/schema");
+    for args in [&["validate"][..], &["generate"][..]] {
+        prax_in(&dir, args)
+            .assert()
+            .success()
+            .stdout(predicate::str::is_match(r"Schema: prax/schema\n").unwrap());
+    }
+    prax_in(&dir, &["format"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("2 schema file(s)"));
+    prax_in(&dir, &["migrate", "diff", "--from-empty"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("CREATE TABLE \"Team\""));
+    prax_in(&dir, &["validate", "--schema", "prax/schema.prax"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Schema: prax/schema.prax"));
+}
+
+/// A configured path that does not exist is an error, not a reason to read
+/// the default file.
+#[test]
+fn a_missing_configured_schema_path_is_an_error() {
+    let dir = dev_project(None);
+    set_schema_path(&dir, "db/other.prax");
+    prax_in(&dir, &["validate"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("db/other.prax"));
+}
+
+/// `import` writes the configured file by default, and refuses a configured
+/// directory even with `--force`: it is not a file it could write.
+#[test]
+fn import_writes_the_configured_schema_path() {
+    let import = ["import", "--from", "prisma", "--input", "in.prisma"];
+    let dir = dev_project(None);
+    fs::write(dir.path().join("in.prisma"), "model U {\n  id Int @id\n}\n").unwrap();
+    set_schema_path(&dir, "main.prax");
+    prax_in(&dir, &import).assert().success();
+    let written = fs::read_to_string(dir.path().join("main.prax")).unwrap();
+    assert!(written.contains("model U"), "{written}");
+
+    let dir = schema_dir_project();
+    fs::write(dir.path().join("in.prisma"), "model U {\n  id Int @id\n}\n").unwrap();
+    set_schema_path(&dir, "prax/schema");
+    prax_in(&dir, &[&import[..], &["--force"][..]].concat())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--output"));
+    assert!(!dir.path().join("prax/schema.prax").exists());
+}
+
+/// With neither the file nor the directory, the error names the default
+/// file, and why it could not be read.
+#[test]
+fn a_missing_schema_names_the_default_file_and_the_cause() {
+    let dir = dev_project(None);
+    fs::remove_file(dir.path().join("prax/schema.prax")).unwrap();
+    for args in [
+        &["validate"][..],
+        &["generate"][..],
+        &["migrate", "diff", "--from-empty"][..],
+    ] {
+        prax_in(&dir, args).assert().code(3).stderr(
+            predicate::str::contains("prax/schema.prax")
+                .and(predicate::str::contains("No such file or directory")),
+        );
+    }
+}
+
+/// `db pull` and `import` write `prax/schema.prax` by default, which would
+/// take the place of a schema directory: refused without `--force`.
+#[test]
+fn writing_the_default_schema_file_does_not_shadow_a_schema_directory() {
+    let dir = schema_dir_project();
+    fs::write(
+        dir.path().join("prax.toml"),
+        "[database]\nprovider = \"postgresql\"\nurl = \"postgres://u:p@127.0.0.1:1/db\"\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("in.prisma"), "model U {\n  id Int @id\n}\n").unwrap();
+    for args in [
+        &["db", "pull"][..],
+        &["import", "--from", "prisma", "--input", "in.prisma"][..],
+    ] {
+        prax_in(&dir, args).assert().failure().stderr(
+            predicate::str::contains("prax/schema/")
+                .and(predicate::str::contains("--force"))
+                .and(predicate::str::contains("--output")),
+        );
+        assert!(!dir.path().join("prax/schema.prax").exists());
+    }
+}
+
+/// `prax init` beside a schema directory, or over a `prax.toml` that sets
+/// `[schema] path`, writes no `prax/schema.prax`, and keeps the setting.
+#[test]
+fn init_does_not_shadow_an_existing_schema() {
+    let dir = schema_dir_project();
+    fs::remove_file(dir.path().join("prax.toml")).unwrap();
+    prax_in(&dir, &["init", "--yes"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("schema is prax/schema/"));
+    assert!(!dir.path().join("prax/schema.prax").exists());
+    prax_in(&dir, &["validate"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_match(r"Schema: prax/schema\n").unwrap());
+
+    let dir = dev_project(None);
+    fs::rename(
+        dir.path().join("prax/schema.prax"),
+        dir.path().join("main.prax"),
+    )
+    .unwrap();
+    set_schema_path(&dir, "main.prax");
+    prax_in(&dir, &["init", "--yes"]).assert().success();
+    assert!(!dir.path().join("prax/schema.prax").exists());
+    prax_in(&dir, &["validate"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Schema: main.prax"));
+}
+
+/// `prax init` keeps an existing `prax/schema.prax`, with or without a
+/// `prax.toml`, says so, and creates the rest.
+#[test]
+fn init_keeps_an_existing_schema_file() {
+    const MINE: &str = "// mine\nmodel Mine {\n  id Int @id\n}\n";
+    for args in [
+        &["init", "--yes"][..],
+        &["init", "--yes", "--no-example"][..],
+    ] {
+        for initialized in [false, true] {
+            let dir = dev_project(None);
+            if !initialized {
+                fs::remove_dir_all(dir.path().join("prax/migrations")).unwrap();
+                fs::remove_file(dir.path().join("prax.toml")).unwrap();
+            }
+            fs::write(dir.path().join("prax/schema.prax"), MINE).unwrap();
+            prax_in(&dir, args)
+                .assert()
+                .success()
+                .stdout(predicate::str::contains(
+                    "prax/schema.prax already exists: it is kept",
+                ))
+                .stdout(predicate::str::contains("Database schema definition").not());
+            assert_eq!(
+                fs::read_to_string(dir.path().join("prax/schema.prax")).unwrap(),
+                MINE
+            );
+            for created in ["prax.toml", "prax/migrations", ".env", ".gitignore"] {
+                assert!(dir.path().join(created).exists(), "{created}");
+            }
+        }
+    }
+}
+
+/// `prax init` creates the schema where it is missing: at the configured
+/// `.prax` file, or in a directory (configured, or `prax/schema/`) without a
+/// `.prax` file. A directory with one is kept.
+#[test]
+fn init_creates_a_missing_schema() {
+    for (configured, directory, created) in [
+        (Some("db/schema.prax"), None, "db/schema.prax"),
+        (Some("prax/schema.prax"), None, "prax/schema.prax"),
+        (Some("db/models"), None, "db/models/schema.prax"),
+        (
+            Some("db/models"),
+            Some("db/models"),
+            "db/models/schema.prax",
+        ),
+        (None, Some("prax/schema"), "prax/schema.prax"),
+    ] {
+        let dir = dev_project(None);
+        fs::remove_file(dir.path().join("prax/schema.prax")).unwrap();
+        if let Some(path) = configured {
+            set_schema_path(&dir, path);
+        }
+        if let Some(directory) = directory {
+            fs::create_dir_all(dir.path().join(directory)).unwrap();
+            fs::write(dir.path().join(directory).join("README.md"), "").unwrap();
+        }
+        prax_in(&dir, &["init", "--yes"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("is not created").not())
+            .stdout(predicate::str::contains(format!("Edit {created}")));
+        assert!(dir.path().join(created).is_file(), "{created}");
+        prax_in(&dir, &["validate"]).assert().success();
+    }
+}
+
+/// A Prisma field's `@unique(map:, sort:)` and a multi-line `@@index` import
+/// as a schema that is valid.
+#[test]
+fn importing_unique_options_and_multi_line_attributes() {
+    let dir = dev_project(None);
+    fs::write(
+        dir.path().join("in.prisma"),
+        "model Post {\n  id Int @id\n  title String @unique(map: \"post_title\", sort: Desc)\n  \
+         slug String @unique(map: \"post_slug\")\n\n  @@index([\n    title,\n    slug\n  ])\n}\n",
+    )
+    .unwrap();
+    prax_in(
+        &dir,
+        &[
+            "import",
+            "--from",
+            "prisma",
+            "--input",
+            "in.prisma",
+            "--force",
+        ],
+    )
+    .assert()
+    .success();
+    let schema = fs::read_to_string(dir.path().join("prax/schema.prax")).unwrap();
+    for line in [
+        "@unique(map: \"post_slug\")",
+        "@@unique([title(sort: Desc)], map: \"post_title\")",
+        "@@index([title, slug])",
+    ] {
+        assert!(schema.contains(line), "{line} not in:\n{schema}");
+    }
+    prax_in(&dir, &["validate"]).assert().success();
+}
+
+/// A MySQL relation to columns with only a non-unique index, which MySQL
+/// 8.4 refuses, is a warning of `validate` and of `migrate diff`, saying to
+/// add `@@unique`; a `prax.toml` that says MariaDB has none.
+#[test]
+fn a_mysql_reference_to_a_plain_index_is_warned_about() {
+    let dir = dev_project(None);
+    fs::write(
+        dir.path().join("prax/schema.prax"),
+        "datasource db {\n  provider = \"mysql\"\n  url = env(\"DATABASE_URL\")\n}\n\
+         model Org {\n  id Int @id\n  slug String @db.VarChar(64)\n  members Member[]\n  \
+         @@index([slug])\n}\n\
+         model Member {\n  id Int @id\n  orgSlug String @db.VarChar(64)\n  \
+         org Org @relation(fields: [orgSlug], references: [slug])\n}\n",
+    )
+    .unwrap();
+    for (provider, warned) in [("mysql", true), ("mariadb", false)] {
+        fs::write(
+            dir.path().join("prax.toml"),
+            format!("[database]\nprovider = \"{provider}\"\n"),
+        )
+        .unwrap();
+        for args in [&["validate"][..], &["migrate", "diff", "--from-empty"][..]] {
+            let output = prax_in(&dir, args).output().unwrap();
+            let text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(output.status.success(), "{provider} {args:?}: {text}");
+            assert_eq!(
+                text.contains("add `@@unique([slug])` to Org"),
+                warned,
+                "{provider} {args:?}: {text}"
+            );
+        }
+    }
+}
+
+/// `provider = "mariadb"` in the schema's datasource is MySQL's dialect, and
+/// `format` keeps it.
+#[test]
+fn a_mariadb_datasource_is_supported() {
+    let dir = dev_project(None);
+    let path = dir.path().join("prax/schema.prax");
+    fs::write(
+        &path,
+        "datasource db {\n  provider = \"mariadb\"\n  url = env(\"DATABASE_URL\")\n}\n\
+         model Org {\n  id Int @id\n  slug String @db.VarChar(64)\n  members Member[]\n  \
+         @@index([slug])\n}\n\
+         model Member {\n  id Int @id\n  orgSlug String @db.VarChar(64)\n  \
+         org Org @relation(fields: [orgSlug], references: [slug])\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("prax.toml"),
+        "[database]\nprovider = \"mariadb\"\n",
+    )
+    .unwrap();
+    prax_in(&dir, &["validate"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("not unique").not());
+    prax_in(&dir, &["migrate", "diff", "--from-empty"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("CREATE TABLE `Org`"));
+    prax_in(&dir, &["format"]).assert().success();
+    let formatted = fs::read_to_string(&path).unwrap();
+    assert!(formatted.contains("provider = \"mariadb\""), "{formatted}");
+}
+
+/// `import` of a Prisma directory writes `[schema] path` by default.
+#[test]
+fn importing_a_directory_writes_the_configured_path() {
+    let import = ["import", "--from", "prisma", "--input", "in"];
+    let project = |schema_path: &str| {
+        let dir = dev_project(None);
+        fs::create_dir(dir.path().join("in")).unwrap();
+        fs::write(
+            dir.path().join("in/u.prisma"),
+            "model U {\n  id Int @id\n}\n",
+        )
+        .unwrap();
+        set_schema_path(&dir, schema_path);
+        dir
+    };
+    let dir = project("db/models");
+    prax_in(&dir, &import)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("by default").not());
+    assert!(dir.path().join("db/models/u.prax").exists());
+    prax_in(&dir, &["validate"]).assert().success();
+
+    let dir = project("db/main.prax");
+    prax_in(&dir, &import)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("db/main.prax").and(predicate::str::contains("--output")));
+    assert!(!dir.path().join("db").exists() && !dir.path().join("prax/schema").exists());
+}
+
+/// `import` of a Prisma directory refuses the default `prax/schema/` when
+/// `prax/schema.prax` would be read in its place, even with `--force`; with
+/// `--output` it says which schema is read.
+#[test]
+fn importing_a_directory_is_not_shadowed_by_the_schema_file() {
+    let import = ["import", "--from", "prisma", "--input", "in", "--force"];
+    let dir = dev_project(None);
+    fs::create_dir(dir.path().join("in")).unwrap();
+    fs::write(
+        dir.path().join("in/u.prisma"),
+        "model U {\n  id Int @id\n}\n",
+    )
+    .unwrap();
+    prax_in(&dir, &import)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("prax/schema.prax exists"));
+    assert!(!dir.path().join("prax/schema").exists());
+    prax_in(
+        &dir,
+        &[&import[..], &["--output", "prax/schema"][..]].concat(),
+    )
+    .assert()
+    .success()
+    .stdout(
+        predicate::str::contains("Commands read prax/schema.prax by default")
+            .and(predicate::str::contains("[schema] path")),
+    );
+    fs::remove_file(dir.path().join("prax/schema.prax")).unwrap();
+    prax_in(&dir, &import)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("by default").not());
+}
+
+/// `import` creates the directory of the file it writes, as `db pull` does,
+/// and refuses a configured path that may be meant as a directory.
+#[test]
+fn import_creates_the_parent_of_the_configured_file() {
+    let import = ["import", "--from", "prisma", "--input", "in.prisma"];
+    let project = |path: &str| {
+        let dir = dev_project(None);
+        fs::write(dir.path().join("in.prisma"), "model U {\n  id Int @id\n}\n").unwrap();
+        set_schema_path(&dir, path);
+        dir
+    };
+    let dir = project("db/main.prax");
+    prax_in(&dir, &import).assert().success();
+    prax_in(&dir, &["validate"]).assert().success();
+
+    let dir = project("db/models");
+    prax_in(&dir, &import)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("db/models").and(predicate::str::contains(".prax")));
+    assert!(!dir.path().join("db").exists());
+}
+
+/// Every schema prax-import's own tests and benchmarks import comes out as a
+/// schema prax reads.
+#[test]
+fn every_schema_the_importer_tests_use_parses() {
+    let importer = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../prax-import");
+    let mut checked = 0;
+    for file in [
+        "src/prisma/parser.rs",
+        "src/diesel/parser.rs",
+        "benches/import_benchmarks.rs",
+    ] {
+        let text = fs::read_to_string(importer.join(file)).unwrap();
+        for literal in text.split("r#\"").skip(1) {
+            let source = literal.split("\"#").next().unwrap();
+            let from = if source.contains("table!") {
+                "diesel"
+            } else if source.contains(" {\n") && !source.contains("sea_orm") {
+                "prisma"
+            } else {
+                continue;
+            };
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join("in"), source).unwrap();
+            prax_in(
+                &dir,
+                &[
+                    "import", "--from", from, "--input", "in", "--output", "out.prax",
+                ],
+            )
+            .assert()
+            .success();
+            let written = fs::read_to_string(dir.path().join("out.prax")).unwrap();
+            if let Err(e) = prax_schema::parse_schema(&written) {
+                panic!("{file}: {e}\n--- from\n{source}\n--- imported\n{written}");
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 20, "{checked}");
+}
+
+/// Sorted Prisma indexes are written in prax's syntax, with their names.
+#[test]
+fn imported_prisma_indexes_keep_their_order_and_name() {
+    let dir = dev_project(None);
+    fs::write(
+        dir.path().join("in.prisma"),
+        "model Post {\n  id        Int      @id\n  userId    Int\n  createdAt DateTime\n\n  \
+         @@index([userId, createdAt(sort: Desc)], map: \"post_recent\")\n  \
+         @@unique([createdAt(sort: Desc)], map: \"post_at\")\n}\n",
+    )
+    .unwrap();
+    prax_in(
+        &dir,
+        &[
+            "import",
+            "--from",
+            "prisma",
+            "--input",
+            "in.prisma",
+            "--force",
+        ],
+    )
+    .assert()
+    .success();
+    prax_in(&dir, &["migrate", "diff", "--from-empty"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains(
+                "CREATE INDEX \"post_recent\" ON \"Post\"(\"user_id\", \"created_at\" DESC);",
+            )
+            .and(predicate::str::contains(
+                "CREATE UNIQUE INDEX \"post_at\" ON \"Post\"(\"created_at\" DESC);",
+            )),
+        );
 }
 
 // =============================================================================
@@ -2741,7 +3337,8 @@ model Native {
                 String::from_utf8_lossy(&out.stderr)
             );
             assert!(
-                text.contains("index \"doc_span_idx\"") && text.contains("cannot manage"),
+                text.matches("index \"doc_span_idx\"").count() == 1
+                    && text.contains("has a column of type `interval`"),
                 "{text}"
             );
             assert!(!text.contains("spans"), "{text}");
@@ -3490,6 +4087,70 @@ model Doc {{
         p.teardown().await;
     }
 
+    /// `migrate snapshot` writes what the baseline builds, and deploy adopts
+    /// only a database that is the same.
+    #[tokio::test]
+    async fn adoption_needs_the_snapshot_to_match() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        let schema = p.schema.clone();
+        let users =
+            format!("CREATE TABLE \"{schema}\".users (id INT PRIMARY KEY, name TEXT NOT NULL);");
+        let c = p.client().await;
+        c.batch_execute(&format!(
+            "CREATE SCHEMA \"{schema}\"; {users} \
+             CREATE TABLE \"{schema}\".done (filename TEXT PRIMARY KEY); \
+             INSERT INTO \"{schema}\".done VALUES ('001.sql'); \
+             ALTER TABLE \"{schema}\".users ALTER name DROP NOT NULL;"
+        ))
+        .await
+        .unwrap();
+        fs::create_dir_all(p.dir.path().join("prax")).unwrap();
+        fs::write(p.dir.path().join("prax/legacy.txt"), "001.sql\n").unwrap();
+        let toml = p.dir.path().join("prax.toml");
+        let mut text = fs::read_to_string(&toml).unwrap();
+        text.push_str(
+            "\n[migrate.adopt]\nlegacy_table = \"done\"\nkey_column = \"filename\"\n\
+             expected_entries_file = \"prax/legacy.txt\"\n\
+             baseline = \"20260101000000_baseline\"\n",
+        );
+        fs::write(&toml, text).unwrap();
+        let manifest = "baseline = true\n\n[[steps]]\nsql = \"up.sql\"\n\n\
+                        [[steps]]\nrust = \"seed\"\n";
+        p.migration(
+            "20260101000000_baseline",
+            &[("migration.toml", manifest), ("up.sql", &users)],
+        );
+
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("prax migrate snapshot"));
+        let file = "prax/migrations/20260101000000_baseline/catalog.txt";
+        p.prax(&["migrate", "snapshot"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(file));
+        let written = fs::read_to_string(p.dir.path().join(file)).unwrap();
+        assert!(written.contains("users.name\ttext not null\n"), "{written}");
+        p.prax(&["migrate", "deploy", "--dry-run"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "column {schema}.users.name is `text`, not `text not null`"
+            )));
+        c.batch_execute(&format!(
+            "ALTER TABLE \"{schema}\".users ALTER name SET NOT NULL"
+        ))
+        .await
+        .unwrap();
+        p.prax(&["migrate", "deploy"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("Adopted 20260101000000"));
+        p.teardown().await;
+    }
+
     /// A legacy tracking table without `[migrate.adopt]` is refused with
     /// the CLI's remedy, not the library's builder method.
     #[tokio::test]
@@ -3544,7 +4205,7 @@ model Doc {{
         text.push_str(
             "\n[migrate.adopt]\nlegacy_table = \"_prax_migrations\"\nkey_column = \"filename\"\n\
              expected_entries_file = \"prax/legacy_migrations.txt\"\n\
-             baseline = \"20260101000000_baseline\"\n",
+             baseline = \"20260101000000_baseline\"\nverify_catalog = false\n",
         );
         fs::write(&toml, text).unwrap();
 
@@ -7016,7 +7677,7 @@ model Thing {
             .code(5)
             .stdout(predicate::str::contains(
                 "Drop index \"idx_oldest_n\" of materialized view \"oldest\" (the schema does \
-                 not declare it)",
+                 not declare it; to keep it, declare `@@",
             ));
         p.prax(&[
             "migrate",
@@ -7074,7 +7735,7 @@ model Thing {
             .code(5)
             .stdout(predicate::str::contains(
                 "Drop index \"tallies_id\" of materialized view \"tallies\" (the schema does \
-                 not declare it)",
+                 not declare it; to keep it, declare `@@",
             ));
         assert_eq!(indexes_on(&p, "tallies").await, ["tallies_id"]);
         p.prax(&[
@@ -10075,6 +10736,2504 @@ model Thing {
         p.teardown().await;
     }
 
+    /// The CHECK constraints of a project's schema (not the event log's), by
+    /// name, as PostgreSQL defines them.
+    async fn check_defs(p: &Project) -> Vec<(String, String)> {
+        p.client()
+            .await
+            .query(
+                "SELECT c.conname::text, pg_get_constraintdef(c.oid) FROM pg_constraint c \
+                 JOIN pg_namespace n ON n.oid = c.connamespace \
+                 WHERE n.nspname = $1 AND c.contype = 'c' \
+                   AND c.conname <> 'valid_event_type' ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                let definition: String = row.get(1);
+                // An enum value's type names the project's own schema.
+                (
+                    row.get(0),
+                    definition.replace(&format!("{}.", p.schema), ""),
+                )
+            })
+            .collect()
+    }
+
+    const CHECKED: &str = r#"
+enum State {
+  Open
+  Done @map("done_state")
+}
+
+model Task {
+  id      Int       @id
+  state   State
+  title   String?
+  kind    String    @db.VarChar(20)
+  doneAt  DateTime? @map("done_at")
+  number  Int
+  big     BigInt
+  price   Decimal
+  flag    Boolean
+
+  @@index([number], where: state in [Open, Done], map: "task_state_idx")
+  @@index([title], where: flag, map: "task_flag_idx")
+  @@check(number >= 1)
+  @@check(number + 1 <> -5, map: "task_sum")
+  @@check(big > 0 and price > 0, map: "task_numbers")
+  @@check(kind in ["it's", "a\\b"], map: "task_kind")
+  @@check(state in [Open], map: "task_one")
+  @@check(state <> Done or doneAt is not null, map: "task_done")
+  @@check(iff(state = Done, doneAt is not null and title is not null), map: "task_iff")
+  @@check(both_or_neither(title, doneAt), map: "task_both")
+  @@check(exactly_one(title, doneAt), map: "task_one_of")
+  @@check(not_both(title, doneAt), map: "task_not_both")
+  @@check(is_distinct_from(title, kind), map: "task_distinct")
+  @@check(flag, map: "task_flag")
+  @@check(coalesce(doneAt, now()) <= now(), map: "task_now")
+  @@check(lower(kind) = kind, map: "task_lower")
+}
+"#;
+
+    /// The documentation's `@@check` example is created and compares as
+    /// unchanged.
+    #[tokio::test]
+    async fn the_docs_check_constraints_converge() {
+        let Some(url) = e2e_url() else { return };
+        let docs = include_str!("../../docs/src/pages/schema/attributes.astro");
+        let example = docs.split("const checkExample = `").nth(1).unwrap();
+        let p = Project::with_search_path(&url);
+        p.schema_file(example.split('`').next().unwrap());
+        p.prax(&["migrate", "dev", "--name", "docs", "--skip-seed"])
+            .assert()
+            .success();
+        dev_no_op(&p);
+        let names: Vec<String> = check_defs(&p).await.into_iter().map(|c| c.0).collect();
+        assert_eq!(
+            names,
+            [
+                "Order_channel_check",
+                "Order_check",
+                "order_quantity_positive",
+                "order_shipped_has_time"
+            ]
+        );
+        p.teardown().await;
+    }
+
+    /// Every form of `@@check` is created, compared as unchanged, pulled,
+    /// and created the same from the pulled schema.
+    #[tokio::test]
+    async fn check_constraints_round_trip() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.schema_file(CHECKED);
+        let dev = |p: &Project| {
+            p.prax(&["migrate", "dev", "--name", "checks", "--skip-seed"])
+                .assert()
+                .success();
+        };
+        dev(&p);
+        dev_no_op(&p);
+        let expected = check_defs(&p).await;
+        assert_eq!(expected.len(), 14, "{expected:?}");
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        for declared in CHECKED.lines().filter(|l| l.contains("map: \"task_")) {
+            let name = declared.split('"').rev().nth(1).unwrap();
+            assert!(
+                pulled.contains(&format!("map: \"{name}\"")),
+                "{name}: {pulled}"
+            );
+        }
+        assert!(
+            pulled.contains("iff(state = done_state, doneAt is not null and title is not null)"),
+            "{pulled}"
+        );
+        assert!(
+            pulled.contains("where: state in [Open, done_state]") && pulled.contains("where: flag"),
+            "{pulled}"
+        );
+        let fresh = Project::with_search_path(&url);
+        fresh.schema_file(&pulled);
+        dev(&fresh);
+        dev_no_op(&fresh);
+        assert_eq!(check_defs(&fresh).await, expected, "{pulled}");
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// A changed, a renamed, an added and a dropped constraint, one naming
+    /// an enum value added with it, applied and rolled back.
+    #[tokio::test]
+    async fn changed_check_constraints_apply_and_roll_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |values: &str, checks: &str| {
+            format!(
+                "enum Mood {{\n  {values}\n}}\n\nmodel Row {{\n  id Int @id\n  a Int\n  \
+                 mood Mood\n  {checks}\n}}\n"
+            )
+        };
+        let dev = |name: &str| {
+            p.prax(&["migrate", "dev", "--name", name, "--skip-seed"])
+                .assert()
+                .success()
+        };
+        p.schema_file(&schema(
+            "Good",
+            "@@check(a > 0, map: \"changed\")\n  @@check(a > 1, map: \"old\")\n  \
+             @@check(a > 2, map: \"gone\")",
+        ));
+        dev("one");
+        let before = check_defs(&p).await;
+        p.schema_file(&schema(
+            "Good\n  Bad",
+            "@@check(a > 5, map: \"changed\")\n  @@check(a > 1, map: \"new\")\n  \
+             @@check(mood <> Bad, map: \"mood\")",
+        ));
+        dev("two");
+        dev_no_op(&p);
+        let names: Vec<String> = check_defs(&p).await.into_iter().map(|c| c.0).collect();
+        assert_eq!(names, ["changed", "mood", "new"]);
+        let refused = p
+            .client()
+            .await
+            .execute(
+                &format!("INSERT INTO \"{}\".\"Row\" VALUES (1, 5, 'Good')", p.schema),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            refused.code(),
+            Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION)
+        );
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(check_defs(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// A constraint a schema cannot declare is left alone and pulled as a
+    /// comment; one it could, but does not, is dropped with a warning that
+    /// names what keeps it.
+    #[tokio::test]
+    async fn hand_made_check_constraints_are_kept_or_warned_about() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.migration(
+            "20240101000000_raw",
+            &[(
+                "up.sql",
+                "CREATE TABLE \"Row\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT NOT NULL, \
+                 CONSTRAINT like_a CHECK (name LIKE 'a%'), \
+                 CONSTRAINT positive CHECK (id > 0));\n",
+            )],
+        );
+        p.schema_file("model Row {\n  id   Int    @id\n  name String\n}\n");
+        p.prax(&["migrate", "dev", "--name", "next", "--skip-seed"])
+            .assert()
+            .success();
+        let kept: Vec<String> = check_defs(&p).await.into_iter().map(|c| c.0).collect();
+        assert_eq!(kept, ["like_a"]);
+        let migrations = dev_migration_dirs(&p.dir);
+        let up = fs::read_to_string(migrations.last().unwrap().join("up.sql")).unwrap();
+        assert!(
+            up.contains("-- WARNING: ") && up.contains("@@check(id > 0, map: \"positive\")"),
+            "{up}"
+        );
+        dev_no_op(&p);
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(
+            pulled.contains("// check constraint \"like_a\"") && !pulled.contains("@@check"),
+            "{pulled}"
+        );
+        p.teardown().await;
+    }
+
+    async fn sql(p: &Project, statements: &str) {
+        let path = format!(
+            "CREATE SCHEMA IF NOT EXISTS \"{s}\"; SET search_path TO \"{s}\", public;",
+            s = p.schema
+        );
+        let client = p.client().await;
+        client.batch_execute(&path).await.unwrap();
+        client.batch_execute(statements).await.unwrap();
+    }
+
+    fn dev(p: &Project, schema: &str) {
+        p.schema_file(schema);
+        p.prax(&["migrate", "dev", "--name", "step", "--skip-seed"])
+            .assert()
+            .success();
+    }
+
+    async fn check_names(p: &Project) -> Vec<String> {
+        check_defs(p).await.into_iter().map(|c| c.0).collect()
+    }
+
+    /// Constraints that compare columns of different number, text or time
+    /// types, which PostgreSQL stores with casts, are the schema's own:
+    /// unchanged as declared, replaced when changed, dropped when removed.
+    #[tokio::test]
+    async fn check_constraints_on_mixed_types_are_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |checks: &str| {
+            format!(
+                "model T {{\n  id Int @id\n  qty Int\n  big BigInt\n  price Decimal\n  \
+                 rate Float\n  v String @db.VarChar(20)\n  t String\n  \
+                 at DateTime @db.Timestamp\n  day DateTime @db.Date\n  {checks}\n}}\n"
+            )
+        };
+        let declared = "@@check(price >= qty, map: \"a\")\n  @@check(rate > qty, map: \"b\")\n  \
+                        @@check(rate < price, map: \"c\")\n  @@check(qty + 1 < price, map: \"d\")\n  \
+                        @@check(coalesce(big, qty) > 0, map: \"e\")\n  @@check(v <> t, map: \"f\")\n  \
+                        @@check(coalesce(at, now()) <= now(), map: \"g\")\n  \
+                        @@check(day <= now(), map: \"h\")\n  @@check(coalesce(v, t) = \"x\", map: \"i\")";
+        dev(&p, &schema(declared));
+        dev_no_op(&p);
+        dev(&p, &schema("@@check(price < qty, map: \"a\")"));
+        assert_eq!(check_names(&p).await, ["a"]);
+        assert!(check_defs(&p).await[0].1.contains("price < "));
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(check_names(&p).await.len(), 9);
+        p.teardown().await;
+    }
+
+    /// A cast someone wrote changes what a constraint means: it is not the
+    /// constraint without it.
+    #[tokio::test]
+    async fn a_check_with_a_cast_of_its_own_is_not_the_one_without() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = "model T {\n  id Int @id\n  a Int\n  b Int\n  \
+                      @@check(a < b, map: \"c\")\n}\n";
+        dev(&p, schema);
+        sql(
+            &p,
+            "ALTER TABLE \"T\" DROP CONSTRAINT c, ADD CONSTRAINT c CHECK (a::text < b::text)",
+        )
+        .await;
+        p.prax(&["migrate", "diff"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("cannot express"));
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(!pulled.contains("@@check"), "{pulled}");
+        p.teardown().await;
+    }
+
+    /// Renaming an enum value renames it in the stored constraints and
+    /// index conditions: nothing is recreated, and it rolls back.
+    #[tokio::test]
+    async fn an_enum_value_a_check_names_is_renamed_and_rolled_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |bad: &str, more: &str| {
+            format!(
+                "enum Mood {{\n  Good\n  {bad}\n}}\n\nmodel T {{\n  id Int @id\n  mood Mood\n  \
+                 @@check(mood <> Bad{more}, map: \"c\")\n  \
+                 @@index([id], where: mood = Bad{more}, map: \"i\")\n}}\n"
+            )
+        };
+        dev(&p, &schema("Bad", ""));
+        let before = check_defs(&p).await;
+        dev(&p, &schema("Bad @map(\"bad_v\")", ""));
+        assert!(check_defs(&p).await[0].1.contains("bad_v"));
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(check_defs(&p).await, before);
+        p.teardown().await;
+        // Renamed, and changed.
+        let p = Project::with_search_path(&url);
+        dev(&p, &schema("Bad", ""));
+        dev(&p, &schema("Bad @map(\"bad_v\")", " and id > 0"));
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(check_defs(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// A constraint or index condition on a column whose type changes is
+    /// dropped before and created after.
+    #[tokio::test]
+    async fn a_checked_column_changes_type() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |a: &str, bad: &str, n: &str| {
+            format!(
+                "enum Mood {{\n  Good\n  Bad\n}}\n\nmodel T {{\n  id Int @id\n  a {a}\n  m Mood\n  \
+                 n {n}\n  @@check(a <> {bad}, map: \"c\")\n  @@check(n in [1, 2], map: \"n\")\n  \
+                 @@index([id], where: a = {bad}, map: \"i\")\n}}\n"
+            )
+        };
+        let text = schema("String", "\"Bad\"", "Int");
+        dev(&p, &text);
+        let before = check_defs(&p).await;
+        dev(&p, &schema("Mood", "Bad", "Float"));
+        dev_no_op(&p);
+        assert_eq!(check_names(&p).await, ["c", "n"]);
+        dev(&p, &schema("Mood", "Bad", "Decimal"));
+        dev_no_op(&p);
+        dev(&p, &text);
+        dev_no_op(&p);
+        assert_eq!(check_defs(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// `db pull` names fields in camelCase: a condition is written with the
+    /// names the fields end up with, never one that means something else.
+    #[tokio::test]
+    async fn a_pulled_check_does_not_take_a_variant_for_a_field() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TYPE st AS ENUM ('doneAt', 'open');
+             CREATE TABLE t (id int PRIMARY KEY, state st, done_at st,
+                 CONSTRAINT c CHECK (state = 'doneAt'), CONSTRAINT d CHECK (done_at = 'open'))",
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(!pulled.contains("state = doneAt"), "{pulled}");
+        assert!(pulled.contains("// check constraint \"c\""), "{pulled}");
+        assert!(
+            pulled.contains("@@check(doneAt = open, map: \"d\")"),
+            "{pulled}"
+        );
+        p.teardown().await;
+    }
+
+    async fn index_list(p: &Project) -> Vec<String> {
+        let rows = p
+            .client()
+            .await
+            .query(
+                "SELECT indexdef FROM pg_indexes WHERE schemaname = $1
+                 AND indexname NOT LIKE '%_pkey' AND tablename <> '_prax_migrations'
+                 ORDER BY indexname",
+                &[&p.schema],
+            )
+            .await
+            .unwrap();
+        rows.iter()
+            .map(|r| r.get::<_, String>(0).replace(&format!("{}.", p.schema), ""))
+            .collect()
+    }
+
+    const KEYED: &str = "enum Mood {\n  Good\n  Bad\n}\n\nmodel User {\n  id Int @id\n  \
+        email String\n  code String @db.VarChar(20)\n  sentAt DateTime? @map(\"sent_at\")\n  \
+        failedAt DateTime? @map(\"failed_at\")\n  mood Mood?\n  INDEXES\n  @@map(\"users\")\n}\n";
+
+    /// Keys that are expressions are created, read back as the same, pulled
+    /// and changed.
+    #[tokio::test]
+    async fn an_index_on_an_expression_is_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let indexes = "@@unique([lower(email)], map: \"a\")
+            @@unique([true], map: \"b\")
+            @@index([coalesce(sentAt, failedAt)], where: sentAt is not null or failedAt is not null, map: \"c\")
+            @@index([id(sort: Desc), lower(code)], map: \"d\")
+            @@index([coalesce(mood, Bad)], map: \"e\")
+            @@index([sentAt is null, id + 1], map: \"f\")
+            @@index([lower(email)], ops: text_pattern_ops, map: \"g\")
+            @@index([lower(email), code])";
+        dev(&p, &KEYED.replace("INDEXES", indexes));
+        assert_eq!(
+            index_list(&p).await,
+            [
+                "CREATE UNIQUE INDEX a ON users USING btree (lower(email))",
+                "CREATE UNIQUE INDEX b ON users USING btree ((true))",
+                "CREATE INDEX c ON users USING btree (COALESCE(sent_at, failed_at)) \
+                 WHERE ((sent_at IS NOT NULL) OR (failed_at IS NOT NULL))",
+                "CREATE INDEX d ON users USING btree (id DESC, lower((code)::text))",
+                "CREATE INDEX e ON users USING btree (COALESCE(mood, 'Bad'::\"Mood\"))",
+                "CREATE INDEX f ON users USING btree (((sent_at IS NULL)), ((id + 1)))",
+                "CREATE INDEX g ON users USING btree (lower(email) text_pattern_ops)",
+                "CREATE INDEX idx_users_lower_email_code ON users USING btree (lower(email), code)",
+            ]
+        );
+        dev_no_op(&p);
+
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        for key in [
+            "@@unique([lower(email)], map: \"a\")",
+            "@@unique([true], map: \"b\")",
+            "[coalesce(sentAt, failedAt)]",
+            "[id(sort: Desc), lower(code)]",
+            "[coalesce(mood, Bad)]",
+            "[sentAt is null, id + 1]",
+        ] {
+            assert!(pulled.contains(key), "{key}:\n{pulled}");
+        }
+        p.schema_file(&pulled);
+        dev_no_op(&p);
+
+        // Another expression under the name, and one no longer declared.
+        let changed = indexes
+            .replace("lower(email)], map: \"a\"", "lower(code)], map: \"a\"")
+            .replace("@@unique([true], map: \"b\")", "");
+        p.schema_file(&KEYED.replace("INDEXES", &changed));
+        p.prax(&["migrate", "dev", "--name", "changed"])
+            .assert()
+            .success()
+            .stdout(
+                predicate::str::contains("@@unique([true], map: \\\"b\\\")")
+                    .or(predicate::str::contains("@@unique([true], map: \"b\")")),
+            );
+        let defs = index_list(&p).await;
+        assert_eq!(
+            defs[0],
+            "CREATE UNIQUE INDEX a ON users USING btree (lower((code)::text))"
+        );
+        assert!(!defs.iter().any(|d| d.contains("INDEX b ")), "{defs:?}");
+        dev_no_op(&p);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        let defs = index_list(&p).await;
+        assert_eq!(
+            defs[0],
+            "CREATE UNIQUE INDEX a ON users USING btree (lower(email))"
+        );
+        assert_eq!(
+            defs[1],
+            "CREATE UNIQUE INDEX b ON users USING btree ((true))"
+        );
+        p.teardown().await;
+    }
+
+    /// A migration that changes a type, drops a column or renames an enum's
+    /// value leaves the indexes on it as the schema has them.
+    #[tokio::test]
+    async fn an_expression_index_follows_its_columns() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let indexes = "@@index([lower(code)], map: \"a\")
+            @@index([coalesce(mood, Bad)], map: \"b\")
+            @@index([coalesce(sentAt, failedAt)], map: \"c\")";
+        let schema = KEYED.replace("INDEXES", indexes);
+        dev(&p, &schema);
+        let next = schema
+            .replace("@db.VarChar(20)", "")
+            .replace("  Bad\n}", "  Bad @map(\"bad_v\")\n}")
+            .replace("  failedAt DateTime? @map(\"failed_at\")\n", "")
+            .replace(
+                "            @@index([coalesce(sentAt, failedAt)], map: \"c\")",
+                "",
+            );
+        p.schema_file(&next);
+        p.prax(&["migrate", "dev", "--name", "next", "--allow-destructive"])
+            .assert()
+            .success();
+        assert_eq!(
+            index_list(&p).await,
+            [
+                "CREATE INDEX a ON users USING btree (lower(code))",
+                "CREATE INDEX b ON users USING btree (COALESCE(mood, 'bad_v'::\"Mood\"))",
+            ]
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// One no schema can declare is left alone, whatever its other keys, and
+    /// a foreign key does not take a unique expression index for a key.
+    #[tokio::test]
+    async fn an_index_with_an_undeclarable_expression_is_left_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(&p, &KEYED.replace("INDEXES", ""));
+        sql(
+            &p,
+            "CREATE INDEX a ON users (id, upper(email));
+             CREATE INDEX b ON users (lower(email) DESC);
+             CREATE INDEX c ON users (lower(email) COLLATE \"C\");
+             CREATE INDEX d ON users (lower(email)) INCLUDE (id);
+             CREATE INDEX e ON users (id, id, (lower(email) || 'x'))",
+        )
+        .await;
+        let before = index_list(&p).await;
+        dev_no_op(&p);
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        for name in ["a", "b", "c", "d", "e"] {
+            assert!(
+                pulled.contains(&format!("// index \"{name}\"")),
+                "{name}:\n{pulled}"
+            );
+        }
+        p.schema_file(&pulled);
+        dev_no_op(&p);
+        assert_eq!(index_list(&p).await, before);
+        p.teardown().await;
+    }
+
+    fn pull(p: &Project) -> String {
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap()
+    }
+
+    /// An EXCLUDE constraint's index is the constraint's.
+    #[tokio::test]
+    async fn an_exclusion_constraint_is_left_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = KEYED.replace("INDEXES", "");
+        dev(&p, &schema);
+        sql(
+            &p,
+            "ALTER TABLE users ADD CONSTRAINT a EXCLUDE USING btree (lower(email) WITH =),
+                 ADD CONSTRAINT b EXCLUDE USING btree (email WITH =) WHERE (id > 0)",
+        )
+        .await;
+        let before = index_list(&p).await;
+        dev_no_op(&p);
+        let pulled = pull(&p);
+        for name in ["a", "b"] {
+            let comment = format!("// index \"{name}\" has an EXCLUDE constraint");
+            assert!(pulled.contains(&comment), "{pulled}");
+        }
+        p.schema_file(&pulled);
+        dev_no_op(&p);
+        assert_eq!(index_list(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// Columns with the names of orders and constants are pulled as columns.
+    #[tokio::test]
+    async fn index_keys_on_oddly_named_columns_round_trip() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TABLE t (id int PRIMARY KEY, \"desc\" text, \"true\" bool);
+             CREATE INDEX a ON t (lower(\"desc\"));
+             CREATE INDEX b ON t (id, \"true\");
+             CREATE INDEX c ON t ((true))",
+        )
+        .await;
+        let before = index_list(&p).await;
+        let pulled = pull(&p);
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        assert_eq!(index_list(&p).await, before, "{pulled}");
+        p.teardown().await;
+    }
+
+    /// A value of an enum goes with the index that uses it.
+    #[tokio::test]
+    async fn an_enum_value_is_removed_with_its_index() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(
+            &p,
+            &KEYED.replace("INDEXES", "@@index([coalesce(mood, Bad)], map: \"i\")"),
+        );
+        p.schema_file(&KEYED.replace("INDEXES", "").replace("  Bad\n}", "}"));
+        p.prax(&["migrate", "dev", "--name", "next", "--allow-destructive"])
+            .assert()
+            .success();
+        assert!(index_list(&p).await.is_empty());
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// An expression has the collation of its column.
+    #[tokio::test]
+    async fn an_expression_on_a_collated_column_is_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |keys: &str| {
+            format!(
+                "model T {{\n  id Int @id\n  a String\n  b String\n  \
+                 @@index([{keys}], map: \"i\")\n  @@map(\"t\")\n}}\n"
+            )
+        };
+        sql(
+            &p,
+            "CREATE TABLE t (id int PRIMARY KEY, a text COLLATE \"C\" NOT NULL, b text NOT NULL);
+             CREATE INDEX i ON t (lower(a), lower(b));
+             CREATE INDEX j ON t (lower(a) COLLATE \"default\");
+             CREATE INDEX k ON t (lower(b) COLLATE \"C\")",
+        )
+        .await;
+        p.schema_file(&schema("lower(a), lower(b)"));
+        dev_no_op(&p);
+        dev(&p, &schema("lower(b), id"));
+        dev_no_op(&p);
+        let defs = index_list(&p).await;
+        assert_eq!(defs.len(), 3);
+        assert_eq!(defs[0], "CREATE INDEX i ON t USING btree (lower(b), id)");
+        p.teardown().await;
+    }
+
+    /// Only the columns in an expression give it a collation, not a literal,
+    /// type or function with the name of one.
+    #[tokio::test]
+    async fn a_collated_columns_name_elsewhere_is_not_the_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TABLE t (id int PRIMARY KEY, b text, text text COLLATE \"C\",
+                 lower text COLLATE \"C\", code text COLLATE \"C\");
+             CREATE INDEX i1 ON t (COALESCE(b, 'z'));
+             CREATE INDEX i2 ON t (lower(b));
+             CREATE INDEX i3 ON t (COALESCE(b, 'no code'));
+             CREATE INDEX i4 ON t (lower(code));
+             CREATE INDEX u1 ON t (upper(code));
+             CREATE INDEX n1 ON t (COALESCE(b, 'no code') COLLATE \"C\")",
+        )
+        .await;
+        let before = index_list(&p).await;
+        let pulled = pull(&p);
+        for name in ["i1", "i2", "i3", "i4"] {
+            assert!(
+                pulled.contains(&format!("map: \"{name}\"")),
+                "{name}: {pulled}"
+            );
+        }
+        assert!(pulled.contains("// index \"n1\""), "{pulled}");
+        assert!(
+            pulled.contains("// index \"u1\" has a key that is an expression"),
+            "{pulled}"
+        );
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        assert_eq!(index_list(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// A relation finds the unique key it references after its other
+    /// arguments.
+    #[tokio::test]
+    async fn a_relation_references_a_key_given_last() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(
+            &p,
+            "model P {\n  id Int @id\n  a Int\n  b Int\n  cs C[]\n  @@unique(map: \"u\", [a, b])\n}\n\n\
+             model C {\n  id Int @id\n  a Int\n  b Int\n  \
+             p P @relation(fields: [a, b], references: [a, b])\n}\n",
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// An index that uses a removed value cannot be kept.
+    #[tokio::test]
+    async fn no_advice_to_keep_an_index_on_a_removed_value() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let index = "@@index([lower(email)], where: mood = Bad, map: \"i\")
+            @@index([lower(email)], where: \"mood = 'Bad' and id % 2 = 0\", map: \"j\")";
+        dev(&p, &KEYED.replace("INDEXES", index));
+        let without = KEYED.replace("INDEXES", "");
+        let enum_def = "enum Mood {\n  Good\n  Bad\n}\n\n";
+        // The value, the column with its enum, and the enum alone.
+        for (schema, i) in [
+            (without.replace("  Bad\n}", "}"), ""),
+            (
+                without.replace(enum_def, "").replace("  mood Mood?\n", ""),
+                "",
+            ),
+            (
+                without
+                    .replace(enum_def, "")
+                    .replace("mood Mood?", "mood String?"),
+                // It is a text's condition now.
+                "where: mood = \"Bad\"",
+            ),
+        ] {
+            assert_ne!(schema, without);
+            p.schema_file(&schema);
+            let output = p
+                .prax(&["migrate", "diff", "--allow-destructive"])
+                .assert()
+                .success()
+                .get_output()
+                .clone();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned();
+            assert!(
+                text.contains("index \"j\" on \"users\" is dropped"),
+                "{text}"
+            );
+            assert_eq!(
+                text.matches("To keep it").count(),
+                usize::from(!i.is_empty()),
+                "{text}"
+            );
+            assert!(text.contains(i), "{text}");
+        }
+        p.teardown().await;
+    }
+
+    /// Dropping a materialized view's says how to keep it.
+    #[tokio::test]
+    async fn a_views_undeclared_expression_index_says_how_to_keep_it() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let view = "\nview V {\n  id Int @unique\n  email String\n  @@materialized\n  \
+            @@sql(\"SELECT id, email FROM users\")\n}\n";
+        let schema = KEYED.replace("INDEXES", "") + view;
+        dev(&p, &schema);
+        sql(&p, "CREATE INDEX v ON \"V\" (lower(email))").await;
+        let keep = "declare `@@index([lower(email)], map: \"v\")` on view V";
+        for args in [
+            &["migrate", "diff"][..],
+            &["migrate", "diff", "--allow-destructive"],
+        ] {
+            let output = p.prax(args).assert().success().get_output().clone();
+            let text = String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr);
+            assert!(text.contains(keep), "{args:?}: {text}");
+        }
+        p.teardown().await;
+    }
+
+    /// A materialized view's too.
+    #[tokio::test]
+    async fn a_materialized_view_has_expression_indexes() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let view = "\nview V {\n  id Int @unique\n  email String\n  @@materialized\n  \
+            @@sql(\"SELECT id, email FROM users\")\n  @@index([lower(email)], map: \"v\")\n}\n";
+        dev(&p, &(KEYED.replace("INDEXES", "") + view));
+        let defs = index_list(&p).await;
+        assert!(
+            defs.contains(&"CREATE INDEX v ON \"V\" USING btree (lower(email))".to_string()),
+            "{defs:?}"
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// The next migration leaves a constraint `db pull` left out alone.
+    #[tokio::test]
+    async fn a_check_the_schemas_names_cannot_say_is_left_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TYPE st AS ENUM ('doneAt', 'open');
+             CREATE TABLE t (id int PRIMARY KEY, state st, done_at st,
+                 CONSTRAINT c CHECK (state = 'doneAt'))",
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        dev(&p, &pulled.replace("state ", "extra Int?\n  state "));
+        assert_eq!(check_names(&p).await, ["c"]);
+        p.teardown().await;
+    }
+
+    /// A new unnamed one does not take its name.
+    #[tokio::test]
+    async fn a_new_check_does_not_replace_one_left_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TYPE st AS ENUM ('doneAt', 'open');
+             CREATE TABLE t (id int PRIMARY KEY, state st, done_at st,
+                 CONSTRAINT t_state_check CHECK (state = 'doneAt'))",
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        let next = pulled.replace("@@map(\"t\")", "@@check(state <> open)\n    @@map(\"t\")");
+        assert_ne!(next, pulled, "{pulled}");
+        dev(&p, &next);
+        assert_eq!(check_names(&p).await, ["t_state_check", "t_state_check1"]);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A list compared with a `real` column is a list of `real`s.
+    #[tokio::test]
+    async fn a_check_on_a_real_column_is_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema =
+            |check: &str| format!("model T {{\n  id Int @id\n  f4 Float @db.Real\n  {check}\n}}\n");
+        dev(&p, &schema("@@check(f4 in [16777217, -2147483648])"));
+        dev_no_op(&p);
+        dev(&p, &schema("@@check(f4 in [16777217, 7])"));
+        assert_eq!(check_names(&p).await, ["T_f4_check"]);
+        dev_no_op(&p);
+        dev(&p, &schema(""));
+        assert!(check_names(&p).await.is_empty());
+        p.teardown().await;
+    }
+
+    /// An enum of another schema is not the one of the same name in this one.
+    #[tokio::test]
+    async fn an_enum_of_another_schema_is_another_type() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let other = format!("{}_other", p.schema);
+        sql(
+            &p,
+            &format!(
+                "CREATE SCHEMA \"{other}\";
+                 CREATE TYPE \"Mood\" AS ENUM ('Good', 'Bad');
+                 CREATE TYPE \"{other}\".\"Mood\" AS ENUM ('Good', 'Bad');
+                 CREATE TABLE t (id int PRIMARY KEY, a int, mood \"Mood\",
+                     om \"{other}\".\"Mood\" DEFAULT 'Bad', oms \"{other}\".\"Mood\"[]);
+                 CREATE INDEX i1 ON t (a) WHERE om = 'Bad' AND a % 2 = 0;
+                 CREATE INDEX i2 ON t (a) WHERE om = ANY ('{{Bad,Good}}') AND a > 0;
+                 CREATE INDEX i3 ON t (a) WHERE om = 'Bad' AND mood = 'Bad'"
+            ),
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(
+            pulled.contains(&format!("Unsupported(\"{other}.Mood\")")),
+            "{pulled}"
+        );
+        let before = index_defs(&p).await;
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        // SQL in a string is the schema's to change.
+        let own = "'Bad'::\\\"Mood\\\"";
+        assert!(pulled.contains(own), "{pulled}");
+        let next = pulled
+            .replacen("  Bad\n", "  Bad @map(\"bad_v\")\n", 1)
+            .replace(own, "'bad_v'::\\\"Mood\\\"");
+        dev(&p, &next);
+        dev_no_op(&p);
+        let after = index_defs(&p).await;
+        assert_eq!(after["i1"], before["i1"]);
+        assert_eq!(after["i2"], before["i2"]);
+        assert!(after["i3"].contains("bad_v"), "{}", after["i3"]);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(index_defs(&p).await["i3"], before["i3"]);
+        sql(&p, &format!("DROP SCHEMA \"{other}\" CASCADE")).await;
+        p.teardown().await;
+    }
+
+    /// A schema that is not on the connection's search path is pulled as one
+    /// that is.
+    #[tokio::test]
+    async fn conditions_on_enums_are_pulled_from_any_schema() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        sql(
+            &p,
+            "CREATE TYPE \"Mood\" AS ENUM ('Good', 'Bad');
+             CREATE TABLE t (id int PRIMARY KEY, mood \"Mood\", CONSTRAINT c CHECK (mood <> 'Bad'));
+             CREATE INDEX i ON t (id) WHERE mood = 'Good';
+             CREATE INDEX j ON t (COALESCE(mood, 'Bad'))",
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(pulled.contains("@@check(mood <> Bad"), "{pulled}");
+        assert!(pulled.contains("where: mood = Good"), "{pulled}");
+        assert!(pulled.contains("[coalesce(mood, Bad)]"), "{pulled}");
+        p.teardown().await;
+    }
+
+    /// An enum hidden by another schema's of the same name is printed with
+    /// its schema, in the database's conditions and the schema's.
+    #[tokio::test]
+    async fn an_index_on_a_hidden_enum_is_not_recreated() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::new(&url);
+        sql(
+            &p,
+            "CREATE TYPE \"Mood\" AS ENUM ('Good', 'Bad');
+             CREATE TABLE \"T\" (id int PRIMARY KEY, a int NOT NULL, mood \"Mood\");
+             CREATE INDEX i ON \"T\" (a) WHERE mood = 'Bad' AND a % 2 = 0",
+        )
+        .await;
+        p.schema_file(
+            "enum Mood {\n  Good\n  Bad\n}\n\nmodel T {\n  id Int @id\n  a Int\n  mood Mood?\n  \
+             @@index([a], where: \"mood = 'Bad' and a % 2 = 0\", map: \"i\")\n}\n",
+        );
+        let output = p
+            .prax(&["migrate", "diff"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(!text.contains("INDEX"), "{text}");
+        p.teardown().await;
+    }
+
+    /// An index of a materialized view that a schema cannot declare is left
+    /// alone and mentioned, as a table's is; a changed view loses it.
+    #[tokio::test]
+    async fn a_views_undeclarable_indexes_are_mentioned() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TABLE t (id int PRIMARY KEY, a int);
+             CREATE MATERIALIZED VIEW mv AS
+                 SELECT id, a, make_interval(days => a) AS span FROM t;
+             CREATE INDEX m1 ON mv (a);
+             CREATE INDEX m2 ON mv (span);
+             CREATE INDEX m3 ON mv (id) INCLUDE (a);
+             CREATE INDEX m4 ON mv ((span IS NULL))",
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--include-materialized-views",
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(!pulled.contains("unmanaged"), "{pulled}");
+        assert!(pulled.contains("map: \"m1\""), "{pulled}");
+        assert!(
+            pulled.contains("// index \"m2\" has a column of type `interval`"),
+            "{pulled}"
+        );
+        assert!(pulled.contains("// index \"m3\" has"), "{pulled}");
+        assert!(
+            pulled.contains("// index \"m4\" has a key that is"),
+            "{pulled}"
+        );
+        dev(&p, &pulled);
+        dev_no_op(&p);
+
+        // It builds a new database, without them.
+        let fresh = Project::with_search_path(&url);
+        let own = pulled.replace(&format!("{}.", p.schema), "");
+        dev(&fresh, &own);
+        dev_no_op(&fresh);
+        assert_eq!(index_names(&fresh, "mv").await, ["m1"]);
+
+        // Declared under the name of one, it is not created again.
+        let declared = pulled.replace(", map: \"m1\"", ", map: \"m2\"");
+        assert_ne!(declared, pulled);
+        p.schema_file(&declared);
+        let output = p
+            .prax(&["migrate", "diff", "--allow-destructive"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(!text.contains("CREATE INDEX \"m2\""), "{text}");
+        assert!(
+            text.contains("index \"m2\" on \"mv\" is declared"),
+            "{text}"
+        );
+
+        // Its SQL changed, the view is made again, and says what it loses.
+        sql(
+            &fresh,
+            "CREATE INDEX m2 ON mv (span); CREATE INDEX m3 ON mv (id) INCLUDE (a)",
+        )
+        .await;
+        dev_no_op(&fresh);
+        let changed = own.replace("FROM t;", "FROM t WHERE id > 0;");
+        assert_ne!(changed, own);
+        fresh.schema_file(&changed);
+        let output = fresh
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "v2",
+                "--skip-seed",
+                "--allow-destructive",
+            ])
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("drops its index 'm2'"), "{text}");
+        assert!(text.contains("drops its index 'm3'"), "{text}");
+        assert_eq!(index_names(&fresh, "mv").await, ["m1"]);
+        fresh.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(index_names(&fresh, "mv").await, ["m1"]);
+        // One it loses to the schema's of the same name, too.
+        sql(&fresh, "CREATE INDEX m2 ON mv (span)").await;
+        let replaced = own.replace(", map: \"m1\"", ", map: \"m2\"");
+        assert_ne!(replaced, own);
+        fresh.schema_file(&replaced.replace("FROM t;", "FROM t WHERE id > 1;"));
+        let output = fresh
+            .prax(&["migrate", "diff", "--allow-destructive"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(text.contains("replaces its index 'm2'"), "{text}");
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// The names of a table's or materialized view's indexes.
+    async fn index_names(p: &Project, relation: &str) -> Vec<String> {
+        p.client()
+            .await
+            .query(
+                "SELECT indexname::text FROM pg_indexes
+                 WHERE schemaname = $1 AND tablename = $2 ORDER BY 1",
+                &[&p.schema, &relation],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    }
+
+    /// `prax format` keeps every block of a schema.
+    #[test]
+    fn format_keeps_every_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema.prax");
+        let text = r#"/// Tickets.
+sequence Ticket {
+  start=5
+  @@map("ticket_seq")
+}
+model User {
+  id Int @id
+}
+policy OwnRows on User {
+  for [SELECT, UPDATE]
+  to app
+  using "id = current_setting('app.user')::int and name <> \"x\""
+  check """
+    id > 0
+  """
+}
+serverGroup Cluster {
+  server primary {
+    url = env("PRIMARY_URL")
+    weight = 2
+  }
+  @@strategy(ReadReplica)
+}
+@@sql("extra", """
+SELECT "a" FROM b
+""")
+"#;
+        fs::write(&path, text).unwrap();
+        let format = || {
+            Command::cargo_bin("prax")
+                .unwrap()
+                .args(["format", "--schema", path.to_str().unwrap()])
+                .assert()
+                .success();
+            fs::read_to_string(&path).unwrap()
+        };
+        let once = format();
+        let strip = |mut schema: prax_schema::ast::Schema| {
+            let json = |schema: &prax_schema::ast::Schema| {
+                fn spanless(value: &mut serde_json::Value) {
+                    match value {
+                        serde_json::Value::Object(map) => {
+                            map.remove("span");
+                            map.values_mut().for_each(spanless);
+                        }
+                        serde_json::Value::Array(items) => items.iter_mut().for_each(spanless),
+                        _ => {}
+                    }
+                }
+                let mut value = serde_json::to_value(schema).unwrap();
+                spanless(&mut value);
+                value
+            };
+            schema.relations.clear();
+            json(&schema)
+        };
+        let before = strip(prax_schema::parse_schema(text).unwrap());
+        assert_eq!(
+            before,
+            strip(prax_schema::parse_schema(&once).unwrap()),
+            "{once}"
+        );
+        assert_eq!(format(), once);
+    }
+
+    /// Each generated column of the project's schema: name to expression.
+    async fn generated_columns(p: &Project) -> Vec<(String, String)> {
+        p.client()
+            .await
+            .query(
+                "SELECT a.attname::text, pg_get_expr(d.adbin, d.adrelid) FROM pg_attribute a \
+                 JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+                 JOIN pg_class c ON c.oid = a.attrelid \
+                 WHERE a.attgenerated <> '' AND c.relnamespace = $1::text::regnamespace \
+                 ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect()
+    }
+
+    async fn count(p: &Project, query: &str) -> i64 {
+        let client = p.client().await;
+        let path = format!("SET search_path TO \"{}\", public", p.schema);
+        client.batch_execute(&path).await.unwrap();
+        client.query_one(query, &[]).await.unwrap().get(0)
+    }
+
+    fn migrate_text(p: &Project, extra: &[&str]) -> String {
+        let mut args = vec!["migrate", "dev", "--name", "step", "--skip-seed"];
+        args.extend(extra);
+        let output = p.prax(&args).assert().success().get_output().clone();
+        String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr)
+    }
+
+    /// A search column written with its weights is created, compared as
+    /// PostgreSQL keeps it, pulled as written, and rebuilt when it changes
+    /// with the index and the view on it.
+    #[tokio::test]
+    async fn a_search_column_is_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let view = r#"
+view Found {
+  id Int
+  @@map("found")
+  @@sql("SELECT id FROM pages WHERE search_vector @@ to_tsquery('english', 'walk')")
+}
+"#;
+        let schema = |weights: &str| {
+            format!(
+                r#"model Page {{
+  id Int @id @auto
+  title String @map("page_title") @db.VarChar(200)
+  content String?
+  search String? @map("search_vector") @db.TsVector @generated(tsvector(language: "english", weights: {{ {weights} }})) @stored
+  @@index([search], type: Gin, map: "idx_pages_search")
+  @@map("pages")
+}}
+{view}"#
+            )
+        };
+        dev(&p, &schema("title: A"));
+        dev_no_op(&p);
+        sql(
+            &p,
+            "INSERT INTO pages (page_title, content) VALUES ('Dogs', 'walking')",
+        )
+        .await;
+        assert_eq!(count(&p, "SELECT count(*) FROM found").await, 0);
+
+        let pulled = pull(&p);
+        assert!(
+            pulled.contains(
+                r#"@generated(tsvector(language: "english", weights: { pageTitle: A }))"#
+            ),
+            "{pulled}"
+        );
+        // Views are pulled only when asked for.
+        let pulled = format!("{pulled}{view}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        assert_eq!(generated_columns(&fresh).await, generated_columns(&p).await);
+        fresh.teardown().await;
+
+        let first = generated_columns(&p).await;
+        let text = {
+            p.schema_file(&schema("title: A, content: B"));
+            migrate_text(&p, &[])
+        };
+        assert!(!text.contains("skipped"), "{text}");
+        assert_eq!(count(&p, "SELECT count(*) FROM found").await, 1);
+        assert!(index_defs(&p).await.contains_key("idx_pages_search"));
+        dev_no_op(&p);
+        assert!(pull(&p).contains("weights: { pageTitle: A, content: B }"));
+
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(generated_columns(&p).await, first);
+        assert!(index_defs(&p).await.contains_key("idx_pages_search"));
+        assert_eq!(count(&p, "SELECT count(*) FROM found").await, 0);
+        p.teardown().await;
+    }
+
+    /// A column generated by SQL keeps its constraints when it is rebuilt,
+    /// becomes an ordinary one with its values, and only replaces an
+    /// ordinary one when that is allowed.
+    #[tokio::test]
+    async fn a_generated_column_is_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |first: &str, full: &str| {
+            format!(
+                "model User {{\n  id Int @id\n  first {first}\n  last String\n  full {full}\n  \
+                 @@check(full <> \"x\", map: \"full_long\")\n  @@map(\"users\")\n}}\n"
+            )
+        };
+        let one = "String @unique @generated(\"first || ' ' || last\") @stored";
+        dev(&p, &schema("String", one));
+        dev_no_op(&p);
+        sql(
+            &p,
+            "INSERT INTO users (id, first, last) VALUES (1, 'Ada', 'Byron')",
+        )
+        .await;
+        let names = check_names(&p).await;
+        let indexes = index_defs(&p).await;
+        assert!(names.contains(&"full_long".to_string()), "{names:?}");
+
+        // Another expression, and a new type of a column it reads.
+        let two = "String @unique @generated(\"last || ', ' || first\") @stored";
+        dev(&p, &schema("String @db.VarChar(50)", two));
+        dev_no_op(&p);
+        let ada = "SELECT count(*) FROM users WHERE \"full\" = 'Byron, Ada'";
+        assert_eq!(count(&p, ada).await, 1);
+        assert_eq!(check_names(&p).await, names);
+        assert_eq!(index_defs(&p).await, indexes);
+        // Only the type it reads changes.
+        dev(&p, &schema("String @db.VarChar(60)", two));
+        dev_no_op(&p);
+        assert_eq!(check_names(&p).await, names);
+
+        let pulled = pull(&p);
+        assert!(pulled.contains("@generated(\""), "{pulled}");
+        assert!(pulled.contains("@stored"), "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+
+        // Ordinary, with the values it had.
+        dev(&p, &schema("String @db.VarChar(60)", "String @unique"));
+        dev_no_op(&p);
+        assert!(generated_columns(&p).await.is_empty());
+        assert_eq!(count(&p, ada).await, 1);
+
+        // Its values would be lost.
+        p.schema_file(&schema("String @db.VarChar(60)", one));
+        let output = p.prax(&["migrate", "diff"]).assert().get_output().clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(!text.contains("DROP COLUMN"), "{text}");
+        assert!(text.contains("\"full\""), "{text}");
+        migrate_text(&p, &["--allow-destructive"]);
+        dev_no_op(&p);
+        assert_eq!(generated_columns(&p).await.len(), 1);
+        assert_eq!(check_names(&p).await, names);
+        assert_eq!(index_defs(&p).await, indexes);
+        p.teardown().await;
+    }
+
+    /// `prax format` keeps each comment with what it is about.
+    #[test]
+    fn format_keeps_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema.prax");
+        let text = r#"// The whole file.
+
+datasource db { // which one
+  // from the environment
+  provider = "postgresql" // always
+  url = env("DATABASE_URL")
+}
+
+/// A user.
+/// Of the app.
+model User {
+  // first
+  /// Its id.
+  id Int @id // trailing
+
+  // -- names --
+  name String @default("a // b")
+  // before the index
+  @@index([name]) // named
+  // last in User
+} // end of User
+
+// ---- roles ----
+
+/// Roles.
+enum Role {
+  /// Boss.
+  ADMIN // all
+  // no one
+}
+
+policy P on User {
+  // reads
+  for SELECT
+  using "id > 0" // mine
+}
+@@sql("x", """
+SELECT 1 // not a comment
+""")
+// the end
+"#;
+        fs::write(&path, text).unwrap();
+        let format = |extra: &[&str]| {
+            Command::cargo_bin("prax")
+                .unwrap()
+                .args(["format", "--schema", path.to_str().unwrap()])
+                .args(extra)
+                .assert()
+                .success();
+            fs::read_to_string(&path).unwrap()
+        };
+        let expected = r#"// The whole file.
+
+datasource db {
+    // which one
+    // from the environment
+    provider = "postgresql" // always
+    url      = env("DATABASE_URL")
+}
+
+// ---- roles ----
+
+/// Roles.
+enum Role {
+    /// Boss.
+    ADMIN // all
+    // no one
+}
+
+/// A user.
+/// Of the app.
+model User {
+    // first
+    /// Its id.
+    id   Int    @id // trailing
+
+    // -- names --
+    name String @default("a // b")
+
+    // before the index
+    @@index([name]) // named
+    // last in User
+} // end of User
+
+policy P on User {
+    // reads
+    for SELECT
+    using "id > 0" // mine
+}
+
+@@sql("x", """
+SELECT 1 // not a comment
+""")
+// the end
+"#;
+        assert_eq!(format(&[]), expected);
+        assert_eq!(format(&["--check"]), expected);
+        let view = "view V {\n    id Int @unique\n\n    @@sql(\"\"\"\nSELECT \\ AS \"id\"\n  FROM t\n    \"\"\")\n}\n";
+        fs::write(&path, view).unwrap();
+        assert_eq!(format(&["--check"]), view);
+        fs::write(&path, "// only\n").unwrap();
+        assert_eq!(format(&["--check"]), "// only\n");
+    }
+
+    /// A serial column that is no key is one in a new database too.
+    #[tokio::test]
+    async fn a_serial_column_is_pulled_as_one() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TABLE t (id uuid PRIMARY KEY, n serial, \"Big\" bigserial, opt int);
+             CREATE SEQUENCE mine; CREATE TABLE u (id int PRIMARY KEY, n int DEFAULT nextval('mine'))",
+        )
+        .await;
+        let pulled = pull(&p);
+        assert_eq!(pulled.matches("@auto").count(), 2, "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        for name in ["mine", "t_Big_seq", "t_n_seq"] {
+            assert!(
+                sequence_names(&fresh).await.iter().any(|n| n == name),
+                "{name}"
+            );
+        }
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// Undo the last migration, and forget it.
+    fn rollback(p: &Project) {
+        p.prax(&["migrate", "rollback"]).assert().success();
+        let migrations = fs::read_dir(p.dir.path().join("prax/migrations")).unwrap();
+        let last = migrations
+            .map(|m| m.unwrap().path())
+            .filter(|m| m.is_dir())
+            .max();
+        fs::remove_dir_all(last.unwrap()).unwrap();
+    }
+
+    /// Each sequence a pulled default needs is pulled with it.
+    #[tokio::test]
+    async fn a_pulled_schema_has_the_sequences_it_uses() {
+        let Some(url) = e2e_url() else { return };
+        let long = "a_table_with_a_name_that_is_rather_long_for_one";
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            &format!(
+                "CREATE TABLE small (id int PRIMARY KEY, n smallserial);
+                 CREATE TABLE old (id int PRIMARY KEY, n serial); ALTER TABLE old RENAME TO renamed;
+                 CREATE TABLE {long} (id int PRIMARY KEY, and_a_column_of_the_same_sort serial);
+                 CREATE TABLE owner (id int PRIMARY KEY); CREATE SEQUENCE owned OWNED BY owner.id;
+                 CREATE TABLE owned_user (id int PRIMARY KEY, n bigint DEFAULT nextval('owned'));
+                 CREATE SEQUENCE shared;
+                 CREATE TABLE shared_a (id bigint PRIMARY KEY DEFAULT nextval('shared'));
+                 CREATE TABLE shared_b (id int PRIMARY KEY, code bigint DEFAULT nextval('shared'));
+                 CREATE TABLE nullable (id int PRIMARY KEY, n serial);
+                 ALTER TABLE nullable ALTER n DROP NOT NULL;
+                 CREATE TABLE tens (id serial PRIMARY KEY);
+                 ALTER SEQUENCE tens_id_seq INCREMENT 10;
+                 CREATE TABLE unused (id serial PRIMARY KEY); ALTER TABLE unused ALTER id DROP DEFAULT"
+            ),
+        )
+        .await;
+        let pulled = pull(&p);
+        assert_eq!(pulled.matches("@auto").count(), 3, "{pulled}");
+        for name in ["owned", "shared", "nullable_n_seq", "tens_id_seq"] {
+            assert!(
+                pulled.contains(&format!("nextval('{name}'")),
+                "{name}: {pulled}"
+            );
+        }
+        assert_eq!(pulled.matches("\nsequence ").count(), 4, "{pulled}");
+        assert!(pulled.contains("increment = 10"), "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        assert_eq!(pull(&fresh), pulled);
+        fresh.teardown().await;
+        // `@auto` is still any column its sequence fills.
+        let auto = pulled
+            .lines()
+            .map(|l| match l.find("@default(dbgenerated(\"nextval") {
+                Some(at) if l.contains("@id") => format!("{}@auto", &l[..at]),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let auto: Vec<&str> = auto
+            .split("\n}\n")
+            .filter(|b| !b.trim_start().starts_with("sequence "))
+            .collect();
+        let auto = &auto.join("\n}\n");
+        assert_eq!(auto.matches("@auto").count(), 5, "{auto}");
+        p.schema_file(auto);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// A default that does more than take the next value is no `@auto`.
+    #[tokio::test]
+    async fn a_default_with_a_sequence_in_it_stays() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE SEQUENCE inv; CREATE SEQUENCE s; CREATE SEQUENCE t_n_seq; CREATE SEQUENCE k;
+             CREATE TABLE t (id bigint PRIMARY KEY DEFAULT nextval('k') * 10,
+                 code text NOT NULL DEFAULT 'INV-' || nextval('inv'),
+                 m numeric NOT NULL DEFAULT nextval('s'), n int NOT NULL DEFAULT nextval('t_n_seq') + 1000);
+             ALTER SEQUENCE inv OWNED BY t.code; ALTER SEQUENCE s OWNED BY t.m;
+             ALTER SEQUENCE k OWNED BY t.id",
+        )
+        .await;
+        let pulled = pull(&p);
+        assert!(!pulled.contains("@auto"), "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        let defaults = async |p: &Project| {
+            let all = format!("{:?}", column_defaults(p).await);
+            all.replace(&format!("{}.", p.schema), "")
+        };
+        assert_eq!(defaults(&fresh).await, defaults(&p).await);
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// The database numbers an optional column too, so it is never NULL.
+    #[tokio::test]
+    async fn an_optional_auto_column_settles() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(
+            &p,
+            "model T {\n  id Int @id\n  n Int? @auto\n  @@map(\"t\")\n}\n",
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// Each schema the repository shows makes a database.
+    #[tokio::test]
+    async fn the_example_schemas_migrate() {
+        let Some(url) = e2e_url() else { return };
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        for name in [
+            "examples/schema.prax",
+            "examples/prax/schema.prax",
+            "prax/schema.prax",
+        ] {
+            let p = Project::with_search_path_and_public(&url);
+            let schema = fs::read_to_string(root.join(name)).unwrap();
+            let schema: Vec<&str> = schema
+                .lines()
+                .filter(|l| !l.contains("extensions ="))
+                .collect();
+            dev(&p, &schema.join("\n"));
+            dev_no_op(&p);
+            p.teardown().await;
+        }
+    }
+
+    /// What a type change held back would have rebuilt is left alone.
+    #[tokio::test]
+    async fn a_rebuild_for_a_change_held_back_is_held_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let model =
+            |fields: &str| format!("model T {{\n  id Int @id\n  {fields}\n  @@map(\"t\")\n}}\n");
+        let g = "g Int @generated(\"c * 2\") @stored";
+        dev(
+            &p,
+            &model(&format!(
+                "c Int\n  {g}\n  z Int @generated(\"c * 3\") @stored"
+            )),
+        );
+        p.schema_file(&model(&format!("c BigInt\n  {g}")));
+        let migrations = || {
+            fs::read_dir(p.dir.path().join("prax/migrations"))
+                .unwrap()
+                .count()
+        };
+        let before = migrations();
+        let output = p
+            .prax(&["migrate", "dev", "--name", "a", "--skip-seed"])
+            .output()
+            .unwrap();
+        let text =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("Change the type of column \"c\""), "{text}");
+        assert_eq!(migrations(), before, "{text}");
+        p.teardown().await;
+    }
+
+    /// A sequence is in use however the default writes its name.
+    #[tokio::test]
+    async fn a_sequence_in_use_is_kept() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(&p, "CREATE SEQUENCE codes").await;
+        for call in [
+            "nextval('CODES')",
+            "NEXTVAL('codes')",
+            "nextval( ' Codes ')",
+        ] {
+            p.schema_file(&format!(
+                "model T {{\n  id Int @id\n  n BigInt @default(dbgenerated(\"{call}\"))\n  @@map(\"t\")\n}}\n"
+            ));
+            let text = migrate_text(&p, &["--allow-destructive"]);
+            assert!(
+                text.contains("sequence \"codes\" is not declared"),
+                "{call}: {text}"
+            );
+        }
+        assert!(sequence_names(&p).await.contains(&"codes".to_string()));
+        p.teardown().await;
+    }
+
+    /// One that counts the other way starts again: its value is not one of
+    /// the new ones.
+    #[tokio::test]
+    async fn a_sequence_can_change_direction() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(&p, "sequence S {\n  increment = -1\n  @@map(\"s\")\n}\n");
+        assert_eq!(next_value(&p, "s").await, -1);
+        p.schema_file("sequence S {\n  type = SmallInt\n  increment = 2\n  @@map(\"s\")\n}\n");
+        let text = migrate_text(&p, &[]);
+        assert!(text.contains("starts again at 1"), "{text}");
+        assert_eq!(next_value(&p, "s").await, 1);
+        rollback(&p);
+        assert_eq!(next_value(&p, "s").await, -1);
+        p.schema_file("sequence S {\n  increment = -1\n  max = -5\n  @@map(\"s\")\n}\n");
+        let text = p.prax(&["migrate", "dev", "--name", "step", "--skip-seed"]);
+        let output = { text }.output().unwrap();
+        let text =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("fails if its current value"), "{text}");
+        p.teardown().await;
+    }
+
+    /// Search vectors a schema does not say in full stay SQL.
+    #[tokio::test]
+    async fn pulled_search_columns_are_the_same() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let term = |column: &str, empty: &str, weight: &str| {
+            format!("setweight(to_tsvector('english',coalesce({column},'{empty}')),'{weight}')")
+        };
+        let (a, b, c) = (term("a", "", "A"), term("b", "", "B"), term("c", "", "C"));
+        sql(
+            &p,
+            &format!(
+                "CREATE TABLE t (id int PRIMARY KEY, a text, b varchar(9), c text,
+                   twice tsvector GENERATED ALWAYS AS ({a} || {}) STORED,
+                   space tsvector GENERATED ALWAYS AS ({}) STORED,
+                   grouped tsvector GENERATED ALWAYS AS ({a} || ({b} || {c})) STORED,
+                   three tsvector GENERATED ALWAYS AS ({a} || {b} || {c}) STORED,
+                   one tsvector GENERATED ALWAYS AS ({b}) STORED)",
+                term("a", "", "B"),
+                term("a", " ", "A"),
+            ),
+        )
+        .await;
+        let pulled = pull(&p);
+        assert_eq!(pulled.matches("tsvector(language").count(), 2, "{pulled}");
+        p.schema_file(&pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        assert_eq!(generated_columns(&fresh).await, generated_columns(&p).await);
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// A generated column goes before what it reads, and comes after it.
+    #[tokio::test]
+    async fn generated_columns_change_with_what_they_read() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let model = |fields: &str| {
+            format!("model T {{\n  id Int @id\n  a String\n  {fields}\n  @@map(\"t\")\n}}\n")
+        };
+        let steps = [
+            "c Int",
+            // Added with a column it reads.
+            "c Int\n  full String @generated(\"a || zed\") @stored\n  zed String @default(\"z\")",
+            // Added as what it reads changes type.
+            "c BigInt\n  g BigInt @generated(\"c * 2\") @stored",
+            // Dropped with it.
+            "d Int?",
+        ];
+        for (i, fields) in steps.iter().enumerate() {
+            p.schema_file(&model(fields));
+            migrate_text(&p, &["--allow-destructive"]);
+            dev_no_op(&p);
+            // A dropped column's values are gone.
+            if i == 1 {
+                rollback(&p);
+                assert!(generated_columns(&p).await.is_empty());
+                migrate_text(&p, &["--allow-destructive"]);
+            }
+        }
+        p.teardown().await;
+    }
+
+    /// What a generated column that is kept reads keeps its type.
+    #[tokio::test]
+    async fn a_kept_generated_column_holds_back_what_it_reads() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let model =
+            |fields: &str| format!("model T {{\n  id Int @id\n  {fields}\n  @@map(\"t\")\n}}\n");
+        dev(&p, &model("c Int\n  g Int @generated(\"c * 2\") @stored"));
+        p.schema_file(&model("c BigInt"));
+        let dropped = p.prax(&["migrate", "dev", "--name", "a", "--skip-seed"]);
+        let output = { dropped }.output().unwrap();
+        let text =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("Change the type of column \"c\""), "{text}");
+        assert!(!text.contains("cannot alter type"), "{text}");
+        sql(&p, "CREATE VIEW v AS SELECT g FROM t").await;
+        p.schema_file(&model("c BigInt\n  g Int @generated(\"c * 2\") @stored"));
+        let kept = p.prax(&["migrate", "dev", "--name", "b", "--skip-seed"]);
+        let output = { kept }.output().unwrap();
+        let text =
+            String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("Change the type of column \"c\""), "{text}");
+        assert!(!text.contains("cannot alter type"), "{text}");
+        p.teardown().await;
+    }
+
+    /// A rebuilt column keeps its comment, its privileges and the policies
+    /// that read it.
+    #[tokio::test]
+    async fn a_rebuilt_column_keeps_what_is_on_it() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let model = |by: i32| {
+            format!(
+                "model T {{\n  id Int @id\n  c Int\n  g Int @generated(\"c * {by}\") @stored\n  \
+                 h Int @generated(\"c + {by}\") @stored\n  @@map(\"t\")\n}}\n"
+            )
+        };
+        dev(&p, &model(2));
+        sql(
+            &p,
+            "COMMENT ON COLUMN t.g IS 'it''s doubled'; GRANT SELECT (g), UPDATE (g) ON t TO PUBLIC;
+             CREATE POLICY \"both of them\" ON t AS RESTRICTIVE FOR UPDATE USING (g > 1) WITH CHECK (h > c);
+             CREATE POLICY other ON t FOR INSERT TO CURRENT_USER WITH CHECK (h > 0);
+             CREATE STATISTICS stats ON g, h FROM t; ALTER STATISTICS stats SET STATISTICS 500;
+             COMMENT ON STATISTICS stats IS 'both';
+             CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+             CREATE TRIGGER late AFTER UPDATE ON t FOR EACH ROW WHEN (NEW.g > 1) EXECUTE FUNCTION f();
+             ALTER TABLE t DISABLE TRIGGER late; COMMENT ON TRIGGER late ON t IS 'after'",
+        )
+        .await;
+        let state = async || {
+            let query = "SELECT coalesce(col_description('t'::regclass, a.attnum), '') || \
+                coalesce(a.attacl::text, '') || (SELECT string_agg(p::text, ';' ORDER BY policyname) \
+                FROM pg_policies p WHERE tablename = 't' AND schemaname = current_schema()) || (SELECT pg_get_statisticsobjdef(oid) || stxstattarget::text || obj_description(oid, 'pg_statistic_ext') FROM pg_statistic_ext WHERE stxrelid = 't'::regclass) \
+                || (SELECT pg_get_triggerdef(oid) || tgenabled::text || obj_description(oid, 'pg_trigger') FROM pg_trigger WHERE tgrelid = 't'::regclass) \
+                FROM pg_attribute a WHERE attrelid = 't'::regclass AND attname = 'g'";
+            let client = p.client().await;
+            let path = format!("SET search_path TO \"{}\", public", p.schema);
+            client.batch_execute(&path).await.unwrap();
+            client
+                .query_one(query, &[])
+                .await
+                .unwrap()
+                .get::<_, String>(0)
+                // In the order the table has them.
+                .replace("ON h, g FROM", "ON g, h FROM")
+        };
+        let before = state().await;
+        assert!(
+            before.contains("doubled") && before.contains("both of them"),
+            "{before}"
+        );
+        dev(&p, &model(3));
+        dev_no_op(&p);
+        assert_eq!(state().await, before);
+        rollback(&p);
+        assert_eq!(state().await, before);
+        p.teardown().await;
+    }
+
+    /// Line endings are none of the formatter's business.
+    #[test]
+    fn format_keeps_line_endings_in_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schema.prax");
+        let format = |text: &str| {
+            fs::write(&path, text).unwrap();
+            Command::cargo_bin("prax")
+                .unwrap()
+                .args(["format", "--schema", path.to_str().unwrap()])
+                .assert()
+                .success();
+            fs::read_to_string(&path).unwrap()
+        };
+        let formatted = format(
+            "// a\r\nmodel T {\r\n  id Int @id // key\r\n}\r\n@@sql(\"x\", \"\"\"a\r\nb\"\"\")\r\n",
+        );
+        assert!(formatted.contains("a\r\nb"), "{formatted:?}");
+        assert!(formatted.contains("@id // key\n"), "{formatted:?}");
+        assert_eq!(
+            format("// a\r/// T.\rmodel T {\r  id Int @id // key\r}\r"),
+            "// a\n/// T.\nmodel T {\n    id Int @id // key\n}\n"
+        );
+    }
+
+    /// The next value of sequence `name`.
+    async fn next_value(p: &Project, name: &str) -> i64 {
+        let query = format!("SELECT nextval('\"{}\".\"{name}\"')", p.schema);
+        p.client()
+            .await
+            .query_one(&query, &[])
+            .await
+            .unwrap()
+            .get(0)
+    }
+
+    /// The sequences of a project's schema.
+    async fn sequence_names(p: &Project) -> Vec<String> {
+        p.client()
+            .await
+            .query(
+                "SELECT sequencename::text FROM pg_sequences WHERE schemaname = $1 ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect()
+    }
+
+    /// A sequence of its own is created, read back, pulled, changed without
+    /// losing its place, and dropped only when allowed.
+    #[tokio::test]
+    async fn a_sequence_is_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let model = "model User {\n  id Int @id @auto\n  number BigInt \
+            @default(dbgenerated(\"nextval('ticket_seq')\"))\n  @@map(\"users\")\n}\n";
+        let plain = "sequence Plain {\n}\n\n";
+        let ticket = |body: &str| {
+            format!("{plain}sequence Ticket {{\n{body}  @@map(\"ticket_seq\")\n}}\n\n{model}")
+        };
+        let first = ticket("  start = 100\n  increment = 5\n  max = 1000\n");
+        dev(&p, &first);
+        dev_no_op(&p);
+        assert_eq!(next_value(&p, "ticket_seq").await, 100);
+        assert_eq!(next_value(&p, "ticket_seq").await, 105);
+        assert_eq!(next_value(&p, "Plain").await, 1);
+
+        let pulled = pull(&p);
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("sequence Plain { }"), "{pulled}");
+        assert!(
+            flat.contains(
+                "sequence TicketSeq { start = 100 increment = 5 max = 1000 @@map(\"ticket_seq\") }"
+            ),
+            "{pulled}"
+        );
+        // Not the one of the serial column.
+        assert_eq!(pulled.matches("sequence ").count(), 2, "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        assert_eq!(sequence_names(&fresh).await, sequence_names(&p).await);
+        fresh.teardown().await;
+
+        // Changed, and back.
+        dev(
+            &p,
+            &ticket(
+                "  type = Int\n  start = 100\n  increment = 2\n  min = 50\n  cache = 3\n  cycle = true\n",
+            ),
+        );
+        dev_no_op(&p);
+        assert_eq!(next_value(&p, "ticket_seq").await, 107);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        fs::remove_dir_all(p.migration_dirs().last().unwrap()).unwrap();
+        p.schema_file(&first);
+        let output = p
+            .prax(&["migrate", "diff"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(!text.contains("SEQUENCE"), "{text}");
+
+        // Not declared, it is kept until its drop is allowed.
+        let without = first.replace(plain, "");
+        p.schema_file(&without);
+        let output = p
+            .prax(&["migrate", "dev", "--name", "keep", "--skip-seed"])
+            .assert()
+            .code(5)
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(text.contains("Drop sequence \"Plain\""), "{text}");
+        p.prax(&[
+            "migrate",
+            "dev",
+            "--name",
+            "drop",
+            "--skip-seed",
+            "--allow-destructive",
+        ])
+        .assert()
+        .success();
+        let left = sequence_names(&p).await;
+        assert!(!left.contains(&"Plain".to_string()), "{left:?}");
+        assert!(left.contains(&"ticket_seq".to_string()), "{left:?}");
+        p.teardown().await;
+    }
+
+    /// The comments on the project's tables and columns, as `table.column`.
+    async fn comments(p: &Project) -> std::collections::BTreeMap<String, String> {
+        let sql = "SELECT concat_ws('.', c.relname, a.attname), d.description \
+                   FROM pg_description d JOIN pg_class c ON c.oid = d.objoid \
+                   JOIN pg_namespace n ON n.oid = c.relnamespace \
+                   LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.objsubid \
+                   AND d.objsubid > 0 \
+                   WHERE d.classoid = 'pg_class'::regclass AND n.nspname = $1 \
+                   AND c.relkind = 'r'";
+        let rows = p.client().await.query(sql, &[&p.schema]).await.unwrap();
+        rows.iter().map(|r| (r.get(0), r.get(1))).collect()
+    }
+
+    /// `@comment` and `@@comment` are PostgreSQL's comments: set with the
+    /// table or column, changed, put back by a rollback, pulled, and left
+    /// alone when the schema does not have them.
+    #[tokio::test]
+    async fn comments_are_managed() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |id: &str, name: &str, table: &str| {
+            format!(
+                "model User {{\n  id Int @id {id}\n  fullName String @map(\"full_name\") {name}\n  \
+                 {table}\n  @@map(\"users\")\n}}\n"
+            )
+        };
+        let nasty = "It's; -- \\\"quoted\\\" \\\\ $$x$$\n  second /* line";
+        let text = "It's; -- \"quoted\" \\ $$x$$\n  second /* line";
+        let first = schema(
+            "",
+            &format!("@comment(\"{nasty}\")"),
+            "@@comment(\"People\")",
+        );
+        dev(&p, &first);
+        dev_no_op(&p);
+        let map = |items: &[(&str, &str)]| {
+            let items = items.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            items.collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = map(&[("users", "People"), ("users.full_name", text)]);
+        assert_eq!(comments(&p).await, before);
+
+        // Changed, added, removed, and on a new column; then back.
+        let second = schema(
+            "@comment(\"Key\")",
+            "@comment(\"\")",
+            "age Int? @comment(\"Years\")\n  @@comment(\"Users\")",
+        );
+        dev(&p, &second);
+        dev_no_op(&p);
+        let after = map(&[
+            ("users", "Users"),
+            ("users.age", "Years"),
+            ("users.id", "Key"),
+        ]);
+        assert_eq!(comments(&p).await, after);
+        p.prax(&["migrate", "rollback"]).assert().success();
+        assert_eq!(comments(&p).await, before);
+        dev_no_op_after_rollback(&p, &first);
+
+        // Pulled with `--comments`.
+        let pulled = pull(&p);
+        assert!(!pulled.contains("comment("), "{pulled}");
+        let all = ["db", "pull", "--schema", &p.schema, "--comments", "--force"];
+        p.prax(&all).assert().success();
+        let pulled = fs::read_to_string(p.dir.path().join("prax/schema.prax")).unwrap();
+        assert!(
+            pulled.contains(&format!("@comment(\"{nasty}\")")),
+            "{pulled}"
+        );
+        assert!(pulled.contains("@@comment(\"People\")"), "{pulled}");
+        dev_no_op(&p);
+        p.prax(&["format"]).assert().success();
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        assert_eq!(comments(&fresh).await, before);
+        fresh.teardown().await;
+
+        // Not declared: kept, and said.
+        p.schema_file(&schema("", "", ""));
+        let output = p.prax(&["migrate", "diff"]).assert().success();
+        let output = output.get_output().clone();
+        let out = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(!out.contains("COMMENT ON"), "{out}");
+        assert!(out.contains("users, users.full_name"), "{out}");
+        assert_eq!(comments(&p).await, before);
+        p.teardown().await;
+    }
+
+    /// A comment outlives a change of its column's type and the rebuild of a
+    /// generated one, and changes with it.
+    #[tokio::test]
+    async fn comments_stay_with_a_changed_column() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |kind: &str, by: &str, note: &str| {
+            format!(
+                "model T {{\n  id Int @id\n  n {kind} @comment(\"N\")\n  g BigInt \
+                 @generated(\"n * {by}\") @stored @comment(\"{note}\")\n}}\n"
+            )
+        };
+        dev(&p, &schema("Int", "2", "Twice"));
+        dev(&p, &schema("BigInt", "2", "Twice"));
+        let read = comments(&p).await;
+        assert_eq!((read["T.n"].as_str(), read["T.g"].as_str()), ("N", "Twice"));
+        dev(&p, &schema("BigInt", "3", "Thrice"));
+        dev_no_op(&p);
+        let read = comments(&p).await;
+        assert_eq!(
+            (read["T.n"].as_str(), read["T.g"].as_str()),
+            ("N", "Thrice")
+        );
+        p.teardown().await;
+    }
+
+    /// A sequence a column's default uses is the column's when it is read as
+    /// `@auto`, and else is not dropped while the default needs it.
+    #[tokio::test]
+    async fn a_sequence_a_column_uses_is_kept() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE SEQUENCE old_id_seq; CREATE SEQUENCE codes;
+             CREATE TABLE old (id int PRIMARY KEY DEFAULT nextval('old_id_seq'),
+                 code bigint NOT NULL DEFAULT nextval('codes'), n serial,
+                 i int GENERATED ALWAYS AS IDENTITY)",
+        )
+        .await;
+        let pulled = pull(&p);
+        assert_eq!(pulled.matches("\nsequence ").count(), 1, "{pulled}");
+        assert!(pulled.contains("sequence Codes"), "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        // Declared by its use only.
+        let start = pulled.find("sequence Codes").unwrap();
+        let end = start + pulled[start..].find("}\n").unwrap() + 2;
+        let undeclared = format!("{}{}", &pulled[..start], &pulled[end..]);
+        p.schema_file(&undeclared);
+        let output = p
+            .prax(&["migrate", "dev", "--name", "again", "--skip-seed"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert!(text.contains("sequence \"codes\""), "{text}");
+        assert!(sequence_names(&p).await.contains(&"codes".to_string()));
+        p.teardown().await;
+    }
+
+    /// Each default `db pull` reads is one its field can have.
+    #[tokio::test]
+    async fn pulled_defaults_validate() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            r#"CREATE TABLE t (id int PRIMARY KEY,
+                 a text[] DEFAULT '{}', b text[] DEFAULT '{x,"y z","q\"r","NULL"}',
+                 c int[] DEFAULT '{1,2}', d boolean[] DEFAULT '{t,f}',
+                 e numeric(6,2)[] DEFAULT '{1.50}', f text[] DEFAULT '{a,NULL}',
+                 g int[] DEFAULT '{{1,2},{3,4}}', h bit(3)[] DEFAULT '{101}',
+                 i text[] DEFAULT ARRAY['a', 'b'], j uuid[] DEFAULT '{}',
+                 k money DEFAULT '5', l float8 DEFAULT 'NaN', m float8 DEFAULT '-Infinity',
+                 n numeric DEFAULT 'NaN', o bit(3) DEFAULT 5::bit(3), q "char" DEFAULT 65::"char",
+                 r float8[] DEFAULT '{NaN,1.5}', s jsonb[] DEFAULT '{}', u date[] DEFAULT '{2020-01-01}',
+                 v varchar(5)[] DEFAULT '{}', w timestamptz DEFAULT '-infinity')"#,
+        )
+        .await;
+        let pulled = pull(&p);
+        p.schema_file(&pulled);
+        let validated = p.prax(&["validate"]).output().unwrap();
+        assert!(
+            validated.status.success(),
+            "{pulled}\n{}{}",
+            String::from_utf8_lossy(&validated.stdout),
+            String::from_utf8_lossy(&validated.stderr)
+        );
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "a String[]? @default([])",
+            r#"b String[]? @default(["x", "y z", "q\"r", "NULL"])"#,
+            "c Int[]? @default([1, 2])",
+            "d Boolean[]? @default([true, false])",
+        ] {
+            assert!(flat.contains(expected), "{expected}: {pulled}");
+        }
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        // A new database has the same ones.
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        assert_eq!(column_defaults(&fresh).await, column_defaults(&p).await);
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// A default a schema's values would change is pulled as its SQL.
+    #[tokio::test]
+    async fn pulled_defaults_keep_their_value() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            r#"CREATE TYPE tri AS ENUM ('true', 'false', 'NULL', 'ok');
+               CREATE TABLE t (id int PRIMARY KEY,
+                 a numeric(20,0) DEFAULT 18446744073709551615,
+                 b numeric(30,10) DEFAULT 12345678901234567.1234567891,
+                 c numeric DEFAULT 0.1234567890123456789012345, d numeric DEFAULT 1.50,
+                 e float8 DEFAULT '-0', f date DEFAULT CURRENT_DATE, g timetz DEFAULT CURRENT_TIME,
+                 h text[] DEFAULT E'{\u00a0x}', i text[] DEFAULT '{abc}'::varchar(2)[],
+                 j text DEFAULT 'foobar'::varchar(3), k tri DEFAULT 'true', l tri DEFAULT 'ok',
+                 m tri[] DEFAULT '{ok,NULL}', n tri[] DEFAULT '{ok,"NULL"}',
+                 o numeric(6,2) DEFAULT 1.50, q numeric DEFAULT 2.5, r float8 DEFAULT 0.1,
+                 s numeric DEFAULT 1.567::numeric(4,1), u int DEFAULT -5, v numeric DEFAULT -1.25)"#,
+        )
+        .await;
+        let pulled = pull(&p);
+        let flat = pulled.split_whitespace().collect::<Vec<_>>().join(" ");
+        for expected in [
+            "@default(ok)",
+            "@default(2.5)",
+            "@default(0.1)",
+            "@default(-5)",
+            "@default(1.5)",
+            "@default(-1.25)",
+        ] {
+            assert!(flat.contains(expected), "{expected}: {pulled}");
+        }
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        let fresh = Project::with_search_path(&url);
+        dev(&fresh, &pulled);
+        dev_no_op(&fresh);
+        let values = |defaults: Vec<(String, Option<String>)>, p: &Project| {
+            // The column has the scale.
+            let of = |d: String| if d == "1.50" { "1.5".to_string() } else { d };
+            let defaults: Vec<_> = defaults
+                .into_iter()
+                .map(|(c, d)| (c, d.map(|d| d.replace(&format!("{}.", p.schema), ""))))
+                .collect();
+            let map = defaults.into_iter().map(move |(c, d)| match c.as_str() {
+                "o" => (c, d.map(of)),
+                _ => (c, d),
+            });
+            map.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            values(column_defaults(&fresh).await, &fresh),
+            values(column_defaults(&p).await, &p)
+        );
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// The default of each column of table `t`.
+    async fn column_defaults(p: &Project) -> Vec<(String, Option<String>)> {
+        p.client()
+            .await
+            .query(
+                "SELECT column_name::text, column_default::text FROM information_schema.columns
+                 WHERE table_schema = $1 AND table_name = 't' ORDER BY 1",
+                &[&p.schema],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect()
+    }
+
+    /// `db pull` says which indexes it leaves out with their column.
+    #[tokio::test]
+    async fn an_index_on_an_unsupported_column_is_mentioned() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        sql(
+            &p,
+            "CREATE TABLE t (id int PRIMARY KEY, b text, span interval DEFAULT '1 day',
+                 spans interval[] DEFAULT '{}', n int4range DEFAULT int4range(1, 2),
+                 m money DEFAULT 1.5, bits bit(3) DEFAULT B'101');
+             CREATE INDEX i ON t (span);
+             CREATE INDEX j ON t (span, lower(b));
+             CREATE INDEX k ON t ((span IS NULL), lower(b))",
+        )
+        .await;
+        p.prax(&[
+            "db",
+            "pull",
+            "--schema",
+            &p.schema,
+            "--output",
+            "pulled.prax",
+            "--force",
+        ])
+        .assert()
+        .success();
+        let pulled = fs::read_to_string(p.dir.path().join("pulled.prax")).unwrap();
+        assert!(
+            pulled.contains("// index \"i\" has a column of type `interval`"),
+            "{pulled}"
+        );
+        assert_eq!(pulled.matches("// index \"j\"").count(), 1, "{pulled}");
+        assert_eq!(pulled.matches("// index \"k\"").count(), 1, "{pulled}");
+        dev(&p, &pulled);
+        dev_no_op(&p);
+        // Declared, it is reported once.
+        let declared = pulled.replace(
+            "    @@map(\"t\")",
+            "    @@index([span], map: \"i\")\n    @@map(\"t\")",
+        );
+        assert_ne!(declared, pulled, "{pulled}");
+        p.schema_file(&declared);
+        let output = p
+            .prax(&["migrate", "diff"])
+            .assert()
+            .success()
+            .get_output()
+            .clone();
+        let text = String::from_utf8_lossy(&output.stdout).into_owned()
+            + &String::from_utf8_lossy(&output.stderr);
+        assert_eq!(text.matches("index \"i\"").count(), 1, "{text}");
+        p.teardown().await;
+    }
+
+    /// A comment at the end of an index's condition ends there.
+    #[tokio::test]
+    async fn an_index_condition_can_end_in_a_comment() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(
+            &p,
+            "model T {\n  id Int @id\n  a Int\n  @@index([a], where: \"a > 5 -- x\", map: \"i\")\n  \
+             @@index([a], map: \"j\")\n}\n",
+        );
+        assert!(index_defs(&p).await.contains_key("j"));
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// PostgreSQL's form of a condition prax does not read is asked for on a
+    /// materialized view too.
+    #[tokio::test]
+    async fn a_view_index_with_an_unread_condition_is_not_recreated() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        dev(
+            &p,
+            "model T {\n  id Int @id\n  t String\n}\n\nview V {\n  id Int @unique\n  t String\n  \
+             @@materialized\n  @@sql(\"SELECT id, t FROM \\\"T\\\"\")\n  \
+             @@index([id], where: \"t like 'x%'\", map: \"v\")\n}\n",
+        );
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
+    /// The indexes of a materialized view, and conditions prax does not
+    /// read, follow a renamed enum value too.
+    #[tokio::test]
+    async fn a_renamed_enum_value_rolls_back_in_every_index() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |bad: &str| {
+            format!(
+                "enum Mood {{\n  Good\n  {bad}\n}}\n\nmodel T {{\n  id Int @id\n  t String\n  \
+                 mood Mood\n  @@index([id], where: \"mood = 'Good' and t like 'x%'\", map: \"g\")\n}}\n\n\
+                 view V {{\n  id Int @unique\n  mood Mood\n  @@materialized\n  \
+                 @@sql(\"SELECT id, mood FROM \\\"T\\\"\")\n  \
+                 @@index([id], where: mood = Bad, map: \"v\")\n}}\n"
+            )
+        };
+        dev(&p, &schema("Bad"));
+        sql(
+            &p,
+            "CREATE INDEX l ON \"T\" (id) WHERE mood = 'Bad' AND t LIKE 'y%'",
+        )
+        .await;
+        dev(&p, &schema("Bad @map(\"bad_v\")"));
+        dev_no_op(&p);
+        // It drops `l`, which the schema does not declare: back again.
+        p.prax(&["migrate", "rollback"]).assert().success();
+        sql(&p, "DROP INDEX l").await;
+        dev_no_op_after_rollback(&p, &schema("Bad"));
+        p.teardown().await;
+    }
+
+    /// The database is as `schema` says again (the rolled back migration is
+    /// removed: it would be applied anew).
+    fn dev_no_op_after_rollback(p: &Project, schema: &str) {
+        let last = dev_migration_dirs(&p.dir).pop().unwrap();
+        fs::remove_dir_all(last).unwrap();
+        p.schema_file(schema);
+        dev_no_op(p);
+    }
+
+    /// An inherited constraint and one that is `NOT VALID` are more than a
+    /// `@@check` says: they are left alone.
+    #[tokio::test]
+    async fn inherited_and_not_valid_checks_are_left_alone() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |m: &str| {
+            format!(
+                "model P {{\n  id Int @id\n  n Int\n  @@check(n > 0, map: \"inherited\")\n}}\n\n\
+                 model C {{\n  id Int @id\n  n Int\n  {m}\n}}\n"
+            )
+        };
+        dev(&p, &schema("@@check(n > 0, map: \"inherited\")"));
+        sql(
+            &p,
+            "ALTER TABLE \"C\" INHERIT \"P\";
+             INSERT INTO \"C\" VALUES (1, 200);
+             ALTER TABLE \"C\" ADD CONSTRAINT late CHECK (n < 100) NOT VALID",
+        )
+        .await;
+        dev(&p, &schema("m Int?"));
+        assert_eq!(check_names(&p).await, ["inherited", "inherited", "late"]);
+        p.teardown().await;
+    }
+
+    /// An unnamed `@@check` whose default name a hand-made constraint has
+    /// takes the next one, as PostgreSQL would.
+    #[tokio::test]
+    async fn an_unnamed_check_does_not_take_a_hand_made_ones_name() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |m: &str| format!("model T {{\n  id Int @id\n  n String\n  {m}\n}}\n");
+        dev(&p, &schema(""));
+        sql(
+            &p,
+            "ALTER TABLE \"T\" ADD CONSTRAINT \"T_n_check\" CHECK (n LIKE 'a%')",
+        )
+        .await;
+        dev(&p, &schema("@@check(n <> \"\")"));
+        assert_eq!(check_names(&p).await, ["T_n_check", "T_n_check1"]);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// A database built from raw SQL names its foreign keys
     /// `<table>_<column>_fkey`: a schema relation with the same definition
     /// renames it to the schema's name (not a drop and add); the next
@@ -10807,8 +13966,44 @@ model Thing {
         p.teardown().await;
     }
 
+    /// `migrate dev` and `migrate diff` against a database, on a schema
+    /// directory: applied, then no change, then a change in one file.
+    #[tokio::test]
+    async fn dev_and_diff_on_a_schema_directory() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        write_schema_dir(p.dir.path());
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .args(["--schema", "prax/schema"])
+            .assert()
+            .success();
+        assert!(p.table_exists("Team").await && p.table_exists("Member").await);
+        dev_no_op(&p);
+        fs::write(
+            p.dir.path().join("prax/schema/tag.prax"),
+            "model Tag {\n    id Int @id @auto\n}\n",
+        )
+        .unwrap();
+        for schema in [&["--schema", "prax/schema"][..], &[][..]] {
+            p.prax(&["migrate", "diff"])
+                .args(schema)
+                .assert()
+                .success()
+                .stdout(
+                    predicate::str::contains("CREATE TABLE \"Tag\"")
+                        .and(predicate::str::contains("CREATE TABLE \"Team\"").not()),
+                );
+        }
+        p.prax(&["migrate", "dev", "--name", "tag", "--skip-seed"])
+            .assert()
+            .success();
+        assert!(p.table_exists("Tag").await);
+        dev_no_op(&p);
+        p.teardown().await;
+    }
+
     /// Indexes a schema cannot declare (a key that is an expression,
-    /// INCLUDE columns, DESC) are never read as an index on their plain
+    /// INCLUDE columns, a collation) are never read as an index on their plain
     /// columns: undeclared, they survive `dev` untouched, with a warning
     /// naming each; declared by name, they converge.
     #[tokio::test]
@@ -10829,10 +14024,11 @@ model Thing {
             .await
             .batch_execute(&format!(
                 "SET search_path = \"{s}\"; \
-                 CREATE INDEX doc_expr ON \"Doc\" (\"tenantId\", lower(name)); \
-                 CREATE INDEX doc_lower ON \"Doc\" (lower(name)); \
+                 CREATE INDEX doc_expr ON \"Doc\" (\"tenantId\", upper(name)); \
+                 CREATE INDEX doc_lower ON \"Doc\" (upper(name)); \
                  CREATE INDEX doc_include ON \"Doc\" (\"tenantId\") INCLUDE (extra); \
-                 CREATE UNIQUE INDEX doc_desc ON \"Doc\" (\"tenantId\" DESC, name); \
+                 CREATE UNIQUE INDEX doc_desc_include ON \"Doc\" (\"tenantId\" DESC, name) \
+                 INCLUDE (extra); \
                  CREATE INDEX doc_collate ON \"Doc\" (name COLLATE \"C\"); \
                  CREATE INDEX doc_fill ON \"Doc\" (extra) WITH (fillfactor = 70);",
                 s = p.schema
@@ -10855,7 +14051,7 @@ model Thing {
                 "index \"doc_include\" on \"Doc\" has INCLUDE columns",
             ))
             .and(predicate::str::contains(
-                "index \"doc_desc\" on \"Doc\" has a column sorted DESC or NULLS FIRST",
+                "index \"doc_desc_include\" on \"Doc\" has INCLUDE columns",
             ))
             .and(predicate::str::contains(
                 "index \"doc_collate\" on \"Doc\" has a column with a non-default collation",
@@ -10885,6 +14081,186 @@ model Thing {
         dev_no_op(&p);
         assert_eq!(doc_indexes().await, before);
         assert_eq!(p.migration_dirs().len(), 1);
+        p.teardown().await;
+    }
+
+    /// Indexes with a column order, made by hand (`DESC` and a predicate
+    /// among them), are pulled without a warning, diff as no change, and
+    /// come out the same (`pg_get_indexdef`) on an empty database.
+    #[tokio::test]
+    async fn hand_made_index_orders_are_pulled_and_recreated() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE SCHEMA \"{s}\"; SET search_path = \"{s}\"; \
+                 CREATE TABLE notes (id serial PRIMARY KEY, user_id int NOT NULL, \
+                     title text, created_at timestamptz NOT NULL, deleted_at timestamptz); \
+                 CREATE TABLE marks (id serial PRIMARY KEY, user_id int NOT NULL, \
+                     note_id int NOT NULL); \
+                 CREATE INDEX notes_recent ON notes (user_id, created_at DESC) \
+                     WHERE deleted_at IS NULL; \
+                 CREATE INDEX notes_last ON notes (created_at DESC NULLS LAST); \
+                 CREATE INDEX notes_first ON notes (deleted_at NULLS FIRST, id); \
+                 CREATE INDEX notes_spelled ON notes (title ASC NULLS LAST, id DESC NULLS FIRST); \
+                 CREATE INDEX notes_ops ON notes (title text_pattern_ops DESC, user_id); \
+                 CREATE UNIQUE INDEX notes_one ON notes (title DESC); \
+                 CREATE UNIQUE INDEX notes_nnd ON notes (user_id DESC, title) \
+                     NULLS NOT DISTINCT; \
+                 CREATE UNIQUE INDEX notes_key ON notes (user_id, id DESC); \
+                 ALTER TABLE marks ADD CONSTRAINT marks_note_fk \
+                     FOREIGN KEY (user_id, note_id) REFERENCES notes (user_id, id);",
+                s = p.schema
+            ))
+            .await
+            .unwrap();
+        let schema = p.schema.clone();
+        p.prax(&["db", "pull", "--schema", &schema])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("cannot declare").not())
+            .stderr(predicate::str::contains("cannot declare").not());
+        let pulled = fs::read_to_string(p.dir.path().join("prax/schema.prax")).unwrap();
+        for index in [
+            "@@index([userId, createdAt(sort: Desc)], map: \"notes_recent\", \
+             where: deletedAt is null)",
+            "@@index([createdAt(sort: Desc, nulls: Last)], map: \"notes_last\")",
+            "@@index([deletedAt(nulls: First), id], map: \"notes_first\")",
+            "@@index([title, id(sort: Desc)], map: \"notes_spelled\")",
+            "@@unique([title(sort: Desc)], map: \"notes_one\")",
+            "@@unique([userId, id(sort: Desc)], map: \"notes_key\")",
+        ] {
+            assert!(pulled.contains(index), "{index}\n{pulled}");
+        }
+        p.prax(&["validate"]).assert().success();
+        p.prax(&["migrate", "diff"]).assert().success().stdout(
+            predicate::str::contains("No changes")
+                .and(predicate::str::contains("cannot declare").not()),
+        );
+        let made = index_defs(&p).await;
+        dev_no_op(&p);
+        // Formatted, the schema says the same.
+        p.prax(&["format"]).assert().success();
+        dev_no_op(&p);
+
+        // On an empty database (a schema of its own), the same indexes.
+        let fresh = Project::with_search_path(&url);
+        fresh.schema_file(&pulled);
+        fresh
+            .prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        dev_no_op(&fresh);
+        let recreated: std::collections::BTreeMap<String, String> = index_defs(&fresh)
+            .await
+            .into_iter()
+            .filter(|(name, _)| !name.starts_with("_prax"))
+            .map(|(name, def)| (name, def.replace(&fresh.schema, &p.schema)))
+            .collect();
+        assert_eq!(recreated.len(), 10, "{recreated:#?}");
+        assert_eq!(recreated, made);
+        fresh.teardown().await;
+        p.teardown().await;
+    }
+
+    /// A changed column order recreates the index, a spelled-out default
+    /// changes nothing, and the rollback restores the previous order.
+    #[tokio::test]
+    async fn a_changed_index_order_is_applied_and_rolled_back() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |at: &str| {
+            format!(
+                "model Doc {{\n  id     Int      @id @auto\n  userId Int\n  at     DateTime\n\n  \
+                 @@index([userId, {at}], where: \"id > 0\", map: \"doc_at\")\n}}\n"
+            )
+        };
+        let defs = || async { index_defs(&p).await["doc_at"].clone() };
+        p.schema_file(&schema("at"));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        let plain = defs().await;
+        assert!(plain.contains("(\"userId\", at) WHERE"), "{plain}");
+        for (name, column, expected) in [
+            ("desc", "at(sort: Desc)", "at DESC)"),
+            ("last", "at(sort: Desc, nulls: Last)", "at DESC NULLS LAST)"),
+            ("first", "at(nulls: First)", "at NULLS FIRST)"),
+        ] {
+            p.schema_file(&schema(column));
+            p.prax(&["migrate", "dev", "--name", name, "--skip-seed"])
+                .assert()
+                .success();
+            let def = defs().await;
+            assert!(def.contains(expected), "{column}: {def}");
+            dev_no_op(&p);
+        }
+        for expected in ["at DESC NULLS LAST)", "at DESC)", "at)"] {
+            p.prax(&["migrate", "rollback"]).assert().success();
+            let def = defs().await;
+            assert!(def.contains(expected), "{expected}: {def}");
+        }
+        assert_eq!(defs().await, plain);
+        p.teardown().await;
+    }
+
+    /// A hand-made `DESC` index the schema does not declare is dropped, with
+    /// a warning showing the line that keeps it, which does.
+    #[tokio::test]
+    async fn dropping_an_undeclared_index_order_warns_how_to_keep_it() {
+        let Some(url) = e2e_url() else { return };
+        let p = Project::with_search_path(&url);
+        let schema = |index: &str| {
+            format!(
+                "model Doc {{\n  id     Int      @id @auto\n  userId Int      @map(\"user_id\")\n  \
+                 at     DateTime\n  {index}\n}}\n"
+            )
+        };
+        p.schema_file(&schema(""));
+        p.prax(&["migrate", "dev", "--name", "init", "--skip-seed"])
+            .assert()
+            .success();
+        p.client()
+            .await
+            .batch_execute(&format!(
+                "CREATE INDEX doc_recent ON \"{}\".\"Doc\" (user_id, at DESC) WHERE id > 0",
+                p.schema
+            ))
+            .await
+            .unwrap();
+        let line = "@@index([userId, at(sort: Desc)], where: id > 0, map: \"doc_recent\")";
+        p.prax(&["migrate", "diff"]).assert().success().stdout(
+            predicate::str::contains("DROP INDEX IF EXISTS \"doc_recent\"")
+                .and(predicate::str::contains("WARNING: index \"doc_recent\"")),
+        );
+        let output = p
+            .prax(&[
+                "migrate",
+                "dev",
+                "--name",
+                "keep",
+                "--skip-seed",
+                "--create-only",
+            ])
+            .output()
+            .unwrap();
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            shown.contains(&format!("declare `{line}` on model Doc")),
+            "{shown}"
+        );
+        for dir in p.migration_dirs() {
+            if dir.to_string_lossy().ends_with("_keep") {
+                fs::remove_dir_all(dir).unwrap();
+            }
+        }
+        p.schema_file(&schema(line));
+        dev_no_op(&p);
         p.teardown().await;
     }
 
@@ -11144,7 +14520,7 @@ model Thing {
                  );
                  CREATE UNIQUE INDEX users_email_live ON users (email) WHERE email <> '';
                  CREATE INDEX users_by_role ON users (role);
-                 CREATE INDEX users_lower_email ON users (lower(email));
+                 CREATE INDEX users_lower_email ON users (upper(email));
                  CREATE INDEX users_embedding_hnsw ON users
                      USING hnsw (embedding vector_cosine_ops);
                  CREATE TABLE transfers (
@@ -11228,7 +14604,7 @@ model Thing {
             "search String? @db.TsVector",
             "during Unsupported(\"tstzrange\")?",
             "@@unique([email], map: \"users_email_live\"",
-            "where: \"(email <> ''::text)\"",
+            "where: email <> \"\"",
             "@@index([role], map: \"users_by_role\"",
             "// index \"users_lower_email\"",
             "@relation(\"transfers_from_user_fkey\", fields: [fromUser]",

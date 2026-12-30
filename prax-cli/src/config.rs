@@ -17,6 +17,10 @@ pub const SCHEMA_FILE_NAME: &str = "schema.prax";
 /// Default schema file path (relative to project root)
 pub const SCHEMA_FILE_PATH: &str = "prax/schema.prax";
 
+/// Default schema directory (relative to project root): a schema split into
+/// several `.prax` files, read when [`SCHEMA_FILE_PATH`] does not exist
+pub const SCHEMA_DIR_PATH: &str = "prax/schema";
+
 /// Default migrations directory (relative to project root)
 pub const MIGRATIONS_DIR: &str = "prax/migrations";
 
@@ -30,6 +34,10 @@ pub const SEEDS_DIR: &str = "prax/seeds";
 pub struct Config {
     /// Database configuration
     pub database: DatabaseConfig,
+
+    /// Schema location
+    #[serde(skip_serializing_if = "SchemaConfig::is_unset")]
+    pub schema: SchemaConfig,
 
     /// Generator configuration
     pub generator: GeneratorConfig,
@@ -78,7 +86,8 @@ pub struct DatabaseConfig {
     /// Database connection URL
     pub url: Option<String>,
 
-    /// Shadow database URL (for safe migrations)
+    /// Where `prax migrate snapshot` makes its temporary database: a URL of
+    /// a server and a database to connect to (default: `url`)
     pub shadow_url: Option<String>,
 
     /// Direct database URL (bypasses connection pooling)
@@ -97,6 +106,22 @@ impl Default for DatabaseConfig {
             direct_url: None,
             seed_path: None,
         }
+    }
+}
+
+/// Schema location (`[schema]`)
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SchemaConfig {
+    /// The schema file or directory, relative to `prax.toml`. `--schema`
+    /// overrides it; unset means `prax/schema.prax`, or else `prax/schema/`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+impl SchemaConfig {
+    fn is_unset(&self) -> bool {
+        self.path.is_none()
     }
 }
 
@@ -272,6 +297,15 @@ impl MigrateConfig {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_yes(value: &bool) -> bool {
+    *value
+}
+
 /// `[migrate.adopt]`: take over a legacy tracking table.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -297,6 +331,11 @@ pub struct MigrateAdoptConfig {
     /// Legacy objects tolerated until a `drop_legacy` step removes them
     #[serde(default)]
     pub legacy_objects: Vec<LegacyObjectConfig>,
+
+    /// Whether the database must match the baseline's `catalog.txt`
+    /// (default `true`)
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub verify_catalog: bool,
 }
 
 /// A legacy object in `[migrate.adopt]`: either
