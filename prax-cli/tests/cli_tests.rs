@@ -12117,9 +12117,8 @@ view Found {
 
         let pulled = pull(&p);
         assert!(
-            pulled.contains(
-                r#"@generated(tsvector(language: "english", weights: { pageTitle: A }))"#
-            ),
+            pulled
+                .contains(r#"generated tsvector(language: "english", weights: { pageTitle: A })"#),
             "{pulled}"
         );
         // Views are pulled only when asked for.
@@ -12921,7 +12920,7 @@ SELECT 1 // not a comment
         p.prax(&all).assert().success();
         let pulled = fs::read_to_string(p.dir.path().join("prax/schema.prax")).unwrap();
         assert!(
-            pulled.contains(&format!("@comment(\"{nasty}\")")),
+            pulled.contains(&format!("comment \"\"\"{text}\"\"\"")),
             "{pulled}"
         );
         assert!(pulled.contains("@@comment(\"People\")"), "{pulled}");
@@ -14671,9 +14670,9 @@ SELECT 1 // not a comment
             "where: email <> \"\"",
             "@@index([role], map: \"users_by_role\"",
             "// index \"users_lower_email\"",
-            "@relation(\"transfers_from_user_fkey\", fields: [fromUser]",
-            "@relation(\"transfers_to_user_fkey\", fields: [toUser]",
-            "manager Users? @relation(\"users_manager_id_fkey\"",
+            "relation \"transfers_from_user_fkey\" { fields: [fromUser]",
+            "relation \"transfers_to_user_fkey\" { fields: [toUser]",
+            "manager Users? { relation \"users_manager_id_fkey\"",
             "userId String @unique @map(\"user_id\") @db.Uuid",
             "@@id([userId, board])",
             "id BigInt @id @auto fromUser String @map(\"from_user\") @db.Uuid",
