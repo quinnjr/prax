@@ -1202,6 +1202,7 @@ fn parse_server_property_value(
         Rule::identifier => Ok(ServerPropertyValue::Identifier(pair.as_str().to_string())),
         Rule::function_call => {
             // Handle env("VAR") and other function calls
+            let source = pair.as_str();
             let mut inner = pair.into_inner();
             let func_name = inner.next().unwrap().as_str();
             if func_name == "env"
@@ -1210,8 +1211,9 @@ fn parse_server_property_value(
                 let var_name = extract_string_from_arg(arg);
                 return Ok(ServerPropertyValue::EnvVar(var_name));
             }
-            // For other functions, store as identifier
-            Ok(ServerPropertyValue::Identifier(func_name.to_string()))
+            // Any other call is kept as written, arguments included, so
+            // that it can be written back.
+            Ok(ServerPropertyValue::Identifier(source.to_string()))
         }
         Rule::array_literal => {
             let values: Result<Vec<_>, _> =
@@ -2104,6 +2106,28 @@ model User {
         let user = schema.get_model("User").unwrap();
         assert!(user.documentation.is_none());
         assert!(user.get_field("id").unwrap().documentation.is_none());
+    }
+
+    #[test]
+    fn test_block_clauses_are_one_to_a_line() {
+        for src in [
+            "model M {\n f Int {\n id auto unique\n }\n}",
+            "model M {\n f DateTime {\n default now() unique\n }\n}",
+            "model M {\n f Int { id unique() }\n}",
+        ] {
+            assert!(parse_schema(src).is_err(), "{src}");
+        }
+        let attrs = field_shapes("model M {\n f Int {\n id // key\n\n unique }\n}", "f");
+        assert_eq!(attrs.len(), 2);
+    }
+
+    #[test]
+    fn test_server_property_call_keeps_its_arguments() {
+        let schema =
+            parse_schema("serverGroup G {\n server s {\n weight = calc(2, 3)\n }\n}").unwrap();
+        let group = schema.get_server_group("G").unwrap();
+        let value = &group.servers["s"].properties["weight"].value;
+        assert_eq!(value.to_string(), "calc(2, 3)");
     }
 
     #[test]

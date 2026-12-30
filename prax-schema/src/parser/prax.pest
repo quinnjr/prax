@@ -184,7 +184,7 @@ named_block = {
 
 // The attributes of a field or enum variant, one clause to a line.
 clause_block = {
-    "{" ~ NL ~ (clause ~ NL)* ~ "}"
+    "{" ~ NL ~ (clause ~ (NEWLINE+ | &"}"))* ~ "}"
 }
 
 // Attribute name (can include dots for namespacing like @db.VarChar)
