@@ -150,15 +150,15 @@ impl Plugin for GraphQLPlugin {
             }
 
             // Description
+            // Description: async-graphql takes a field's from its doc
+            // comment; `#[graphql(...)]` has no key for one.
             let description = meta.description.as_ref().or(prose.as_ref());
-            if let Some(desc) = description {
-                gql_attrs.push(quote! { desc = #desc });
-            }
+            let doc_attr = crate::generators::generate_doc_comment(description.map(String::as_str));
 
             let gql_attr = if gql_attrs.is_empty() {
-                quote! {}
+                quote! { #doc_attr }
             } else {
-                quote! { #[graphql(#(#gql_attrs),*)] }
+                quote! { #doc_attr #[graphql(#(#gql_attrs),*)] }
             };
 
             // Output field (for queries)
@@ -872,6 +872,38 @@ mod tests {
         assert!(code.contains("SDL"));
         assert!(code.contains("User"));
         assert!(code.contains("INPUT_SDL"));
+    }
+
+    #[test]
+    fn test_graphql_plugin_field_documentation() {
+        let schema = Schema::new();
+        let mut config = crate::plugins::PluginConfig::new();
+        config.enable("graphql_async");
+        let ctx = PluginContext::new(&schema, &config);
+
+        let mut model = Model::new(make_ident("User"), make_span());
+        let mut email = Field::new(
+            make_ident("email"),
+            FieldType::Scalar(ScalarType::String),
+            TypeModifier::Required,
+            vec![],
+            make_span(),
+        );
+        email.documentation = Some(prax_schema::ast::Documentation::new(
+            "The login address.\n@deprecated Use \"contact\"",
+            make_span(),
+        ));
+        model.add_field(email);
+
+        let code = GraphQLPlugin.on_model(&ctx, &model).tokens.to_string();
+        // The description is the prose, as a doc comment; the tag line is
+        // a directive, in neither the description nor a `desc` key.
+        let doc = quote! { doc = " The login address." }.to_string();
+        assert!(code.contains(&doc), "{code}");
+        assert!(!code.contains("desc"), "{code}");
+        assert!(!code.contains("@deprecated Use"), "{code}");
+        let sdl = r#"@deprecated(reason: \"Use \\\"contact\\\"\")"#;
+        assert!(code.contains(sdl), "{code}");
     }
 
     #[test]

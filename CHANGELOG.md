@@ -66,7 +66,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   example in a schema comment is not compiled as a doctest in the crate
   that uses the generated code. Tag lines
   (`@deprecated ...`, `@validate: ...`) are left out of generated Rust
-  doc comments and of GraphQL descriptions.
+  doc comments and of GraphQL descriptions. With the async-graphql
+  derives enabled, a field's description is emitted as its doc comment,
+  which async-graphql reads, instead of a `desc` key it does not have.
 
 ## [0.18.1] - 2026-12-27
 

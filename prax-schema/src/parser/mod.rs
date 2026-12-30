@@ -169,6 +169,11 @@ pub fn parse_schema(input: &str) -> SchemaResult<Schema> {
 /// the alternative is a `///` comment that belongs to nothing, which
 /// `prax format` could only delete.
 ///
+/// Plain `//` comments between do not detach it either. They are trivia
+/// here as in Rust, where a doc comment above a commented-out item
+/// likewise documents the item after it; a rule that guessed which
+/// comments are "really" in the way would be one more thing to learn.
+///
 /// Read from the source rather than the grammar, where `//` comments are
 /// skipped before any rule is tried, a `///` line among them.
 fn leading_documentation(input: &str, start: usize) -> Option<Documentation> {
@@ -1184,6 +1189,10 @@ fn extract_string_from_arg(pair: pest::iterators::Pair<'_, Rule>) -> String {
             let s = pair.as_str();
             unquote_string_literal(s)
         }
+        Rule::multiline_string => {
+            let s = pair.as_str();
+            s[3..s.len() - 3].to_string()
+        }
         Rule::attribute_value => {
             // Unwrap nested attribute_value
             if let Some(inner) = pair.into_inner().next() {
@@ -1205,6 +1214,10 @@ fn parse_server_property_value(
             let s = pair.as_str();
             // Remove quotes and interpret `\"`/`\\` escapes.
             Ok(ServerPropertyValue::String(unquote_string_literal(s)))
+        }
+        Rule::multiline_string => {
+            let s = pair.as_str();
+            Ok(ServerPropertyValue::String(s[3..s.len() - 3].to_string()))
         }
         Rule::number_literal => {
             let s = pair.as_str();
@@ -2150,6 +2163,24 @@ model User {
         }
         let attrs = field_shapes("model M {\n f Int {\n id // key\n\n unique }\n}", "f");
         assert_eq!(attrs.len(), 2);
+    }
+
+    #[test]
+    fn test_server_property_takes_a_triple_quoted_string() {
+        let schema = parse_schema(
+            "serverGroup G {\n server s {\n url = \"\"\"postgres://db/app\"\"\"\n \
+             password = env(\"\"\"DB_PASSWORD\"\"\")\n }\n}",
+        )
+        .unwrap();
+        let properties = &schema.get_server_group("G").unwrap().servers["s"].properties;
+        assert_eq!(
+            properties["url"].value,
+            ServerPropertyValue::String("postgres://db/app".to_string())
+        );
+        assert_eq!(
+            properties["password"].value,
+            ServerPropertyValue::EnvVar("DB_PASSWORD".to_string())
+        );
     }
 
     #[test]
