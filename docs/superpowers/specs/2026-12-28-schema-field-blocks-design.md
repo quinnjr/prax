@@ -375,10 +375,9 @@ made three existing defects matter. They are fixed on this branch:
   of `///` lines above an item, with only blank lines between
   (`leading_documentation` in `parser/mod.rs`), for models, enums, types,
   views, server groups, policies, fields and variants. A line keeps its
-  indentation past `/// ` through the formatter. Generated rustdoc
-  trims it outside fenced blocks and marks a fence that rustdoc would
-  compile as `text`, so a schema comment never becomes a doctest in the
-  user's crate. Tag lines are directives, so rustdoc and GraphQL
+  indentation past `/// ` through the formatter and into generated
+  rustdoc, which is emitted as `cfg_attr(not(doctest), doc = ...)` so a
+  schema comment never becomes a doctest in the user's crate. Tag lines are directives, so rustdoc and GraphQL
   descriptions leave them out; JSDoc keeps them, tags being its own
   syntax. Now that documentation reaches them, the TypeScript generator
   escapes `*/` and the GraphQL plugin writes a `@deprecated` reason as an

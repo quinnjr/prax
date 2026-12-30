@@ -575,7 +575,13 @@ fn format_server_group(output: &mut String, group: &prax_schema::ast::ServerGrou
 /// expression, so one with a line break goes back between triple quotes
 /// with its inner lines as they were; any other is an ordinary string.
 fn format_policy_expression(expr: &str) -> String {
-    if expr.contains('\n') && !expr.contains("\"\"\"") && !expr.ends_with('"') {
+    // A triple-quoted expression is read back trimmed, so only one that is
+    // already trimmed can be written that way.
+    let triple = expr.contains('\n')
+        && expr == expr.trim()
+        && !expr.contains("\"\"\"")
+        && !expr.ends_with('"');
+    if triple {
         format!("\"\"\"\n{expr}\n    \"\"\"")
     } else {
         format!("\"{}\"", prax_schema::escape_prax_string(expr))
@@ -797,6 +803,10 @@ fn format_clause(attr: &prax_schema::ast::Attribute, sigil: &str, indent: usize)
     if !named.is_empty() && !repeated && named.iter().all(|a| a.name.is_some()) {
         let mut clause = if positional == 0 {
             format!("{sigil}{name} {{")
+        } else if flat[0].starts_with(|c: char| c.is_alphabetic() || c == '_') {
+            // In an enum a bare name after `@@` is the next variant, so
+            // arguments that start with one keep their parentheses.
+            format!("{sigil}{name}({}) {{", flat[..positional].join(", "))
         } else {
             format!("{sigil}{name} {} {{", flat[..positional].join(", "))
         };
@@ -1349,6 +1359,26 @@ model A {
         let out = assert_stable(&src);
         assert!(out.contains("@@index(\n"), "{out}");
         assert_within_width(&out);
+    }
+
+    #[test]
+    fn test_enum_attribute_with_a_leading_name_keeps_its_parentheses() {
+        let reason = "r".repeat(70);
+        for first in ["Strict", "true", "now()"] {
+            let src = format!(
+                "enum Role {{\n    Admin\n    User\n\n    @@audit({first}, owner: \"team\", reason: \"{reason}\")\n}}\n"
+            );
+            let out = assert_stable(&src);
+            assert!(out.contains(&format!("@@audit({first}) {{\n")), "{out}");
+            assert_within_width(&out);
+        }
+    }
+
+    #[test]
+    fn test_untrimmed_policy_expression_stays_quoted() {
+        let src = "model A {\n    id Int @id\n}\n\npolicy P on A {\n    using \"  a = 1\n and b = 2\"\n}\n";
+        let out = assert_stable(src);
+        assert!(out.contains("using \"  a = 1\n and b = 2\""), "{out}");
     }
 
     #[test]
