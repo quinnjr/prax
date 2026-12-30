@@ -210,7 +210,8 @@ fn upsert_macro_supports_atomic_update_op() {
     });
     let (sql, _params) = op.build_sql(&prax_query::dialect::Postgres);
     assert!(sql.contains("ON CONFLICT (\"id\")"), "got: {sql}");
-    assert!(sql.contains("age = age + $"), "got: {sql}");
+    // PostgreSQL calls a bare `age` ambiguous here.
+    assert!(sql.contains("age = User.age + $"), "got: {sql}");
 }
 
 #[test]

@@ -937,7 +937,6 @@ async fn expressions() {
         "(SELECT 1, 2)",
         "a.b.c",
         "t.x",
-        "CASE WHEN 1 THEN 2 END",
     ] {
         fails(&e, &format!("SELECT {sql} AS v")).await;
     }
@@ -1320,6 +1319,8 @@ async fn long_and_deep_statements_do_not_overflow_the_stack() {
         ("1", " AND 1", 199_000),
         ("1", " = 1", 199_000),
         ("1", " IS NULL", 199_000),
+        ("1", " IS 1", 199_000),
+        ("1", " IS NOT 1", 149_000),
         ("1", " - 1", 44_000),
         ("", "NOT ", 49_000),
         ("", "- ", 49_000),
@@ -1356,6 +1357,50 @@ async fn long_and_deep_statements_do_not_overflow_the_stack() {
     );
     fails(&e, &deep).await;
     assert_eq!(ids(&e, "").await.len(), 5);
+}
+
+/// `CASE`, and comparisons that take `NULL` for a value.
+#[tokio::test]
+async fn case_and_null_safe_comparisons() {
+    let e = users().await;
+    for (sql, expected) in [
+        ("1 IS NOT 1", 0),
+        ("1 IS NOT 2", 1),
+        ("1 IS NOT DISTINCT FROM 1", 1),
+        ("1 IS DISTINCT FROM NULL", 1),
+        ("NULL IS NOT (1 - 1)", 1),
+        ("(1 + 1) IS 2", 1),
+        ("'1' IS NOT '1' OR 2 IS 2", 1),
+    ] {
+        let case = format!("SELECT CASE WHEN {sql} THEN 1 ELSE 0 END AS v");
+        assert_eq!(vs(&e, &case).await, ints([expected]), "{sql}");
+    }
+    let nulls = "SELECT CASE WHEN CAST(NULL AS INTEGER) IS NOT CAST(NULL AS INTEGER) \
+                 THEN 1 ELSE 0 END AS v";
+    assert_eq!(vs(&e, nulls).await, ints([0]));
+    for (case, expected) in [
+        ("CASE WHEN NULL THEN 1 WHEN 2 > 1 THEN 2 ELSE 3 END", 2),
+        ("CASE 3 WHEN 1 THEN 10 WHEN 3 THEN 30 END", 30),
+        ("COALESCE(CASE WHEN 1 = 2 THEN 1 END, 7)", 7),
+        ("CASE NULL WHEN NULL THEN 1 ELSE 2 END", 2),
+        ("CASE '2' WHEN 1 THEN 1 WHEN '2' THEN 2 END", 2),
+    ] {
+        let sql = format!("SELECT {case} AS v");
+        assert_eq!(vs(&e, &sql).await, ints([expected]), "{case}");
+    }
+    // The operand is evaluated once, however many conditions there are.
+    let nested = (0..16).fold("1".to_string(), |inner, _| {
+        format!("CASE {inner} WHEN 7 THEN 0 WHEN 8 THEN 0 WHEN 1 THEN 1 END")
+    });
+    assert_eq!(vs(&e, &format!("SELECT {nested} AS v")).await, ints([1]));
+    let update = "UPDATE users SET age = CASE WHEN age IS NOT 5 THEN 5 ELSE age + 1 END \
+                  WHERE id = 1";
+    ok(&e, update).await;
+    ok(&e, update).await;
+    assert_eq!(
+        vs(&e, "SELECT age AS v FROM users WHERE id = 1").await,
+        ints([6])
+    );
 }
 
 /// Run per row, these would take minutes.

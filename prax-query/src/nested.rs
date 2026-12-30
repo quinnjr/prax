@@ -55,8 +55,10 @@
 use std::fmt::Debug;
 use std::marker::PhantomData;
 
+use crate::change_counter::{ChangeCounter, SetStyle, check_supported, set_clause};
 use crate::error::QueryResult;
 use crate::filter::{Filter, FilterValue};
+use crate::inputs::WriteOp;
 use crate::sql::quote_identifier;
 use crate::traits::{Model, QueryEngine};
 
@@ -343,6 +345,18 @@ impl NestedWriteBuilder {
         }
     }
 
+    /// `foreign_key = value`, for one-to-many, and the counters of `T` it
+    /// moves, with placeholders numbered from `next`.
+    fn set_foreign_key<T: Model>(&self, value: WriteOp, next: usize) -> (String, Vec<FilterValue>) {
+        let style = SetStyle {
+            dialect: &crate::dialect::Postgres,
+            quoted: true,
+            row: None,
+        };
+        let updates = [(self.foreign_key.clone(), value)];
+        set_clause(&updates, T::CHANGE_COUNTERS, &style, next)
+    }
+
     /// Build SQL for connecting records.
     pub fn build_connect_sql<T: Model>(
         &self,
@@ -355,14 +369,15 @@ impl NestedWriteBuilder {
             // For one-to-many, update the foreign key on related records
             for filter in filters {
                 let (where_sql, mut params) = filter.to_sql(0, &crate::dialect::Postgres);
+                let (set_sql, set_params) =
+                    self.set_foreign_key::<T>(WriteOp::Set(parent_id.clone()), params.len() + 1);
                 let sql = format!(
-                    "UPDATE {} SET {} = ${} WHERE {}",
+                    "UPDATE {} SET {} WHERE {}",
                     quote_identifier(&self.related_table),
-                    quote_identifier(&self.foreign_key),
-                    params.len() + 1,
+                    set_sql,
                     where_sql
                 );
-                params.push(parent_id.clone());
+                params.extend(set_params);
                 statements.push((sql, params));
             }
         } else if let Some(join) = &self.join_table {
@@ -401,7 +416,7 @@ impl NestedWriteBuilder {
     }
 
     /// Build SQL for disconnecting records.
-    pub fn build_disconnect_sql(
+    pub fn build_disconnect_sql<T: Model>(
         &self,
         parent_id: &FilterValue,
         filters: &[Filter],
@@ -413,11 +428,11 @@ impl NestedWriteBuilder {
             for filter in filters {
                 let (where_sql, mut params) = filter.to_sql(0, &crate::dialect::Postgres);
                 let sql = format!(
-                    "UPDATE {} SET {} = NULL WHERE {} AND {} = ${}",
+                    "UPDATE {} SET {} WHERE {} AND {} = ${}",
                     quote_identifier(&self.related_table),
-                    quote_identifier(&self.foreign_key),
+                    self.set_foreign_key::<T>(WriteOp::Unset, 1).0,
                     where_sql,
-                    quote_identifier(&self.foreign_key),
+                    quote_column(&self.foreign_key),
                     params.len() + 1
                 );
                 params.push(parent_id.clone());
@@ -446,6 +461,9 @@ impl NestedWriteBuilder {
     }
 
     /// Build SQL for setting the relation (disconnect all, then connect specified).
+    ///
+    /// A record that stays connected is written twice, and so moves a counter
+    /// of changes of its foreign key twice.
     pub fn build_set_sql<T: Model>(
         &self,
         parent_id: &FilterValue,
@@ -456,10 +474,10 @@ impl NestedWriteBuilder {
         // First, disconnect all existing relations
         if self.is_one_to_many {
             let sql = format!(
-                "UPDATE {} SET {} = NULL WHERE {} = $1",
+                "UPDATE {} SET {} WHERE {} = $1",
                 quote_identifier(&self.related_table),
-                quote_identifier(&self.foreign_key),
-                quote_identifier(&self.foreign_key)
+                self.set_foreign_key::<T>(WriteOp::Unset, 1).0,
+                quote_column(&self.foreign_key)
             );
             statements.push((sql, vec![parent_id.clone()]));
         } else if let Some(join) = &self.join_table {
@@ -505,7 +523,7 @@ impl NestedWriteBuilder {
                     col_list.push_str(", ");
                     placeholders.push_str(", ");
                 }
-                col_list.push_str(&quote_identifier(c));
+                col_list.push_str(&quote_column(c));
                 use std::fmt::Write;
                 let _ = write!(placeholders, "${}", i + 1);
             }
@@ -535,7 +553,7 @@ impl NestedWriteBuilder {
                 "DELETE FROM {} WHERE {} AND {} = ${}",
                 quote_identifier(&self.related_table),
                 where_sql,
-                quote_identifier(&self.foreign_key),
+                quote_column(&self.foreign_key),
                 params.len() + 1
             );
             params.push(parent_id.clone());
@@ -544,6 +562,12 @@ impl NestedWriteBuilder {
 
         statements
     }
+}
+
+/// A column as PostgreSQL needs it, capitals and all: what
+/// [`NestedWriteBuilder`] writes.
+fn quote_column(name: &str) -> String {
+    crate::dialect::SqlDialect::quote_ident(&crate::dialect::Postgres, name)
 }
 
 /// A container for collecting all nested write operations to execute.
@@ -676,7 +700,7 @@ pub enum NestedWriteOp {
     /// Lowers to
     /// `UPDATE <target_table> SET <writeop-fragments> WHERE <target_pk> = $1`.
     /// Each entry in `payload` contributes one column assignment whose
-    /// shape is determined by the [`crate::inputs::WriteOp`] variant
+    /// shape is determined by the [`WriteOp`] variant
     /// (plain set, atomic increment/decrement/multiply/divide, or
     /// null-out via Unset). Returns `QueryError::not_found` when the PK
     /// doesn't match any row, mirroring [`NestedWriteOp::Delete`]'s
@@ -686,7 +710,7 @@ pub enum NestedWriteOp {
         target_table: &'static str,
         target_pk: &'static str,
         pk: FilterValue,
-        payload: Vec<(String, crate::inputs::WriteOp)>,
+        payload: Vec<(String, WriteOp)>,
     },
     /// Update many child rows matching a filter, scoped to the parent's
     /// children only.
@@ -701,7 +725,7 @@ pub enum NestedWriteOp {
         target_table: &'static str,
         foreign_key: &'static str,
         filter: Filter,
-        payload: Vec<(String, crate::inputs::WriteOp)>,
+        payload: Vec<(String, WriteOp)>,
     },
     /// Upsert: update if a row matches `pk`, else insert.
     ///
@@ -743,7 +767,7 @@ pub enum NestedWriteOp {
         target_pk: &'static str,
         pk: FilterValue,
         create_payload: Vec<(String, FilterValue)>,
-        update_payload: Vec<(String, crate::inputs::WriteOp)>,
+        update_payload: Vec<(String, WriteOp)>,
     },
     /// Connect an existing child row if a `where` filter matches, else
     /// insert a new one with the parent's FK spliced in.
@@ -793,36 +817,136 @@ pub enum NestedWriteOp {
         target_pk: &'static str,
         set_pks: Vec<FilterValue>,
     },
+    /// A write to a model with change counters. Made by
+    /// [`NestedWriteOp::counted`].
+    Counted {
+        /// The target model's counters.
+        counters: &'static [ChangeCounter],
+        op: Box<NestedWriteOp>,
+    },
 }
 
-/// Shared SET-clause builder for the `Upsert` single-statement and
-/// two-statement fallback paths. `start_ph` lets the caller position
-/// placeholders after any preceding INSERT values; PG-family dialects
-/// use this index numerically, MySQL ignores it (`?` placeholders are
-/// positional via param push order).
-///
-/// `Unset` ops emit `col = NULL` and consume no placeholder slot.
+/// The `SET` list of a nested write to `payload`'s columns and the counters
+/// they move, with placeholders numbered from `start_ph`: after an INSERT's
+/// values in a single-statement upsert, whose existing `row` it names.
 fn build_writeop_set_clause(
-    payload: &[(String, crate::inputs::WriteOp)],
+    payload: &[(String, WriteOp)],
+    counters: &[ChangeCounter],
     dialect: &dyn crate::dialect::SqlDialect,
+    row: Option<&str>,
     start_ph: usize,
-) -> (String, Vec<FilterValue>) {
-    let mut fragments: Vec<String> = Vec::with_capacity(payload.len());
-    let mut params: Vec<FilterValue> = Vec::with_capacity(payload.len());
-    let mut next_ph = start_ph;
-    for (col, op) in payload {
-        let (frag, maybe_val) =
-            op.to_set_fragment(&dialect.quote_ident(col), &dialect.placeholder(next_ph));
-        fragments.push(frag);
-        if let Some(val) = maybe_val {
-            params.push(val);
-            next_ph += 1;
+) -> QueryResult<(String, Vec<FilterValue>)> {
+    check_supported(counters, payload, dialect)?;
+    let style = SetStyle {
+        dialect,
+        quoted: true,
+        row,
+    };
+    Ok(set_clause(payload, counters, &style, start_ph))
+}
+
+/// Execute `ops` in order, as the children of `parent_pk`.
+///
+/// Consecutive `Connect`s to the same relation become one
+/// `UPDATE ... WHERE pk IN (...)`, for fewer round trips.
+pub(crate) async fn execute_all<E: QueryEngine>(
+    ops: Vec<NestedWriteOp>,
+    engine: &E,
+    parent_pk: &FilterValue,
+) -> QueryResult<()> {
+    let mut ops = ops.into_iter().peekable();
+    while let Some(op) = ops.next() {
+        let Some((relation, pk)) = op.connection() else {
+            op.execute(engine, parent_pk).await?;
+            continue;
+        };
+        let mut pks = vec![pk.clone()];
+        while let Some((_, pk)) = ops
+            .peek()
+            .and_then(NestedWriteOp::connection)
+            .filter(|(next, _)| *next == relation)
+        {
+            pks.push(pk.clone());
+            ops.next();
+        }
+        if pks.len() == 1 {
+            op.execute(engine, parent_pk).await?;
+            continue;
+        }
+
+        let dialect = engine.dialect();
+        let connected = [(
+            relation.foreign_key.to_string(),
+            WriteOp::Set(parent_pk.clone()),
+        )];
+        let (set_text, mut params) =
+            build_writeop_set_clause(&connected, relation.counters, dialect, None, 1)?;
+        let placeholders: Vec<String> = (1..=pks.len())
+            .map(|i| dialect.placeholder(params.len() + i))
+            .collect();
+        let sql = format!(
+            "UPDATE {} SET {} WHERE {} IN ({})",
+            dialect.quote_ident(relation.target_table),
+            set_text,
+            dialect.quote_ident(relation.target_pk),
+            placeholders.join(", "),
+        );
+        let expected = pks.len() as u64;
+        params.extend(pks);
+        let affected = engine.execute_raw(&sql, params).await?;
+        if affected != expected {
+            return Err(crate::error::QueryError::not_found(relation.target_table)
+                .with_context("Nested Connect batch")
+                .with_help(format!(
+                    "Expected {expected} matching rows but UPDATE affected {affected}"
+                )));
         }
     }
-    (fragments.join(", "), params)
+    Ok(())
+}
+
+/// What a `Connect` writes to.
+#[derive(Clone, Copy, PartialEq)]
+struct Connection {
+    target_table: &'static str,
+    foreign_key: &'static str,
+    target_pk: &'static str,
+    counters: &'static [ChangeCounter],
 }
 
 impl NestedWriteOp {
+    /// What this connects, and to which relation, if it is a `Connect`.
+    fn connection(&self) -> Option<(Connection, &FilterValue)> {
+        match self {
+            NestedWriteOp::Connect {
+                relation: _,
+                target_table,
+                foreign_key,
+                target_pk,
+                pk,
+            } => {
+                let connection = Connection {
+                    target_table,
+                    foreign_key,
+                    target_pk,
+                    counters: &[],
+                };
+                Some((connection, pk))
+            }
+            NestedWriteOp::Counted { counters, op } => {
+                let (connection, pk) = op.connection()?;
+                Some((
+                    Connection {
+                        counters,
+                        ..connection
+                    },
+                    pk,
+                ))
+            }
+            _ => None,
+        }
+    }
+
     /// Execute this nested write inside `engine`, using `parent_pk`
     /// as the foreign-key value to splice into each child row.
     ///
@@ -833,7 +957,46 @@ impl NestedWriteOp {
     where
         E: QueryEngine,
     {
+        let mut counters: &[ChangeCounter] = &[];
+        let mut op = self;
+        while let NestedWriteOp::Counted {
+            counters: of_target,
+            op: inner,
+        } = op
+        {
+            counters = of_target;
+            op = *inner;
+        }
+        op.execute_uncounted(counters, engine, parent_pk).await
+    }
+
+    /// `op`, moving the `counters` of the model it writes to. A model without
+    /// any gets `op` itself.
+    pub fn counted(counters: &'static [ChangeCounter], op: NestedWriteOp) -> Self {
+        if counters.is_empty() {
+            return op;
+        }
+        NestedWriteOp::Counted {
+            counters,
+            op: Box::new(op),
+        }
+    }
+
+    async fn execute_uncounted<E>(
+        self,
+        counters: &[ChangeCounter],
+        engine: &E,
+        parent_pk: &FilterValue,
+    ) -> QueryResult<()>
+    where
+        E: QueryEngine,
+    {
+        // The foreign key of a child row, pointed at the parent or cleared.
+        let connected =
+            |foreign_key: &str| [(foreign_key.to_string(), WriteOp::Set(parent_pk.clone()))];
+        let disconnected = |foreign_key: &str| [(foreign_key.to_string(), WriteOp::Unset)];
         match self {
+            NestedWriteOp::Counted { .. } => unreachable!("`execute` unwraps it"),
             NestedWriteOp::Connect {
                 relation: _,
                 target_table,
@@ -842,17 +1005,20 @@ impl NestedWriteOp {
                 pk,
             } => {
                 let dialect = engine.dialect();
+                let (set_text, mut params) =
+                    build_writeop_set_clause(&connected(foreign_key), counters, dialect, None, 1)?;
+                params.push(pk);
                 let sql = format!(
-                    "UPDATE {} SET {} = {} WHERE {} = {}",
+                    "UPDATE {} SET {} WHERE {} = {}",
                     dialect.quote_ident(target_table),
-                    dialect.quote_ident(foreign_key),
-                    dialect.placeholder(1),
+                    set_text,
                     dialect.quote_ident(target_pk),
-                    dialect.placeholder(2),
+                    dialect.placeholder(params.len()),
                 );
-                engine
-                    .execute_raw(&sql, vec![parent_pk.clone(), pk])
-                    .await?;
+                if engine.execute_raw(&sql, params).await? == 0 {
+                    return Err(crate::error::QueryError::not_found(target_table)
+                        .with_context("Nested Connect"));
+                }
                 Ok(())
             }
             NestedWriteOp::Disconnect {
@@ -863,14 +1029,22 @@ impl NestedWriteOp {
                 pk,
             } => {
                 let dialect = engine.dialect();
+                let (set_text, mut params) = build_writeop_set_clause(
+                    &disconnected(foreign_key),
+                    counters,
+                    dialect,
+                    None,
+                    1,
+                )?;
+                params.push(pk);
                 let sql = format!(
-                    "UPDATE {} SET {} = NULL WHERE {} = {}",
+                    "UPDATE {} SET {} WHERE {} = {}",
                     dialect.quote_ident(target_table),
-                    dialect.quote_ident(foreign_key),
+                    set_text,
                     dialect.quote_ident(target_pk),
-                    dialect.placeholder(1),
+                    dialect.placeholder(params.len()),
                 );
-                engine.execute_raw(&sql, vec![pk]).await?;
+                engine.execute_raw(&sql, params).await?;
                 Ok(())
             }
             NestedWriteOp::Delete {
@@ -936,7 +1110,8 @@ impl NestedWriteOp {
                     return Ok(());
                 }
                 let dialect = engine.dialect();
-                let (set_text, mut update_params) = build_writeop_set_clause(&payload, dialect, 1);
+                let (set_text, mut update_params) =
+                    build_writeop_set_clause(&payload, counters, dialect, None, 1)?;
                 let next_placeholder = update_params.len() + 1;
                 update_params.push(pk);
                 let sql = format!(
@@ -964,7 +1139,8 @@ impl NestedWriteOp {
                     return Ok(());
                 }
                 let dialect = engine.dialect();
-                let (set_text, mut params) = build_writeop_set_clause(&payload, dialect, 1);
+                let (set_text, mut params) =
+                    build_writeop_set_clause(&payload, counters, dialect, None, 1)?;
                 let fk_placeholder_idx = params.len() + 1;
                 let fk_placeholder = dialect.placeholder(fk_placeholder_idx);
                 params.push(parent_pk.clone());
@@ -1041,8 +1217,14 @@ impl NestedWriteOp {
                 // is enforced solely by the param-push order: INSERT values are pushed
                 // first below, then SET params via `values.extend(probe_set_params)`.
                 let insert_arity = create_payload.len() + 1; // cols + FK
-                let (probe_set_text, probe_set_params) =
-                    build_writeop_set_clause(&update_payload, dialect, insert_arity + 1);
+                let row = dialect.quote_ident(target_table);
+                let (probe_set_text, probe_set_params) = build_writeop_set_clause(
+                    &update_payload,
+                    counters,
+                    dialect,
+                    Some(&row),
+                    insert_arity + 1,
+                )?;
 
                 // Builds columns + values + placeholders + quoted_cols from
                 // create_payload + foreign_key + parent_pk. Used by both the
@@ -1135,7 +1317,7 @@ impl NestedWriteOp {
 
                 // Phase 1: attempt UPDATE.
                 let (set_text, mut update_params) =
-                    build_writeop_set_clause(&update_payload, dialect, 1);
+                    build_writeop_set_clause(&update_payload, counters, dialect, None, 1)?;
                 let next_placeholder = update_params.len() + 1;
                 update_params.push(pk.clone());
                 let update_sql = format!(
@@ -1180,16 +1362,14 @@ impl NestedWriteOp {
                 }
                 let dialect = engine.dialect();
                 // Phase 1: attempt UPDATE to connect existing row(s).
-                let (filter_sql, filter_params) = where_filter.to_sql(1, dialect);
-                let mut update_params: Vec<FilterValue> =
-                    Vec::with_capacity(filter_params.len() + 1);
-                update_params.push(parent_pk.clone());
+                let (set_text, mut update_params) =
+                    build_writeop_set_clause(&connected(foreign_key), counters, dialect, None, 1)?;
+                let (filter_sql, filter_params) = where_filter.to_sql(update_params.len(), dialect);
                 update_params.extend(filter_params);
                 let update_sql = format!(
-                    "UPDATE {} SET {} = {} WHERE {}",
+                    "UPDATE {} SET {} WHERE {}",
                     dialect.quote_ident(target_table),
-                    dialect.quote_ident(foreign_key),
-                    dialect.placeholder(1),
+                    set_text,
                     filter_sql,
                 );
                 let affected = engine.execute_raw(&update_sql, update_params).await?;
@@ -1235,47 +1415,38 @@ impl NestedWriteOp {
 
                 let dialect = engine.dialect();
 
-                // All rows in a single `Create` op share the same column
-                // set (codegen guarantee). Derive columns from the first
-                // row, then append the FK column once. Each row
-                // contributes its values + the parent PK.
-                let first = &payload[0];
-                let mut columns: Vec<String> = first.iter().map(|(c, _)| c.clone()).collect();
-                columns.push(foreign_key.to_string());
-                let cols_per_row = columns.len();
-
-                let quoted_cols: Vec<String> =
-                    columns.iter().map(|c| dialect.quote_ident(c)).collect();
-
-                let mut values: Vec<FilterValue> = Vec::with_capacity(payload.len() * cols_per_row);
-                let mut row_placeholders: Vec<String> = Vec::with_capacity(payload.len());
-                let mut next_placeholder = 1usize;
-
-                for child in payload {
-                    let mut row_phs: Vec<String> = Vec::with_capacity(cols_per_row);
-                    for (_, v) in child {
-                        values.push(v);
-                        row_phs.push(dialect.placeholder(next_placeholder));
-                        next_placeholder += 1;
+                // One INSERT for each run of rows with the same columns. Any
+                // failure rolls back all of them, with the parent.
+                let same_columns = |a: &Vec<(String, FilterValue)>, b: &Vec<_>| {
+                    let b: &Vec<(String, FilterValue)> = b;
+                    a.iter().map(|(c, _)| c).eq(b.iter().map(|(c, _)| c))
+                };
+                for rows in payload.chunk_by(same_columns) {
+                    let columns = rows[0].iter().map(|(c, _)| c.as_str());
+                    let columns: Vec<String> = columns
+                        .chain([foreign_key])
+                        .map(|c| dialect.quote_ident(c))
+                        .collect();
+                    let mut values = Vec::with_capacity(rows.len() * columns.len());
+                    let mut tuples = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let row = row.iter().map(|(_, v)| v).chain([parent_pk]);
+                        let placeholders: Vec<String> = row
+                            .map(|v| {
+                                values.push(v.clone());
+                                dialect.placeholder(values.len())
+                            })
+                            .collect();
+                        tuples.push(format!("({})", placeholders.join(", ")));
                     }
-                    values.push(parent_pk.clone());
-                    row_phs.push(dialect.placeholder(next_placeholder));
-                    next_placeholder += 1;
-                    row_placeholders.push(format!("({})", row_phs.join(", ")));
+                    let sql = format!(
+                        "INSERT INTO {} ({}) VALUES {}",
+                        dialect.quote_ident(target_table),
+                        columns.join(", "),
+                        tuples.join(", "),
+                    );
+                    engine.execute_raw(&sql, values).await?;
                 }
-
-                // NOTE: Combining all rows into a single multi-VALUES
-                // INSERT means any constraint failure rolls back the
-                // entire batch, not just the failing row. This matches
-                // typical Prisma semantics for nested writes.
-                let sql = format!(
-                    "INSERT INTO {} ({}) VALUES {}",
-                    dialect.quote_ident(target_table),
-                    quoted_cols.join(", "),
-                    row_placeholders.join(", "),
-                );
-
-                engine.execute_raw(&sql, values).await?;
                 Ok(())
             }
             NestedWriteOp::Set {
@@ -1287,57 +1458,56 @@ impl NestedWriteOp {
             } => {
                 let dialect = engine.dialect();
 
+                let quoted_pk = dialect.quote_ident(target_pk);
+                // `<pk> [NOT] IN (...)`, its placeholders after `params`.
+                let pks_in = |operator: &str, params: &mut Vec<FilterValue>| {
+                    let placeholders: Vec<String> = set_pks
+                        .iter()
+                        .map(|pk| {
+                            params.push(pk.clone());
+                            dialect.placeholder(params.len())
+                        })
+                        .collect();
+                    format!("{quoted_pk} {operator} ({})", placeholders.join(", "))
+                };
+
                 // Phase 1: disconnect current children not in set_pks.
+                let (set_text, mut params) = build_writeop_set_clause(
+                    &disconnected(foreign_key),
+                    counters,
+                    dialect,
+                    None,
+                    1,
+                )?;
+                params.push(parent_pk.clone());
+                let mut disconnect_sql = format!(
+                    "UPDATE {} SET {} WHERE {} = {}",
+                    dialect.quote_ident(target_table),
+                    set_text,
+                    dialect.quote_ident(foreign_key),
+                    dialect.placeholder(params.len()),
+                );
+                // `NOT IN ()` is not SQL: without any, every child goes.
+                if !set_pks.is_empty() {
+                    disconnect_sql.push_str(" AND ");
+                    disconnect_sql.push_str(&pks_in("NOT IN", &mut params));
+                }
+                engine.execute_raw(&disconnect_sql, params).await?;
                 if set_pks.is_empty() {
-                    // No NOT IN clause needed — clear every child of this parent.
-                    let sql = format!(
-                        "UPDATE {} SET {} = NULL WHERE {} = {}",
-                        dialect.quote_ident(target_table),
-                        dialect.quote_ident(foreign_key),
-                        dialect.quote_ident(foreign_key),
-                        dialect.placeholder(1),
-                    );
-                    engine.execute_raw(&sql, vec![parent_pk.clone()]).await?;
                     return Ok(());
                 }
-                // set_pks is non-empty — emit disconnect with NOT IN clause + connect.
-                let mut disconnect_params: Vec<FilterValue> = Vec::with_capacity(set_pks.len() + 1);
-                disconnect_params.push(parent_pk.clone());
-                let mut not_in_placeholders: Vec<String> = Vec::with_capacity(set_pks.len());
-                for (i, pk) in set_pks.iter().enumerate() {
-                    disconnect_params.push(pk.clone());
-                    not_in_placeholders.push(dialect.placeholder(i + 2));
-                }
-                let disconnect_sql = format!(
-                    "UPDATE {} SET {} = NULL WHERE {} = {} AND {} NOT IN ({})",
-                    dialect.quote_ident(target_table),
-                    dialect.quote_ident(foreign_key),
-                    dialect.quote_ident(foreign_key),
-                    dialect.placeholder(1),
-                    dialect.quote_ident(target_pk),
-                    not_in_placeholders.join(", "),
-                );
-                engine
-                    .execute_raw(&disconnect_sql, disconnect_params)
-                    .await?;
 
                 // Phase 2: connect every row in set_pks (idempotent for already-connected).
-                let mut connect_params: Vec<FilterValue> = Vec::with_capacity(set_pks.len() + 1);
-                connect_params.push(parent_pk.clone());
-                let mut in_placeholders: Vec<String> = Vec::with_capacity(set_pks.len());
-                for (i, pk) in set_pks.iter().enumerate() {
-                    connect_params.push(pk.clone());
-                    in_placeholders.push(dialect.placeholder(i + 2));
-                }
+                let (set_text, mut params) =
+                    build_writeop_set_clause(&connected(foreign_key), counters, dialect, None, 1)?;
+                let listed = pks_in("IN", &mut params);
                 let connect_sql = format!(
-                    "UPDATE {} SET {} = {} WHERE {} IN ({})",
+                    "UPDATE {} SET {} WHERE {}",
                     dialect.quote_ident(target_table),
-                    dialect.quote_ident(foreign_key),
-                    dialect.placeholder(1),
-                    dialect.quote_ident(target_pk),
-                    in_placeholders.join(", "),
+                    set_text,
+                    listed,
                 );
-                engine.execute_raw(&connect_sql, connect_params).await?;
+                engine.execute_raw(&connect_sql, params).await?;
                 Ok(())
             }
         }
@@ -1585,6 +1755,47 @@ mod tests {
         }
     }
 
+    /// The builder's statements move the counters of the related model.
+    #[test]
+    fn test_builder_counts_changes_of_the_foreign_key() {
+        struct Counted;
+        impl Model for Counted {
+            const MODEL_NAME: &'static str = "Post";
+            const TABLE_NAME: &'static str = "posts";
+            const PRIMARY_KEY: &'static [&'static str] = &["id"];
+            const COLUMNS: &'static [&'static str] = &["id", "userId", "movesMade"];
+            const CHANGE_COUNTERS: &'static [ChangeCounter] = &[ChangeCounter {
+                column: "movesMade",
+                watches: &["userId"],
+            }];
+        }
+        let builder =
+            NestedWriteBuilder::one_to_many("users", vec!["id".into()], "posts", "userId");
+        let filters = [Filter::Equals("id".into(), FilterValue::Int(10))];
+        let (sql, params) =
+            builder.build_connect_sql::<Counted>(&FilterValue::Int(1), &filters)[0].clone();
+        assert_eq!(
+            sql,
+            "UPDATE posts SET \"movesMade\" = CASE WHEN \"userId\" IS DISTINCT FROM $2 THEN \
+             \"movesMade\" + 1 ELSE \"movesMade\" END, \"userId\" = $3 WHERE \"id\" = $1"
+        );
+        assert_eq!(params, [10, 1, 1].map(FilterValue::Int));
+        let count = "UPDATE posts SET \"movesMade\" = CASE WHEN \"userId\" IS DISTINCT FROM NULL \
+                     THEN \"movesMade\" + 1 ELSE \"movesMade\" END, \"userId\" = NULL WHERE";
+        let statements = builder.build_disconnect_sql::<Counted>(&FilterValue::Int(1), &filters);
+        assert_eq!(
+            statements[0].0,
+            format!("{count} \"id\" = $1 AND \"userId\" = $2")
+        );
+        let statements = builder.build_set_sql::<Counted>(&FilterValue::Int(1), &filters);
+        assert_eq!(statements[0].0, format!("{count} \"userId\" = $1"));
+        let create = NestedCreateData::<Counted>::from_pairs([("movesMade", FilterValue::Int(0))]);
+        assert_eq!(
+            builder.build_create_sql(&FilterValue::Int(1), &[create])[0].0,
+            "INSERT INTO posts (\"movesMade\", \"userId\") VALUES ($1, $2) RETURNING *"
+        );
+    }
+
     #[test]
     fn test_builder_one_to_many_connect() {
         let builder =
@@ -1599,7 +1810,7 @@ mod tests {
         let (sql, params) = &statements[0];
         // Filter binds first ($1); the parent id takes the slot right after
         // the filter's params ($2) — no collision, no unreferenced $1.
-        assert_eq!(sql, "UPDATE posts SET user_id = $2 WHERE \"id\" = $1");
+        assert_eq!(sql, "UPDATE posts SET \"user_id\" = $2 WHERE \"id\" = $1");
         assert_eq!(params.len(), 2);
         assert_eq!(params[0], FilterValue::Int(10));
         assert_eq!(params[1], FilterValue::Int(1));
@@ -1613,7 +1824,7 @@ mod tests {
         let parent_id = FilterValue::Int(1);
         let filters = vec![Filter::Equals("id".into(), FilterValue::Int(10))];
 
-        let statements = builder.build_disconnect_sql(&parent_id, &filters);
+        let statements = builder.build_disconnect_sql::<TestModel>(&parent_id, &filters);
 
         assert_eq!(statements.len(), 1);
         let (sql, params) = &statements[0];
@@ -1621,7 +1832,7 @@ mod tests {
         // right after the filter's params ($2).
         assert_eq!(
             sql,
-            "UPDATE posts SET user_id = NULL WHERE \"id\" = $1 AND user_id = $2"
+            "UPDATE posts SET \"user_id\" = NULL WHERE \"id\" = $1 AND \"user_id\" = $2"
         );
         assert_eq!(params.len(), 2);
         assert_eq!(params[0], FilterValue::Int(10));
@@ -1675,7 +1886,7 @@ mod tests {
         let parent_id = FilterValue::Int(1);
         let filters = vec![Filter::Equals("id".into(), FilterValue::Int(10))];
 
-        let statements = builder.build_disconnect_sql(&parent_id, &filters);
+        let statements = builder.build_disconnect_sql::<TestModel>(&parent_id, &filters);
 
         assert_eq!(statements.len(), 1);
         let (sql, params) = &statements[0];
@@ -1703,7 +1914,10 @@ mod tests {
         let (sql, params) = &statements[0];
         // Filter binds first ($1); the parent-FK comparison takes the slot
         // right after the filter's params ($2).
-        assert_eq!(sql, "DELETE FROM posts WHERE \"id\" = $1 AND user_id = $2");
+        assert_eq!(
+            sql,
+            "DELETE FROM posts WHERE \"id\" = $1 AND \"user_id\" = $2"
+        );
         assert_eq!(params.len(), 2);
         assert_eq!(params[0], FilterValue::Int(10));
         assert_eq!(params[1], FilterValue::Int(1));
@@ -1932,7 +2146,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_op_update_plain_set() {
-        use crate::inputs::WriteOp;
+        use WriteOp;
         let engine = RecordingEngine::new();
         let op = NestedWriteOp::Update {
             relation: "posts",
@@ -1963,7 +2177,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_op_update_increment() {
-        use crate::inputs::WriteOp;
+        use WriteOp;
         let engine = RecordingEngine::new();
         let op = NestedWriteOp::Update {
             relation: "posts",
@@ -1983,7 +2197,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_op_update_mixed_set_and_increment() {
-        use crate::inputs::WriteOp;
+        use WriteOp;
         let engine = RecordingEngine::new();
         let op = NestedWriteOp::Update {
             relation: "posts",
@@ -2029,7 +2243,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_op_update_many_with_filter() {
-        use crate::inputs::WriteOp;
+        use WriteOp;
         let engine = RecordingEngine::new();
         let op = NestedWriteOp::UpdateMany {
             relation: "posts",
@@ -2059,7 +2273,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_op_update_many_with_filter_mysql_uses_positional_placeholders() {
-        use crate::inputs::WriteOp;
+        use WriteOp;
         let engine = RecordingEngine::mysql();
         let op = NestedWriteOp::UpdateMany {
             relation: "posts",
@@ -2087,7 +2301,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_op_update_many_with_empty_filter() {
-        use crate::inputs::WriteOp;
+        use WriteOp;
         let engine = RecordingEngine::new();
         let op = NestedWriteOp::UpdateMany {
             relation: "posts",
@@ -2130,7 +2344,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_op_upsert_single_statement_on_postgres() {
-        use crate::inputs::WriteOp;
+        use WriteOp;
         // Postgres dialect supports `ON CONFLICT (...) DO UPDATE SET ...`,
         // so the executor must collapse the two-statement form into a
         // single `INSERT ... ON CONFLICT` statement.
@@ -2173,7 +2387,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_op_upsert_two_statement_fallback_on_mssql_update_path() {
-        use crate::inputs::WriteOp;
+        use WriteOp;
         // MSSQL's `upsert_clause` returns empty → the executor must
         // fall back to the existing two-statement UPDATE-then-INSERT
         // form. Default affected-rows = 1 means UPDATE matches a row
@@ -2212,7 +2426,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_op_upsert_two_statement_fallback_on_mssql_insert_path() {
-        use crate::inputs::WriteOp;
+        use WriteOp;
         // First execute_raw (UPDATE) returns 0; the executor must
         // proceed to emit a separate INSERT.
         let engine = RecordingEngine::mssql_with_affected(vec![0, 1]);
@@ -2559,7 +2773,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_op_upsert_single_statement_all_unset_update_payload() {
-        use crate::inputs::WriteOp;
+        use WriteOp;
         // Unset emits `col = NULL` literal (no placeholder consumed).
         // The placeholder accounting must remain consistent: only INSERT
         // values consume placeholders.
@@ -2596,7 +2810,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_op_upsert_empty_create_payload_returns_invalid_input() {
-        use crate::inputs::WriteOp;
+        use WriteOp;
         let engine = RecordingEngine::new();
         let op = NestedWriteOp::Upsert {
             relation: "posts",
@@ -2622,7 +2836,7 @@ mod tests {
 
     #[tokio::test]
     async fn nested_op_upsert_on_notsql_returns_unsupported_not_panic() {
-        use crate::inputs::WriteOp;
+        use WriteOp;
         let engine = RecordingEngine::notsql();
         let op = NestedWriteOp::Upsert {
             relation: "posts",

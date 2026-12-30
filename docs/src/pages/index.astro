@@ -44,19 +44,22 @@ async fn main() -> Result<()> {
     Ok(())
 }`;
 
-const createExample = `use prax_query::{data, connect};
-
-// Create a user with nested posts
+const createExample = `// Create a user with nested posts
 let user = client
     .user()
-    .create(data! {
-        email: "alice@example.com",
-        name: "Alice",
-        posts: vec![
-            data! { title: "Hello World", content: "My first post!" },
-            data! { title: "Rust is Awesome", published: true },
+    .create()
+    .set("email", "alice@example.com")
+    .set("name", "Alice")
+    .with(user::posts::create(vec![
+        vec![
+            ("title".to_string(), "Hello World".into()),
+            ("content".to_string(), "My first post!".into()),
         ],
-    })
+        vec![
+            ("title".to_string(), "Rust is Awesome".into()),
+            ("published".to_string(), true.into()),
+        ],
+    ]))
     .exec()
     .await?;`;
 

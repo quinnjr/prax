@@ -12,23 +12,66 @@ pub enum DatabaseProvider {
     PostgreSQL,
     /// MySQL database.
     MySQL,
+    /// MariaDB database: MySQL's dialect and driver, with fewer limits.
+    MariaDB,
     /// SQLite database.
     SQLite,
+    /// Microsoft SQL Server database.
+    SqlServer,
+    /// DuckDB database.
+    DuckDB,
     /// MongoDB database.
     MongoDB,
 }
 
 impl DatabaseProvider {
-    /// Parse a provider from a string.
+    /// Every provider.
+    pub const ALL: [Self; 7] = [
+        Self::PostgreSQL,
+        Self::MySQL,
+        Self::MariaDB,
+        Self::SQLite,
+        Self::SqlServer,
+        Self::DuckDB,
+        Self::MongoDB,
+    ];
+
+    /// Parse a provider from its [name](Self::as_str) or an
+    /// [alias](Self::aliases), in any case.
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "postgresql" | "postgres" => Some(Self::PostgreSQL),
-            "mysql" => Some(Self::MySQL),
-            "sqlite" => Some(Self::SQLite),
-            "mongodb" => Some(Self::MongoDB),
-            _ => None,
+        let name = s.to_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|p| p.as_str() == name || p.aliases().contains(&name.as_str()))
+    }
+
+    /// The other names a schema and `prax.toml` take for this provider.
+    pub fn aliases(&self) -> &'static [&'static str] {
+        match self {
+            Self::PostgreSQL => &["postgres", "pg"],
+            Self::SQLite => &["sqlite3"],
+            Self::SqlServer => &["sqlserver", "sql_server"],
+            Self::MongoDB => &["mongo"],
+            Self::MySQL | Self::MariaDB | Self::DuckDB => &[],
         }
+    }
+
+    /// The names [`from_str`](Self::from_str) takes, for an error message:
+    /// `"postgresql" (or "postgres", "pg"), "mysql", ...`.
+    pub fn accepted_names() -> String {
+        let quoted = |names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| format!("\"{n}\"")).collect();
+            names.join(", ")
+        };
+        let names: Vec<String> = Self::ALL
+            .iter()
+            .map(|p| match p.aliases() {
+                [] => quoted(&[p.as_str()]),
+                aliases => format!("{} (or {})", quoted(&[p.as_str()]), quoted(aliases)),
+            })
+            .collect();
+        names.join(", ")
     }
 
     /// Get the provider as a string.
@@ -36,9 +79,17 @@ impl DatabaseProvider {
         match self {
             Self::PostgreSQL => "postgresql",
             Self::MySQL => "mysql",
+            Self::MariaDB => "mariadb",
             Self::SQLite => "sqlite",
+            Self::SqlServer => "mssql",
+            Self::DuckDB => "duckdb",
             Self::MongoDB => "mongodb",
         }
+    }
+
+    /// Whether this provider speaks MySQL's dialect: MySQL or MariaDB.
+    pub fn is_mysql(&self) -> bool {
+        matches!(self, Self::MySQL | Self::MariaDB)
     }
 
     /// Check if this provider supports extensions.
@@ -371,6 +422,13 @@ mod tests {
             Some(DatabaseProvider::MongoDB)
         );
         assert_eq!(DatabaseProvider::from_str("unknown"), None);
+    }
+
+    /// MariaDB is a provider of its own: read, and written back as it was.
+    #[test]
+    fn mariadb_is_a_provider() {
+        let provider = DatabaseProvider::from_str("MariaDB").map(|p| p.as_str());
+        assert_eq!(provider, Some("mariadb"));
     }
 
     #[test]

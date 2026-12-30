@@ -46,6 +46,15 @@ pub enum CanonicalKind {
         /// The column's SQL type.
         sql_type: String,
     },
+    /// What generates column `column` of `table`, of SQL type `sql_type`.
+    Generated {
+        /// The table.
+        table: String,
+        /// The column.
+        column: String,
+        /// The column's SQL type.
+        sql_type: String,
+    },
     /// The predicate (`WHERE`) of a partial index on `table`.
     Predicate {
         /// The table.
@@ -76,6 +85,11 @@ impl CanonicalRequest {
                 column: column.clone(),
                 expression: self.expression.clone(),
             },
+            CanonicalKind::Generated { table, column, .. } => Key::Generated {
+                table: table.clone(),
+                column: column.clone(),
+                expression: self.expression.clone(),
+            },
             CanonicalKind::Predicate { table } => Key::Predicate {
                 table: table.clone(),
                 expression: self.expression.clone(),
@@ -91,6 +105,11 @@ impl CanonicalRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Key {
     Default {
+        table: String,
+        column: String,
+        expression: String,
+    },
+    Generated {
         table: String,
         column: String,
         expression: String,
@@ -178,6 +197,17 @@ impl CanonicalForms {
         forms
     }
 
+    /// Each form of a predicate or condition replaced by `change` of it.
+    #[must_use]
+    pub fn map_predicates(mut self, change: impl Fn(&str) -> String) -> Self {
+        for (key, form) in &mut self.forms {
+            if matches!(key, Key::Predicate { .. }) {
+                *form = change(form);
+            }
+        }
+        self
+    }
+
     /// The number of canonical forms.
     pub fn len(&self) -> usize {
         self.forms.len()
@@ -192,6 +222,17 @@ impl CanonicalForms {
     pub fn default_of(&self, table: &str, column: &str, expression: &str) -> Option<&str> {
         self.forms
             .get(&Key::Default {
+                table: table.to_string(),
+                column: column.to_string(),
+                expression: expression.to_string(),
+            })
+            .map(String::as_str)
+    }
+
+    /// PostgreSQL's form of `expression`, which generates `table`.`column`.
+    pub fn generated_of(&self, table: &str, column: &str, expression: &str) -> Option<&str> {
+        self.forms
+            .get(&Key::Generated {
                 table: table.to_string(),
                 column: column.to_string(),
                 expression: expression.to_string(),
@@ -431,6 +472,27 @@ pub fn canonicalization_sql_with(
                     "CREATE TEMP TABLE {temp} (c {sql_type} DEFAULT {})",
                     request.expression
                 )],
+                format!(
+                    "(n, canonical) SELECT {n}, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d \
+                     WHERE d.adrelid = 'pg_temp.{temp}'::regclass"
+                ),
+            ),
+            // Beside the table's own columns, which it reads.
+            CanonicalKind::Generated {
+                table, sql_type, ..
+            } => (
+                vec![
+                    format!(
+                        "CREATE TEMP TABLE {temp} (LIKE {}.{})",
+                        quote_ident(db_schema),
+                        quote_ident(table)
+                    ),
+                    format!(
+                        "ALTER TABLE pg_temp.{temp} ADD COLUMN _prax_canon_c {sql_type} \
+                         GENERATED ALWAYS AS ({}) STORED",
+                        request.expression
+                    ),
+                ],
                 format!(
                     "(n, canonical) SELECT {n}, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d \
                      WHERE d.adrelid = 'pg_temp.{temp}'::regclass"

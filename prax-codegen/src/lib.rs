@@ -133,6 +133,8 @@ pub fn prax_schema(input: TokenStream) -> TokenStream {
 ///   generated `CreateInput`
 /// - `#[prax(column = "col_name")]` - Map to different column
 /// - `#[prax(relation(...))]` - Define relation
+/// - `#[prax(increment_on_change(a, b))]` - Increment this column in every
+///   update that changes the column of field `a` or `b`
 ///
 /// # Example
 ///

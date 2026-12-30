@@ -90,14 +90,15 @@ impl MysqlConfig {
     /// Supported formats:
     /// - `mysql://user:password@host:port/database`
     /// - `mysql://host/database`
+    /// - `mariadb://...`, the same for a MariaDB server
     pub fn from_url(url: impl AsRef<str>) -> MysqlResult<Self> {
         let url_str = url.as_ref();
         let parsed =
             Url::parse(url_str).map_err(|e| MysqlError::config(format!("invalid URL: {}", e)))?;
 
-        if parsed.scheme() != "mysql" {
+        if !matches!(parsed.scheme(), "mysql" | "mariadb") {
             return Err(MysqlError::config(format!(
-                "invalid scheme '{}', expected 'mysql'",
+                "invalid scheme '{}', expected 'mysql' or 'mariadb'",
                 parsed.scheme()
             )));
         }
@@ -163,7 +164,11 @@ impl MysqlConfig {
         let mut builder = OptsBuilder::default()
             .ip_or_hostname(&self.host)
             .tcp_port(self.port)
-            .db_name(Some(&self.database));
+            .db_name(Some(&self.database))
+            // An update counts the rows it finds, as on every other
+            // database. MySQL's own count leaves out rows that already have
+            // the values, and they would seem not to exist.
+            .client_found_rows(true);
 
         if let Some(ref user) = self.username {
             builder = builder.user(Some(user));
@@ -280,6 +285,13 @@ mod tests {
         assert_eq!(config.database, "mydb");
         assert!(config.username.is_none());
         assert!(config.password.is_none());
+    }
+
+    #[test]
+    fn test_config_from_url_mariadb_scheme() {
+        let config = MysqlConfig::from_url("mariadb://user@localhost:3307/mydb").unwrap();
+        assert_eq!(config.port, 3307);
+        assert_eq!(config.database, "mydb");
     }
 
     #[test]

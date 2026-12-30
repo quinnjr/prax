@@ -383,6 +383,42 @@ async fn e2e_row_ref_null_vs_absent_column() {
     );
 }
 
+/// A NULL of any type is read as one.
+#[tokio::test]
+#[ignore = "requires running MSSQL via docker-compose"]
+async fn e2e_row_ref_reads_nulls_of_every_type() {
+    use prax_query::row::RowRef;
+    if skip_unless_e2e().is_none() {
+        return;
+    }
+    let pool = pool().await;
+    let mut conn = pool.get().await.expect("conn");
+    for sql_type in [
+        "NVARCHAR(20)",
+        "VARCHAR(MAX)",
+        "BIT",
+        "TINYINT",
+        "SMALLINT",
+        "INT",
+        "BIGINT",
+        "REAL",
+        "FLOAT",
+        "DECIMAL(10, 2)",
+        "UNIQUEIDENTIFIER",
+        "VARBINARY(20)",
+        "DATE",
+        "TIME",
+        "DATETIME",
+        "DATETIME2",
+        "DATETIMEOFFSET",
+    ] {
+        let sql = format!("SELECT CAST(NULL AS {sql_type}) AS v");
+        let row = conn.query_one(&sql, &[]).await.expect(sql_type);
+        let row = prax_mssql::row_ref::MssqlRowRef::from_row(&row).expect(sql_type);
+        assert!(row.is_null("v").expect(sql_type), "{sql_type}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires running MSSQL via docker-compose"]
 async fn e2e_query_one_missing_row_returns_not_found() {

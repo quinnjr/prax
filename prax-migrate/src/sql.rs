@@ -1,5 +1,7 @@
 //! SQL generation for migrations.
 
+use crate::checks::CheckDiff;
+use crate::dialect::SqlBackend;
 use crate::dialect::SupportsGeneratedColumns;
 use crate::diff::{
     EnumAlterDiff, EnumDiff, ExtensionDiff, FieldAlterDiff, FieldDiff, ForeignKeyDiff, IndexDiff,
@@ -8,6 +10,8 @@ use crate::diff::{
 use crate::procedure::{DatabaseType as ProcedureDbType, ProcedureSqlGenerator};
 use crate::timescale::sql as timescale_sql;
 use crate::txscan::{ViewQuery, view_query};
+use prax_schema::ast::{IndexOrder, NullsOrder, Schema, SortOrder};
+use std::collections::HashSet;
 
 /// The `down` side of a generated migration: the inverse of each `up`
 /// statement, or the `up` statements that have no safe inverse.
@@ -24,9 +28,13 @@ struct DownPlan {
 }
 
 impl DownPlan {
-    /// Record the inverse of the `up` statement just emitted.
+    /// Record the inverse of the `up` statement just emitted: an empty one
+    /// when undoing the others is enough.
     fn undo(&mut self, inverse: impl Into<String>) {
-        self.inverses.push(inverse.into());
+        let inverse = inverse.into();
+        if !inverse.is_empty() {
+            self.inverses.push(inverse);
+        }
     }
 
     /// Record an `up` statement that has no safe inverse.
@@ -75,14 +83,14 @@ impl Paired {
     }
 }
 
-/// A one-line summary of a statement for the irreversible list: its first
-/// line, trimmed.
 /// Whether every column of dropped foreign key `fk` is kept by `alter` (its
 /// table's alter), so the down can add it back.
 fn foreign_key_columns_kept(fk: &ForeignKeyDiff, alter: &ModelAlterDiff) -> bool {
     !fk.columns.iter().any(|c| alter.drop_fields.contains(c))
 }
 
+/// A one-line summary of a statement for the irreversible list: its first
+/// line, trimmed.
 fn statement_summary(sql: &str) -> String {
     let first = sql.trim().lines().next().unwrap_or_default().trim();
     if sql.trim().lines().nth(1).is_some() {
@@ -177,20 +185,46 @@ fn nullability_and_default_steps(table: &str, field: &FieldAlterDiff) -> Vec<Pai
     stmts
 }
 
-/// The MySQL form of a default rendered in PostgreSQL form: `uuid()`'s
-/// `gen_random_uuid()` is `(UUID())`.
-fn mysql_default(default: &str) -> String {
-    match default {
-        "gen_random_uuid()" => "(UUID())".to_string(),
-        other => other.to_string(),
+/// The MySQL form of a default rendered in PostgreSQL form, of a column of
+/// MySQL type `sql_type`: `uuid()`'s `gen_random_uuid()` is `(UUID())`, and
+/// a text, blob or JSON column's is in parentheses.
+pub(crate) fn mysql_default(default: &str, sql_type: &str) -> String {
+    let precision = crate::column_types::mysql_time_precision(sql_type);
+    if let Some(utc) = crate::column_types::mysql_utc_literal(default, sql_type) {
+        return utc;
+    }
+    match (default, precision) {
+        ("gen_random_uuid()", _) => "(UUID())".to_string(),
+        // MySQL wants the column's precision.
+        ("CURRENT_TIMESTAMP", Some(precision)) => format!("CURRENT_TIMESTAMP({precision})"),
+        (other, _)
+            if crate::column_types::mysql_default_is_expression(sql_type)
+                && !other.starts_with('(') =>
+        {
+            format!("({})", mysql_literal(other))
+        }
+        (other, _) => mysql_literal(other),
+    }
+}
+
+/// `default` with the backslashes of a string literal doubled: MySQL reads
+/// one as an escape, which standard SQL does not.
+fn mysql_literal(default: &str) -> String {
+    if default.starts_with('\'') {
+        default.replace('\\', "\\\\")
+    } else {
+        default.to_string()
     }
 }
 
 /// The SQL Server form of a default rendered in PostgreSQL form:
-/// `gen_random_uuid()` is `NEWID()`.
+/// `gen_random_uuid()` is `NEWID()`, and `TRUE` and `FALSE`, which it does
+/// not have, are 1 and 0.
 fn mssql_default(default: &str) -> String {
     match default {
         "gen_random_uuid()" => "NEWID()".to_string(),
+        "TRUE" => "1".to_string(),
+        "FALSE" => "0".to_string(),
         other => other.to_string(),
     }
 }
@@ -210,6 +244,246 @@ fn mssql_drop_default(table: &str, column: &str) -> String {
         table_l = literal(&bracket(table)),
         column_l = literal(column),
     )
+}
+
+/// Whether `alter` drops or changes something of its table, and not only adds
+/// to it.
+fn takes_something_away(alter: &ModelAlterDiff) -> bool {
+    let is_key_dropped = alter
+        .primary_key
+        .as_ref()
+        .is_some_and(|change| !change.is_rename() && change.old.is_some());
+    is_key_dropped
+        || !alter.alter_fields.is_empty()
+        || !alter.drop_fields.is_empty()
+        || !alter.change_indexes.is_empty()
+        || !alter.drop_indexes.is_empty()
+        || !alter.drop_foreign_keys.is_empty()
+        || !alter.rename_foreign_keys.is_empty()
+}
+
+/// One T-SQL batch that runs `statements` in a transaction, all or none: an
+/// error rolls it back and ends the batch (`XACT_ABORT`), whatever the
+/// client does with the batches after it.
+fn mssql_transaction(statements: &[&str]) -> String {
+    let mut batch = vec![
+        "SET XACT_ABORT ON;".to_string(),
+        "BEGIN TRANSACTION;".to_string(),
+    ];
+    let statements = statements.iter().filter(|s| !s.is_empty());
+    batch.extend(statements.enumerate().map(|(i, s)| number_variables(s, i)));
+    batch.push("COMMIT TRANSACTION;".to_string());
+    batch.join("\n")
+}
+
+/// `statement` with `n` after the names of prax's own variables, each of
+/// which can be declared once in a batch. Text in quotes or brackets is left
+/// as it is.
+fn number_variables(statement: &str, n: usize) -> String {
+    let mut out = String::with_capacity(statement.len());
+    let mut rest = statement;
+    while let Some(at) = rest.find(['\'', '[', '@']) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let close = match &from[..1] {
+            "'" => '\'',
+            "[" => ']',
+            _ => {
+                let end = from[1..]
+                    .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .map_or(from.len(), |end| end + 1);
+                let (name, after) = from.split_at(end);
+                out.push_str(name);
+                if name.starts_with("@prax_") {
+                    out.push_str(&format!("_{n}"));
+                }
+                rest = after;
+                continue;
+            }
+        };
+        // A doubled quote ends the text and begins another: the same.
+        let end = from[1..].find(close).map_or(from.len(), |end| end + 2);
+        let (text, after) = from.split_at(end);
+        out.push_str(text);
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A T-SQL statement renaming index `from` of `table`, and the UNIQUE
+/// constraint it is of, if any, to `to`.
+fn mssql_rename_index(table: &str, from: &str, to: &str) -> String {
+    let bracket = |name: &str| format!("[{}]", name.replace(']', "]]"));
+    let literal = |text: &str| text.replace('\'', "''");
+    format!(
+        "EXEC sp_rename N'{}.{}', N'{}', N'INDEX';",
+        literal(&bracket(table)),
+        literal(&bracket(from)),
+        literal(to)
+    )
+}
+
+/// The MySQL type of a column of `sql_type` (as the differ names it).
+pub(crate) fn mysql_column_type(sql_type: &str) -> String {
+    match sql_type {
+        "INTEGER" => "INT",
+        // Default length for VARCHAR; `@db.Text` is `MYSQL_TEXT`.
+        "TEXT" => "VARCHAR(255)",
+        crate::column_types::MYSQL_TEXT => "TEXT",
+        "DOUBLE PRECISION" => "DOUBLE",
+        "TIMESTAMP WITH TIME ZONE" => "DATETIME",
+        "BOOLEAN" => "TINYINT(1)",
+        "BYTEA" => "BLOB",
+        "JSONB" | "JSON" => "JSON",
+        // MySQL has no arrays: a list is stored as a JSON array.
+        t if t.ends_with("[]") => "JSON",
+        other => other,
+    }
+    .to_string()
+}
+
+/// The SQLite type of a column of `sql_type` (as the differ names it).
+pub(crate) fn sqlite_column_type(sql_type: &str) -> String {
+    match sql_type {
+        "BIGINT" => "INTEGER",
+        "DOUBLE PRECISION" => "REAL",
+        "TIMESTAMP WITH TIME ZONE" | "DATETIME" => "TEXT", // SQLite stores dates as TEXT
+        "BOOLEAN" => "INTEGER",
+        "BYTEA" | "BLOB" => "BLOB",
+        "JSONB" | "JSON" => "TEXT", // SQLite stores JSON as TEXT
+        // SQLite has no arrays: a list is stored as JSON text.
+        t if t.ends_with("[]") => "TEXT",
+        other => other,
+    }
+    .to_string()
+}
+
+/// Whether `default`, rendered for a column, is a constant: a number, a
+/// string or blob literal, `TRUE`, `FALSE` or `NULL`. SQLite refuses
+/// `ADD COLUMN` with any other on a table with rows, `CURRENT_TIMESTAMP`
+/// included.
+fn is_constant(default: &str) -> bool {
+    let mut default = default.trim();
+    while let Some(inner) = default.strip_prefix('(').and_then(|d| d.strip_suffix(')')) {
+        default = inner.trim();
+    }
+    let literal = default.strip_prefix(['x', 'X']).unwrap_or(default);
+    let is_literal = literal
+        .strip_prefix('\'')
+        .and_then(|l| l.strip_suffix('\''))
+        .is_some_and(|text| !text.replace("''", "").contains('\''));
+    is_literal
+        || default.parse::<f64>().is_ok()
+        || ["true", "false", "null"]
+            .iter()
+            .any(|word| default.eq_ignore_ascii_case(word))
+}
+
+/// The SQL Server type of a column of `sql_type` (as the differ names it).
+///
+/// `is_key`: whether the column is in a key or index, which SQL Server
+/// refuses on `NVARCHAR(MAX)`. An unsized `String` is `NVARCHAR(450)` there:
+/// 900 bytes, the most a clustered key can hold.
+pub(crate) fn mssql_column_type(sql_type: &str, is_key: bool) -> String {
+    // A column's type may come with its collation.
+    if let Some((sql_type, collation)) = sql_type.split_once(" COLLATE ") {
+        let sql_type = mssql_column_type(sql_type, is_key);
+        return format!("{sql_type} COLLATE {collation}");
+    }
+    match sql_type {
+        "INTEGER" => "INT",
+        "TEXT" if is_key => "NVARCHAR(450)",
+        "TEXT" => "NVARCHAR(MAX)",
+        "DOUBLE PRECISION" => "FLOAT",
+        "TIMESTAMP WITH TIME ZONE" => "DATETIMEOFFSET",
+        "BOOLEAN" => "BIT",
+        "BYTEA" => "VARBINARY(MAX)",
+        // SQL Server 2016+ reads JSON in text.
+        "JSONB" | "JSON" => "NVARCHAR(MAX)",
+        "UUID" => "UNIQUEIDENTIFIER",
+        "DECIMAL" => "DECIMAL(18,2)",
+        // SQL Server has no arrays: a list is stored as JSON text.
+        t if t.ends_with("[]") => "NVARCHAR(MAX)",
+        other => other,
+    }
+    .to_string()
+}
+
+/// The columns in a key or index: a foreign key's too, as SQL Server wants
+/// them of the type and length of the key they reference.
+fn mssql_key_columns<'a>(
+    unique_constraints: impl Iterator<Item = &'a Vec<String>>,
+    indexes: impl IntoIterator<Item = &'a IndexDiff>,
+    primary_key: Option<&'a Vec<String>>,
+    foreign_keys: &'a [ForeignKeyDiff],
+) -> HashSet<&'a str> {
+    unique_constraints
+        .chain(indexes.into_iter().map(|i| &i.columns))
+        .chain(primary_key)
+        .chain(foreign_keys.iter().map(|fk| &fk.columns))
+        .flatten()
+        .map(String::as_str)
+        .collect()
+}
+
+/// A warning for each existing `String` column that `diff` puts in a key,
+/// index or foreign key on SQL Server, which refuses it if the column is
+/// `NVARCHAR(MAX)`. The column is not changed: shortening it fails on a
+/// longer value.
+#[must_use]
+pub fn mssql_key_column_warnings(diff: &SchemaDiff, target: &Schema) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for alter in &diff.alter_models {
+        let Some(model) = target
+            .models
+            .values()
+            .find(|m| m.table_name() == alter.table_name)
+        else {
+            continue;
+        };
+        let keys = mssql_key_columns(
+            std::iter::empty(),
+            alter
+                .add_indexes
+                .iter()
+                .chain(alter.change_indexes.iter().map(|c| &c.new)),
+            alter
+                .primary_key
+                .as_ref()
+                .and_then(|c| c.new.as_ref())
+                .map(|k| &k.columns),
+            &alter.add_foreign_keys,
+        );
+        let table = &alter.table_name;
+        for field in model.fields.values().filter(|f| !f.is_relation()) {
+            let column = crate::diff::field_column_name(field);
+            let written = alter.add_fields.iter().any(|f| f.column_name == column)
+                || alter
+                    .alter_fields
+                    .iter()
+                    .any(|f| f.column_name == column && f.new_type.is_some());
+            let text = matches!(
+                crate::diff::column_type(field),
+                crate::diff::ColumnType::Sql(sql) if sql == "TEXT"
+            );
+            if !text || written || !keys.contains(column) {
+                continue;
+            }
+            let null = if field.is_optional() {
+                "NULL"
+            } else {
+                "NOT NULL"
+            };
+            warnings.push(format!(
+                "column \"{column}\" of \"{table}\" becomes part of a key, index or foreign key, \
+                 which SQL Server refuses if it is NVARCHAR(MAX), the type prax gives a String \
+                 column outside one. If it is, first run `ALTER TABLE [{table}] ALTER COLUMN \
+                 [{column}] NVARCHAR(450) {null};` (it fails if a value is longer)"
+            ));
+        }
+    }
+    warnings
 }
 
 /// Rename every object of `renames` — `(scope, current name, wanted
@@ -870,6 +1144,11 @@ fn enum_label(value: &str) -> String {
 
 pub struct PostgresSqlGenerator;
 
+/// `name` as a quoted PostgreSQL identifier.
+fn quoted(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 impl SupportsGeneratedColumns for PostgresSqlGenerator {}
 
 impl PostgresSqlGenerator {
@@ -903,6 +1182,19 @@ impl PostgresSqlGenerator {
             down.undo(self.drop_enum(&enum_diff.name));
         }
 
+        // Sequences, which a table's defaults may use.
+        for sequence in &diff.create_sequences {
+            up.push(self.create_sequence(sequence));
+            down.undo(format!(
+                "DROP SEQUENCE IF EXISTS {};",
+                quoted(&sequence.name)
+            ));
+        }
+        for (from, to) in &diff.alter_sequences {
+            up.push(self.alter_sequence(from, to));
+            down.undo(self.alter_sequence(to, from));
+        }
+
         // Alter enums: a renamed label is renamed back; PostgreSQL cannot
         // remove an added enum value.
         for alter in &diff.alter_enums {
@@ -932,7 +1224,17 @@ impl PostgresSqlGenerator {
             }
         }
         for alter in &diff.alter_models {
-            for field in &alter.add_fields {
+            for field in &alter.recreate_fields {
+                if field.old.generated.is_none() {
+                    warnings.push(format!(
+                        "Column '{}' of table '{}' becomes a generated one - its values will be \
+                         lost",
+                        field.old.column_name, alter.table_name
+                    ));
+                }
+            }
+            let recreated = alter.recreate_fields.iter().map(|f| &f.new);
+            for field in alter.add_fields.iter().chain(recreated) {
                 if let Some(generated_col) = &field.generated
                     && !generated_col.stored
                 {
@@ -1061,14 +1363,18 @@ impl PostgresSqlGenerator {
         // taken) and before the creates (a name a renamed index frees can
         // be taken by a new one).
         type Phase = fn(&PostgresSqlGenerator, &ModelAlterDiff) -> Vec<Paired>;
-        let rest: [Phase; 3] = [
+        let rest: [Phase; 4] = [
             Self::alter_table_columns,
             Self::alter_table_add_primary_key,
+            Self::alter_table_add_checks,
             Self::alter_table_create_indexes,
         ];
         let mut steps = Vec::new();
         for alter in &diff.alter_models {
             steps.extend(self.alter_table_drop_foreign_keys(alter, diff));
+        }
+        for alter in &diff.alter_models {
+            steps.extend(self.alter_table_drop_checks(alter));
         }
         for alter in &diff.alter_models {
             steps.extend(self.alter_table_drop_primary_key(alter));
@@ -1118,6 +1424,15 @@ impl PostgresSqlGenerator {
         }
         for model in &created {
             steps.extend(self.add_foreign_key_steps(&model.table_name, &model.foreign_keys));
+        }
+        // Comments, once every table and column is as it will be.
+        let of_created = created.iter().map(|m| (&m.table_name, &m.comments));
+        let of_altered = diff
+            .alter_models
+            .iter()
+            .map(|m| (&m.table_name, &m.comments));
+        for (table, comments) in of_created.chain(of_altered) {
+            steps.extend(comments.iter().map(|c| self.comment_step(table, c)));
         }
         for step in steps {
             down.record(&step);
@@ -1194,11 +1509,19 @@ impl PostgresSqlGenerator {
         }
         for view in &diff.alter_views {
             for index in &view.lost_indexes {
-                warnings.push(format!(
-                    "Recreating materialized view '{}' drops its index '{index}', which the \
-                     schema does not declare",
-                    view.view_name
-                ));
+                warnings.push(if view.indexes.iter().any(|i| i.name == *index) {
+                    format!(
+                        "Recreating materialized view '{}' replaces its index '{index}', which a \
+                         schema cannot declare, with the schema's of that name",
+                        view.view_name
+                    )
+                } else {
+                    format!(
+                        "Recreating materialized view '{}' drops its index '{index}', which the \
+                         schema does not declare",
+                        view.view_name
+                    )
+                });
             }
         }
 
@@ -1210,6 +1533,13 @@ impl PostgresSqlGenerator {
             if !proc_sql.up.is_empty() {
                 up.push(proc_sql.up);
             }
+        }
+
+        // After every table and column default using one. Its place is lost.
+        for name in &diff.drop_sequences {
+            let stmt = format!("DROP SEQUENCE IF EXISTS {};", quoted(name));
+            down.irreversible(&stmt);
+            up.push(stmt);
         }
 
         // Drop enums: their values are gone. After every table, column,
@@ -1754,6 +2084,10 @@ END
             columns.push(constraint);
         }
 
+        for check in &model.checks {
+            columns.push(self.check_constraint(check));
+        }
+
         // Foreign keys are added after every table, column and unique the
         // migration creates (see `generate`).
 
@@ -1769,7 +2103,69 @@ END
         sql
     }
 
-    /// Generate a FOREIGN KEY constraint clause.
+    /// Set, change or remove a comment. One on something this migration makes
+    /// goes with it.
+    fn comment_step(&self, table: &str, comment: &crate::comments::CommentDiff) -> Paired {
+        let on = match &comment.column {
+            Some(column) => format!("COLUMN {}.{}", quoted(table), quoted(column)),
+            None => format!("TABLE {}", quoted(table)),
+        };
+        let set = |text: &Option<String>| {
+            let text = text.as_ref().map_or("NULL".to_string(), |text| {
+                format!("'{}'", text.replace('\'', "''"))
+            });
+            format!("COMMENT ON {on} IS {text};")
+        };
+        let undo = if comment.with_column {
+            String::new()
+        } else {
+            set(&comment.old)
+        };
+        Paired::reversible(set(&comment.new), undo)
+    }
+
+    /// `CONSTRAINT "name" CHECK (condition)`.
+    fn check_constraint(&self, check: &CheckDiff) -> String {
+        let condition = SqlBackend::Postgres
+            .render_condition(&check.condition)
+            .expect("PostgreSQL expresses every condition");
+        format!("CONSTRAINT {} CHECK ({condition})", quoted(&check.name))
+    }
+
+    fn add_check(&self, table: &str, check: &CheckDiff) -> String {
+        format!(
+            "ALTER TABLE {} ADD {};",
+            quoted(table),
+            self.check_constraint(check)
+        )
+    }
+
+    fn drop_check(&self, table: &str, check: &CheckDiff) -> String {
+        format!(
+            "ALTER TABLE {} DROP CONSTRAINT IF EXISTS {};",
+            quoted(table),
+            quoted(&check.name)
+        )
+    }
+
+    /// Before the columns change: dropping one drops its constraints.
+    fn alter_table_drop_checks(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
+        let undo =
+            |check| Paired::reversible(self.drop_check(table, check), self.add_check(table, check));
+        let rebuilt = alter.recreate_fields.iter().flat_map(|f| &f.checks);
+        alter.drop_checks.iter().chain(rebuilt).map(undo).collect()
+    }
+
+    /// Once the columns are as the schema declares them.
+    fn alter_table_add_checks(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
+        let undo =
+            |check| Paired::reversible(self.add_check(table, check), self.drop_check(table, check));
+        let rebuilt = alter.recreate_fields.iter().flat_map(|f| &f.checks);
+        alter.add_checks.iter().chain(rebuilt).map(undo).collect()
+    }
+
     fn foreign_key_constraint(&self, fk: &ForeignKeyDiff) -> String {
         let cols: Vec<String> = fk.columns.iter().map(|c| format!("\"{}\"", c)).collect();
         let ref_cols: Vec<String> = fk
@@ -1797,6 +2193,52 @@ END
         clause
     }
 
+    /// Create a sequence: what it sets, without PostgreSQL's defaults.
+    fn create_sequence(&self, sequence: &crate::diff::SequenceDiff) -> String {
+        let options = &sequence.options;
+        let mut sql = format!("CREATE SEQUENCE {}", quoted(&sequence.name));
+        for (name, _) in options.properties() {
+            let clause = match name {
+                "type" => format!("AS {}", options.data_type.sql()),
+                "start" => format!("START WITH {}", options.start),
+                "increment" => format!("INCREMENT BY {}", options.increment),
+                "min" => format!("MINVALUE {}", options.min),
+                "max" => format!("MAXVALUE {}", options.max),
+                "cache" => format!("CACHE {}", options.cache),
+                _ => "CYCLE".to_string(),
+            };
+            sql.push_str(&format!(" {clause}"));
+        }
+        sql + ";"
+    }
+
+    /// Give a sequence everything it is to set. It goes on from its last
+    /// value, or starts again when that cannot be one.
+    fn alter_sequence(
+        &self,
+        old: &crate::diff::SequenceDiff,
+        sequence: &crate::diff::SequenceDiff,
+    ) -> String {
+        let options = &sequence.options;
+        format!(
+            "ALTER SEQUENCE {} AS {} INCREMENT BY {} MINVALUE {} MAXVALUE {} START WITH {} \
+             CACHE {} {}{};",
+            quoted(&sequence.name),
+            options.data_type.sql(),
+            options.increment,
+            options.min,
+            options.max,
+            options.start,
+            options.cache,
+            if options.cycle { "CYCLE" } else { "NO CYCLE" },
+            if sequence.starts_again_after(old) {
+                " RESTART"
+            } else {
+                ""
+            }
+        )
+    }
+
     /// The column's SQL type: the quoted enum type for an enum (an array of
     /// it for an enum list), else the field's SQL type.
     fn column_sql_type(field: &FieldDiff) -> String {
@@ -1813,21 +2255,19 @@ END
         if let Some(generated_col) = &field.generated {
             let col = format!("\"{}\"", field.column_name);
             let sql_type = Self::column_sql_type(field);
-            if generated_col.stored {
-                // Postgres natively supports stored generated columns (12+).
-                return format!(
-                    "{} {} GENERATED ALWAYS AS ({}) STORED",
-                    col, sql_type, generated_col.expression
-                );
-            } else {
-                // Postgres has no native virtual (non-stored) generated columns.
-                // Emit STORED as a pragmatic fallback; a warning is added by the
-                // caller via MigrationSql.warnings (see generate()).
-                return format!(
-                    "{} {} GENERATED ALWAYS AS ({}) STORED",
-                    col, sql_type, generated_col.expression
-                );
+            // Emitted STORED when virtual, with a warning (see
+            // `generate`): PostgreSQL has virtual ones only since 18.
+            let mut sql = format!(
+                "{col} {sql_type} GENERATED ALWAYS AS ({}) STORED",
+                generated_col.expression
+            );
+            if !field.nullable {
+                sql.push_str(" NOT NULL");
             }
+            if field.is_unique {
+                sql.push_str(" UNIQUE");
+            }
+            return sql;
         }
 
         let mut parts = vec![format!("\"{}\"", field.column_name)];
@@ -1840,6 +2280,8 @@ END
                 parts.push("SERIAL".to_string());
             } else if sql_type == "BIGINT" {
                 parts.push("BIGSERIAL".to_string());
+            } else if sql_type == "SMALLINT" {
+                parts.push("SMALLSERIAL".to_string());
             } else {
                 parts.push(sql_type);
             }
@@ -1884,6 +2326,7 @@ END
     #[cfg(test)]
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let mut stmts = self.alter_table_drop_foreign_keys(alter, &SchemaDiff::default());
+        stmts.extend(self.alter_table_drop_checks(alter));
         stmts.extend(self.alter_table_drop_primary_key(alter));
         stmts.extend(self.rename_constraint_steps(std::slice::from_ref(alter)));
         stmts.extend(self.alter_foreign_key_deferral_steps(alter));
@@ -1891,6 +2334,7 @@ END
         stmts.extend(self.rename_index_steps(std::slice::from_ref(alter)));
         stmts.extend(self.alter_table_columns(alter));
         stmts.extend(self.alter_table_add_primary_key(alter));
+        stmts.extend(self.alter_table_add_checks(alter));
         stmts.extend(self.alter_table_create_indexes(alter));
         stmts.extend(self.alter_table_add_foreign_keys(alter));
         stmts
@@ -2036,6 +2480,11 @@ END
             a.rename_foreign_keys
                 .iter()
                 .map(|r| (r.old.constraint_name.clone(), r.new.constraint_name.clone()))
+                .chain(
+                    a.rename_checks
+                        .iter()
+                        .map(|r| (r.old.name.clone(), r.new.name.clone())),
+                )
                 .chain(keys)
                 .map(|(from, to)| (a.table_name.as_str(), from, to))
         });
@@ -2050,7 +2499,8 @@ END
     /// definition (an index holds no data of its own).
     fn alter_table_drop_indexes(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let mut stmts = Vec::new();
-        for index in &alter.drop_indexes {
+        let rebuilt = alter.recreate_fields.iter().flat_map(|f| &f.indexes);
+        for index in alter.drop_indexes.iter().chain(rebuilt) {
             stmts.push(Paired::reversible(
                 self.drop_index_of(index),
                 self.create_index_of(index),
@@ -2121,10 +2571,53 @@ END
         let table = &alter.table_name;
         let mut stmts = Vec::new();
 
+        let drop_column = |field: &crate::diff::FieldDiff| {
+            format!(
+                "ALTER TABLE {} DROP COLUMN IF EXISTS {};",
+                quoted(table),
+                quoted(&field.column_name)
+            )
+        };
+        let add_column = |field: &crate::diff::FieldDiff| {
+            format!(
+                "ALTER TABLE {} ADD COLUMN {};",
+                quoted(table),
+                self.column_definition(field)
+            )
+        };
+        // A generated column keeps its values as an ordinary one. What
+        // generated it cannot be set again in place.
+        for column in &alter.drop_expressions {
+            stmts.push(Paired::irreversible(format!(
+                "ALTER TABLE {} ALTER COLUMN {} DROP EXPRESSION;",
+                quoted(table),
+                quoted(column)
+            )));
+        }
+        // One recreated goes first, as a column it reads may change, and
+        // comes back last, with what was on it. An ordinary one's values are
+        // gone.
+        let on_columns: Vec<(String, String)> = (alter.recreate_fields.iter().enumerate())
+            .map(|(i, field)| Self::keep_what_is_on_column(table, &field.new.column_name, i))
+            .collect();
+        for (take, put_back) in &on_columns {
+            stmts.push(Paired::reversible(take.clone(), put_back.clone()));
+        }
+        for field in &alter.recreate_fields {
+            let drop = drop_column(&field.old);
+            stmts.push(match &field.old.generated {
+                Some(_) => Paired::reversible(drop, add_column(&field.old)),
+                None => Paired::irreversible(drop),
+            });
+        }
+
         // Add columns: undone by dropping them (which drops their inline
-        // UNIQUE constraint and default with them).
-        for field in &alter.add_fields {
-            stmts.push(Paired::reversible(
+        // UNIQUE constraint and default with them). A generated one waits for
+        // the columns it reads.
+        let (generated, plain): (Vec<_>, Vec<_>) =
+            alter.add_fields.iter().partition(|f| f.generated.is_some());
+        let add = |field: &crate::diff::FieldDiff| {
+            Paired::reversible(
                 format!(
                     "ALTER TABLE \"{}\" ADD COLUMN {};",
                     table,
@@ -2134,8 +2627,9 @@ END
                     "ALTER TABLE \"{}\" DROP COLUMN IF EXISTS \"{}\";",
                     table, field.column_name
                 ),
-            ));
-        }
+            )
+        };
+        stmts.extend(plain.into_iter().map(add));
 
         // Drop columns: their data is gone.
         for name in &alter.drop_fields {
@@ -2148,7 +2642,96 @@ END
         for field in &alter.alter_fields {
             stmts.extend(self.alter_column_steps(table, field));
         }
+        stmts.extend(generated.into_iter().map(add));
+        for field in &alter.recreate_fields {
+            stmts.push(Paired::reversible(
+                add_column(&field.new),
+                drop_column(&field.new),
+            ));
+        }
+        for (take, put_back) in on_columns {
+            stmts.push(Paired::reversible(put_back, take));
+        }
         stmts
+    }
+
+    /// Take what is lost with column `column` of `table` (its comment,
+    /// privileges and extended statistics) and drop the policies and
+    /// triggers that read it, which PostgreSQL does not do; and put it all back once the column is there again. The
+    /// statements wait in setting `prax.column_{slot}` of the session.
+    fn keep_what_is_on_column(table: &str, column: &str, slot: usize) -> (String, String) {
+        let literal = |text: &str| format!("'{}'", text.replace('\'', "''"));
+        let (rel, column) = (literal(&quoted(table)), literal(column));
+        let on_column = |catalog: &str, id: &str| {
+            format!(
+                "EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = '{catalog}'::regclass \
+                 AND d.objid = {id} AND d.refclassid = 'pg_class'::regclass \
+                 AND d.refobjid = rel AND d.refobjsubid = col)"
+            )
+        };
+        let policies = format!("FROM pg_policy p WHERE {}", on_column("pg_policy", "p.oid"));
+        let triggers = format!(
+            "FROM pg_trigger t WHERE NOT t.tgisinternal AND t.tgparentid = 0 AND {}",
+            on_column("pg_trigger", "t.oid")
+        );
+        let statistics = format!(
+            "FROM pg_statistic_ext e WHERE {}",
+            on_column("pg_statistic_ext", "e.oid")
+        );
+        let statistics_name = "format('%s.%I', e.stxnamespace::regnamespace, e.stxname)";
+        let take = format!(
+            "DO $prax_column$ DECLARE rel regclass := {rel}::regclass; col int; item record; \
+             BEGIN SELECT a.attnum INTO col FROM pg_attribute a \
+             WHERE a.attrelid = rel AND a.attname = {column}; \
+             PERFORM set_config('prax.column_{slot}', coalesce((SELECT string_agg(s, E'\\n') FROM (\
+             SELECT format('COMMENT ON COLUMN %s.%I IS %L;', rel, {column}, \
+             col_description(rel, col)) WHERE col_description(rel, col) IS NOT NULL \
+             UNION ALL SELECT format('GRANT %s (%I) ON %s TO %s%s;', g.privilege_type, a.attname, \
+             rel, CASE WHEN g.grantee = 0 THEN 'PUBLIC' ELSE g.grantee::regrole::text END, \
+             CASE WHEN g.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END) \
+             FROM pg_attribute a, aclexplode(a.attacl) g WHERE a.attrelid = rel AND a.attnum = col \
+             UNION ALL SELECT format('CREATE POLICY %I ON %s AS %s FOR %s TO %s%s%s;', p.polname, \
+             p.polrelid::regclass, \
+             CASE WHEN p.polpermissive THEN 'PERMISSIVE' ELSE 'RESTRICTIVE' END, \
+             CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' WHEN 'w' THEN 'UPDATE' \
+             WHEN 'd' THEN 'DELETE' ELSE 'ALL' END, \
+             (SELECT string_agg(CASE WHEN r = 0 THEN 'PUBLIC' ELSE r::regrole::text END, ', ') \
+             FROM unnest(p.polroles) r), \
+             ' USING (' || pg_get_expr(p.polqual, p.polrelid) || ')', \
+             ' WITH CHECK (' || pg_get_expr(p.polwithcheck, p.polrelid) || ')') \
+             || CASE WHEN obj_description(p.oid, 'pg_policy') IS NULL THEN '' ELSE \
+             format(E'\\nCOMMENT ON POLICY %I ON %s IS %L;', p.polname, p.polrelid::regclass, \
+             obj_description(p.oid, 'pg_policy')) END {policies} \
+             UNION ALL SELECT pg_get_statisticsobjdef(e.oid) || ';' \
+             || CASE WHEN coalesce((to_jsonb(e) ->> 'stxstattarget')::int, -1) < 0 THEN '' ELSE \
+             format(E'\\nALTER STATISTICS %s SET STATISTICS %s;', {statistics_name}, \
+             to_jsonb(e) ->> 'stxstattarget') END \
+             || CASE WHEN obj_description(e.oid, 'pg_statistic_ext') IS NULL THEN '' ELSE \
+             format(E'\\nCOMMENT ON STATISTICS %s IS %L;', {statistics_name}, \
+             obj_description(e.oid, 'pg_statistic_ext')) END \
+             || CASE WHEN pg_get_userbyid(e.stxowner) = current_user THEN '' ELSE \
+             format(E'\\nALTER STATISTICS %s OWNER TO %I;', {statistics_name}, \
+             pg_get_userbyid(e.stxowner)) END {statistics} \
+             UNION ALL SELECT pg_get_triggerdef(t.oid) || ';' \
+             || CASE WHEN obj_description(t.oid, 'pg_trigger') IS NULL THEN '' ELSE \
+             format(E'\\nCOMMENT ON TRIGGER %I ON %s IS %L;', t.tgname, t.tgrelid::regclass, \
+             obj_description(t.oid, 'pg_trigger')) END || CASE t.tgenabled WHEN 'O' THEN '' \
+             ELSE format(E'\\nALTER TABLE %s %s TRIGGER %I;', t.tgrelid::regclass, \
+             CASE t.tgenabled WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' \
+             ELSE 'ENABLE ALWAYS' END, t.tgname) END {triggers}\
+             ) kept(s)), ''), false); \
+             FOR item IN SELECT format('POLICY %I ON %s', p.polname, p.polrelid::regclass) AS name \
+             {policies} UNION ALL SELECT format('TRIGGER %I ON %s', t.tgname, t.tgrelid::regclass) \
+             {triggers} UNION ALL SELECT format('STATISTICS %s', {statistics_name}) {statistics} \
+             LOOP EXECUTE 'DROP ' || item.name; END LOOP; \
+             END $prax_column$;"
+        );
+        let put_back = format!(
+            "DO $prax_column$ DECLARE kept text := current_setting('prax.column_{slot}', true); \
+             BEGIN IF kept <> '' THEN EXECUTE kept; END IF; \
+             PERFORM set_config('prax.column_{slot}', '', false); END $prax_column$;"
+        );
+        (take, put_back)
     }
 
     /// The fourth phase of `alter`: create the indexes it adds and the
@@ -2156,7 +2739,8 @@ END
     /// constraint), each undone by dropping it.
     fn alter_table_create_indexes(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let mut stmts = Vec::new();
-        for index in &alter.add_indexes {
+        let rebuilt = alter.recreate_fields.iter().flat_map(|f| &f.indexes);
+        for index in alter.add_indexes.iter().chain(rebuilt) {
             stmts.push(Paired::reversible(
                 self.create_index_of(index),
                 self.drop_index_of(index),
@@ -2252,7 +2836,8 @@ END
     }
 
     /// Generate CREATE INDEX statement: `CREATE [UNIQUE] INDEX "name" ON
-    /// "table" [USING method]("col" [opclass], ...) [NULLS NOT DISTINCT]
+    /// "table" [USING method]("col" [opclass] [DESC] [NULLS FIRST | LAST],
+    /// ...) [NULLS NOT DISTINCT]
     /// [WITH (storage parameters)] [WHERE predicate];`.
     fn create_index(&self, index: &IndexDiff) -> String {
         let unique = if index.unique { "UNIQUE " } else { "" };
@@ -2265,9 +2850,27 @@ END
             .columns
             .iter()
             .zip(opclasses)
-            .map(|(c, opclass)| match opclass {
-                Some(o) => format!("\"{c}\" {o}"),
-                None => format!("\"{c}\""),
+            .zip(index.column_orders())
+            .enumerate()
+            .map(|(i, ((c, opclass), order))| {
+                let mut key = match index.expression(i) {
+                    Some(_) => format!("({c})"),
+                    None => format!("\"{c}\""),
+                };
+                if let Some(opclass) = opclass {
+                    key.push(' ');
+                    key.push_str(&opclass);
+                }
+                if order.sort == SortOrder::Desc {
+                    key.push_str(" DESC");
+                }
+                // Only one that is not the sort order's default.
+                match order.nulls {
+                    Some(NullsOrder::First) => key.push_str(" NULLS FIRST"),
+                    Some(NullsOrder::Last) => key.push_str(" NULLS LAST"),
+                    None => {}
+                }
+                key
             })
             .collect();
         let nulls = if index.nulls_not_distinct {
@@ -2701,13 +3304,39 @@ impl MySqlGenerator {
         let mut up = Vec::new();
         let mut down = DownPlan::default();
         let mut warnings = Vec::new();
+        let explicit = |table: &str| diff.explicit_timestamps.iter().any(|t| t == table);
+        let guarded = |table: &str, step: Paired| match explicit(table) {
+            true => Paired {
+                up: Self::with_explicit_timestamps(&step.up),
+                down: step.down.as_deref().map(Self::with_explicit_timestamps),
+            },
+            false => step,
+        };
+
+        let guard = |table: &str, statement: String| match explicit(table) {
+            true => Self::with_explicit_timestamps(&statement),
+            false => statement,
+        };
 
         // Create enums (MySQL uses ENUM type in column definitions)
         // Enums in MySQL are defined per-column, not as separate types
 
-        // Create models in FK-dependency order (referenced tables first).
-        for model in diff.ordered_create_models() {
-            up.push(self.create_table(model));
+        // Foreign keys dropped, first: the index, key or table one
+        // references may be dropped below.
+        for alter in &diff.alter_models {
+            for step in self.drop_foreign_key_steps(alter) {
+                let step = guarded(&alter.table_name, step);
+                down.record(&step);
+                up.push(step.up);
+            }
+        }
+
+        // Create models in FK-dependency order (referenced tables first),
+        // without their foreign keys: those are added last, as one may
+        // reference a unique index created below.
+        let created = diff.ordered_create_models();
+        for model in &created {
+            up.push(guard(&model.table_name, self.create_table(model)));
             down.undo(self.drop_table(&model.table_name));
         }
 
@@ -2744,6 +3373,52 @@ impl MySqlGenerator {
                 }
             }
 
+            // The rows there have no value for a required column added
+            // without a default. MySQL fills in a zero for most types, which
+            // for a date is none that can be read again.
+            let date_type = |sql_type: &str| {
+                let sql_type = mysql_column_type(sql_type).to_ascii_uppercase();
+                let base = sql_type.split(['(', ' ']).next().unwrap_or_default();
+                match base {
+                    "TIMESTAMP" | "DATETIME" => Some("0000-00-00 00:00:00"),
+                    "DATE" => Some("0000-00-00"),
+                    _ => None,
+                }
+            };
+            for field in &alter.add_fields {
+                if let Some(zero) = date_type(&field.sql_type)
+                    && !field.nullable
+                    && field.default.is_none()
+                    && field.generated.is_none()
+                {
+                    warnings.push(format!(
+                        "Adding required column '{}' to table '{}' without a default: the rows \
+                         already there may get '{zero}', which is no date, or the server refuses \
+                         the change, depending on its version and settings. Give it a \
+                         `@default(...)`, or add it optional, fill it, and make it required in a \
+                         later migration",
+                        field.column_name, alter.table_name
+                    ));
+                }
+            }
+            for field in &alter.alter_fields {
+                let sql_type = field.new_type.as_ref().or(field.old_type.as_ref());
+                if field.new_nullable == Some(false)
+                    && sql_type.is_some_and(|t| {
+                        mysql_column_type(t)
+                            .to_ascii_uppercase()
+                            .starts_with("TIMESTAMP")
+                    })
+                {
+                    warnings.push(format!(
+                        "Making column '{}' of table '{}' required: MariaDB gives the rows where \
+                         it is NULL the time of the migration, and MySQL refuses the change while \
+                         there are any. Fill them first",
+                        field.column_name, alter.table_name
+                    ));
+                }
+            }
+
             // An added foreign key makes MySQL create an index for it unless
             // one already supports it; see `alter_table_steps`.
             for fk in &alter.add_foreign_keys {
@@ -2755,15 +3430,19 @@ impl MySqlGenerator {
                 ));
             }
 
-            for step in self.alter_table_steps(alter) {
+            for step in self.alter_table_steps(alter, explicit(&alter.table_name)) {
+                let step = guarded(&alter.table_name, step);
                 down.record(&step);
-                up.push(step.up);
+                // Some are of the down alone.
+                if !step.up.is_empty() {
+                    up.push(step.up);
+                }
             }
         }
 
         // Create indexes
         for index in &diff.create_indexes {
-            up.push(self.create_index(index));
+            up.push(guard(&index.table_name, self.create_index(index)));
             down.undo(self.drop_index(&index.name, &index.table_name));
         }
 
@@ -2771,6 +3450,23 @@ impl MySqlGenerator {
         for index in &diff.drop_indexes {
             up.push(self.drop_index(&index.name, &index.table_name));
             down.undo(self.create_index(index));
+        }
+
+        // Add foreign keys, once every column and index they reference
+        // exists: the altered tables', then the new tables'.
+        for alter in &diff.alter_models {
+            for step in self.add_foreign_key_steps(alter) {
+                let step = guarded(&alter.table_name, step);
+                down.record(&step);
+                up.push(step.up);
+            }
+        }
+        for model in &created {
+            for fk in &model.foreign_keys {
+                let add = self.add_foreign_key(&model.table_name, fk);
+                up.push(guard(&model.table_name, add));
+                down.undo(self.drop_foreign_key(&model.table_name, &fk.constraint_name));
+            }
         }
 
         // Create views (after tables they depend on)
@@ -2813,7 +3509,8 @@ impl MySqlGenerator {
         }
     }
 
-    /// Generate CREATE TABLE statement.
+    /// Generate CREATE TABLE statement, without the foreign keys (see
+    /// [`Self::generate`]).
     fn create_table(&self, model: &ModelDiff) -> String {
         let mut columns = Vec::new();
 
@@ -2842,30 +3539,6 @@ impl MySqlGenerator {
             columns.push(constraint);
         }
 
-        // Add foreign key constraints
-        for fk in &model.foreign_keys {
-            let cols: Vec<String> = fk.columns.iter().map(|c| format!("`{}`", c)).collect();
-            let ref_cols: Vec<String> = fk
-                .referenced_columns
-                .iter()
-                .map(|c| format!("`{}`", c))
-                .collect();
-            let mut clause = format!(
-                "CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                fk.constraint_name,
-                cols.join(", "),
-                fk.referenced_table,
-                ref_cols.join(", ")
-            );
-            if let Some(action) = &fk.on_delete {
-                clause.push_str(&format!(" ON DELETE {}", action));
-            }
-            if let Some(action) = &fk.on_update {
-                clause.push_str(&format!(" ON UPDATE {}", action));
-            }
-            columns.push(clause);
-        }
-
         format!(
             "CREATE TABLE `{}` (\n    {}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;",
             model.table_name,
@@ -2875,20 +3548,10 @@ impl MySqlGenerator {
 
     /// Generate column definition for MySQL.
     fn column_definition(&self, field: &FieldDiff) -> String {
-        // MySQL type mapping
         let sql_type = match field.sql_type.as_str() {
             "INTEGER" if field.is_auto_increment => "INT AUTO_INCREMENT".to_string(),
-            "INTEGER" => "INT".to_string(),
             "BIGINT" if field.is_auto_increment => "BIGINT AUTO_INCREMENT".to_string(),
-            "TEXT" => "VARCHAR(255)".to_string(), // Default length for VARCHAR
-            "DOUBLE PRECISION" => "DOUBLE".to_string(),
-            "TIMESTAMP WITH TIME ZONE" => "DATETIME".to_string(),
-            "BOOLEAN" => "TINYINT(1)".to_string(),
-            "BYTEA" => "BLOB".to_string(),
-            "JSONB" | "JSON" => "JSON".to_string(),
-            // MySQL has no arrays: a list is stored as a JSON array.
-            t if t.ends_with("[]") => "JSON".to_string(),
-            other => other.to_string(),
+            other => mysql_column_type(other),
         };
 
         // Generated columns use MySQL's `AS (<expr>) STORED|VIRTUAL` syntax.
@@ -2905,18 +3568,24 @@ impl MySqlGenerator {
         }
 
         let mut parts = vec![format!("`{}`", field.column_name)];
+        let default = field.default.as_ref().map(|d| mysql_default(d, &sql_type));
+        let is_timestamp = sql_type.starts_with("TIMESTAMP");
         parts.push(sql_type);
 
         if !field.nullable && !field.is_primary_key {
             parts.push("NOT NULL".to_string());
+        } else if field.nullable && is_timestamp {
+            // Without `explicit_defaults_for_timestamp` it is required
+            // unless it says so.
+            parts.push("NULL".to_string());
         }
 
         if field.is_unique && !field.is_primary_key {
             parts.push("UNIQUE".to_string());
         }
 
-        if let Some(default) = &field.default {
-            parts.push(format!("DEFAULT {}", mysql_default(default)));
+        if let Some(default) = default {
+            parts.push(format!("DEFAULT {default}"));
         }
 
         parts.join(" ")
@@ -2930,16 +3599,17 @@ impl MySqlGenerator {
     /// Generate ALTER TABLE statements, each with its inverse. Column
     /// alters have none: `MODIFY COLUMN` reissues the full definition, and
     /// the old one (default included) is not fully known.
-    fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+    ///
+    /// `explicit_timestamps`: whether the table is one of
+    /// [`SchemaDiff::explicit_timestamps`].
+    fn alter_table_steps(&self, alter: &ModelAlterDiff, explicit_timestamps: bool) -> Vec<Paired> {
         let table = &alter.table_name;
         let mut stmts = Vec::new();
-        let add_key = |key: &crate::diff::PrimaryKeyDiff| {
+        let add_key_clause = |key: &crate::diff::PrimaryKeyDiff| {
             let columns: Vec<String> = key.columns.iter().map(|c| format!("`{c}`")).collect();
-            format!(
-                "ALTER TABLE `{table}` ADD PRIMARY KEY ({});",
-                columns.join(", ")
-            )
+            format!("ADD PRIMARY KEY ({})", columns.join(", "))
         };
+        let add_key = |key| format!("ALTER TABLE `{table}` {};", add_key_clause(key));
         let drop_key = format!("ALTER TABLE `{table}` DROP PRIMARY KEY;");
         // A primary key that changes (MySQL's is always `PRIMARY`, so
         // never renamed): the old one dropped first, added back by the
@@ -2970,7 +3640,155 @@ impl MySqlGenerator {
             ));
         }
 
-        // Drop columns
+        // Where indexes go and others come, all is one statement. MySQL
+        // refuses to drop an index a foreign key needs before another takes
+        // its place, and drops the one it made for a foreign key by itself
+        // once another does. Nor can an index stay while one of its columns
+        // gets a type MySQL does not index (`TEXT`), or a value too long for
+        // it: those columns are changed in the statement too. So is the
+        // primary key added, which can take the place of an index as well.
+        // Full-text indexes are not in it if they can be left out, for MySQL
+        // adds one in a statement: those that go are if another takes their
+        // name.
+        let is_full_text =
+            |index: &IndexDiff| index.index_type == Some(prax_schema::ast::IndexType::FullText);
+        let covers = |index: &IndexDiff, field: &FieldAlterDiff| {
+            field.new_type.is_some() && index.columns.contains(&field.column_name)
+        };
+        let changes = || alter.change_indexes.iter().chain(&alter.rename_indexes);
+        let is_retyped = |i: &IndexDiff| alter.alter_fields.iter().any(|field| covers(i, field));
+        // What is replaced by a full-text index is so on its own, unless it
+        // is in the way of a new type, or another index has or gets one of the
+        // two names, or can take its place for a foreign key.
+        let new_key = key_change.and_then(|c| c.new.as_ref());
+        let takes_over = |new: &IndexDiff, old: &IndexDiff| {
+            !is_full_text(new) && new.columns.first() == old.columns.first()
+        };
+        let is_alone = |c: &crate::diff::IndexChange| {
+            let mut others = changes().filter(|other| !std::ptr::eq(*other, c));
+            let mut added = alter.add_indexes.iter();
+            let mut gone = alter.drop_indexes.iter();
+            is_full_text(&c.new)
+                && !is_retyped(&c.old)
+                && !new_key.is_some_and(|key| key.columns.first() == c.old.columns.first())
+                && !others.any(|o| {
+                    o.new.name == c.old.name
+                        || o.old.name == c.new.name
+                        || takes_over(&o.new, &c.old)
+                })
+                && !added.any(|i| i.name == c.old.name || takes_over(i, &c.old))
+                && !gone.any(|i| i.name == c.new.name)
+        };
+        let is_wanted = |name: &str| {
+            let mut news = alter.add_indexes.iter().chain(changes().map(|c| &c.new));
+            news.any(|i| i.name == name)
+        };
+        let (dropped_alone, mut dropped): (Vec<_>, Vec<_>) = alter
+            .drop_indexes
+            .iter()
+            .partition(|i| is_full_text(i) && !is_retyped(i) && !is_wanted(&i.name));
+        dropped.extend(changes().filter(|c| !is_alone(c)).map(|c| &c.old));
+        let news = || {
+            let changed = changes().filter(|c| !is_alone(c)).map(|c| &c.new);
+            alter.add_indexes.iter().chain(changed)
+        };
+        let added: Vec<&IndexDiff> = news().filter(|i| !is_full_text(i)).collect();
+        let (altered_with, altered): (Vec<_>, Vec<_>) = alter
+            .alter_fields
+            .iter()
+            .partition(|field| dropped.iter().any(|index| covers(index, field)));
+
+        // Alter columns
+        for field in altered {
+            let altered = match self.alter_required_timestamp(table, field) {
+                Some(stmt) if explicit_timestamps => vec![stmt],
+                _ => self.alter_column(table, field),
+            };
+            stmts.extend(altered.into_iter().map(Paired::irreversible));
+        }
+        // The new primary key, once its columns exist.
+        let (key_with, key_alone) = match new_key {
+            Some(key)
+                if dropped
+                    .iter()
+                    .any(|i| i.columns.first() == key.columns.first()) =>
+            {
+                (Some(key), None)
+            }
+            key => (None, key),
+        };
+        let is_one = !altered_with.is_empty()
+            || key_with.is_some()
+            || (!dropped.is_empty() && !added.is_empty())
+            || news().any(|new| dropped.iter().any(|old| old.name == new.name));
+        let drops = |indexes: &[&IndexDiff]| -> Vec<String> {
+            let clause = |index: &&IndexDiff| format!("DROP INDEX `{}`", index.name);
+            indexes.iter().map(clause).collect()
+        };
+        let adds = |indexes: &[&IndexDiff]| -> Vec<String> {
+            indexes.iter().map(|index| self.add_index(index)).collect()
+        };
+        let statement =
+            |clauses: Vec<String>| format!("ALTER TABLE `{table}` {};", clauses.join(", "));
+        if is_one {
+            let modified = altered_with.iter().filter_map(|field| {
+                let sql_type = field.new_type.as_ref()?;
+                Some(self.modify_column(field, sql_type))
+            });
+            let up = drops(&dropped)
+                .into_iter()
+                .chain(modified)
+                .chain(key_with.map(add_key_clause))
+                .chain(adds(&added));
+            let up = statement(up.collect());
+            if altered_with.is_empty() {
+                // The down adds one full-text index with the others, and
+                // each further one after them.
+                let (text, mut others): (Vec<&IndexDiff>, Vec<&IndexDiff>) =
+                    dropped.iter().partition(|i| is_full_text(i));
+                others.extend(text.first());
+                for index in text.iter().skip(1) {
+                    stmts.push(Paired::reversible(String::new(), self.create_index(index)));
+                }
+                let down = drops(&added)
+                    .into_iter()
+                    .chain(key_with.map(|_| "DROP PRIMARY KEY".to_string()))
+                    .chain(adds(&others));
+                stmts.push(Paired::reversible(up, statement(down.collect())));
+            } else {
+                stmts.push(Paired::irreversible(up));
+            }
+        }
+
+        if let Some(new) = key_alone {
+            stmts.push(Paired::reversible(add_key(new), drop_key));
+        }
+
+        // The other indexes: added ones are dropped by the down, dropped
+        // ones recreated from their definition.
+        for index in news().filter(|i| !is_one || is_full_text(i)) {
+            stmts.push(Paired::reversible(
+                self.create_index(index),
+                self.drop_index(&index.name, &index.table_name),
+            ));
+        }
+        let others = if is_one { Vec::new() } else { dropped };
+        for index in others.into_iter().chain(dropped_alone) {
+            stmts.push(Paired::reversible(
+                self.drop_index(&index.name, table),
+                self.create_index(index),
+            ));
+        }
+        for change in changes().filter(|c| is_alone(c)) {
+            stmts.push(Paired::reversible(
+                self.replace_index(&change.old, &change.new),
+                self.replace_index(&change.new, &change.old),
+            ));
+        }
+
+        // Drop columns, after the indexes: MySQL takes a dropped column out
+        // of an index still there, which leaves nothing of one on it alone,
+        // and may leave duplicates in a unique one.
         for name in &alter.drop_fields {
             stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE `{}` DROP COLUMN `{}`;",
@@ -2978,114 +3796,113 @@ impl MySqlGenerator {
             )));
         }
 
-        // Alter columns
-        for field in &alter.alter_fields {
-            stmts.extend(
-                self.alter_column(table, field)
-                    .into_iter()
-                    .map(Paired::irreversible),
-            );
-        }
-
-        // The new primary key, once its columns exist.
-        if let Some(new) = key_change.and_then(|c| c.new.as_ref()) {
-            stmts.push(Paired::reversible(add_key(new), drop_key));
-        }
-
-        // Indexes: added ones are dropped by the down, dropped ones
-        // recreated from their definition; changed and renamed ones are
-        // recreated.
-        for index in &alter.add_indexes {
-            stmts.push(Paired::reversible(
-                self.create_index(index),
-                self.drop_index(&index.name, &index.table_name),
-            ));
-        }
-        for index in &alter.drop_indexes {
-            stmts.push(Paired::reversible(
-                self.drop_index(&index.name, table),
-                self.create_index(index),
-            ));
-        }
-        for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
-            stmts.push(Paired::reversible(
-                self.drop_index(&change.old.name, &change.old.table_name),
-                self.create_index(&change.old),
-            ));
-            stmts.push(Paired::reversible(
-                self.create_index(&change.new),
-                self.drop_index(&change.new.name, &change.new.table_name),
-            ));
-        }
-
-        let add_foreign_key = |fk: &ForeignKeyDiff| {
-            let cols: Vec<String> = fk.columns.iter().map(|c| format!("`{}`", c)).collect();
-            let ref_cols: Vec<String> = fk
-                .referenced_columns
-                .iter()
-                .map(|c| format!("`{}`", c))
-                .collect();
-            let mut clause = format!(
-                "ALTER TABLE `{}` ADD CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                table,
-                fk.constraint_name,
-                cols.join(", "),
-                fk.referenced_table,
-                ref_cols.join(", ")
-            );
-            if let Some(action) = &fk.on_delete {
-                clause.push_str(&format!(" ON DELETE {}", action));
-            }
-            if let Some(action) = &fk.on_update {
-                clause.push_str(&format!(" ON UPDATE {}", action));
-            }
-            clause.push(';');
-            clause
-        };
-
-        // Drop foreign keys: added back by the down (`DROP FOREIGN KEY`
-        // leaves the index behind, which the constraint then uses again),
-        // unless one of its columns is dropped too.
-        for fk in &alter.drop_foreign_keys {
-            let drop = format!(
-                "ALTER TABLE `{}` DROP FOREIGN KEY `{}`;",
-                table, fk.constraint_name
-            );
-            stmts.push(if foreign_key_columns_kept(fk, alter) {
-                Paired::reversible(drop, add_foreign_key(fk))
-            } else {
-                Paired::irreversible(drop)
-            });
-        }
-
-        // Renamed foreign keys: MySQL cannot rename one, so it is dropped
-        // and added under its new name. Reversible: the index the old one
-        // used is kept and supports the new one, so adding it creates none.
-        for rename in &alter.rename_foreign_keys {
-            let drop = |name: &str| format!("ALTER TABLE `{table}` DROP FOREIGN KEY `{name}`;");
-            stmts.push(Paired::reversible(
-                drop(&rename.old.constraint_name),
-                add_foreign_key(&rename.old),
-            ));
-            stmts.push(Paired::reversible(
-                add_foreign_key(&rename.new),
-                drop(&rename.new.constraint_name),
-            ));
-        }
-
-        // Add foreign keys
-        for fk in &alter.add_foreign_keys {
-            let clause = add_foreign_key(fk);
-            // Irreversible: unless an index on the table already supports
-            // the foreign key, MySQL creates one (named after the
-            // constraint), and `DROP FOREIGN KEY` leaves it behind. Whether
-            // one did depends on indexes the diff does not see, and MySQL
-            // has no `DROP INDEX IF EXISTS`, so no down can undo exactly
-            // what this did.
-            stmts.push(Paired::irreversible(clause));
-        }
-
         stmts
+    }
+
+    /// `stmt`, a `CREATE TABLE` or `ALTER TABLE` (or `CREATE INDEX`), run with
+    /// `explicit_defaults_for_timestamp` on: MariaDB defines the whole table
+    /// again for many of them, and gives a `TIMESTAMP NOT NULL` without a
+    /// default `CURRENT_TIMESTAMP`, and `ON UPDATE`, unless that is on.
+    fn with_explicit_timestamps(stmt: &str) -> String {
+        if stmt.is_empty() || stmt.starts_with("--") {
+            return stmt.to_string();
+        }
+        format!("SET STATEMENT explicit_defaults_for_timestamp = 1 FOR {stmt}")
+    }
+
+    /// The statement that makes a column a `TIMESTAMP NOT NULL` without a
+    /// default on MariaDB, to be run [`Self::with_explicit_timestamps`].
+    /// `None` if `field` does not become or stay one.
+    fn alter_required_timestamp(&self, table: &str, field: &FieldAlterDiff) -> Option<String> {
+        let sql_type = field.new_type.as_ref().or(field.old_type.as_ref())?;
+        let is_required = field.new_nullable.or(field.old_nullable) == Some(false);
+        let is_timestamp = mysql_column_type(sql_type)
+            .to_ascii_lowercase()
+            .starts_with("timestamp");
+        if !is_required || !is_timestamp || field.new_default.is_some() {
+            return None;
+        }
+        Some(format!(
+            "ALTER TABLE `{table}` {};",
+            self.modify_column(field, sql_type)
+        ))
+    }
+
+    /// Add foreign key `fk` to `table`.
+    fn add_foreign_key(&self, table: &str, fk: &ForeignKeyDiff) -> String {
+        let quoted = |columns: &[String]| {
+            let columns: Vec<String> = columns.iter().map(|c| format!("`{c}`")).collect();
+            columns.join(", ")
+        };
+        let mut clause = format!(
+            "ALTER TABLE `{}` ADD CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
+            table,
+            fk.constraint_name,
+            quoted(&fk.columns),
+            fk.referenced_table,
+            quoted(&fk.referenced_columns)
+        );
+        if let Some(action) = &fk.on_delete {
+            clause.push_str(&format!(" ON DELETE {action}"));
+        }
+        if let Some(action) = &fk.on_update {
+            clause.push_str(&format!(" ON UPDATE {action}"));
+        }
+        clause.push(';');
+        clause
+    }
+
+    /// Drop foreign key `name` of `table`.
+    fn drop_foreign_key(&self, table: &str, name: &str) -> String {
+        format!("ALTER TABLE `{table}` DROP FOREIGN KEY `{name}`;")
+    }
+
+    /// Drop the foreign keys `alter` drops, and the old form of those it
+    /// renames (MySQL cannot rename one). Added back by the down, once the
+    /// index it had is back, unless one of its columns is dropped too. `DROP
+    /// FOREIGN KEY` leaves that index behind: the diff says what becomes of it.
+    fn drop_foreign_key_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
+        let renamed = alter.rename_foreign_keys.iter().map(|rename| &rename.old);
+        alter
+            .drop_foreign_keys
+            .iter()
+            .chain(renamed)
+            .map(|fk| {
+                let drop = self.drop_foreign_key(table, &fk.constraint_name);
+                if foreign_key_columns_kept(fk, alter) {
+                    Paired::reversible(drop, self.add_foreign_key(table, fk))
+                } else {
+                    Paired::irreversible(drop)
+                }
+            })
+            .collect()
+    }
+
+    /// Add the new form of the foreign keys `alter` renames, and the ones
+    /// it adds.
+    ///
+    /// A renamed one is reversible: if nothing else supports it, MySQL makes
+    /// an index for it, that of the old one having been dropped with it, and
+    /// drops that again by itself once the down brings back what the old one
+    /// used. An added one is not: unless an index on the table already
+    /// supports it, MySQL creates one (named after the constraint), and `DROP
+    /// FOREIGN KEY` leaves it behind. Whether one did depends on indexes the
+    /// diff does not see, and MySQL has no `DROP INDEX IF EXISTS`, so no down
+    /// can undo exactly what this did.
+    fn add_foreign_key_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
+        let renamed = alter.rename_foreign_keys.iter().map(|rename| {
+            Paired::reversible(
+                self.add_foreign_key(table, &rename.new),
+                self.drop_foreign_key(table, &rename.new.constraint_name),
+            )
+        });
+        let added = alter
+            .add_foreign_keys
+            .iter()
+            .map(|fk| Paired::irreversible(self.add_foreign_key(table, fk)));
+        renamed.chain(added).collect()
     }
 
     /// Generate ALTER COLUMN statements.
@@ -3105,14 +3922,35 @@ impl MySqlGenerator {
     fn alter_column(&self, table: &str, field: &FieldAlterDiff) -> Vec<String> {
         let mut stmts = Vec::new();
 
+        // `SET DEFAULT` takes a constant, `CURRENT_TIMESTAMP` not being one,
+        // and is refused on a text, blob or JSON column; `MODIFY COLUMN`
+        // takes every default the column can have.
+        let by_definition = match (&field.new_default, &field.old_type) {
+            (Some(default), Some(old_type)) => {
+                !is_constant(default) || crate::column_types::mysql_default_is_expression(old_type)
+            }
+            // MariaDB ignores `DROP DEFAULT` on a `CURRENT_TIMESTAMP`. A
+            // required `TIMESTAMP` defined without one may get it back, `ON
+            // UPDATE` and all: see `alter_required_timestamp`.
+            (None, Some(old_type)) => {
+                field
+                    .old_default
+                    .as_deref()
+                    .is_some_and(|d| !is_constant(d))
+                    && (field.old_nullable == Some(true)
+                        || !old_type.to_ascii_lowercase().starts_with("timestamp"))
+            }
+            _ => false,
+        };
+
         // A default-only change (or removal) needs no full definition.
-        if field.new_type.is_none() && field.new_nullable.is_none() {
+        if field.new_type.is_none() && field.new_nullable.is_none() && !by_definition {
             match (&field.new_default, &field.old_default) {
                 (Some(new), _) => stmts.push(format!(
                     "ALTER TABLE `{}` ALTER COLUMN `{}` SET DEFAULT {};",
                     table,
                     field.column_name,
-                    mysql_default(new)
+                    mysql_default(new, field.old_type.as_deref().unwrap_or_default())
                 )),
                 (None, Some(_)) => stmts.push(format!(
                     "ALTER TABLE `{}` ALTER COLUMN `{}` DROP DEFAULT;",
@@ -3132,6 +3970,19 @@ impl MySqlGenerator {
             return stmts;
         };
 
+        stmts.push(format!(
+            "ALTER TABLE `{table}` {};",
+            self.modify_column(field, sql_type)
+        ));
+        stmts
+    }
+
+    /// `MODIFY COLUMN` with the full definition of `field`, of type and
+    /// options `sql_type`.
+    fn modify_column(&self, field: &FieldAlterDiff, sql_type: &str) -> String {
+        let sql_type = mysql_column_type(sql_type);
+        // MariaDB takes a `CHECK` after everything else.
+        let (sql_type, check) = crate::column_types::split_check(&sql_type);
         let mut definition = format!("`{}` {}", field.column_name, sql_type);
 
         // Unchanged nullability is not in `new_nullable`; reissue the old
@@ -3144,36 +3995,67 @@ impl MySqlGenerator {
 
         // Without a DEFAULT clause MODIFY COLUMN removes the default.
         if let Some(new_default) = &field.new_default {
-            definition.push_str(&format!(" DEFAULT {}", mysql_default(new_default)));
+            definition.push_str(&format!(
+                " DEFAULT {}",
+                mysql_default(new_default, sql_type)
+            ));
+        }
+        if let Some(check) = check {
+            definition.push_str(&format!(" {check}"));
         }
 
-        stmts.push(format!(
-            "ALTER TABLE `{}` MODIFY COLUMN {};",
-            table, definition
-        ));
-
-        stmts
+        format!("MODIFY COLUMN {definition}")
     }
 
     /// Generate CREATE INDEX statement.
     fn create_index(&self, index: &IndexDiff) -> String {
-        let unique = if index.unique { "UNIQUE " } else { "" };
-
-        // Handle FULLTEXT index for MySQL
-        let index_type = match &index.index_type {
-            Some(prax_schema::ast::IndexType::FullText) => "FULLTEXT ",
-            _ => "",
-        };
-
-        let cols: Vec<String> = index.columns.iter().map(|c| format!("`{}`", c)).collect();
         format!(
-            "CREATE {}{}INDEX `{}` ON `{}`({});",
-            unique,
-            index_type,
+            "CREATE {} `{}` ON `{}`({});",
+            Self::index_kind(index),
             index.name,
             index.table_name,
-            cols.join(", ")
+            Self::index_columns(index)
         )
+    }
+
+    /// Replace index `old` with `new`, of the same table, in one statement.
+    fn replace_index(&self, old: &IndexDiff, new: &IndexDiff) -> String {
+        format!(
+            "ALTER TABLE `{}` DROP INDEX `{}`, {};",
+            old.table_name,
+            old.name,
+            self.add_index(new)
+        )
+    }
+
+    /// The clause of `ALTER TABLE` that adds `index`.
+    fn add_index(&self, index: &IndexDiff) -> String {
+        format!(
+            "ADD {} `{}` ({})",
+            Self::index_kind(index),
+            index.name,
+            Self::index_columns(index)
+        )
+    }
+
+    /// `INDEX`, `UNIQUE INDEX` or `FULLTEXT INDEX`.
+    fn index_kind(index: &IndexDiff) -> &'static str {
+        match (&index.index_type, index.unique) {
+            (Some(prax_schema::ast::IndexType::FullText), _) => "FULLTEXT INDEX",
+            (_, true) => "UNIQUE INDEX",
+            (_, false) => "INDEX",
+        }
+    }
+
+    /// The columns of `index`, each with its sort order.
+    fn index_columns(index: &IndexDiff) -> String {
+        let columns: Vec<String> = index
+            .columns
+            .iter()
+            .zip(index.column_orders())
+            .map(|(c, order)| format!("`{c}`{}", desc_suffix(order)))
+            .collect();
+        columns.join(", ")
     }
 
     /// Generate DROP INDEX statement.
@@ -3195,6 +4077,16 @@ impl MySqlGenerator {
     /// Generate DROP VIEW statement.
     fn drop_view(&self, name: &str) -> String {
         format!("DROP VIEW IF EXISTS `{}`;", name)
+    }
+}
+
+/// ` DESC` for a descending index column, as MySQL, SQLite and SQL Server
+/// write it; they have no `NULLS FIRST | LAST` in an index (the differ
+/// refuses a column's `nulls:` for them).
+fn desc_suffix(order: IndexOrder) -> &'static str {
+    match order.sort {
+        SortOrder::Asc => "",
+        SortOrder::Desc => " DESC",
     }
 }
 
@@ -3270,6 +4162,30 @@ impl SqliteGenerator {
                         field.name, alter.table_name
                     ));
                 }
+            }
+
+            // As on PostgreSQL, a required column is added to an empty
+            // table and refused on one with rows.
+            for field in alter.add_fields.iter().filter(|f| {
+                !f.nullable && !f.is_primary_key && f.default.is_none() && f.generated.is_none()
+            }) {
+                warnings.push(format!(
+                    "Adding column '{}' to table '{}' fails if the table has rows: it is NOT \
+                     NULL and has no default. Give the field a `@default(...)` or make it \
+                     optional (`Type?`)",
+                    field.column_name, alter.table_name
+                ));
+            }
+
+            for field in alter.add_fields.iter().filter(|f| {
+                f.generated.is_none() && f.default.as_deref().is_some_and(|d| !is_constant(d))
+            }) {
+                warnings.push(format!(
+                    "Adding column '{}' to table '{}' fails if the table has rows: SQLite \
+                     does not compute a default for them. Add it optional (`Type?`) and \
+                     without the default, and fill it in, or give it a constant default",
+                    field.column_name, alter.table_name
+                ));
             }
 
             // SQLite cannot ADD CONSTRAINT to an existing table, so adding a
@@ -3434,15 +4350,7 @@ impl SqliteGenerator {
                 parts.push("INTEGER PRIMARY KEY".to_string());
                 return parts.join(" ");
             }
-            "BIGINT" => "INTEGER".to_string(),
-            "DOUBLE PRECISION" => "REAL".to_string(),
-            "TIMESTAMP WITH TIME ZONE" | "DATETIME" => "TEXT".to_string(), // SQLite stores dates as TEXT
-            "BOOLEAN" => "INTEGER".to_string(),
-            "BYTEA" | "BLOB" => "BLOB".to_string(),
-            "JSONB" | "JSON" => "TEXT".to_string(), // SQLite stores JSON as TEXT
-            // SQLite has no arrays: a list is stored as JSON text.
-            t if t.ends_with("[]") => "TEXT".to_string(),
-            other => other.to_string(),
+            other => sqlite_column_type(other),
         };
 
         // SQLite generated columns: GENERATED ALWAYS AS (<expr>) STORED|VIRTUAL
@@ -3510,8 +4418,10 @@ impl SqliteGenerator {
     /// - adding or dropping foreign keys (SQLite has no ADD/DROP CONSTRAINT;
     ///   generate() warns on FK additions).
     ///
-    /// Each statement comes with its inverse. An added column is undone by `DROP COLUMN` (SQLite 3.35+), except a UNIQUE or
-    /// PRIMARY KEY column, which SQLite refuses to drop.
+    /// Each statement comes with its inverse. An added column is undone by
+    /// `DROP COLUMN` (SQLite 3.35+), except a PRIMARY KEY column, which
+    /// SQLite refuses to drop. SQLite refuses `ADD COLUMN ... UNIQUE` too: a
+    /// unique column is added plain, then given a unique index.
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let table = &alter.table_name;
         let mut stmts = Vec::new();
@@ -3521,9 +4431,12 @@ impl SqliteGenerator {
             let add = format!(
                 "ALTER TABLE \"{}\" ADD COLUMN {};",
                 table,
-                self.column_definition(field)
+                self.column_definition(&FieldDiff {
+                    is_unique: false,
+                    ..field.clone()
+                })
             );
-            if field.is_unique || field.is_primary_key {
+            if field.is_primary_key {
                 stmts.push(Paired::irreversible(add));
             } else {
                 stmts.push(Paired::reversible(
@@ -3534,6 +4447,27 @@ impl SqliteGenerator {
                     ),
                 ));
             }
+            if field.is_unique {
+                // Named as the differ names a field's `@unique`.
+                let column = &field.column_name;
+                let name = crate::diff::pg_object_name(table, Some(column), "key");
+                let mut index = IndexDiff::new(name, table, vec![column.clone()]);
+                index.unique = true;
+                stmts.push(Paired::reversible(
+                    self.create_index(&index),
+                    self.drop_index(&index.name),
+                ));
+            }
+        }
+
+        // Drop indexes, and the old form of those that change, before the
+        // columns: SQLite refuses to drop a column one still covers.
+        let replaced = || alter.change_indexes.iter().chain(&alter.rename_indexes);
+        for index in alter.drop_indexes.iter().chain(replaced().map(|c| &c.old)) {
+            stmts.push(Paired::reversible(
+                self.drop_index(&index.name),
+                self.create_index(index),
+            ));
         }
 
         // Drop columns (native since SQLite 3.35)
@@ -3553,17 +4487,7 @@ impl SqliteGenerator {
                 self.drop_index(&index.name),
             ));
         }
-        for index in &alter.drop_indexes {
-            stmts.push(Paired::reversible(
-                self.drop_index(&index.name),
-                self.create_index(index),
-            ));
-        }
-        for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
-            stmts.push(Paired::reversible(
-                self.drop_index(&change.old.name),
-                self.create_index(&change.old),
-            ));
+        for change in replaced() {
             stmts.push(Paired::reversible(
                 self.create_index(&change.new),
                 self.drop_index(&change.new.name),
@@ -3631,7 +4555,12 @@ impl SqliteGenerator {
     fn create_index(&self, index: &IndexDiff) -> String {
         let unique = if index.unique { "UNIQUE " } else { "" };
 
-        let cols: Vec<String> = index.columns.iter().map(|c| format!("\"{}\"", c)).collect();
+        let cols: Vec<String> = index
+            .columns
+            .iter()
+            .zip(index.column_orders())
+            .map(|(c, order)| format!("\"{c}\"{}", desc_suffix(order)))
+            .collect();
         format!(
             "CREATE {}INDEX \"{}\" ON \"{}\"({});",
             unique,
@@ -3681,17 +4610,28 @@ impl MssqlGenerator {
         let mut down = DownPlan::default();
         let mut warnings = Vec::new();
 
-        // Create models in FK-dependency order (referenced tables first).
-        for model in diff.ordered_create_models() {
-            up.push(self.create_table(model));
-            down.undo(self.drop_table(&model.table_name));
+        let mut tables: Vec<Paired> = Vec::new();
+
+        // Foreign keys dropped, first: the index, key or table one
+        // references may be dropped below.
+        for alter in &diff.alter_models {
+            tables.extend(self.drop_foreign_key_steps(alter));
+        }
+
+        // Create models in FK-dependency order (referenced tables first),
+        // without their foreign keys: those are added last, as one may
+        // reference a unique index created below.
+        let created = diff.ordered_create_models();
+        for model in &created {
+            tables.push(Paired::reversible(
+                self.create_table(model),
+                self.drop_table(&model.table_name),
+            ));
         }
 
         // Drop models
         for name in &diff.drop_models {
-            let stmt = self.drop_table(name);
-            down.irreversible(&stmt);
-            up.push(stmt);
+            tables.push(Paired::irreversible(self.drop_table(name)));
             warnings.push(format!(
                 "Dropping table '{}' - all data will be lost and cannot be recovered",
                 name
@@ -3720,22 +4660,61 @@ impl MssqlGenerator {
                 }
             }
 
-            for step in self.alter_table_steps(alter) {
-                down.record(&step);
-                up.push(step.up);
-            }
+            tables.extend(self.alter_table_steps(alter));
         }
 
         // Create indexes
         for index in &diff.create_indexes {
-            up.push(self.create_index(index));
-            down.undo(self.drop_index(&index.name, &index.table_name));
+            tables.push(Paired::reversible(
+                self.create_index(index),
+                self.drop_index(&index.name, &index.table_name),
+            ));
         }
 
         // Drop indexes
         for index in &diff.drop_indexes {
-            up.push(self.drop_index(&index.name, &index.table_name));
-            down.undo(self.create_index(index));
+            tables.push(Paired::reversible(
+                self.drop_index_of(index),
+                self.create_index_of(index),
+            ));
+        }
+
+        // Add foreign keys, once every column and index they reference
+        // exists: the altered tables', then the new tables'.
+        for alter in &diff.alter_models {
+            tables.extend(self.add_foreign_key_steps(alter));
+        }
+        for model in &created {
+            for fk in &model.foreign_keys {
+                tables.push(Paired::reversible(
+                    self.add_foreign_key(&model.table_name, fk),
+                    self.drop_foreign_key(&model.table_name, &fk.constraint_name),
+                ));
+            }
+        }
+
+        // What is dropped to change a column or to be added again (an
+        // index, a default, a foreign key, which may be of another table)
+        // is not lost when a later statement fails: all the changes of
+        // tables are done, or none.
+        let is_undone = |statements: &[&str]| {
+            let takes_away = diff.alter_models.iter().any(takes_something_away);
+            takes_away && (statements.len() > 1 || statements.iter().any(|s| s.contains(";\n")))
+        };
+        let statements: Vec<&str> = tables.iter().map(|step| step.up.as_str()).collect();
+        if is_undone(&statements) {
+            up.push(mssql_transaction(&statements));
+        } else {
+            up.extend(statements.into_iter().map(str::to_string));
+        }
+        let inverses: Option<Vec<&str>> = tables
+            .iter()
+            .rev()
+            .map(|step| step.down.as_deref())
+            .collect();
+        match inverses {
+            Some(inverses) if is_undone(&inverses) => down.undo(mssql_transaction(&inverses)),
+            _ => tables.iter().for_each(|step| down.record(step)),
         }
 
         // Create views (after tables they depend on)
@@ -3778,12 +4757,19 @@ impl MssqlGenerator {
         }
     }
 
-    /// Generate CREATE TABLE statement.
+    /// Generate CREATE TABLE statement, without the foreign keys (see
+    /// [`Self::generate`]).
     fn create_table(&self, model: &ModelDiff) -> String {
         let mut columns = Vec::new();
 
+        let keys = mssql_key_columns(
+            model.unique_constraints.iter().map(|u| &u.columns),
+            &model.indexes,
+            Some(&model.primary_key),
+            &model.foreign_keys,
+        );
         for field in &model.fields {
-            columns.push(self.column_definition(field));
+            columns.push(self.column_definition(&model.table_name, field, &keys));
         }
 
         // Add primary key constraint
@@ -3814,30 +4800,6 @@ impl MssqlGenerator {
             ));
         }
 
-        // Add foreign key constraints
-        for fk in &model.foreign_keys {
-            let cols: Vec<String> = fk.columns.iter().map(|c| format!("[{}]", c)).collect();
-            let ref_cols: Vec<String> = fk
-                .referenced_columns
-                .iter()
-                .map(|c| format!("[{}]", c))
-                .collect();
-            let mut clause = format!(
-                "CONSTRAINT [{}] FOREIGN KEY ({}) REFERENCES [{}] ({})",
-                fk.constraint_name,
-                cols.join(", "),
-                fk.referenced_table,
-                ref_cols.join(", ")
-            );
-            if let Some(action) = &fk.on_delete {
-                clause.push_str(&format!(" ON DELETE {}", action));
-            }
-            if let Some(action) = &fk.on_update {
-                clause.push_str(&format!(" ON UPDATE {}", action));
-            }
-            columns.push(clause);
-        }
-
         format!(
             "CREATE TABLE [{}] (\n    {}\n);",
             model.table_name,
@@ -3845,40 +4807,38 @@ impl MssqlGenerator {
         )
     }
 
-    /// Generate column definition for MSSQL.
-    fn column_definition(&self, field: &FieldDiff) -> String {
+    /// The name of the UNIQUE constraint a column's definition carries: the
+    /// one every backend gives it, so it can be dropped by name.
+    fn unique_name(table: &str, column: &str) -> String {
+        crate::diff::pg_object_name(table, Some(column), "key")
+    }
+
+    /// Generate column definition for MSSQL, of a column of `table` whose
+    /// `keys` are the columns in a key or index.
+    fn column_definition(&self, table: &str, field: &FieldDiff, keys: &HashSet<&str>) -> String {
+        let unique = (field.is_unique && !field.is_primary_key).then(|| {
+            let name = Self::unique_name(table, &field.column_name);
+            format!("CONSTRAINT [{name}] UNIQUE")
+        });
         // MSSQL computed columns: `[col] AS (<expr>) [PERSISTED]`. The type is
         // omitted — MSSQL infers it from the expression.
         if let Some(generated_col) = &field.generated {
-            return if generated_col.stored {
-                format!(
-                    "[{}] AS ({}) PERSISTED",
-                    field.column_name, generated_col.expression
-                )
-            } else {
-                format!("[{}] AS ({})", field.column_name, generated_col.expression)
-            };
+            let mut column = format!("[{}] AS ({})", field.column_name, generated_col.expression);
+            if generated_col.stored {
+                column.push_str(" PERSISTED");
+            }
+            if let Some(unique) = unique {
+                column.push(' ');
+                column.push_str(&unique);
+            }
+            return column;
         }
 
         let mut parts = vec![format!("[{}]", field.column_name)];
 
-        // MSSQL type mapping
-        let sql_type = match field.sql_type.as_str() {
-            "INTEGER" => "INT".to_string(),
-            "BIGINT" => "BIGINT".to_string(),
-            "TEXT" => "NVARCHAR(MAX)".to_string(),
-            "DOUBLE PRECISION" => "FLOAT".to_string(),
-            "TIMESTAMP WITH TIME ZONE" => "DATETIMEOFFSET".to_string(),
-            "BOOLEAN" => "BIT".to_string(),
-            "BYTEA" => "VARBINARY(MAX)".to_string(),
-            "JSONB" | "JSON" => "NVARCHAR(MAX)".to_string(), // MSSQL 2016+ has JSON support
-            "UUID" => "UNIQUEIDENTIFIER".to_string(),
-            "DECIMAL" => "DECIMAL(18,2)".to_string(),
-            // SQL Server has no arrays: a list is stored as JSON text.
-            t if t.ends_with("[]") => "NVARCHAR(MAX)".to_string(),
-            other => other.to_string(),
-        };
-        parts.push(sql_type);
+        let is_key =
+            field.is_unique || field.is_primary_key || keys.contains(field.column_name.as_str());
+        parts.push(mssql_column_type(&field.sql_type, is_key));
 
         if field.is_auto_increment {
             parts.push("IDENTITY(1,1)".to_string());
@@ -3888,13 +4848,10 @@ impl MssqlGenerator {
             parts.push("NOT NULL".to_string());
         }
 
-        if field.is_unique && !field.is_primary_key {
-            // Unique constraint will be added at table level in MSSQL
-        }
-
         if let Some(default) = &field.default {
             parts.push(format!("DEFAULT {}", mssql_default(default)));
         }
+        parts.extend(unique);
 
         parts.join(" ")
     }
@@ -3906,10 +4863,10 @@ impl MssqlGenerator {
 
     /// Generate ALTER TABLE statements, each with its inverse.
     ///
-    /// An added column is undone by `DROP COLUMN` only when nothing
-    /// server-named hangs off it: T-SQL refuses to drop a column with a
-    /// DEFAULT or UNIQUE constraint, and those are unnamed here. Column
-    /// alters have no inverse (see [`Self::generate`]).
+    /// T-SQL refuses to drop a column with a DEFAULT or UNIQUE constraint, so
+    /// those are dropped before it, here and where the down drops an added
+    /// column. One added to the primary key has no inverse, nor do column
+    /// alters (see [`Self::generate`]).
     fn alter_table_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
         let table = &alter.table_name;
         let mut stmts = Vec::new();
@@ -3943,28 +4900,71 @@ impl MssqlGenerator {
             );
         }
 
-        // Add columns
-        for field in &alter.add_fields {
-            let add = format!(
+        let keys = mssql_key_columns(
+            std::iter::empty(),
+            alter
+                .add_indexes
+                .iter()
+                .chain(alter.change_indexes.iter().map(|c| &c.new)),
+            alter
+                .primary_key
+                .as_ref()
+                .and_then(|c| c.new.as_ref())
+                .map(|k| &k.columns),
+            &alter.add_foreign_keys,
+        );
+
+        // Add columns, a computed one once those it reads are as they will be.
+        let (computed, plain): (Vec<_>, Vec<_>) =
+            alter.add_fields.iter().partition(|f| f.generated.is_some());
+        let adds_plain = !plain.is_empty();
+        let add_column = |field: &FieldDiff| {
+            let mut add = format!(
                 "ALTER TABLE [{}] ADD {};",
                 table,
-                self.column_definition(field)
+                self.column_definition(table, field, &keys)
             );
-            if field.default.is_some() || field.is_unique || field.is_primary_key {
-                stmts.push(Paired::irreversible(add));
-            } else {
-                stmts.push(Paired::reversible(
-                    add,
-                    format!(
-                        "ALTER TABLE [{}] DROP COLUMN [{}];",
-                        table, field.column_name
-                    ),
-                ));
+            // SQL Server looks for the columns it reads before the batch
+            // runs, which may be the one that adds them.
+            if field.generated.is_some() && adds_plain {
+                add = format!("EXEC(N'{}');", add.replace('\'', "''"));
             }
+            if field.is_primary_key {
+                return Paired::irreversible(add);
+            }
+            let column = &field.column_name;
+            let mut drops = Vec::new();
+            if field.is_unique {
+                let name = Self::unique_name(table, column);
+                drops.push(format!("ALTER TABLE [{table}] DROP CONSTRAINT [{name}];"));
+            }
+            if field.default.is_some() {
+                drops.push(mssql_drop_default(table, column));
+            }
+            drops.push(format!("ALTER TABLE [{table}] DROP COLUMN [{column}];"));
+            Paired::reversible(add, drops.join("\n"))
+        };
+        stmts.extend(plain.into_iter().map(add_column));
+
+        // Drop indexes, and the old form of those that change, before the
+        // columns: T-SQL refuses to drop a column one still covers, and most
+        // changes of it.
+        let changed = alter.change_indexes.iter().map(|c| &c.old);
+        for index in alter.drop_indexes.iter().chain(changed) {
+            stmts.push(Paired::reversible(
+                self.drop_index_of(index),
+                self.create_index_of(index),
+            ));
         }
 
-        // Drop columns
+        // Drop columns, each after its default constraint, if it has one (the
+        // diff does not say). That step has no inverse of its own: the
+        // dropped column makes the whole migration irreversible.
         for name in &alter.drop_fields {
+            stmts.push(Paired::reversible(
+                mssql_drop_default(table, name),
+                String::new(),
+            ));
             stmts.push(Paired::irreversible(format!(
                 "ALTER TABLE [{}] DROP COLUMN [{}];",
                 table, name
@@ -3974,11 +4974,13 @@ impl MssqlGenerator {
         // Alter columns
         for field in &alter.alter_fields {
             stmts.extend(
-                self.alter_column(table, field)
+                self.alter_column(table, field, keys.contains(field.column_name.as_str()))
                     .into_iter()
                     .map(Paired::irreversible),
             );
         }
+
+        stmts.extend(computed.into_iter().map(add_column));
 
         if let Some(new) = key_change.and_then(|c| c.new.as_ref()) {
             stmts.push(Paired::reversible(
@@ -3987,96 +4989,96 @@ impl MssqlGenerator {
             ));
         }
 
-        // Indexes: added ones are dropped by the down, dropped ones
-        // recreated from their definition; changed and renamed ones are
-        // recreated.
+        // Indexes: added ones are dropped by the down, changed ones are
+        // recreated. A renamed one is renamed in place: a unique one a
+        // foreign key references cannot be dropped.
         for index in &alter.add_indexes {
             stmts.push(Paired::reversible(
-                self.create_index(index),
-                self.drop_index(&index.name, &index.table_name),
+                self.create_index_of(index),
+                self.drop_index_of(index),
             ));
         }
-        for index in &alter.drop_indexes {
+        for change in &alter.change_indexes {
             stmts.push(Paired::reversible(
-                self.drop_index(&index.name, table),
-                self.create_index(index),
+                self.create_index_of(&change.new),
+                self.drop_index_of(&change.new),
             ));
         }
-        for change in alter.change_indexes.iter().chain(&alter.rename_indexes) {
-            stmts.push(Paired::reversible(
-                self.drop_index(&change.old.name, &change.old.table_name),
-                self.create_index(&change.old),
-            ));
-            stmts.push(Paired::reversible(
-                self.create_index(&change.new),
-                self.drop_index(&change.new.name, &change.new.table_name),
-            ));
-        }
-
-        let add_foreign_key = |fk: &ForeignKeyDiff| {
-            let cols: Vec<String> = fk.columns.iter().map(|c| format!("[{}]", c)).collect();
-            let ref_cols: Vec<String> = fk
-                .referenced_columns
+        stmts.extend(rename_steps(
+            alter
+                .rename_indexes
                 .iter()
-                .map(|c| format!("[{}]", c))
-                .collect();
-            let mut clause = format!(
-                "ALTER TABLE [{}] ADD CONSTRAINT [{}] FOREIGN KEY ({}) REFERENCES [{}] ({})",
-                table,
-                fk.constraint_name,
-                cols.join(", "),
-                fk.referenced_table,
-                ref_cols.join(", ")
-            );
-            if let Some(action) = &fk.on_delete {
-                clause.push_str(&format!(" ON DELETE {}", action));
-            }
-            if let Some(action) = &fk.on_update {
-                clause.push_str(&format!(" ON UPDATE {}", action));
-            }
-            clause.push(';');
-            clause
-        };
-
-        // Drop foreign keys: added back by the down, unless one of its
-        // columns is dropped too.
-        for fk in &alter.drop_foreign_keys {
-            let drop = format!(
-                "ALTER TABLE [{}] DROP CONSTRAINT [{}];",
-                table, fk.constraint_name
-            );
-            stmts.push(if foreign_key_columns_kept(fk, alter) {
-                Paired::reversible(drop, add_foreign_key(fk))
-            } else {
-                Paired::irreversible(drop)
-            });
-        }
-
-        // Renamed foreign keys: dropped and added under the new name.
-        for rename in &alter.rename_foreign_keys {
-            let drop = |name: &str| format!("ALTER TABLE [{table}] DROP CONSTRAINT [{name}];");
-            stmts.push(Paired::reversible(
-                drop(&rename.old.constraint_name),
-                add_foreign_key(&rename.old),
-            ));
-            stmts.push(Paired::reversible(
-                add_foreign_key(&rename.new),
-                drop(&rename.new.constraint_name),
-            ));
-        }
-
-        // Add foreign keys
-        for fk in &alter.add_foreign_keys {
-            stmts.push(Paired::reversible(
-                add_foreign_key(fk),
-                format!(
-                    "ALTER TABLE [{}] DROP CONSTRAINT [{}];",
-                    table, fk.constraint_name
-                ),
-            ));
-        }
+                .map(|r| (table.as_str(), r.old.name.clone(), r.new.name.clone())),
+            mssql_rename_index,
+        ));
 
         stmts
+    }
+
+    /// Add foreign key `fk` to `table`.
+    fn add_foreign_key(&self, table: &str, fk: &ForeignKeyDiff) -> String {
+        let quoted = |columns: &[String]| {
+            let columns: Vec<String> = columns.iter().map(|c| format!("[{c}]")).collect();
+            columns.join(", ")
+        };
+        let mut clause = format!(
+            "ALTER TABLE [{}] ADD CONSTRAINT [{}] FOREIGN KEY ({}) REFERENCES [{}] ({})",
+            table,
+            fk.constraint_name,
+            quoted(&fk.columns),
+            fk.referenced_table,
+            quoted(&fk.referenced_columns)
+        );
+        if let Some(action) = &fk.on_delete {
+            clause.push_str(&format!(" ON DELETE {action}"));
+        }
+        if let Some(action) = &fk.on_update {
+            clause.push_str(&format!(" ON UPDATE {action}"));
+        }
+        clause.push(';');
+        clause
+    }
+
+    /// Drop foreign key `name` of `table`.
+    fn drop_foreign_key(&self, table: &str, name: &str) -> String {
+        format!("ALTER TABLE [{table}] DROP CONSTRAINT [{name}];")
+    }
+
+    /// Drop the foreign keys `alter` drops, and the old form of those it
+    /// renames. Added back by the down, unless one of its columns is
+    /// dropped too.
+    fn drop_foreign_key_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
+        let renamed = alter.rename_foreign_keys.iter().map(|rename| &rename.old);
+        alter
+            .drop_foreign_keys
+            .iter()
+            .chain(renamed)
+            .map(|fk| {
+                let drop = self.drop_foreign_key(table, &fk.constraint_name);
+                if foreign_key_columns_kept(fk, alter) {
+                    Paired::reversible(drop, self.add_foreign_key(table, fk))
+                } else {
+                    Paired::irreversible(drop)
+                }
+            })
+            .collect()
+    }
+
+    /// Add the new form of the foreign keys `alter` renames, and the ones
+    /// it adds.
+    fn add_foreign_key_steps(&self, alter: &ModelAlterDiff) -> Vec<Paired> {
+        let table = &alter.table_name;
+        let renamed = alter.rename_foreign_keys.iter().map(|rename| &rename.new);
+        renamed
+            .chain(&alter.add_foreign_keys)
+            .map(|fk| {
+                Paired::reversible(
+                    self.add_foreign_key(table, fk),
+                    self.drop_foreign_key(table, &fk.constraint_name),
+                )
+            })
+            .collect()
     }
 
     /// Generate ALTER COLUMN statements.
@@ -4097,8 +5099,15 @@ impl MssqlGenerator {
     /// `sys.default_constraints`; a new default is then added as CONSTRAINT
     /// [DF_<table>_<column>] (mirroring the PK_/UQ_ naming used by
     /// create_table).
-    fn alter_column(&self, table: &str, field: &FieldAlterDiff) -> Vec<String> {
+    fn alter_column(&self, table: &str, field: &FieldAlterDiff, is_key: bool) -> Vec<String> {
         let mut stmts = Vec::new();
+
+        // A changed or removed default: drop the old default constraint
+        // (whatever the server named it), then add the new one, if any. The
+        // old one goes first: the type cannot change under it.
+        if field.new_default.is_some() || field.old_default.is_some() {
+            stmts.push(mssql_drop_default(table, &field.column_name));
+        }
 
         if field.new_type.is_some() || field.new_nullable.is_some() {
             if let Some(sql_type) = field.new_type.as_ref().or(field.old_type.as_ref()) {
@@ -4111,7 +5120,10 @@ impl MssqlGenerator {
                 };
                 stmts.push(format!(
                     "ALTER TABLE [{}] ALTER COLUMN [{}] {}{};",
-                    table, field.column_name, sql_type, nullability
+                    table,
+                    field.column_name,
+                    mssql_column_type(sql_type, is_key),
+                    nullability
                 ));
             } else {
                 stmts.push(format!(
@@ -4122,11 +5134,6 @@ impl MssqlGenerator {
             }
         }
 
-        // A changed or removed default: drop the old default constraint
-        // (whatever the server named it), then add the new one, if any.
-        if field.new_default.is_some() || field.old_default.is_some() {
-            stmts.push(mssql_drop_default(table, &field.column_name));
-        }
         if let Some(new_default) = &field.new_default {
             stmts.push(format!(
                 "ALTER TABLE [{}] ADD CONSTRAINT [DF_{}_{}] DEFAULT {} FOR [{}];",
@@ -4145,13 +5152,48 @@ impl MssqlGenerator {
     fn create_index(&self, index: &IndexDiff) -> String {
         let unique = if index.unique { "UNIQUE " } else { "" };
 
-        let cols: Vec<String> = index.columns.iter().map(|c| format!("[{}]", c)).collect();
+        let cols: Vec<String> = index
+            .columns
+            .iter()
+            .zip(index.column_orders())
+            .map(|(c, order)| format!("[{c}]{}", desc_suffix(order)))
+            .collect();
         format!(
             "CREATE {}INDEX [{}] ON [{}]({});",
             unique,
             index.name,
             index.table_name,
             cols.join(", ")
+        )
+    }
+
+    /// Create `index`: a UNIQUE constraint's (see
+    /// [`IndexDiff::constraint`]) as the constraint, as CREATE TABLE does.
+    fn create_index_of(&self, index: &IndexDiff) -> String {
+        if !(index.constraint && index.fits_a_constraint()) {
+            return self.create_index(index);
+        }
+        let cols: Vec<String> = index.columns.iter().map(|c| format!("[{c}]")).collect();
+        format!(
+            "ALTER TABLE [{}] ADD CONSTRAINT [{}] UNIQUE ({});",
+            index.table_name,
+            index.name,
+            cols.join(", ")
+        )
+    }
+
+    /// Drop `index`: one that can be a UNIQUE constraint's both ways, as
+    /// DROP INDEX fails on a constraint's index and which one it is depends
+    /// on whether the table was created or altered with it.
+    fn drop_index_of(&self, index: &IndexDiff) -> String {
+        if !(index.constraint || index.fits_a_constraint()) {
+            return self.drop_index(&index.name, &index.table_name);
+        }
+        format!(
+            "ALTER TABLE [{table}] DROP CONSTRAINT IF EXISTS [{name}];\n\
+             DROP INDEX IF EXISTS [{name}] ON [{table}];",
+            table = index.table_name,
+            name = index.name
         )
     }
 
@@ -4753,6 +5795,8 @@ mod tests {
                 add_fields: vec![],
                 drop_fields: vec!["value".into()],
                 alter_fields: vec![],
+                recreate_fields: Vec::new(),
+                drop_expressions: Vec::new(),
                 add_indexes: vec![],
                 drop_indexes: vec![],
                 change_indexes: Vec::new(),
@@ -4762,6 +5806,10 @@ mod tests {
                 rename_foreign_keys: Vec::new(),
                 alter_foreign_keys: Vec::new(),
                 primary_key: None,
+                add_checks: Vec::new(),
+                drop_checks: Vec::new(),
+                rename_checks: Vec::new(),
+                comments: Vec::new(),
             });
             diff.timescale.changes.push(TimescaleChange::ungated(
                 TimescaleChangeKind::ReplaceRetentionPolicy {
@@ -5007,6 +6055,8 @@ mod tests {
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let sql = generator.create_table(&model);
@@ -5104,6 +6154,8 @@ mod tests {
             }],
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -5113,12 +6165,62 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let stmts = generator.alter_table(&alter);
         assert_eq!(stmts.len(), 1);
         assert!(stmts[0].contains("ADD COLUMN"));
         assert!(stmts[0].contains("age"));
+    }
+
+    /// A column's order renders after its operator class, a NULLs position
+    /// only when it is not the sort order's default; the other dialects
+    /// have `DESC` alone.
+    #[test]
+    fn index_column_orders_render() {
+        let order = |sort, nulls| IndexOrder { sort, nulls };
+        let index = IndexDiff::new("i", "t", vec!["a".into(), "b".into(), "c".into()]);
+        let ordered = index
+            .clone()
+            .with_opclasses(vec![
+                "text_pattern_ops".into(),
+                "int4_ops".into(),
+                "int4_ops".into(),
+            ])
+            .with_orders(vec![
+                order(SortOrder::Desc, Some(NullsOrder::First)),
+                order(SortOrder::Desc, Some(NullsOrder::Last)),
+                order(SortOrder::Asc, Some(NullsOrder::First)),
+            ])
+            .with_predicate("a > 1")
+            .unique();
+        assert!(!ordered.fits_a_constraint());
+        assert_eq!(
+            PostgresSqlGenerator.create_index(&ordered),
+            "CREATE UNIQUE INDEX \"i\" ON \"t\"(\"a\" text_pattern_ops DESC, \"b\" int4_ops DESC \
+             NULLS LAST, \"c\" int4_ops NULLS FIRST) WHERE a > 1;"
+        );
+        let desc = index.with_orders(vec![
+            order(SortOrder::Asc, None),
+            order(SortOrder::Desc, None),
+            order(SortOrder::Asc, None),
+        ]);
+        assert_eq!(
+            MySqlGenerator.create_index(&desc),
+            "CREATE INDEX `i` ON `t`(`a`, `b` DESC, `c`);"
+        );
+        assert_eq!(
+            SqliteGenerator.create_index(&desc),
+            "CREATE INDEX \"i\" ON \"t\"(\"a\", \"b\" DESC, \"c\");"
+        );
+        assert_eq!(
+            MssqlGenerator.create_index(&desc),
+            "CREATE INDEX [i] ON [t]([a], [b] DESC, [c]);"
+        );
     }
 
     /// Index options render in PostgreSQL's syntax.
@@ -5177,6 +6279,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: vec![IndexChange { old, new }],
@@ -5186,6 +6290,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
         let sql = PostgresSqlGenerator.generate(&diff);
         assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
@@ -5619,6 +6727,8 @@ mod tests {
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            comments: Vec::new(),
         };
         assert_eq!(
             g.create_table(&model),
@@ -5829,6 +6939,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: vec![IndexChange {
@@ -5841,6 +6953,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
         let sql = g.generate(&diff);
         assert_eq!(
@@ -5885,6 +7001,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: vec![IndexChange {
@@ -5897,6 +7015,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
         let sql = PostgresSqlGenerator.generate(&diff);
         assert!(sql.down.ends_with(create), "{}", sql.down);
@@ -6168,6 +7290,8 @@ mod tests {
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let sql = generator.create_table(&model);
@@ -6348,6 +7472,8 @@ mod tests {
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let sql = generator.create_table(&model);
@@ -6378,6 +7504,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: vec!["email".to_string(), "phone".to_string()],
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -6387,6 +7515,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -6429,6 +7561,8 @@ mod tests {
                     new_default: None,
                 },
             ],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -6438,6 +7572,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -6472,6 +7610,8 @@ mod tests {
             }],
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -6481,6 +7621,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -6502,6 +7646,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: vec!["email".to_string()],
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -6511,6 +7657,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -6591,6 +7741,8 @@ mod tests {
                 old_default: None,
                 new_default: None,
             }],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -6600,6 +7752,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -6668,6 +7824,8 @@ mod tests {
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = SqliteGenerator.generate(&diff);
@@ -6759,6 +7917,8 @@ mod tests {
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = SqliteGenerator.generate(&diff);
@@ -6808,6 +7968,8 @@ mod tests {
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = SqliteGenerator.generate(&diff);
@@ -6910,6 +8072,8 @@ mod tests {
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let sql = generator.create_table(&model);
@@ -6934,7 +8098,7 @@ mod tests {
             old_default: None,
             new_default: None,
         };
-        let stmts = generator.alter_column("users", &nullable_only);
+        let stmts = generator.alter_column("users", &nullable_only, false);
         assert_eq!(stmts.len(), 1);
         assert_eq!(
             stmts[0],
@@ -6952,7 +8116,7 @@ mod tests {
             old_default: None,
             new_default: None,
         };
-        let stmts = generator.alter_column("users", &with_type);
+        let stmts = generator.alter_column("users", &with_type, false);
         assert_eq!(stmts.len(), 1);
         assert_eq!(
             stmts[0],
@@ -6971,7 +8135,7 @@ mod tests {
             old_default: None,
             new_default: Some("0".to_string()),
         };
-        let stmts = generator.alter_column("users", &with_default);
+        let stmts = generator.alter_column("users", &with_default, false);
         assert_eq!(stmts.len(), 2);
         assert!(stmts[0].contains("sys.default_constraints"), "{}", stmts[0]);
         assert_eq!(
@@ -7055,6 +8219,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: vec!["email".to_string(), "phone".to_string()],
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -7064,6 +8230,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -7106,6 +8276,8 @@ mod tests {
                     new_default: None,
                 },
             ],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -7115,6 +8287,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -7150,6 +8326,8 @@ mod tests {
                 old_default: None,
                 new_default: None,
             }],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -7159,6 +8337,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -7918,6 +9100,8 @@ mod tests {
                 old_default: None,
                 new_default: None,
             }],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -7927,6 +9111,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let up = generator.generate(&diff).up;
@@ -7981,6 +9169,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: vec!["email".to_string(), "phone".to_string()],
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -7990,6 +9180,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -8032,6 +9226,8 @@ mod tests {
                     new_default: None,
                 },
             ],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8041,6 +9237,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -8076,6 +9276,8 @@ mod tests {
                 old_default: None,
                 new_default: None,
             }],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8085,6 +9287,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -8127,6 +9333,8 @@ mod tests {
             add_fields: Vec::new(),
             drop_fields: vec!["email".to_string(), "phone".to_string()],
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8136,6 +9344,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -8178,6 +9390,8 @@ mod tests {
                     new_default: None,
                 },
             ],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8187,6 +9401,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -8222,6 +9440,8 @@ mod tests {
                 old_default: None,
                 new_default: None,
             }],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8231,6 +9451,10 @@ mod tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let sql = generator.generate(&diff);
@@ -8293,6 +9517,8 @@ mod tests {
                     deferrability: Default::default(),
                 })
                 .collect(),
+            checks: Vec::new(),
+            comments: Vec::new(),
         }
     }
 
@@ -8823,6 +10049,8 @@ mod duckdb_tests {
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let sql = generator.create_table(&model);
@@ -8870,6 +10098,8 @@ mod duckdb_tests {
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let sql = generator.create_table(&model);
@@ -8910,6 +10140,8 @@ mod duckdb_tests {
             }],
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8919,6 +10151,10 @@ mod duckdb_tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let statements = generator.alter_table(&alter);
@@ -8936,6 +10172,8 @@ mod duckdb_tests {
             add_fields: Vec::new(),
             drop_fields: vec!["old_field".to_string()],
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8945,6 +10183,10 @@ mod duckdb_tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let migration = generator.generate(&diff);
@@ -8973,6 +10215,8 @@ mod duckdb_tests {
                 old_default: None,
                 new_default: None,
             }],
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -8982,6 +10226,10 @@ mod duckdb_tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let migration = generator.generate(&diff);
@@ -9097,6 +10345,8 @@ mod duckdb_tests {
             add_fields: Vec::new(),
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -9114,6 +10364,10 @@ mod duckdb_tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         });
 
         let migration = generator.generate(&diff);
@@ -9137,6 +10391,8 @@ mod duckdb_tests {
             add_fields: Vec::new(),
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -9154,6 +10410,10 @@ mod duckdb_tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         };
 
         let stmts = generator.alter_table(&alter);
@@ -9252,6 +10512,25 @@ mod duckdb_tests {
             sql.up
         );
         assert!(!sql.up.contains("REFERENCES \"User\""));
+    }
+
+    /// SQL Server changes no column that a computed one reads.
+    #[test]
+    fn mssql_adds_a_computed_column_after_the_type_it_reads_changes() {
+        let schema = |fields: &str| {
+            let model = format!("model T {{\n  id Int @id\n  {fields}\n}}\n");
+            prax_schema::parse_schema(&model).unwrap()
+        };
+        let target = schema("c BigInt\n  g BigInt @generated(\"c * 2\") @stored\n  d Int?");
+        let diff = crate::SchemaDiffer::new(target)
+            .with_source(schema("c Int"))
+            .with_backend(SqlBackend::Mssql)
+            .diff()
+            .unwrap();
+        let up = MssqlGenerator.generate(&diff).up;
+        let at = |text: &str| up.find(text).unwrap_or_else(|| panic!("{text}: {up}"));
+        assert!(at("ALTER COLUMN [c]") < at("ADD [g]"), "{up}");
+        assert!(at("ADD [d]") < at("ADD [g]"), "{up}");
     }
 
     #[test]
@@ -9365,6 +10644,8 @@ mod down_inverse_tests {
             add_fields: Vec::new(),
             drop_fields: Vec::new(),
             alter_fields: Vec::new(),
+            recreate_fields: Vec::new(),
+            drop_expressions: Vec::new(),
             add_indexes: Vec::new(),
             drop_indexes: Vec::new(),
             change_indexes: Vec::new(),
@@ -9374,6 +10655,10 @@ mod down_inverse_tests {
             rename_foreign_keys: Vec::new(),
             alter_foreign_keys: Vec::new(),
             primary_key: None,
+            add_checks: Vec::new(),
+            drop_checks: Vec::new(),
+            rename_checks: Vec::new(),
+            comments: Vec::new(),
         }
     }
 
@@ -9390,6 +10675,8 @@ mod down_inverse_tests {
             indexes: Vec::new(),
             unique_constraints: Vec::new(),
             foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            comments: Vec::new(),
         }
     }
 
@@ -9642,24 +10929,15 @@ mod down_inverse_tests {
         let mut diff = SchemaDiff::default();
         diff.alter_models.push(users);
         let sql = MySqlGenerator.generate(&diff);
-        assert!(
-            sql.up
-                .contains("CREATE INDEX `users_a_idx` ON `users`(`a`);"),
-            "{}",
-            sql.up
-        );
-        assert!(
-            sql.up.contains("DROP INDEX `users_gone_idx` ON `users`;"),
-            "{}",
-            sql.up
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE `users` DROP INDEX `users_gone_idx`, ADD INDEX `users_a_idx` (`a`);"
         );
         // A dropped index is recreated by the down.
         assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
-        assert!(
-            sql.down
-                .contains("CREATE INDEX `users_gone_idx` ON `users`(`g`);"),
-            "{}",
-            sql.down
+        assert_eq!(
+            sql.down,
+            "ALTER TABLE `users` DROP INDEX `users_a_idx`, ADD INDEX `users_gone_idx` (`g`);"
         );
 
         let mut users = alter("users");
@@ -9674,17 +10952,11 @@ mod down_inverse_tests {
         assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
         assert_eq!(
             statements(&sql.up, "\n\n"),
-            vec![
-                "DROP INDEX `users_b` ON `users`;",
-                "CREATE FULLTEXT INDEX `users_b` ON `users`(`b`);",
-            ]
+            vec!["ALTER TABLE `users` DROP INDEX `users_b`, ADD FULLTEXT INDEX `users_b` (`b`);",]
         );
         assert_eq!(
             statements(&sql.down, "\n\n"),
-            vec![
-                "DROP INDEX `users_b` ON `users`;",
-                "CREATE INDEX `users_b` ON `users`(`b`);",
-            ]
+            vec!["ALTER TABLE `users` DROP INDEX `users_b`, ADD INDEX `users_b` (`b`);",]
         );
         for sql in [
             SqliteGenerator.generate(&diff),
@@ -9811,11 +11083,27 @@ mod down_inverse_tests {
                 "DROP TABLE IF EXISTS \"tags\";",
             ]
         );
-        // SQLite cannot drop a UNIQUE column.
+        // A unique column is one: SQLite adds and drops it with an index.
         let mut diff = SchemaDiff::default();
         let mut users = alter("users");
         let mut email = field("email", "TEXT");
         email.is_unique = true;
+        users.add_fields.push(email);
+        diff.alter_models.push(users);
+        let sql = SqliteGenerator.generate(&diff);
+        assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+        assert_eq!(
+            statements(&sql.down, "\n\n"),
+            vec![
+                "DROP INDEX IF EXISTS \"users_email_key\";",
+                "ALTER TABLE \"users\" DROP COLUMN \"email\";",
+            ]
+        );
+        // SQLite cannot drop a PRIMARY KEY column.
+        let mut diff = SchemaDiff::default();
+        let mut users = alter("users");
+        let mut email = field("email", "TEXT");
+        email.is_primary_key = true;
         users.add_fields.push(email);
         diff.alter_models.push(users);
         let sql = SqliteGenerator.generate(&diff);
@@ -9844,15 +11132,19 @@ mod down_inverse_tests {
                 "DROP TABLE IF EXISTS [tags];",
             ]
         );
-        // A column with a (server-named) default constraint cannot be dropped
-        // by name.
+        // A column with a (server-named) default constraint is dropped after it.
         let mut diff = SchemaDiff::default();
         let mut users = alter("users");
         let mut flag = field("flag", "BIT");
         flag.default = Some("0".to_string());
         users.add_fields.push(flag);
         diff.alter_models.push(users);
-        assert!(MssqlGenerator.generate(&diff).down.is_empty());
+        assert!(
+            MssqlGenerator
+                .generate(&diff)
+                .down
+                .ends_with("DROP COLUMN [flag];")
+        );
         for (needle, diff) in irreversible_diffs() {
             let sql = MssqlGenerator.generate(&diff);
             if sql.up.is_empty() {
@@ -10028,5 +11320,590 @@ mod down_inverse_tests {
         ] {
             assert!(up.contains(expected), "{expected}: {up}");
         }
+    }
+}
+
+/// The statements of indexes, UNIQUE constraints and the foreign keys that
+/// reference them, on MySQL and SQL Server.
+#[cfg(test)]
+mod key_order_tests {
+    use super::*;
+    use crate::dialect::{SqlBackend, SqlDialect};
+    use crate::diff::SchemaDiffer;
+
+    fn migration(backend: SqlBackend, from: Option<&str>, to: &str) -> MigrationSql {
+        let parse = |text: &str| prax_schema::parse_schema(text).expect("schema parses");
+        let mut differ = SchemaDiffer::new(parse(to)).with_backend(backend);
+        if let Some(from) = from {
+            differ = differ.with_source(parse(from));
+        }
+        let diff = differ.diff().expect("diff");
+        SqlDialect::for_backend(backend).generate_migration(&diff)
+    }
+
+    /// `needles` occur in `sql`, in this order.
+    fn assert_in_order(sql: &str, needles: &[&str]) {
+        let mut from = 0;
+        for needle in needles {
+            match sql[from..].find(needle) {
+                Some(at) => from += at + needle.len(),
+                None => panic!("`{needle}` missing or out of order in:\n{sql}"),
+            }
+        }
+    }
+
+    /// Indexes are replaced in the statement that gives a column of theirs a
+    /// type, for a foreign key may need one.
+    #[test]
+    fn mysql_replaces_an_index_with_the_type_of_its_column() {
+        let model =
+            |fields: &str| format!("model T {{\n  id Int @id\n  a Int\n  e Int\n  {fields}\n}}\n");
+        let from = model(
+            "d Int\n  @@index([a, d], map: \"x\")\n  @@index([d], map: \"y\")\n  \
+             @@index([e], map: \"z\")",
+        );
+        let to = model("d BigInt\n  @@index([a, e], map: \"w\")\n  @@index([a], map: \"x\")");
+        let sql = migration(SqlBackend::MySql, Some(&from), &to);
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE `T` DROP INDEX `y`, DROP INDEX `z`, DROP INDEX `x`, MODIFY COLUMN `d` \
+             BIGINT NOT NULL, ADD INDEX `w` (`a`, `e`), ADD INDEX `x` (`a`);"
+        );
+        assert_eq!(sql.irreversible.len(), 1, "{:?}", sql.irreversible);
+    }
+
+    /// SQL Server drops an index to create it again in a transaction, both
+    /// ways, and so a primary key; a statement alone needs none, nor do
+    /// changes that only add.
+    #[test]
+    fn mssql_replaces_an_index_in_a_transaction() {
+        let model = |rest: &str| format!("model T {{\n  id Int @id\n  a Int\n  b Int\n{rest}}}\n");
+        let (one, two) = (
+            model("  @@index([a], map: \"x\")\n"),
+            model("  @@index([a, b], map: \"x\")\n"),
+        );
+        let batch = |drop: &str, create: &str| {
+            format!("SET XACT_ABORT ON;\nBEGIN TRANSACTION;\n{drop}\n{create}\nCOMMIT TRANSACTION;")
+        };
+        let sql = migration(SqlBackend::Mssql, Some(&one), &two);
+        assert_eq!(
+            sql.up,
+            batch(
+                "DROP INDEX [x] ON [T];",
+                "CREATE INDEX [x] ON [T]([a], [b]);"
+            )
+        );
+        assert_eq!(
+            sql.down,
+            batch("DROP INDEX [x] ON [T];", "CREATE INDEX [x] ON [T]([a]);")
+        );
+        for sql in [
+            migration(SqlBackend::Mssql, Some(&one), &model("")),
+            migration(SqlBackend::Mssql, Some(&model("")), &one),
+            migration(
+                SqlBackend::Mssql,
+                Some(&model("")),
+                &model("  c Int?\n  @@index([c], map: \"x\")\n"),
+            ),
+        ] {
+            assert!(!sql.up.contains("TRANSACTION"), "{}", sql.up);
+        }
+
+        // Each variable is declared once, and what is lost is still named.
+        let from = "model T {\n  id Int @id\n  a Int @default(1)\n  b Int @default(1)\n  \
+                    c Int\n  @@index([c, a], map: \"x\")\n}\n";
+        let to = "model T {\n  id Int\n  c Int @id\n  @@index([c], map: \"x\")\n}\n";
+        let sql = migration(SqlBackend::Mssql, Some(from), to);
+        let declared: Vec<&str> = sql
+            .up
+            .split("DECLARE ")
+            .skip(1)
+            .filter_map(|s| s.split(' ').next())
+            .collect();
+        let distinct: std::collections::HashSet<_> = declared.iter().collect();
+        assert_eq!((declared.len(), distinct.len()), (3, 3), "{}", sql.up);
+        assert!(!sql.up.contains("\nGO\n"), "{}", sql.up);
+        assert_eq!(sql.irreversible.len(), 2, "{:?}", sql.irreversible);
+    }
+
+    /// All changes of tables are in the transaction, from the first foreign
+    /// key dropped to the last one added, whichever table it is of; a view,
+    /// which has to be alone in its batch, comes after.
+    #[test]
+    fn mssql_changes_tables_in_one_transaction() {
+        let model = |a: &str, action: &str| {
+            format!(
+                "model U {{\n  id Int @id\n  {a}\n  t T[]\n}}\n\
+                 model T {{\n  id Int @id\n  uId Int\n  \
+                 u U @relation(fields: [uId], references: [id]{action})\n}}\n"
+            )
+        };
+        let from = model("a Int?", "");
+        let to = model("a BigInt?", ", onDelete: Cascade");
+        let sql = migration(SqlBackend::Mssql, Some(&from), &to);
+        assert_eq!(
+            sql.up,
+            "SET XACT_ABORT ON;\nBEGIN TRANSACTION;\n\
+             ALTER TABLE [T] DROP CONSTRAINT [fk_T_uId];\n\
+             ALTER TABLE [U] ALTER COLUMN [a] BIGINT NULL;\n\
+             ALTER TABLE [T] ADD CONSTRAINT [fk_T_uId] FOREIGN KEY ([uId]) \
+             REFERENCES [U] ([id]) ON DELETE CASCADE;\nCOMMIT TRANSACTION;"
+        );
+        assert_eq!(sql.irreversible.len(), 1, "{:?}", sql.irreversible);
+
+        // The foreign key alone, both ways.
+        let to = model("a Int?", ", onDelete: Cascade");
+        let sql = migration(SqlBackend::Mssql, Some(&from), &to);
+        for sql in [&sql.up, &sql.down] {
+            assert!(sql.starts_with("SET XACT_ABORT ON;\nBEGIN"), "{sql}");
+            assert!(!sql.contains("\nGO\n"), "{sql}");
+        }
+    }
+
+    /// A computed column that may read one the same batch adds is added by a
+    /// batch of its own.
+    #[test]
+    fn mssql_adds_a_computed_column_after_those_it_reads() {
+        let model = |rest: &str| format!("model T {{\n  id Int @id\n  a Int\n{rest}}}\n");
+        let computed = |expression: &str| format!("  g Int? @generated(\"{expression}\")\n");
+        let up = |rest: &str| migration(SqlBackend::Mssql, Some(&model("")), &model(rest)).up;
+        assert_eq!(
+            up(&computed("a * 2")),
+            "ALTER TABLE [T] ADD [g] AS (a * 2) PERSISTED;"
+        );
+        let sql = up(&format!("  b Int?\n{}", computed("b + len('x')")));
+        assert!(
+            sql.ends_with("EXEC(N'ALTER TABLE [T] ADD [g] AS (b + len(''x'')) PERSISTED;');"),
+            "{sql}"
+        );
+    }
+
+    /// The names of prax's variables are numbered, not the same text in a
+    /// string or a name.
+    #[test]
+    fn only_variables_are_numbered() {
+        assert_eq!(
+            number_variables(
+                "DECLARE @prax_drop_default nvarchar(max) = (SELECT N'[@prax_drop_default]' + \
+                 [@prax_drop_pk]); IF @prax_drop_default IS NOT NULL EXEC sp_executesql \
+                 @prax_drop_default; SELECT 'it''s @prax_drop_pk', @other, '@prax_drop_pk",
+                2
+            ),
+            "DECLARE @prax_drop_default_2 nvarchar(max) = (SELECT N'[@prax_drop_default]' + \
+             [@prax_drop_pk]); IF @prax_drop_default_2 IS NOT NULL EXEC sp_executesql \
+             @prax_drop_default_2; SELECT 'it''s @prax_drop_pk', @other, '@prax_drop_pk"
+        );
+    }
+
+    /// An index that keeps its name but loses a column that is dropped goes
+    /// before the column, and comes back after: SQLite and SQL Server refuse
+    /// to drop a column an index covers. MySQL drops the column last.
+    #[test]
+    fn a_changed_index_makes_way_for_a_dropped_column() {
+        let model = |fields: &str, index: &str| {
+            format!("model T {{\n  id Int @id\n  {fields}\n  @@index([{index}], map: \"x\")\n}}\n")
+        };
+        let from = model("a Int\n  b Int", "a, b");
+        for (backend, needles) in [
+            (
+                SqlBackend::Sqlite,
+                ["DROP INDEX", "DROP COLUMN", "CREATE INDEX"],
+            ),
+            (
+                SqlBackend::Mssql,
+                ["DROP INDEX", "DROP COLUMN", "CREATE INDEX"],
+            ),
+            (
+                SqlBackend::MySql,
+                ["DROP INDEX", "ADD INDEX", "DROP COLUMN"],
+            ),
+        ] {
+            let sql = migration(backend, Some(&from), &model("a Int", "a"));
+            assert_in_order(&sql.up, &needles);
+            let sql = migration(backend, Some(&model("a Int", "a")), &from);
+            assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+            assert_in_order(&sql.down, &["DROP INDEX", "DROP COLUMN"]);
+        }
+    }
+
+    const PARENT: &str = "model Org {\n  id Int @id\n  code Int\n  workers Worker[]\n\n  \
+                          @@unique([code(sort: Desc)], map: \"org_code\")\n}\n";
+    const CHILD: &str = "model Worker {\n  id Int @id\n  code Int\n  org Org \
+                         @relation(fields: [code], references: [code], map: \"worker_org\")\n}\n";
+
+    /// A foreign key referencing an ordered `@@unique` (a unique index, not
+    /// a constraint of CREATE TABLE) is added after the index, and the down
+    /// drops it before, whether the tables are new or not.
+    #[test]
+    fn a_foreign_key_follows_the_unique_index_it_references() {
+        let after = format!("{PARENT}{CHILD}");
+        let old_parent = "model Org {\n  id Int @id\n  code Int\n}\n";
+        let old = format!("{old_parent}model Worker {{\n  id Int @id\n  code Int\n}}\n");
+        for backend in [SqlBackend::MySql, SqlBackend::Mssql] {
+            for from in [None, Some(old_parent), Some(old.as_str())] {
+                let sql = migration(backend, from, &after);
+                assert_in_order(&sql.up, &["CREATE UNIQUE INDEX", "FOREIGN KEY"]);
+                // MySQL's foreign key added to an existing table has no down.
+                if backend == SqlBackend::MySql && from == Some(old.as_str()) {
+                    assert_eq!(sql.irreversible.len(), 1, "{:?}", sql.irreversible);
+                    continue;
+                }
+                assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+                let drop = match backend {
+                    SqlBackend::MySql => "DROP FOREIGN KEY `worker_org`",
+                    _ => "DROP CONSTRAINT [worker_org]",
+                };
+                assert_in_order(&sql.down, &[drop, "DROP INDEX"]);
+            }
+        }
+    }
+
+    /// Both removed: the foreign key goes before the index, and the down
+    /// adds it back after.
+    #[test]
+    fn a_dropped_foreign_key_goes_before_the_unique_index_it_references() {
+        let from = format!("{PARENT}{CHILD}");
+        let to = "model Org {\n  id Int @id\n  code Int\n}\n\
+                  model Worker {\n  id Int @id\n  code Int\n}\n";
+        for backend in [SqlBackend::MySql, SqlBackend::Mssql] {
+            let sql = migration(backend, Some(&from), to);
+            assert_in_order(&sql.up, &["worker_org", "DROP INDEX"]);
+            assert_in_order(&sql.down, &["CREATE UNIQUE INDEX", "FOREIGN KEY"]);
+        }
+    }
+
+    fn doc(attributes: &str) -> String {
+        format!("model Doc {{\n  id Int @id\n  a Int\n  b Int\n\n  {attributes}\n}}\n")
+    }
+
+    /// `Doc` with unique `doc_ab` on (a, b), as introspection reads it from
+    /// SQL Server: a UNIQUE constraint's index, or one of its own.
+    fn introspected_doc(is_constraint: bool) -> prax_schema::Schema {
+        use crate::introspect::{
+            ColumnInfo, ConstraintInfo, IndexInfo, IntrospectionConfig, SchemaBuilder, TableInfo,
+        };
+        let column = |name: &str| ColumnInfo {
+            name: name.to_string(),
+            data_type: "integer".to_string(),
+            udt_name: "int4".to_string(),
+            character_maximum_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            datetime_precision: None,
+            is_nullable: false,
+            column_default: None,
+            generated: None,
+            ordinal_position: 0,
+            comment: None,
+        };
+        SchemaBuilder::new(IntrospectionConfig::default())
+            .with_tables(vec![TableInfo {
+                name: "Doc".to_string(),
+                schema: "dbo".to_string(),
+                table_type: "BASE TABLE".to_string(),
+                comment: None,
+            }])
+            .with_columns("Doc", vec![column("id"), column("a"), column("b")])
+            .with_constraints(
+                "Doc",
+                vec![ConstraintInfo {
+                    name: "PK_Doc".to_string(),
+                    constraint_type: "PRIMARY KEY".to_string(),
+                    table_name: "Doc".to_string(),
+                    columns: vec!["id".to_string()],
+                    referenced_table: None,
+                    referenced_columns: None,
+                    on_delete: None,
+                    on_update: None,
+                    deferrability: Default::default(),
+                }],
+            )
+            .with_indexes(
+                "Doc",
+                vec![IndexInfo {
+                    name: "doc_ab".to_string(),
+                    table_name: "Doc".to_string(),
+                    columns: vec!["a".to_string(), "b".to_string()],
+                    is_unique: true,
+                    is_constraint,
+                    index_method: "btree".to_string(),
+                    ..Default::default()
+                }],
+            )
+            .build()
+            .expect("introspected schema")
+            .schema
+    }
+
+    /// SQL Server refuses `DROP INDEX` on a UNIQUE constraint's index: a
+    /// plain `@@unique` is dropped as a constraint, and comes back as what
+    /// the database had.
+    #[test]
+    fn mssql_drops_a_plain_unique_as_a_constraint() {
+        let drop = "ALTER TABLE [Doc] DROP CONSTRAINT IF EXISTS [doc_ab];";
+        let add = "ALTER TABLE [Doc] ADD CONSTRAINT [doc_ab] UNIQUE ([a], [b]);";
+        let index = "CREATE UNIQUE INDEX [doc_ab] ON [Doc]([a], [b]);";
+        let from = |source: prax_schema::Schema, to: &str| {
+            let diff = SchemaDiffer::new(prax_schema::parse_schema(to).unwrap())
+                .with_source(source)
+                .with_backend(SqlBackend::Mssql)
+                .diff()
+                .expect("diff");
+            MssqlGenerator.generate(&diff)
+        };
+        for (to, created) in [
+            (doc(""), None),
+            (
+                doc("@@unique([a, b(sort: Desc)], map: \"doc_ab\")"),
+                Some("CREATE UNIQUE INDEX [doc_ab] ON [Doc]([a], [b] DESC);"),
+            ),
+        ] {
+            for (is_constraint, restored) in [(true, add), (false, index)] {
+                let sql = from(introspected_doc(is_constraint), &to);
+                assert!(sql.up.contains(drop), "{}", sql.up);
+                assert!(sql.down.contains(restored), "{}", sql.down);
+                if let Some(created) = created {
+                    assert_in_order(&sql.up, &[drop, created]);
+                    assert_in_order(&sql.down, &["DROP INDEX [doc_ab] ON [Doc];", restored]);
+                }
+            }
+        }
+        // One that cannot be a constraint's is an index.
+        let ordered = doc("@@unique([a, b(sort: Desc)], map: \"doc_ab\")");
+        let sql = migration(SqlBackend::Mssql, Some(&ordered), &doc(""));
+        assert_eq!(sql.up, "DROP INDEX [doc_ab] ON [Doc];");
+        // One added is a constraint, as in a new table.
+        let plain = doc("@@unique([a, b], map: \"doc_ab\")");
+        let sql = migration(SqlBackend::Mssql, Some(&doc("")), &plain);
+        assert_eq!(sql.up, add);
+    }
+
+    /// SQL Server creates a field's `@unique`, in a new table and on a new
+    /// column, under the name the differ gives one.
+    #[test]
+    fn mssql_creates_a_field_level_unique() {
+        let user = |extra: &str| format!("model User {{\n  id Int @id\n{extra}}}\n");
+        let unique = "[email] NVARCHAR(450) NOT NULL CONSTRAINT [User_email_key] UNIQUE";
+        let with_email = user("  email String @unique\n");
+        let sql = migration(SqlBackend::Mssql, None, &with_email);
+        assert!(sql.up.contains(unique), "{}", sql.up);
+        let sql = migration(SqlBackend::Mssql, Some(&user("")), &with_email);
+        assert_eq!(sql.up, format!("ALTER TABLE [User] ADD {unique};"));
+        // Dropped with its column, the constraint goes first.
+        let sql = migration(SqlBackend::Mssql, Some(&with_email), &user(""));
+        assert_in_order(
+            &sql.up,
+            &[
+                "DROP CONSTRAINT IF EXISTS [User_email_key]",
+                "DROP COLUMN [email]",
+            ],
+        );
+    }
+
+    /// A `String` in a key, an index or a foreign key is `NVARCHAR(450)` on
+    /// SQL Server, which refuses `NVARCHAR(MAX)` there; one with a type of
+    /// its own keeps it, and any other is `NVARCHAR(MAX)`.
+    #[test]
+    fn mssql_sizes_a_string_in_a_key_or_index() {
+        let schema = "model Org {\n  code String @id\n  name String\n  slug String\n  \
+                      a String\n  sized String @unique @db.VarChar(64)\n  \
+                      max String @unique @db.NVarChar\n  members Member[]\n\n  \
+                      @@unique([slug, a])\n}\n\
+                      model Member {\n  id Int @id\n  tag String\n  orgCode String\n  \
+                      org Org @relation(fields: [orgCode], references: [code])\n\n  \
+                      @@index([tag])\n}\n";
+        let up = migration(SqlBackend::Mssql, None, schema).up;
+        for column in [
+            "[code] NVARCHAR(450)",
+            "[name] NVARCHAR(MAX) NOT NULL",
+            "[slug] NVARCHAR(450) NOT NULL",
+            "[a] NVARCHAR(450) NOT NULL",
+            "[sized] VARCHAR(64) NOT NULL",
+            "[max] NVARCHAR(MAX) NOT NULL",
+            "[tag] NVARCHAR(450) NOT NULL",
+            "[orgCode] NVARCHAR(450) NOT NULL",
+        ] {
+            assert!(up.contains(column), "{column} not in:\n{up}");
+        }
+        // Columns retyped to String.
+        let doc = |ty: &str, index: &str| {
+            format!("model Doc {{\n  id Int @id\n  a {ty}\n  {index}\n}}\n")
+        };
+        for (index, ty) in [("", "NVARCHAR(MAX)"), ("@@index([a])", "NVARCHAR(450)")] {
+            let from = doc("Int", "");
+            let up = migration(SqlBackend::Mssql, Some(&from), &doc("String", index)).up;
+            let alter = format!("ALTER COLUMN [a] {ty} NOT NULL;");
+            assert!(up.contains(&alter), "{up}");
+        }
+    }
+
+    /// An existing `String` column that gets an index is not changed, and the
+    /// warning says how to make it one SQL Server can index. One already
+    /// indexed, one added with its index, and an `Int` are not warned about.
+    #[test]
+    fn mssql_warns_about_an_existing_string_column_put_in_a_key() {
+        let doc = |fields: &str| format!("model Doc {{\n  id Int @id\n{fields}}}\n");
+        let change = |from: &str, to: &str| {
+            let to = prax_schema::parse_schema(&doc(to)).unwrap();
+            let diff = SchemaDiffer::new(to.clone())
+                .with_source(prax_schema::parse_schema(&doc(from)).unwrap())
+                .with_backend(SqlBackend::Mssql)
+                .diff()
+                .expect("diff");
+            let up = MssqlGenerator.generate(&diff).up;
+            (up, mssql_key_column_warnings(&diff, &to))
+        };
+        for (to, null) in [
+            ("  a String @unique\n", "NOT NULL"),
+            ("  a String\n  @@index([a])\n", "NOT NULL"),
+            ("  a String?\n  @@index([a])\n", "NULL"),
+        ] {
+            let from = to.replace(" @unique", "").replace("  @@index([a])\n", "");
+            let (up, warnings) = change(&from, to);
+            assert!(!up.contains("ALTER COLUMN"), "{up}");
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            let fix = format!("`ALTER TABLE [Doc] ALTER COLUMN [a] NVARCHAR(450) {null};`");
+            assert!(warnings[0].contains(&fix), "{warnings:?}");
+        }
+        for (from, to) in [
+            ("  a String @unique\n", "  a String @unique\n  b String\n"),
+            ("", "  a String @unique\n"),
+            ("  a Int\n", "  a Int @unique\n"),
+            (
+                "  a String @db.VarChar(9)\n",
+                "  a String @unique @db.VarChar(9)\n",
+            ),
+        ] {
+            let (_, warnings) = change(from, to);
+            assert!(warnings.is_empty(), "{warnings:?}");
+        }
+    }
+
+    /// SQL Server renames a unique in place: dropping it fails while a
+    /// foreign key references it.
+    #[test]
+    fn mssql_renames_an_index_in_place() {
+        let schema = |map: &str| {
+            format!(
+                "model Org {{\n  id Int @id\n  a Int\n  b Int\n  members Member[]\n\n  \
+                 @@unique([a, b], map: \"{map}\")\n}}\n\
+                 model Member {{\n  id Int @id\n  x Int\n  y Int\n  org Org \
+                 @relation(fields: [x, y], references: [a, b], map: \"member_org\")\n}}\n"
+            )
+        };
+        let sql = migration(
+            SqlBackend::Mssql,
+            Some(&schema("org_old")),
+            &schema("org_new"),
+        );
+        assert_eq!(
+            sql.up,
+            "EXEC sp_rename N'[Org].[org_old]', N'org_new', N'INDEX';"
+        );
+        assert_eq!(
+            sql.down,
+            "EXEC sp_rename N'[Org].[org_new]', N'org_old', N'INDEX';"
+        );
+    }
+
+    /// SQL Server refuses to drop a column with a default or a UNIQUE
+    /// constraint, so they go first: from the up that drops the column, and
+    /// from the rollback of one that added it.
+    #[test]
+    fn mssql_drops_a_columns_constraints_before_it() {
+        let user = |extra: &str| format!("model User {{\n  id Int @id\n{extra}}}\n");
+        let default = "@prax_drop_default";
+        let unique = "DROP CONSTRAINT [User_code_key]";
+        let column = "DROP COLUMN [code];";
+        for (field, first) in [
+            ("  code Int @default(1)\n", vec![default]),
+            ("  code Int? @unique\n", vec![unique]),
+            ("  code Int @unique @default(1)\n", vec![unique, default]),
+        ] {
+            let sql = migration(SqlBackend::Mssql, Some(&user("")), &user(field));
+            assert!(sql.irreversible.is_empty(), "{:?}", sql.irreversible);
+            assert_in_order(&sql.down, &[&first[..], &[column]].concat());
+        }
+        let with_default = user("  code Int @default(1)\n");
+        let sql = migration(SqlBackend::Mssql, Some(&with_default), &user(""));
+        assert_in_order(&sql.up, &[default, column]);
+        assert_eq!(sql.irreversible, ["ALTER TABLE [User] DROP COLUMN [code];"]);
+    }
+
+    /// SQLite refuses `ADD COLUMN ... UNIQUE`: the column is added plain, and
+    /// its unique index created after. The rollback drops them in reverse.
+    #[test]
+    fn sqlite_adds_a_unique_column_with_an_index() {
+        let user = |extra: &str| format!("model User {{\n  id Int @id\n{extra}}}\n");
+        let sql = migration(
+            SqlBackend::Sqlite,
+            Some(&user("")),
+            &user("  code Int? @unique\n"),
+        );
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE \"User\" ADD COLUMN \"code\" INTEGER;\n\n\
+             CREATE UNIQUE INDEX \"User_code_key\" ON \"User\"(\"code\");"
+        );
+        assert_in_order(
+            &sql.down,
+            &[
+                "DROP INDEX IF EXISTS \"User_code_key\";",
+                "ALTER TABLE \"User\" DROP COLUMN \"code\";",
+            ],
+        );
+        // A new table has it inline.
+        let sql = migration(SqlBackend::Sqlite, None, &user("  code Int? @unique\n"));
+        assert!(sql.up.contains("\"code\" INTEGER UNIQUE"), "{}", sql.up);
+    }
+
+    /// SQLite refuses to drop a column an index covers, so the index goes
+    /// first; a column created UNIQUE with its table cannot be dropped at
+    /// all, which is an error once the drop is to be applied.
+    #[test]
+    fn sqlite_drops_a_columns_index_first_or_refuses() {
+        let doc = |a: &str| format!("model Doc {{\n  id Int @id\n{a}}}\n");
+        for a in [
+            "  a Int @unique(map: \"doc_a\")\n",
+            "  a Int\n  @@index([a], map: \"doc_a\")\n",
+        ] {
+            let sql = migration(SqlBackend::Sqlite, Some(&doc(a)), &doc(""));
+            assert_in_order(
+                &sql.up,
+                &["DROP INDEX IF EXISTS \"doc_a\"", "DROP COLUMN \"a\""],
+            );
+        }
+        let inline = doc("  a Int @unique(map: \"sqlite_autoindex_Doc_1\")\n");
+        let diff = SchemaDiffer::new(prax_schema::parse_schema(&doc("")).unwrap())
+            .with_source(prax_schema::parse_schema(&inline).unwrap())
+            .with_backend(SqlBackend::Sqlite)
+            .diff()
+            .expect("diff");
+        let error = crate::diff::check_sqlite_column_drops(&diff)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("column \"a\" of \"Doc\"") && error.contains("rebuild the table"),
+            "{error}"
+        );
+    }
+
+    /// MySQL refuses to drop an index a foreign key of the table needs, so a
+    /// changed one is replaced in one statement.
+    #[test]
+    fn mysql_replaces_a_changed_index_in_one_statement() {
+        let sql = migration(
+            SqlBackend::MySql,
+            Some(&doc("@@index([a, b], map: \"doc_ab\")")),
+            &doc("@@index([a, b(sort: Desc)], map: \"doc_ab\")"),
+        );
+        assert_eq!(
+            sql.up,
+            "ALTER TABLE `Doc` DROP INDEX `doc_ab`, ADD INDEX `doc_ab` (`a`, `b` DESC);"
+        );
+        assert_eq!(
+            sql.down,
+            "ALTER TABLE `Doc` DROP INDEX `doc_ab`, ADD INDEX `doc_ab` (`a`, `b`);"
+        );
     }
 }

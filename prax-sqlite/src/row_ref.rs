@@ -302,6 +302,23 @@ mod tests {
         assert_eq!(r.get_str("s").unwrap(), "hello");
     }
 
+    /// A nullable column of any type is read, not only text.
+    #[test]
+    fn reads_nullable_columns_that_are_not_text() {
+        use prax_query::row::FromColumn;
+        let conn = Connection::open_in_memory().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT 42 AS n, 1.5 AS f, NULL AS none")
+            .unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().unwrap();
+        let r = SqliteRowRef::from_rusqlite(row).unwrap();
+        assert_eq!(Option::<i32>::from_column(&r, "n").unwrap(), Some(42));
+        assert_eq!(Option::<f64>::from_column(&r, "f").unwrap(), Some(1.5));
+        assert_eq!(Option::<i64>::from_column(&r, "none").unwrap(), None);
+        assert!(Option::<i64>::from_column(&r, "missing").is_err());
+    }
+
     #[test]
     fn materializes_naive_temporal_values() {
         let conn = Connection::open_in_memory().unwrap();

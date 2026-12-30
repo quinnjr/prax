@@ -511,6 +511,10 @@ impl QueryEngine for PgEngine {
         })
     }
 
+    fn in_transaction(&self) -> bool {
+        self.tx_conn.is_some()
+    }
+
     fn transaction<'a, R, Fut, F>(&'a self, f: F) -> BoxFuture<'a, QueryResult<R>>
     where
         F: FnOnce(Self) -> Fut + Send + 'a,

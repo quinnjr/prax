@@ -456,8 +456,19 @@ model SearchDocument {
     // BRIN index (large tables in insertion order)
     @@index([createdAt], type: Brin)
 
-    // Partial index: only rows matching the predicate (SQL)
-    @@index([title], where: "active = true", map: "doc_active_title")
+    // Partial index: only rows matching a condition on the fields, or SQL
+    // in a string
+    @@index([title], where: active = true, map: "doc_active_title")
+
+    // Newest first per author: a column's order, sort: (Asc, the default,
+    // or Desc) and nulls: (First or Last)
+    @@index([email, createdAt(sort: Desc)], map: "doc_email_recent")
+    @@index([email(sort: Desc, nulls: Last)], where: "active", map: "doc_email_desc")
+
+    // Expressions (PostgreSQL): unique whatever the case, and the first of
+    // two columns that has a value
+    @@unique([lower(email), id], map: "doc_email_lower")
+    @@index([coalesce(slug, title)], map: "doc_label")
 
     // Partial unique: unique among active rows only
     @@unique([slug], where: "active", map: "doc_active_slug")
@@ -467,6 +478,53 @@ model SearchDocument {
 }`;
 
 // TimescaleDB
+const commentExample = `model OauthState {
+    id       String @id @default(uuid())
+    verifier String @comment("Single-use PKCE verifier. Empty for legacy rows.")
+
+    @@comment("Pending sign-ins. Stores hashes only.")
+}`;
+
+const counterExample = `model User {
+    id              Int    @id @auto
+    passwordHash    String @map("password_hash")
+    status          String
+    // Sessions made before the last change of these are no longer valid
+    credentialEpoch BigInt @default(0) @map("credential_epoch") @increment_on_change([passwordHash, status])
+}`;
+
+const generatedExample = `model Page {
+    id      Int     @id @auto
+    title   String
+    content String?
+    slug    String  @generated("lower(title)") @stored
+
+    // PostgreSQL full-text search, the title before the content
+    search  String? @db.TsVector @generated(tsvector(language: "english", weights: { title: A, content: B })) @stored
+
+    @@index([search], type: Gin)
+}`;
+
+const checkExample = `enum OrderState {
+    Open
+    Shipped
+}
+
+model Order {
+    id        Int        @id @auto
+    state     OrderState
+    quantity  Int
+    channel   String
+    shippedAt DateTime?
+    couponId  Int?
+    discount  Int?
+
+    @@check(quantity >= 1, map: "order_quantity_positive")
+    @@check(channel in ["web", "phone"])
+    @@check(iff(state = Shipped, shippedAt is not null), map: "order_shipped_has_time")
+    @@check(not_both(couponId, discount))
+}`;
+
 const timescaleExample = `datasource db {
     provider   = "postgresql"
     extensions = [timescaledb]
@@ -1221,6 +1279,7 @@ const vectorOpsTable = [
           <div class="p-4 bg-surface-elevated rounded-lg">
             <h4 class="font-semibold mb-2">MySQL Types</h4>
             <ul class="text-sm space-y-1 text-muted">
+              <li><code>&#64;db.Text</code> - 64 KB (a plain <code>String</code> is <code>VARCHAR(255)</code>); not in a key or index, and with no default before MySQL 8.0.13</li>
               <li><code>&#64;db.TinyText</code> - 255 bytes</li>
               <li><code>&#64;db.MediumText</code> - 16 MB</li>
               <li><code>&#64;db.LongText</code> - 4 GB</li>
@@ -1313,6 +1372,31 @@ const vectorOpsTable = [
         <p class="text-sm text-muted mb-4">* Requires pgvector extension</p>
 
         <p class="text-muted mb-4">
+          Each column of <code>@@index</code> and <code>@@unique</code> can say how it is sorted:
+          <code>createdAt(sort: Desc)</code> (<code>Asc</code>, the default, or
+          <code>Desc</code>), with <code>nulls: First</code> or <code>nulls: Last</code> for where
+          NULLs go (<code>createdAt(sort: Desc, nulls: Last)</code>). As in PostgreSQL, NULLs go
+          last ascending and first descending unless <code>nulls:</code> says otherwise, so spelling
+          out that default changes nothing. An order combines with every option below, but only a
+          B-tree index has one: with another <code>type:</code> it is an error. A
+          <code>@@unique</code> with an order is a unique index rather than a UNIQUE constraint,
+          which cannot have one. MySQL (8.0 and later), SQLite and SQL Server take
+          <code>sort: Desc</code> but not <code>nulls:</code>; DuckDB takes neither. MySQL before 8.0 and
+          MariaDB before 10.8 accept <code>sort: Desc</code> but index ascending. What a
+          database does not take is an error naming the index.
+        </p>
+
+        <p class="text-muted mb-4">
+          On PostgreSQL a key can also be an expression on the model's fields, written as in
+          <a href="#check">@@check</a> but without <code>now()</code>:
+          <code>@@unique([lower(email)])</code> is unique whatever the case,
+          <code>@@index([coalesce(sentAt, failedAt)])</code> sorts by the first that has a value, and
+          <code>@@unique([true])</code> allows the table one row. An expression takes no
+          <code>sort:</code> or <code>nulls:</code>. A <code>@@unique</code> with one is a unique
+          index rather than a UNIQUE constraint, and a relation cannot reference it.
+        </p>
+
+        <p class="text-muted mb-4">
           Options of <code>@@index</code> (and <code>@@unique</code>), names case-insensitive:
           <code>type:</code> the method above; <code>ops:</code> the operator class: one for every
           column, or a list of one per column (<code>ops: [int4_ops, gin_trgm_ops]</code> on
@@ -1321,21 +1405,23 @@ const vectorOpsTable = [
           <code>jsonb_path_ops</code> (a well-known one on a column of another type, such as
           <code>gin_trgm_ops</code> on an <code>Int</code>, is an error naming the column);
           <code>where:</code> a partial index's
-          predicate, in SQL; <code>nulls: NotDistinct</code> (<code>@@unique</code> only);
+          predicate, a condition on the model's fields as in <a href="#check">@@check</a>
+          (without <code>now()</code>) or SQL in a string; <code>nulls: NotDistinct</code> (<code>@@unique</code> only);
           <code>m:</code>, <code>ef_construction:</code> and <code>lists:</code> for vector
           indexes; <code>map:</code> the index name (a new <code>map:</code> on an otherwise unchanged
           index, or <code>@unique(map:)</code>, renames it: <code>ALTER INDEX ... RENAME TO</code>, or
           <code>RENAME CONSTRAINT</code> for a UNIQUE constraint, undone by the rollback; a name it
           frees can be taken by another index in the same migration). <code>prax migrate dev</code> compares them
           with the database (predicates in PostgreSQL's own form) and recreates an index whose
-          method, operator class, predicate or parameters changed, reversibly (a UNIQUE
+          method, operator class, column order, predicate or parameters changed, reversibly (a UNIQUE
           constraint is dropped, and restored by the rollback, as a constraint; one a foreign
           key references is not recreated: <code>dev</code> stops, naming the foreign key).
           Removing an <code>@@index</code>, <code>@@unique</code> or <code>@unique</code> drops it
           without <code>--allow-destructive</code> (an index holds no data), and the rollback
           recreates it from the database's definition. An index the database has that a schema
-          cannot declare (a key that is an expression such as <code>lower(name)</code>,
-          <code>INCLUDE</code> columns, a <code>DESC</code> or <code>NULLS FIRST</code> column, a
+          cannot declare (a key such as <code>upper(name)</code> or
+          <code>lower(name) DESC</code>,
+          <code>INCLUDE</code> columns, a
           column with a collation other than its own such as <code>COLLATE "C"</code>, storage
           parameters other than pgvector's such as <code>fillfactor</code> or
           <code>fastupdate</code>, a method prax does not know) is never compared: <code>dev</code> leaves it as it is and
@@ -1372,7 +1458,106 @@ const vectorOpsTable = [
         <CodeBlock code={indexTypes} lang="prax" filename="prax/schema.prax" />
       </section>
 
+      <!-- CHECK constraints -->
+      <section id="check">
+        <h2 class="text-2xl font-semibold mb-4">CHECK Constraints</h2>
+        <p class="text-muted mb-4">
+          <code>@@check(condition)</code> declares a CHECK constraint, on PostgreSQL. The condition
+          is an expression on the model's fields, not SQL: fields and enum variants have their
+          schema names, and <code>prax validate</code> reports an unknown name or two types that
+          cannot be compared. Text is in quotes, enum variants are not. <code>map:</code> names the
+          constraint; without it, it has the name PostgreSQL gives it,
+          <code>&lt;table&gt;_&lt;column&gt;_check</code>.
+        </p>
+
+        <CodeBlock code={checkExample} lang="prax" filename="prax/schema.prax" />
+
+        <ul class="text-muted my-4 space-y-1 list-disc list-inside">
+          <li>Comparisons: <code>=</code>, <code>&lt;&gt;</code>, <code>&lt;</code>,
+            <code>&lt;=</code>, <code>&gt;</code>, <code>&gt;=</code>, <code>in [a, b]</code> and
+            <code>not in [a, b]</code></li>
+          <li>Null: <code>is null</code>, <code>is not null</code>,
+            <code>is_distinct_from(a, b)</code>, <code>both_or_neither(a, b)</code>,
+            <code>exactly_one(a, b)</code> and <code>not_both(a, b)</code>, which say how many of
+            two fields have a value</li>
+          <li>Logic: <code>and</code>, <code>or</code>, <code>not</code>, parentheses, a Boolean
+            field on its own, and <code>iff(a, b)</code>: both conditions hold, or neither</li>
+          <li>Values: <code>+</code>, <code>-</code>, <code>lower(text)</code>,
+            <code>coalesce(a, b)</code> and <code>now()</code></li>
+        </ul>
+
+        <p class="text-muted mb-4">
+          As in SQL, a condition that is unknown because a field is null does not fail the
+          constraint. Adding a constraint fails if a row breaks it: correct the rows first.
+          <code>prax migrate dev</code> compares constraints by meaning, renames one whose
+          <code>map:</code> changed, replaces one whose condition changed, and drops one the schema
+          no longer declares, with a warning that shows how to keep it. A constraint whose condition
+          a schema cannot declare (<code>name LIKE 'a%'</code>) is left as it is, and
+          <code>prax db pull</code> notes it in a comment. On other databases
+          <code>@@check</code> is an error.
+        </p>
+      </section>
+
       <!-- Vector Indexes -->
+      <section id="generated">
+        <h2 class="text-2xl font-semibold mb-4">Generated Columns</h2>
+        <p class="text-muted mb-4">
+          <code>@generated("sql")</code> makes the database compute a column from others of its row.
+          The SQL names columns, not fields. Create and update inputs leave the field out.
+          <code>@stored</code> is the default; <code>@virtual</code> is stored on PostgreSQL, with a
+          warning.
+        </p>
+        <CodeBlock code={generatedExample} lang="prax" filename="schema.prax" />
+        <p class="text-muted my-4">
+          <code>tsvector(...)</code> is a PostgreSQL search column: the text search configuration, and
+          the text fields it searches with their weights, <code>A</code> (highest) to <code>D</code>.
+          A field that is null counts as empty.
+        </p>
+        <p class="text-muted mb-4">On PostgreSQL, migrations compare what generates a column:</p>
+        <ul class="list-disc pl-6 text-muted space-y-2">
+          <li>A changed expression drops the column and adds it again, with its indexes, CHECK constraints and the views that read it. The table is rewritten, and locked meanwhile.</li>
+          <li>Without <code>@generated</code>, the column keeps its values and becomes an ordinary one. This has no rollback.</li>
+          <li>With <code>@generated</code> added to an ordinary column, its values are lost, so it needs <code>--allow-destructive</code>.</li>
+        </ul>
+      </section>
+
+      <section id="change-counters">
+        <h2 class="text-2xl font-semibold mb-4">Change Counters</h2>
+        <p class="text-muted mb-4">
+          <code>@increment_on_change([...])</code> on a required <code>Int</code> or
+          <code>BigInt</code> field adds 1 to it whenever an update changes one of the listed
+          fields. The client writes the comparison and the increment into the update itself, so no
+          trigger is needed and no concurrent update is missed. On a derived model it is
+          <code>#[prax(increment_on_change(password_hash, status))]</code>.
+        </p>
+        <CodeBlock code={counterExample} lang="prax" filename="schema.prax" />
+        <ul class="list-disc pl-6 text-muted space-y-2 my-4">
+          <li>It counts in <code>update</code>, <code>update_many</code>, the update branch of an <code>upsert</code>, and nested writes, connecting and disconnecting included.</li>
+          <li>Writing the value a field already has does not count, and several changes in one update count once. Values are compared as the column compares them: under a collation that ignores case or accents, a change of only those does not count.</li>
+          <li>The new value is compared as it was sent. One that the column rounds, such as microseconds in a MySQL <code>DATETIME</code> or 0.1 in a <code>FLOAT</code>, counts each time it is written.</li>
+          <li>On MySQL, write a <code>Json</code> field as JSON: a string that spells it counts each time. On MariaDB, JSON that another program stored with its keys in another order or with other spaces counts once.</li>
+          <li>An update that sets the counter itself decides its value.</li>
+          <li>Raw SQL and other programs do not move it, nor do the APIs that take a table's name instead of a model, such as batches and bulk pipelines, or a <code>NestedWriteOp</code> built by hand without <code>NestedWriteOp::counted</code>. Use a database trigger if those write the fields too.</li>
+          <li>Cassandra and ScyllaDB cannot do this in one update: there, an update of a listed field is an error.</li>
+        </ul>
+      </section>
+
+      <section id="comments">
+        <h2 class="text-2xl font-semibold mb-4">Database Comments</h2>
+        <p class="text-muted mb-4">
+          <code>@comment("...")</code> on a field and <code>@@comment("...")</code> on a model are
+          the comments PostgreSQL keeps on a column and a table (<code>COMMENT ON</code>).
+          Documentation written with <code>///</code> stays in the schema and the generated client.
+        </p>
+        <CodeBlock code={commentExample} lang="prax" filename="schema.prax" />
+        <ul class="list-disc pl-6 text-muted space-y-2 my-4">
+          <li>A changed text changes the comment in place, and an empty one, <code>@comment("")</code>, removes it.</li>
+          <li>A comment the schema does not declare is left as it is, with a warning.</li>
+          <li><code>prax db pull --comments</code> writes the database's comments.</li>
+          <li>On other databases <code>@comment</code> is an error, and so it is on views, enums and composite types.</li>
+        </ul>
+      </section>
+
       <section id="vector-indexes">
         <h2 class="text-2xl font-semibold mb-4">Vector Indexes</h2>
         <p class="text-muted mb-4">

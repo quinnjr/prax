@@ -22,7 +22,7 @@ const fullConfig = `# ==========================================================
 # Database Configuration
 # =============================================================================
 [database]
-# Database provider: "postgresql", "mysql", "sqlite", "mongodb"
+# Database provider: "postgresql", "mysql", "mariadb", "sqlite", "mssql", "duckdb", "mongodb"
 provider = "postgresql"
 
 # Connection URL - supports environment variable interpolation with ${env('VAR_NAME')}
@@ -40,7 +40,8 @@ max_lifetime = "30m"       # Maximum connection lifetime
 # Schema Configuration
 # =============================================================================
 [schema]
-# Path to the schema file (relative to project root)
+# Schema file or directory, relative to prax.toml. Default: prax/schema.prax,
+# or the directory prax/schema/ when that file does not exist.
 path = "prax/schema.prax"
 
 # =============================================================================
@@ -206,15 +207,17 @@ max_lifetime = "30m"`;
 
 // Schema configuration
 const schemaConfig = `[schema]
-# Path to your schema file (relative to project root)
-# Default: "schema.prax"
+# Your schema file, or a directory of .prax files (relative to prax.toml)
 path = "prax/schema.prax"
 
-# Prax looks for schema files in these locations (in order):
-# 1. Path specified in prax.toml
-# 2. prax/schema.prax (default)
-# 3. schema.prax
-# 4. prisma/schema.prax`;
+# The schema is, in order:
+# 1. --schema, for a command given it
+# 2. this path; it is an error if it does not exist
+# 3. prax/schema.prax
+# 4. the directory prax/schema/, when prax/schema.prax does not exist
+#
+# The query macros (find_many! and the others) follow 2 to 4 too, after the
+# PRAX_SCHEMA environment variable and [generator.client] schema.`;
 
 // Generator configuration
 const generatorConfig = `[generator.client]
@@ -287,23 +290,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = PraxClient::new().await?;
 
     // Create admin user
-    client.user().create(
-        data! {
-            email: "admin@example.com",
-            name: "Administrator",
-            role: Role::Admin
-        }
-    ).exec().await?;
+    client
+        .user()
+        .create()
+        .set("email", "admin@example.com")
+        .set("name", "Administrator")
+        .set("role", Role::Admin.to_string())
+        .exec()
+        .await?;
 
     // Create sample data
     for i in 1..=10 {
-        client.post().create(
-            data! {
-                title: format!("Sample Post {}", i),
-                content: "Lorem ipsum...",
-                published: true
-            }
-        ).exec().await?;
+        client
+            .post()
+            .create()
+            .set("title", format!("Sample Post {}", i))
+            .set("content", "Lorem ipsum...")
+            .set("published", true)
+            .exec()
+            .await?;
     }
 
     println!("✓ Database seeded successfully");
@@ -648,18 +653,28 @@ max_lifetime = "1h"      # hours`;
             <tbody class="text-muted">
               <tr class="border-b border-border/50">
                 <td class="py-2 px-3"><code class="text-primary-400">"postgresql"</code></td>
-                <td class="py-2 px-3"><code>"postgres"</code></td>
+                <td class="py-2 px-3"><code>"postgres"</code>, <code>"pg"</code></td>
                 <td class="py-2 px-3"><code>postgresql://user:pass&#64;host:5432/db</code></td>
               </tr>
               <tr class="border-b border-border/50">
                 <td class="py-2 px-3"><code class="text-primary-400">"mysql"</code></td>
-                <td class="py-2 px-3">—</td>
+                <td class="py-2 px-3"><code>"mariadb"</code></td>
                 <td class="py-2 px-3"><code>mysql://user:pass&#64;host:3306/db</code></td>
               </tr>
               <tr class="border-b border-border/50">
                 <td class="py-2 px-3"><code class="text-primary-400">"sqlite"</code></td>
                 <td class="py-2 px-3"><code>"sqlite3"</code></td>
                 <td class="py-2 px-3"><code>sqlite:./path/to/db.sqlite</code></td>
+              </tr>
+              <tr class="border-b border-border/50">
+                <td class="py-2 px-3"><code class="text-primary-400">"mssql"</code></td>
+                <td class="py-2 px-3"><code>"sqlserver"</code>, <code>"sql_server"</code></td>
+                <td class="py-2 px-3"><code>server=host,1433;database=db;user=user;password=pass</code></td>
+              </tr>
+              <tr class="border-b border-border/50">
+                <td class="py-2 px-3"><code class="text-primary-400">"duckdb"</code> (no <code>prax migrate</code> or <code>prax db</code>)</td>
+                <td class="py-2 px-3"></td>
+                <td class="py-2 px-3"><code>duckdb:///path/to/db.duckdb</code></td>
               </tr>
               <tr class="border-b border-border/50">
                 <td class="py-2 px-3"><code class="text-primary-400">"mongodb"</code></td>
@@ -803,8 +818,8 @@ max_lifetime = "1h"      # hours`;
               <tr class="border-b border-border/50">
                 <td class="py-2 px-3"><code class="text-primary-400">path</code></td>
                 <td class="py-2 px-3">string</td>
-                <td class="py-2 px-3"><code>"schema.prax"</code></td>
-                <td class="py-2 px-3">Path to your schema file (relative to project root)</td>
+                <td class="py-2 px-3"><code>prax/schema.prax</code>, else <code>prax/schema/</code></td>
+                <td class="py-2 px-3">Your schema file, or a directory of <code>.prax</code> files (relative to <code>prax.toml</code>)</td>
               </tr>
             </tbody>
           </table>

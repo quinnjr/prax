@@ -3,6 +3,7 @@
 use crate::casing::{Case, Casing};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
+use syn::parse::Parse;
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Fields, Ident, LitStr, Type, Visibility};
 
@@ -195,8 +196,11 @@ pub fn derive_model_impl(input: &DeriveInput) -> Result<TokenStream, syn::Error>
         &table_name,
         &pk_columns_owned,
         &all_columns,
-        &generated_fields_refs,
-        &aggregate_fields_refs,
+        &super::derive_model_trait::SpecialFields {
+            generated: &generated_fields_refs,
+            aggregate: &aggregate_fields_refs,
+            change_counters: &change_counters(&field_infos)?,
+        },
     );
     let from_row_impl = super::derive_from_row::emit(
         name,
@@ -715,6 +719,8 @@ struct FieldInfo {
     /// it Option-wraps the field in the generated `CreateInput` so
     /// callers can omit it.
     default: Option<String>,
+    /// `#[prax(increment_on_change(a, b))]`: the fields it watches.
+    increment_on_change: Vec<Ident>,
 }
 
 /// Parsed `#[prax(relation(target = "...", foreign_key = "...", local_key = "..."))]`.
@@ -743,6 +749,35 @@ struct RelationAttr {
     child_table: Option<String>,
 }
 
+/// The change counters among `fields`, by column.
+fn change_counters(fields: &[FieldInfo]) -> Result<Vec<(String, Vec<String>)>, syn::Error> {
+    let watched = |name: &Ident| {
+        let field = fields.iter().find(|f| f.name == *name);
+        let problem = match field {
+            None => "no such field",
+            Some(f) if !f.increment_on_change.is_empty() => "is a counter of changes itself",
+            Some(f) if f.relation.is_some() || f.aggregate.is_some() => "is not a column",
+            Some(f) if f.generated.is_some() => "is generated: no update writes it",
+            Some(f) => return Ok(f.column_name.clone()),
+        };
+        Err(syn::Error::new(name.span(), format!("`{name}`: {problem}")))
+    };
+    let counters = fields.iter().filter(|f| !f.increment_on_change.is_empty());
+    counters
+        .map(|counter| {
+            let watches: Result<_, _> = counter.increment_on_change.iter().map(watched).collect();
+            Ok((counter.column_name.clone(), watches?))
+        })
+        .collect()
+}
+
+/// Whether `ty` is an integer, and not an `Option` of one.
+fn is_integer(ty: &Type) -> bool {
+    const INTEGERS: [&str; 8] = ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"];
+    matches!(ty, Type::Path(path) if path.path.segments.last()
+        .is_some_and(|name| INTEGERS.iter().any(|i| name.ident == i)))
+}
+
 /// Parse a field and its `#[prax(...)]` attributes.
 fn parse_field(field: &syn::Field) -> Result<FieldInfo, syn::Error> {
     let name = field
@@ -760,6 +795,7 @@ fn parse_field(field: &syn::Field) -> Result<FieldInfo, syn::Error> {
     let mut generated_stored: bool = true; // default: stored
     let mut aggregate: Option<(String, String, Option<String>)> = None;
     let mut default: Option<String> = None;
+    let mut increment_on_change: Vec<Ident> = Vec::new();
 
     // Determine if the type is Optional or Vec
     let is_optional = is_option_type(&ty);
@@ -787,6 +823,22 @@ fn parse_field(field: &syn::Field) -> Result<FieldInfo, syn::Error> {
                 generated_stored = true;
             } else if meta.path.is_ident("virtual") {
                 generated_stored = false;
+            } else if meta.path.is_ident("increment_on_change") {
+                let content;
+                syn::parenthesized!(content in meta.input);
+                let watches = content.parse_terminated(Ident::parse, syn::Token![,])?;
+                if watches.is_empty() {
+                    return Err(meta.error("`increment_on_change(...)` takes the fields to watch"));
+                }
+                if !increment_on_change.is_empty() {
+                    return Err(meta.error(
+                        "`increment_on_change(...)` is given twice: list every field in one",
+                    ));
+                }
+                if !is_integer(&ty) {
+                    return Err(meta.error("a counter of changes must be a required integer"));
+                }
+                increment_on_change = watches.into_iter().collect();
             } else if meta.path.is_ident("count") {
                 // #[prax(count(relation_name))]
                 // Parse `(ident)` directly from the token stream.
@@ -860,7 +912,7 @@ fn parse_field(field: &syn::Field) -> Result<FieldInfo, syn::Error> {
                     "unknown field-level `#[prax(...)]` key; valid keys: \
                      `id`, `auto`, `unique`, `column`, `default`, `generated`, \
                      `stored`, `virtual`, `count`, `sum`, `avg`, `min`, `max`, \
-                     `relation`",
+                     `relation`, `increment_on_change`",
                 ));
             }
             Ok(())
@@ -868,6 +920,14 @@ fn parse_field(field: &syn::Field) -> Result<FieldInfo, syn::Error> {
     }
 
     let generated = generated_expr.map(|expr| (expr, generated_stored));
+
+    if relation.is_some() && !is_list {
+        return Err(syn::Error::new_spanned(
+            field,
+            "a derived relation must be a `Vec` of the related model; a model with the foreign \
+             key declares its column",
+        ));
+    }
 
     Ok(FieldInfo {
         name,
@@ -882,6 +942,7 @@ fn parse_field(field: &syn::Field) -> Result<FieldInfo, syn::Error> {
         generated,
         aggregate,
         default,
+        increment_on_change,
     })
 }
 
@@ -1207,6 +1268,49 @@ fn generate_field_module_from_derive(field: &FieldInfo) -> TokenStream {
 mod tests {
     use super::*;
     use syn::parse_quote;
+
+    /// The derive loads lists of related rows only.
+    #[test]
+    fn a_derived_relation_is_a_list() {
+        for field in [
+            parse_quote!(#[prax(relation(target = "B", foreign_key = "a_id"))] b: Option<B>),
+            parse_quote!(#[prax(relation(target = "B", foreign_key = "a_id"))] b: Box<B>),
+        ] {
+            let error = parse_field(&field).map(|_| ()).unwrap_err().to_string();
+            assert!(error.contains("must be a `Vec`"), "{error}");
+        }
+    }
+
+    /// A second list would replace the first without a word.
+    #[test]
+    fn a_change_counter_is_one_integer_with_one_list() {
+        let field = |field: syn::Field| parse_field(&field).map(|f| f.increment_on_change.len());
+        assert_eq!(
+            field(parse_quote!(#[prax(increment_on_change(a, b))] n: std::primitive::i64)).unwrap(),
+            2
+        );
+        for (bad, problem) in [
+            (
+                parse_quote!(#[prax(increment_on_change(a))] #[prax(increment_on_change(b))] n: i64),
+                "given twice",
+            ),
+            (
+                parse_quote!(#[prax(increment_on_change(a), increment_on_change(b))] n: i64),
+                "given twice",
+            ),
+            (
+                parse_quote!(#[prax(increment_on_change(a))] n: String),
+                "integer",
+            ),
+            (
+                parse_quote!(#[prax(increment_on_change(a))] n: Option<i64>),
+                "integer",
+            ),
+        ] {
+            let error = field(bad).unwrap_err().to_string();
+            assert!(error.contains(problem), "{error}");
+        }
+    }
 
     #[test]
     fn is_u8_type_recognises_all_spellings() {

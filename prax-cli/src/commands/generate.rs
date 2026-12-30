@@ -4,10 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::cli::GenerateArgs;
-use crate::config::{CONFIG_FILE_NAME, Config, SCHEMA_FILE_PATH};
+use crate::config::{CONFIG_FILE_NAME, Config};
 use crate::error::CliResult;
 use crate::output::{self, success};
-use crate::schema_loader::load_schema;
+use crate::schema_loader::{load_schema, resolve_schema_path};
 
 /// Run the generate command
 pub async fn run(args: GenerateArgs) -> CliResult<()> {
@@ -33,18 +33,14 @@ pub async fn run(args: GenerateArgs) -> CliResult<()> {
         .clone()
         .unwrap_or_else(|| PathBuf::from(&config.generator.output));
 
-    let display_path = args
-        .schema
-        .as_deref()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| SCHEMA_FILE_PATH.to_string());
-    output::kv("Schema", &display_path);
+    let schema_path = resolve_schema_path(args.schema.as_deref())?;
+    output::kv("Schema", &schema_path.display().to_string());
     output::kv("Output", &output_dir.display().to_string());
     output::newline();
 
     output::step(1, 4, "Reading schema...");
 
-    let loaded = load_schema(args.schema.as_deref())?;
+    let loaded = load_schema(Some(&schema_path))?;
     let schema = &loaded.schema;
     if loaded.sources.len() > 1 {
         output::kv("Source files", &loaded.sources.len().to_string());
@@ -382,6 +378,19 @@ fn generate_client_module(
     Ok(code)
 }
 
+/// Write what a schema says about an item as its documentation.
+fn write_documentation(
+    code: &mut String,
+    documentation: Option<&prax_schema::ast::Documentation>,
+    indent: &str,
+) {
+    for line in documentation.iter().flat_map(|d| d.text.lines()) {
+        let line = format!("{indent}/// {}", line.replace('\r', " "));
+        code.push_str(line.trim_end());
+        code.push('\n');
+    }
+}
+
 /// Generate a model module
 fn generate_model_module(
     model: &prax_schema::ast::Model,
@@ -409,12 +418,14 @@ fn generate_model_module(
     }
 
     // Model struct
+    write_documentation(&mut code, model.documentation.as_ref(), "");
     code.push_str("#[allow(dead_code)]\n");
     code.push_str(&format!("#[derive({})]\n", derives.join(", ")));
     code.push_str(&format!("pub struct {} {{\n", model.name()));
 
     for field in model.fields.values() {
         let field_name = to_field_ident(field.name());
+        write_documentation(&mut code, field.documentation.as_ref(), "    ");
 
         // Add serde rename if mapped
         if let Some(attr) = field.get_attribute("map")
@@ -438,18 +449,7 @@ fn generate_model_module(
     // Model trait implementation
     let table_name = model.table_name();
     let id_fields: Vec<&str> = model.id_fields().iter().map(|f| f.name()).collect();
-    let scalar_columns: Vec<String> = model
-        .scalar_fields()
-        .iter()
-        .map(|f| {
-            // Use @map name if present, otherwise snake_case the field name
-            f.get_attribute("map")
-                .and_then(|a| a.first_arg())
-                .and_then(|v| v.as_string())
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| to_snake_case(f.name()))
-        })
-        .collect();
+    let scalar_columns: Vec<String> = model.scalar_fields().iter().map(|f| column_of(f)).collect();
 
     code.push_str(&format!("impl Model for {} {{\n", model.name()));
     code.push_str(&format!(
@@ -476,6 +476,20 @@ fn generate_model_module(
             .collect::<Vec<_>>()
             .join(", ")
     ));
+    let change_counters = model.change_counters();
+    if !change_counters.is_empty() {
+        code.push_str(
+            "    const CHANGE_COUNTERS: &'static [prax_query::change_counter::ChangeCounter] = &[\n",
+        );
+        for (counter, watches) in change_counters {
+            let watches: Vec<String> = watches.iter().map(|w| column_of(w)).collect();
+            code.push_str(&format!(
+                "        prax_query::change_counter::ChangeCounter {{ column: {:?}, watches: &{watches:?} }},\n",
+                column_of(counter),
+            ));
+        }
+        code.push_str("    ];\n");
+    }
     code.push_str("}\n\n");
 
     // FromRow — required to decode rows back into the model when an
@@ -690,6 +704,7 @@ fn generate_enum_module(enum_def: &prax_schema::ast::Enum) -> CliResult<String> 
         enum_def.name()
     ));
 
+    write_documentation(&mut code, enum_def.documentation.as_ref(), "");
     code.push_str("#[allow(dead_code)]\n");
     code.push_str(
         "#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]\n",
@@ -699,6 +714,7 @@ fn generate_enum_module(enum_def: &prax_schema::ast::Enum) -> CliResult<String> 
     for variant in &enum_def.variants {
         let raw_name = variant.name();
         let pascal_name = to_pascal_case(raw_name);
+        write_documentation(&mut code, variant.documentation.as_ref(), "    ");
 
         // Check for explicit @map attribute first
         if let Some(attr) = variant.attributes.iter().find(|a| a.is("map"))
@@ -834,12 +850,14 @@ fn generate_types_module(schema: &prax_schema::ast::Schema) -> CliResult<String>
 
     // Add any custom types from composite types
     for composite in schema.types.values() {
+        write_documentation(&mut code, composite.documentation.as_ref(), "");
         code.push_str("#[allow(dead_code)]\n");
         code.push_str("#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]\n");
         code.push_str(&format!("pub struct {} {{\n", composite.name()));
         for field in composite.fields.values() {
             let rust_type = field_type_to_rust(&field.field_type, field.modifier);
             let field_name = to_field_ident(field.name());
+            write_documentation(&mut code, field.documentation.as_ref(), "    ");
             code.push_str(&format!("    pub {}: {},\n", field_name, rust_type));
         }
         code.push_str("}\n\n");
@@ -1041,6 +1059,16 @@ fn field_to_filter_type(field_type: &prax_schema::ast::FieldType) -> String {
 }
 
 /// Convert PascalCase to snake_case
+fn column_of(field: &prax_schema::ast::Field) -> String {
+    // Use @map name if present, otherwise snake_case the field name
+    field
+        .get_attribute("map")
+        .and_then(|a| a.first_arg())
+        .and_then(|v| v.as_string())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| to_snake_case(field.name()))
+}
+
 fn to_snake_case(name: &str) -> String {
     let mut result = String::new();
     for (i, c) in name.chars().enumerate() {
@@ -1164,6 +1192,43 @@ fn to_pascal_case(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn documentation_is_generated() {
+        let schema = prax_schema::parse_schema(
+            "/// A user.\n/// Of the app.\nmodel User {\n  /// Its id.\n  id Int @id\n}\n/// Roles.\nenum \
+             Role {\n  /// Boss.\n  ADMIN\n}\n/// Where.\ntype Place {\n  /// Town.\n  city String\n}\n",
+        )
+        .unwrap();
+        let model = generate_model_module(&schema.models["User"], &[], &HashMap::new()).unwrap();
+        assert!(
+            model.contains("/// A user.\n/// Of the app.\n#["),
+            "{model}"
+        );
+        assert!(model.contains("    /// Its id.\n    pub id"), "{model}");
+        let role = generate_enum_module(&schema.enums["Role"]).unwrap();
+        assert!(role.contains("/// Roles.\n#["), "{role}");
+        assert!(role.contains("    /// Boss.\n"), "{role}");
+        let types = generate_types_module(&schema).unwrap();
+        assert!(types.contains("/// Where.\n#["), "{types}");
+        assert!(types.contains("    /// Town.\n    pub city"), "{types}");
+    }
+
+    /// A generated model carries its change counters, by column.
+    #[test]
+    fn a_generated_model_has_its_change_counters() {
+        let schema = prax_schema::validate_schema(
+            "model User {\n  id Int @id\n  passwordHash String\n  state String @map(\"status\")\n  \
+             epoch BigInt @default(0) @map(\"credential_epoch\") \
+             @increment_on_change([passwordHash, state])\n}\n",
+        )
+        .unwrap();
+        let model = schema.get_model("User").unwrap();
+        let code = generate_model_module(model, &[], &HashMap::new()).unwrap();
+        let counter = "ChangeCounter { column: \"credential_epoch\", \
+                       watches: &[\"password_hash\", \"status\"] }";
+        assert!(code.contains(counter), "{code}");
+    }
 
     #[test]
     fn test_to_snake_case() {

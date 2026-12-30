@@ -17,7 +17,7 @@ use crate::retry::{LockRetryPolicy, is_retryable_sql_state};
 use crate::state::MigrationState;
 
 const DEFAULT_SCHEMA: &str = "public";
-const TABLE: &str = "_prax_migrations";
+pub(super) const TABLE: &str = "_prax_migrations";
 
 /// Columns selected for event reads. `event_data` is read as text and
 /// `created_at` as epoch microseconds so the row decoder needs no JSONB or

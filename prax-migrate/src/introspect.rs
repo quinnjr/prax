@@ -7,10 +7,11 @@ use std::collections::HashMap;
 
 use prax_schema::Schema;
 use prax_schema::ast::{
-    Attribute, AttributeArg, AttributeValue, Enum, EnumVariant, Field, FieldType, Ident, Model,
-    ScalarType, Span, TypeModifier, View,
+    Attribute, AttributeArg, AttributeValue, Enum, EnumVariant, Field, FieldType, Ident,
+    IndexField, IndexKey, IndexOrder, Model, ScalarType, Span, TypeModifier, View,
 };
 
+use crate::checks::{CheckInfo, check_attribute, unmanaged_check_attribute};
 use crate::error::MigrateResult;
 
 /// Result of introspecting a database.
@@ -163,6 +164,8 @@ pub struct ColumnInfo {
     pub is_nullable: bool,
     /// Default value expression.
     pub column_default: Option<String>,
+    /// What generates the column, as the database prints it, if anything.
+    pub generated: Option<prax_schema::ast::GeneratedAttribute>,
     /// Ordinal position.
     pub ordinal_position: i32,
     /// Column comment.
@@ -214,6 +217,12 @@ pub struct IndexInfo {
     pub table_name: String,
     /// Columns in the index.
     pub columns: Vec<String>,
+    /// The keys that are expressions, as PostgreSQL prints them, one per
+    /// column (`None` for one that is a column); empty when all are.
+    pub expressions: Vec<Option<String>>,
+    /// How each column sorts, one per column; empty when every one is
+    /// ascending with NULLs last.
+    pub orders: Vec<IndexOrder>,
     /// Whether the index is unique.
     pub is_unique: bool,
     /// Whether this is a primary key index.
@@ -234,11 +243,11 @@ pub struct IndexInfo {
     pub nulls_not_distinct: bool,
     /// Storage parameters (`WITH (...)`), as `name=value`.
     pub options: Vec<String>,
-    /// Whether the index is a UNIQUE constraint's (PostgreSQL), which
-    /// `DROP INDEX` cannot drop.
+    /// Whether the index is a UNIQUE constraint's (PostgreSQL,
+    /// SQL Server), which `DROP INDEX` cannot drop.
     pub is_constraint: bool,
     /// Why a schema cannot declare the index as it is (a key that is an
-    /// expression, `INCLUDE` columns, a DESC column), when it cannot:
+    /// expression, `INCLUDE` columns), when it cannot:
     /// `columns` then does not describe it, so it is not compared at all.
     /// The schema built from it marks it `unmanaged`, and the differ never
     /// drops, changes or recreates it.
@@ -275,6 +284,7 @@ pub struct SchemaBuilder {
     columns: HashMap<String, Vec<ColumnInfo>>,
     constraints: HashMap<String, Vec<ConstraintInfo>>,
     indexes: HashMap<String, Vec<IndexInfo>>,
+    checks: HashMap<String, Vec<CheckInfo>>,
     enums: Vec<EnumInfo>,
     postgres_native_types: bool,
 }
@@ -288,6 +298,7 @@ impl SchemaBuilder {
             columns: HashMap::new(),
             constraints: HashMap::new(),
             indexes: HashMap::new(),
+            checks: HashMap::new(),
             enums: Vec::new(),
             postgres_native_types: false,
         }
@@ -329,6 +340,12 @@ impl SchemaBuilder {
     /// Add index information for a table.
     pub fn with_indexes(mut self, table: &str, indexes: Vec<IndexInfo>) -> Self {
         self.indexes.insert(table.to_string(), indexes);
+        self
+    }
+
+    /// Set the CHECK constraints of a table, as PostgreSQL prints them.
+    pub fn with_checks(mut self, table: &str, checks: Vec<CheckInfo>) -> Self {
+        self.checks.insert(table.to_string(), checks);
         self
     }
 
@@ -407,6 +424,8 @@ impl SchemaBuilder {
             }
         }
 
+        self.add_expression_indexes(&mut schema, &mut unmanaged);
+        self.add_checks(&mut schema, &mut unmanaged);
         unmanaged.sort();
         warnings.extend(unmanaged.into_iter().map(|(_, warning)| warning));
 
@@ -415,6 +434,94 @@ impl SchemaBuilder {
             skipped_tables,
             warnings,
         })
+    }
+
+    /// Declare each table's indexes with a key that is an expression on its
+    /// model, once every enum they may name is known. One no schema can
+    /// declare is kept as unmanaged, and reported.
+    fn add_expression_indexes(
+        &self,
+        schema: &mut Schema,
+        unmanaged: &mut Vec<((String, String), String)>,
+    ) {
+        let span = Span::new(0, 0);
+        let mut declared = Vec::new();
+        for (key, model) in &schema.models {
+            let table = model.table_name();
+            let indexes = self.indexes.get(table).into_iter().flatten();
+            for index in indexes.filter(|i| i.expressions.iter().any(Option::is_some)) {
+                let method = index.index_method.to_ascii_lowercase();
+                // Reported with the others.
+                let is_reported = model.attributes.iter().any(|a| {
+                    a.get_arg("unmanaged").is_some()
+                        && a.get_arg("map").and_then(|v| v.as_string()) == Some(&index.name)
+                });
+                if is_reported
+                    || index.unsupported.is_some()
+                    || prax_schema::ast::IndexType::from_str(&method).is_none()
+                {
+                    continue;
+                }
+                let attribute = match index_keys_value(index, model, schema) {
+                    Some(keys) => {
+                        let name = if index.is_unique { "unique" } else { "index" };
+                        let map = AttributeValue::String(index.name.clone());
+                        let mut args = vec![
+                            AttributeArg::positional(keys, span),
+                            AttributeArg::named(Ident::new("map", span), map, span),
+                        ];
+                        args.extend(index_option_args(index, &method, span));
+                        Attribute::new(Ident::new(name, span), args, span)
+                    }
+                    None => {
+                        unmanaged.push((
+                            (table.to_string(), index.name.clone()),
+                            format!(
+                                "index \"{}\" on \"{table}\" has {EXPRESSION_KEY}, which a prax \
+                                 schema cannot declare: migrations leave it as it is",
+                                index.name
+                            ),
+                        ));
+                        unmanaged_index_attribute(&index.name)
+                    }
+                };
+                declared.push((key.clone(), attribute));
+            }
+        }
+        for (key, attribute) in declared {
+            if let Some(model) = schema.models.get_mut(&key) {
+                model.attributes.push(attribute);
+            }
+        }
+    }
+
+    /// Declare each table's CHECK constraints on its model, once every enum
+    /// their conditions may name is known. One no schema can declare is
+    /// kept as unmanaged, and reported.
+    fn add_checks(&self, schema: &mut Schema, unmanaged: &mut Vec<((String, String), String)>) {
+        let mut declared = Vec::new();
+        for (key, model) in &schema.models {
+            let table = model.table_name();
+            for check in self.checks.get(table).into_iter().flatten() {
+                let attribute = check_attribute(check, model, schema).unwrap_or_else(|| {
+                    unmanaged.push((
+                        (table.to_string(), check.name.clone()),
+                        format!(
+                            "check constraint \"{}\" on \"{table}\" has a condition a prax \
+                             schema cannot declare: migrations leave it as it is",
+                            check.name
+                        ),
+                    ));
+                    unmanaged_check_attribute(check)
+                });
+                declared.push((key.clone(), attribute));
+            }
+        }
+        for (key, attribute) in declared {
+            if let Some(model) = schema.models.get_mut(&key) {
+                model.attributes.push(attribute);
+            }
+        }
     }
 
     /// The model name of each table the schema gets (not a view, not
@@ -509,6 +616,18 @@ impl SchemaBuilder {
         prax_enum
     }
 
+    /// The `comment` attribute for `text`, on PostgreSQL.
+    fn comment(&self, text: Option<&str>) -> Option<Attribute> {
+        let text = text.filter(|t| self.postgres_native_types && !t.is_empty())?;
+        let span = Span::new(0, 0);
+        let text = AttributeArg::positional(AttributeValue::String(text.to_string()), span);
+        Some(Attribute::new(
+            Ident::new("comment", span),
+            vec![text],
+            span,
+        ))
+    }
+
     /// Build a model from table info. Each index a schema cannot declare
     /// adds its warning to `unmanaged`, keyed by (table, index).
     fn build_model(
@@ -541,6 +660,9 @@ impl SchemaBuilder {
             )],
             span,
         ));
+        model
+            .attributes
+            .extend(self.comment(table.comment.as_deref()));
 
         // Get columns for this table
         let columns = self.columns.get(&table.name).cloned().unwrap_or_default();
@@ -643,8 +765,8 @@ impl SchemaBuilder {
             }
 
             // An index a schema cannot declare as it is (an expression key,
-            // INCLUDE columns, DESC, or a method prax does not know, such as
-            // an extension's `bloom`) is kept as `unmanaged`: read as its
+            // INCLUDE columns, or a method prax does not know, such as an
+            // extension's `bloom`) is kept as `unmanaged`: read as its
             // plain columns it would be a different index, so it is never
             // compared, and the differ neither drops nor recreates it (nor
             // creates a schema index of the same name).
@@ -654,7 +776,13 @@ impl SchemaBuilder {
                 None if prax_schema::ast::IndexType::from_str(&method).is_none() => {
                     Some(format!("method `{method}`"))
                 }
-                None => None,
+                // Left alone as the column is.
+                None => index.columns.iter().find_map(|c| {
+                    match &model.get_field(&field_of(c))?.field_type {
+                        FieldType::Unsupported(name) => Some(format!("a column of type `{name}`")),
+                        _ => None,
+                    }
+                }),
             };
             if let Some(reason) = unmanaged_reason {
                 unmanaged.push((
@@ -665,57 +793,43 @@ impl SchemaBuilder {
                         index.name, table.name
                     ),
                 ));
-                model.attributes.push(Attribute::new(
-                    Ident::new("index", span),
-                    vec![
-                        AttributeArg::positional(AttributeValue::FieldRefList(Vec::new()), span),
-                        AttributeArg::named(
-                            Ident::new("map", span),
-                            AttributeValue::String(index.name.clone()),
-                            span,
-                        ),
-                        AttributeArg::named(
-                            Ident::new("unmanaged", span),
-                            AttributeValue::Boolean(true),
-                            span,
-                        ),
-                    ],
-                    span,
-                ));
+                model
+                    .attributes
+                    .push(unmanaged_index_attribute(&index.name));
+                continue;
+            }
+            // See [`Self::add_expression_indexes`].
+            if index.expressions.iter().any(Option::is_some) {
                 continue;
             }
 
             // Index attributes reference *field* names (diff.rs maps them
             // back to column names via @map); skip columns that produced no
             // field (e.g. expression indexes) and drop empty indexes.
-            // An index on a column prax cannot manage is left alone, as the
-            // column is.
-            if index.columns.iter().any(|c| {
-                model
-                    .get_field(&field_of(c))
-                    .is_some_and(|f| matches!(f.field_type, FieldType::Unsupported(_)))
-            }) {
-                continue;
-            }
-            let field_names: Vec<String> = index
+            let fields: Vec<IndexField> = index
                 .columns
                 .iter()
-                .map(|c| field_of(c))
-                .filter(|f| model.get_field(f).is_some())
+                .enumerate()
+                .map(|(i, c)| {
+                    let order = index.orders.get(i).copied().unwrap_or_default();
+                    IndexField::with_order(field_of(c), order.normalized())
+                })
+                .filter(|f| model.get_field(&f.name).is_some())
                 .collect();
-            if field_names.is_empty() {
+            if fields.is_empty() {
                 continue;
             }
 
             let options = index_option_args(index, &method, span);
             // `defaultOps:` only says which operator class an explicit
             // `ops:` would match: it does not set the index apart.
-            // Nor does `constraint:`.
-            let plain = options.iter().all(|a| {
-                a.name
-                    .as_ref()
-                    .is_some_and(|n| matches!(n.as_str(), "defaultOps" | "constraint"))
-            });
+            // Nor does `constraint:`. A column's order does.
+            let plain = fields.iter().all(|f| f.order().is_default())
+                && options.iter().all(|a| {
+                    a.name
+                        .as_ref()
+                        .is_some_and(|n| matches!(n.as_str(), "defaultOps" | "constraint"))
+                });
 
             // Single-column UNIQUE constraints map to field-level @unique,
             // matching how they are emitted (unless they have options, e.g.
@@ -730,7 +844,7 @@ impl SchemaBuilder {
             });
             let a_constraint =
                 index.is_constraint || backs_constraint || !self.postgres_native_types;
-            if index.is_unique && field_names.len() == 1 && plain && a_constraint {
+            if index.is_unique && fields.len() == 1 && plain && a_constraint {
                 let default_name = format!("{}_{}_key", table.name, index.columns[0]);
                 let args = if index.name == default_name {
                     Vec::new()
@@ -743,7 +857,7 @@ impl SchemaBuilder {
                 };
                 // The index of a UNIQUE constraint the field's `@unique`
                 // already stands for (`backs_constraint`): name it.
-                if let Some(field) = model.fields.get_mut(field_names[0].as_str())
+                if let Some(field) = model.fields.get_mut(&fields[0].name)
                     && (backs_constraint || !field.has_attribute("unique"))
                 {
                     field.attributes.retain(|a| !a.is("unique"));
@@ -758,12 +872,7 @@ impl SchemaBuilder {
             model.attributes.push(Attribute::new(
                 Ident::new(attr_name, span),
                 vec![
-                    AttributeArg::positional(
-                        AttributeValue::FieldRefList(
-                            field_names.iter().map(|f| f.as_str().into()).collect(),
-                        ),
-                        span,
-                    ),
+                    AttributeArg::positional(AttributeValue::from_index_fields(fields), span),
                     // Preserve the database index name; diff.rs reads `map`
                     // as the custom index name when diffing.
                     AttributeArg::named(
@@ -1048,6 +1157,21 @@ impl SchemaBuilder {
             ));
         }
 
+        if let Some(generated) = &column.generated {
+            let sql = AttributeValue::String(generated.expression.clone());
+            attributes.push(Attribute::new(
+                Ident::new("generated", span),
+                vec![AttributeArg::positional(sql, span)],
+                span,
+            ));
+            let kind = if generated.stored {
+                "stored"
+            } else {
+                "virtual"
+            };
+            attributes.push(Attribute::simple(Ident::new(kind, span), span));
+        }
+
         // Add @map when the column name isn't usable as the Prax field name
         // (not a valid snake_case identifier), preserving the real name.
         if needs_map {
@@ -1060,6 +1184,8 @@ impl SchemaBuilder {
                 span,
             ));
         }
+
+        attributes.extend(self.comment(column.comment.as_deref()));
 
         Ok(Field::new(name, field_type, modifier, attributes, span))
     }
@@ -1096,6 +1222,7 @@ impl SchemaBuilder {
             datetime_precision: None,
             is_nullable: false,
             column_default: None,
+            generated: None,
             ordinal_position: 0,
             comment: None,
         };
@@ -1263,6 +1390,62 @@ fn is_numeric_cast(cast: &str) -> bool {
     )
 }
 
+/// What an index has that no schema can declare, when it is its key.
+const EXPRESSION_KEY: &str = "a key that is an expression";
+
+/// The key list of the `@@index`/`@@unique` of `model` (in `schema`) that
+/// declares the database's `index`. `None` when no schema can declare it.
+#[must_use]
+pub fn index_keys_value(
+    index: &IndexInfo,
+    model: &Model,
+    schema: &Schema,
+) -> Option<AttributeValue> {
+    let key = |(i, column): (usize, &String)| {
+        if let Some(sql) = index.expressions.get(i).and_then(Option::as_ref) {
+            // One that sorts otherwise has no words.
+            let order = index.orders.get(i).copied().unwrap_or_default();
+            // Nor has an index on a column prax cannot manage.
+            let unsupported = |e: &prax_schema::expr::SchemaExpr| match e {
+                prax_schema::expr::SchemaExpr::Name(name) => model
+                    .fields
+                    .get(name)
+                    .is_some_and(|f| matches!(f.field_type, FieldType::Unsupported(_))),
+                _ => false,
+            };
+            return crate::checks::declared_key(sql, model, schema)
+                .filter(|key| order.is_default() && !key.any(&unsupported))
+                .map(IndexKey::Expr);
+        }
+        let field = model
+            .fields
+            .values()
+            .find(|f| !f.is_relation() && crate::diff::field_column_name(f) == column)?;
+        let order = index.orders.get(i).copied().unwrap_or_default();
+        let known = !matches!(field.field_type, FieldType::Unsupported(_));
+        known.then(|| IndexKey::Field(IndexField::with_order(field.name(), order.normalized())))
+    };
+    let keys: Option<Vec<_>> = index.columns.iter().enumerate().map(key).collect();
+    keys.map(AttributeValue::from_index_keys)
+}
+
+/// What stands for an index no schema can declare, so that the differ leaves
+/// it alone.
+#[must_use]
+pub fn unmanaged_index_attribute(name: &str) -> Attribute {
+    let span = Span::new(0, 0);
+    let named = |name: &str, value| AttributeArg::named(Ident::new(name, span), value, span);
+    Attribute::new(
+        Ident::new("index", span),
+        vec![
+            AttributeArg::positional(AttributeValue::FieldRefList(Vec::new()), span),
+            named("map", AttributeValue::String(name.to_string())),
+            named("unmanaged", AttributeValue::Boolean(true)),
+        ],
+        span,
+    )
+}
+
 /// The `@@index` / `@@unique` options describing `index` (whose method,
 /// lowercased, is `method`): `type:` unless B-tree, `ops:` (a non-default
 /// operator class) or `defaultOps:` (the default one, which an explicit
@@ -1385,16 +1568,16 @@ fn parse_default_value(default: &str) -> Option<AttributeValue> {
     }
 
     // Handle function calls (e.g., now(), uuid_generate_v4())
-    if trimmed.ends_with("()") || trimmed.contains('(') {
-        let func_name = if let Some(paren_pos) = trimmed.find('(') {
-            &trimmed[..paren_pos]
-        } else {
-            &trimmed[..trimmed.len() - 2]
-        };
-        return Some(AttributeValue::Function(
-            func_name.to_string().into(),
-            vec![],
-        ));
+    if let Some(name) = bare_call(trimmed) {
+        return Some(AttributeValue::Function(name.into(), vec![]));
+    }
+    // An expression, kept whole, and so a bit literal of MySQL.
+    let is_bits = trimmed
+        .strip_prefix("b'")
+        .and_then(|t| t.strip_suffix('\''))
+        .is_some_and(|bits| bits.bytes().all(|b| matches!(b, b'0' | b'1')));
+    if trimmed.contains('(') || is_bits {
+        return Some(db_generated(trimmed));
     }
 
     // Bare SQL keyword defaults (no parens) — `CURRENT_TIMESTAMP`, `now`,
@@ -1538,8 +1721,7 @@ pub(crate) fn parse_postgres_default(default: &str) -> Option<AttributeValue> {
         "FALSE" => Some(AttributeValue::Boolean(false)),
         "NULL" => None,
         "CURRENT_TIMESTAMP" | "NOW" => Some(AttributeValue::Function("now".into(), vec![])),
-        "CURRENT_DATE" => Some(AttributeValue::Function("current_date".into(), vec![])),
-        "CURRENT_TIME" => Some(AttributeValue::Function("current_time".into(), vec![])),
+        // `CURRENT_DATE` too, which is no function.
         _ => Some(db_generated(trimmed)),
     }
 }
@@ -1814,6 +1996,7 @@ pub mod postgres_queries {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prax_schema::ast::{NullsOrder, SortOrder};
 
     #[test]
     fn test_to_pascal_case() {
@@ -2004,6 +2187,7 @@ mod tests {
             datetime_precision: None,
             is_nullable,
             column_default: None,
+            generated: None,
             ordinal_position: 0,
             comment: None,
         }
@@ -2480,6 +2664,31 @@ mod tests {
                         default_opclasses: vec!["text_ops".into()],
                         ..index("docs_code_key", "code", "btree")
                     },
+                    // A column's order, on a single-column unique too; the
+                    // default NULLs position of a sort order is left out.
+                    IndexInfo {
+                        columns: vec!["email".into(), "code".into(), "id".into()],
+                        orders: vec![
+                            IndexOrder {
+                                sort: SortOrder::Desc,
+                                nulls: Some(NullsOrder::First),
+                            },
+                            IndexOrder {
+                                sort: SortOrder::Desc,
+                                nulls: Some(NullsOrder::Last),
+                            },
+                            IndexOrder::default(),
+                        ],
+                        ..index("docs_order", "email", "btree")
+                    },
+                    IndexInfo {
+                        is_unique: true,
+                        orders: vec![IndexOrder {
+                            sort: SortOrder::Asc,
+                            nulls: Some(NullsOrder::First),
+                        }],
+                        ..index("docs_nulls", "email", "btree")
+                    },
                     // `(code, lower(email))`, read as its plain column.
                     IndexInfo {
                         unsupported: Some("a key that is an expression".into()),
@@ -2532,6 +2741,18 @@ mod tests {
         assert!(
             matches!(email.get_arg("nulls"), Some(AttributeValue::Ident(n)) if n.as_str() == "NotDistinct")
         );
+        for (kind, name, columns) in [
+            (
+                "index",
+                "docs_order",
+                "email(sort: Desc), code(sort: Desc, nulls: Last), id",
+            ),
+            ("unique", "docs_nulls", "email(nulls: First)"),
+        ] {
+            let fields = attr(kind, name).first_arg().unwrap().index_fields();
+            let shown: Vec<String> = fields.unwrap().iter().map(ToString::to_string).collect();
+            assert_eq!(shown.join(", "), columns);
+        }
         // One a schema cannot declare is kept, unmanaged and without
         // columns (never as an index on `code`), with a warning naming it.
         for (name, reason) in [

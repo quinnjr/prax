@@ -76,6 +76,7 @@ pub fn emit(spec: RelationSpec<'_>) -> TokenStream {
     let target = spec.target;
     let local = spec.local_key;
     let foreign = spec.foreign_key;
+    let target_has_key = !matches!(spec.kind, RelationKindTokens::BelongsTo);
     let kind = match spec.kind {
         RelationKindTokens::BelongsTo => {
             quote! { ::prax_query::relations::RelationKind::BelongsTo }
@@ -87,14 +88,10 @@ pub fn emit(spec: RelationSpec<'_>) -> TokenStream {
             quote! { ::prax_query::relations::RelationKind::HasOne }
         }
     };
-    quote! {
-        pub mod #field_mod {
-            /// Build an [`::prax_query::relations::IncludeSpec`] for this
-            /// relation. Used as `include(user::posts::fetch())`.
-            pub fn fetch() -> ::prax_query::relations::IncludeSpec {
-                ::prax_query::relations::IncludeSpec::new(#field_name_str)
-            }
-
+    // They write the target's foreign key. When the owner has the key, an
+    // update of the owner is what connects it.
+    let writes = target_has_key.then(|| {
+        quote! {
             /// Queue a nested `Connect` for feeding into
             /// `CreateOperation::with(...)`.
             ///
@@ -106,15 +103,18 @@ pub fn emit(spec: RelationSpec<'_>) -> TokenStream {
             pub fn connect(
                 pk: impl Into<::prax_query::filter::FilterValue>,
             ) -> ::prax_query::nested::NestedWriteOp {
-                ::prax_query::nested::NestedWriteOp::Connect {
-                    relation: #field_name_str,
-                    target_table: <super::super::#target
-                        as ::prax_query::traits::Model>::TABLE_NAME,
-                    foreign_key: #foreign,
-                    target_pk: <super::super::#target
-                        as ::prax_query::traits::Model>::PRIMARY_KEY[0],
-                    pk: pk.into(),
-                }
+                ::prax_query::nested::NestedWriteOp::counted(
+                    <super::super::#target as ::prax_query::traits::Model>::CHANGE_COUNTERS,
+                    ::prax_query::nested::NestedWriteOp::Connect {
+                        relation: #field_name_str,
+                        target_table: <super::super::#target
+                            as ::prax_query::traits::Model>::TABLE_NAME,
+                        foreign_key: #foreign,
+                        target_pk: <super::super::#target
+                            as ::prax_query::traits::Model>::PRIMARY_KEY[0],
+                        pk: pk.into(),
+                    },
+                )
             }
 
             /// Queue one or more nested `Create`s for feeding into
@@ -138,6 +138,17 @@ pub fn emit(spec: RelationSpec<'_>) -> TokenStream {
                     payload: children,
                 }
             }
+        }
+    });
+    quote! {
+        pub mod #field_mod {
+            /// Build an [`::prax_query::relations::IncludeSpec`] for this
+            /// relation. Used as `include(user::posts::fetch())`.
+            pub fn fetch() -> ::prax_query::relations::IncludeSpec {
+                ::prax_query::relations::IncludeSpec::new(#field_name_str)
+            }
+
+            #writes
 
             /// Zero-sized relation marker carrying meta via
             /// [`::prax_query::relations::RelationMeta`].

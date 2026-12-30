@@ -6,7 +6,8 @@ use smol_str::SmolStr;
 
 use super::procedure::Procedure;
 use super::{
-    CompositeType, Datasource, Enum, Generator, Model, Policy, Relation, ServerGroup, View,
+    CompositeType, Datasource, Enum, Generator, Model, Policy, Relation, Sequence, ServerGroup,
+    View,
 };
 
 /// A complete Prax schema.
@@ -24,6 +25,9 @@ pub struct Schema {
     pub types: IndexMap<SmolStr, CompositeType>,
     /// All views in the schema.
     pub views: IndexMap<SmolStr, View>,
+    /// Sequences of their own (not a serial column's).
+    #[serde(default)]
+    pub sequences: IndexMap<SmolStr, Sequence>,
     /// Server groups for multi-server configurations.
     pub server_groups: IndexMap<SmolStr, ServerGroup>,
     /// PostgreSQL Row-Level Security policies.
@@ -103,6 +107,11 @@ impl Schema {
     /// Add a view to the schema.
     pub fn add_view(&mut self, v: View) {
         self.views.insert(v.name.name.clone(), v);
+    }
+
+    /// Add a sequence to the schema.
+    pub fn add_sequence(&mut self, sequence: Sequence) {
+        self.sequences.insert(sequence.name.name.clone(), sequence);
     }
 
     /// Add a server group to the schema.
@@ -222,6 +231,7 @@ impl Schema {
         self.enums.extend(other.enums);
         self.types.extend(other.types);
         self.views.extend(other.views);
+        self.sequences.extend(other.sequences);
         self.server_groups.extend(other.server_groups);
         self.policies.extend(other.policies);
         self.raw_sql.extend(other.raw_sql);
@@ -284,6 +294,18 @@ impl Schema {
                 });
             } else {
                 self.views.insert(name, v);
+            }
+        }
+
+        for (name, s) in other.sequences {
+            if let Some(existing) = self.sequences.get(&name) {
+                conflicts.push(MergeConflict::DuplicateSequence {
+                    name: name.clone(),
+                    existing: loc(existing.source_id, existing.span),
+                    incoming: loc(s.source_id, s.span),
+                });
+            } else {
+                self.sequences.insert(name, s);
             }
         }
 

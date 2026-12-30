@@ -513,6 +513,8 @@ impl<'a> Compiler<'a> {
                     BinaryOperator::LtEq => Some(Comparison::Le),
                     BinaryOperator::Gt => Some(Comparison::Gt),
                     BinaryOperator::GtEq => Some(Comparison::Ge),
+                    BinaryOperator::Is => return Ok(Expr::distinct(a, b, true)),
+                    BinaryOperator::IsNot => return Ok(Expr::distinct(a, b, false)),
                     _ => None,
                 };
                 if let Some(comparison) = comparison {
@@ -527,6 +529,41 @@ impl<'a> Compiler<'a> {
                     BinaryOperator::Modulo => Expr::Arithmetic(Arithmetic::Rem, a, b),
                     BinaryOperator::StringConcat => Expr::Concat(a, b),
                     _ => return unsupported(format!("operator {op}")),
+                }
+            }
+            ast::Expr::IsDistinctFrom(a, b) => Expr::distinct(sub(a)?, sub(b)?, false),
+            ast::Expr::IsNotDistinctFrom(a, b) => Expr::distinct(sub(a)?, sub(b)?, true),
+            ast::Expr::Case {
+                operand,
+                conditions,
+                else_result,
+                ..
+            } => {
+                let operand = operand.as_ref().map(|e| sub(e)).transpose()?;
+                let mut operand = operand.map(|e| (Box::new(e), Vec::new()));
+                let mut whens = Vec::with_capacity(conditions.len());
+                let mut results = Vec::with_capacity(conditions.len() + 1);
+                for when in conditions {
+                    let condition = sub(&when.condition)?;
+                    whens.push(match &mut operand {
+                        Some((operand, types)) => {
+                            let ty = ColumnType::common([operand.ty(), condition.ty()]);
+                            types.push(ty);
+                            condition.converted(ty)
+                        }
+                        None => condition,
+                    });
+                    results.push(sub(&when.result)?);
+                }
+                if let Some(e) = else_result {
+                    results.push(sub(e)?);
+                }
+                let ty = ColumnType::common(results.iter().map(Expr::ty));
+                let results = results.into_iter().map(|e| e.converted(ty)).collect();
+                Expr::Case {
+                    operand,
+                    whens,
+                    results,
                 }
             }
             ast::Expr::IsNull(e) => Expr::IsNull {
